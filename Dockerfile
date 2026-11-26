@@ -108,6 +108,18 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
       -o /out/aa \
       ./cmd/aa
 
+# The format identification helper (#1594): a separate static binary the
+# server starts per identification, so the parser never runs in its
+# process. Pure Go (CGO off), with the reviewed signature embedded; no
+# signature is fetched or built here.
+RUN --mount=type=cache,target=/root/.cache/go-build \
+    --mount=type=cache,target=/go/pkg/mod \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+      -trimpath \
+      -ldflags "-s -w" \
+      -o /out/aa-format-identify \
+      ./cmd/aa-format-identify
+
 # ---- threejs-deps ---------------------------------------------------------
 #
 # The headless three.js preview worker's node_modules (puppeteer + three)
@@ -215,6 +227,10 @@ USER app
 WORKDIR /app
 
 COPY --from=go-build --chown=app:app /out/aa /app/aa
+# Format identification helper (#1594) at its fixed path, root-owned so
+# the app user cannot replace it, with its attribution notice.
+COPY --from=go-build /out/aa-format-identify /usr/local/libexec/artist-alley/aa-format-identify
+COPY app/internal/formatid/signature/NOTICE /usr/share/doc/artist-alley/formatid/NOTICE
 
 ENV AA_HTTP_ADDR=":8080" \
     AA_STORAGE_BACKEND="fs" \

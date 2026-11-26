@@ -169,27 +169,29 @@ type AssetFieldValueHistory struct {
 	SetBy            string
 }
 
-// An asset's preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Only local fixity-check events today. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.
+// An asset's preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Local fixity-check events, and local format-identification events for a verified identification of the asset's original (#1594), each type with its own constraints. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.
 type AssetPreservationEvent struct {
-	ID                 pgtype.UUID
-	AssetID            pgtype.UUID
-	Source             string
-	EventType          string
-	OccurredAt         pgtype.Timestamptz
-	Outcome            string
-	OutcomeReason      string
-	Algorithm          *string
-	ObjectHash         string
-	VariantKey         string
-	ObservedGeneration int64
-	ObservedSha256     *string
-	ObservedSizeBytes  *int64
-	RecordedSha256     *string
-	FixityStatus       string
-	SweepRunID         pgtype.UUID
-	SweepRunRef        pgtype.UUID
-	AgentName          string
-	AgentVersion       *string
+	ID                     pgtype.UUID
+	AssetID                pgtype.UUID
+	Source                 string
+	EventType              string
+	OccurredAt             pgtype.Timestamptz
+	Outcome                string
+	OutcomeReason          string
+	Algorithm              *string
+	ObjectHash             string
+	VariantKey             string
+	ObservedGeneration     int64
+	ObservedSha256         *string
+	ObservedSizeBytes      *int64
+	RecordedSha256         *string
+	FixityStatus           string
+	SweepRunID             pgtype.UUID
+	SweepRunRef            pgtype.UUID
+	AgentName              string
+	AgentVersion           *string
+	FormatIdentificationID pgtype.UUID
+	Puid                   *string
 }
 
 // Subtitle / caption tracks attached to video or audio assets. NOT first-class assets — excluded from asset counts. FK + CASCADE binds tracks to their parent. Phase 1.18.B-3.
@@ -1385,6 +1387,28 @@ type SiteText struct {
 	Value            string
 	UpdatedAt        pgtype.Timestamptz
 	UpdatedByUserRef *int64
+}
+
+// This instance's format identifications of its local stored originals (#1594): append-only; one terminal result per (object, fingerprint), the first written; observed digest and size only from a complete read. The declared media type is elsewhere and unchanged.
+type StorageFormatIdentification struct {
+	ID                 pgtype.UUID
+	ObjectHash         string
+	ObservedSha256     *string
+	ObservedSizeBytes  *int64
+	ObservedGeneration int64
+	Tool               string
+	ToolVersion        string
+	Fingerprint        string
+	SignatureSha256    string
+	Outcome            string
+	Reason             string
+	Puid               *string
+	FormatName         *string
+	FormatVersion      *string
+	Mime               *string
+	Basis              *string
+	CandidatePuids     []string
+	ObservedAt         pgtype.Timestamptz
 }
 
 // A verified import about to Put bytes to the backend (#72). Inserted before the Put, deleted in the transaction that records object, variant and pin. A stale intent is reconciled under the per-hash import lock: the bytes are deleted only when no storage_objects row and no live intent for the hash exist.

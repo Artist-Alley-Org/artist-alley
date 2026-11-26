@@ -303,13 +303,41 @@ func (q *Queries) CountActivePins(ctx context.Context, objectHash string) (int64
 	return value, err
 }
 
+const countAssetFormatIdentifications = `-- name: CountAssetFormatIdentifications :one
+SELECT count(*) FROM storage_format_identifications fi
+WHERE fi.object_hash IN (SELECT v.original_hash FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                          WHERE v.asset_id = $1::uuid AND a.origin_server_id IS NULL)
+`
+
+// #1594: how many results ListAssetFormatIdentifications's scope holds.
+func (q *Queries) CountAssetFormatIdentifications(ctx context.Context, assetID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countAssetFormatIdentifications, assetID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countAssetPreservationEvents = `-- name: CountAssetPreservationEvents :one
-SELECT count(*) FROM asset_preservation_events WHERE asset_id = $1::uuid
+SELECT count(*) FROM asset_preservation_events WHERE asset_id = $1::uuid AND event_type = 'fixity-check'
 `
 
 // #1598: how many events an asset's history holds (cursor-independent).
+// Fixity-check events only, as ListAssetPreservationEvents (#1594).
 func (q *Queries) CountAssetPreservationEvents(ctx context.Context, assetID pgtype.UUID) (int64, error) {
 	row := q.db.QueryRow(ctx, countAssetPreservationEvents, assetID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countAssetPreservationEventsWithFormatIdentification = `-- name: CountAssetPreservationEventsWithFormatIdentification :one
+SELECT count(*) FROM asset_preservation_events
+WHERE asset_id = $1::uuid AND event_type IN ('fixity-check', 'format-identification')
+`
+
+// #1594: CountAssetPreservationEvents over both recorded event types.
+func (q *Queries) CountAssetPreservationEventsWithFormatIdentification(ctx context.Context, assetID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countAssetPreservationEventsWithFormatIdentification, assetID)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
@@ -444,6 +472,59 @@ type FinishSweepRunParams struct {
 func (q *Queries) FinishSweepRun(ctx context.Context, arg FinishSweepRunParams) error {
 	_, err := q.db.Exec(ctx, finishSweepRun, arg.ID, arg.Status, arg.Error)
 	return err
+}
+
+const getAssetLocality = `-- name: GetAssetLocality :one
+SELECT (origin_server_id IS NULL)::boolean AS is_local FROM assets WHERE id = $1::uuid
+`
+
+// #1594: whether an asset row exists and is this instance's own (no
+// origin server). pgx.ErrNoRows: no row has the id.
+func (q *Queries) GetAssetLocality(ctx context.Context, assetID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, getAssetLocality, assetID)
+	var is_local bool
+	err := row.Scan(&is_local)
+	return is_local, err
+}
+
+const getFormatIdentificationResult = `-- name: GetFormatIdentificationResult :one
+SELECT id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+       fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+       candidate_puids, observed_at
+FROM storage_format_identifications
+WHERE object_hash = $1::text AND fingerprint = $2::text
+`
+
+type GetFormatIdentificationResultParams struct {
+	ObjectHash  string
+	Fingerprint string
+}
+
+// #1594: the one terminal result for (object, fingerprint), if any.
+func (q *Queries) GetFormatIdentificationResult(ctx context.Context, arg GetFormatIdentificationResultParams) (StorageFormatIdentification, error) {
+	row := q.db.QueryRow(ctx, getFormatIdentificationResult, arg.ObjectHash, arg.Fingerprint)
+	var i StorageFormatIdentification
+	err := row.Scan(
+		&i.ID,
+		&i.ObjectHash,
+		&i.ObservedSha256,
+		&i.ObservedSizeBytes,
+		&i.ObservedGeneration,
+		&i.Tool,
+		&i.ToolVersion,
+		&i.Fingerprint,
+		&i.SignatureSha256,
+		&i.Outcome,
+		&i.Reason,
+		&i.Puid,
+		&i.FormatName,
+		&i.FormatVersion,
+		&i.Mime,
+		&i.Basis,
+		&i.CandidatePuids,
+		&i.ObservedAt,
+	)
+	return i, err
 }
 
 const getVariant = `-- name: GetVariant :one
@@ -596,6 +677,125 @@ func (q *Queries) InsertFixityEvent(ctx context.Context, arg InsertFixityEventPa
 	return result.RowsAffected(), nil
 }
 
+const insertFormatIdentification = `-- name: InsertFormatIdentification :one
+INSERT INTO storage_format_identifications (
+    object_hash, observed_sha256, observed_size_bytes, observed_generation,
+    tool, tool_version, fingerprint, signature_sha256, outcome, reason,
+    puid, format_name, format_version, mime, basis, candidate_puids, observed_at
+) VALUES (
+    $1::text, $2::text, $3::bigint, $4::bigint,
+    $5::text, $6::text, $7::text, $8::text,
+    $9::text, $10::text,
+    $11::text, $12::text, $13::text, $14::text, $15::text,
+    $16::text[], $17::timestamptz
+)
+ON CONFLICT (object_hash, fingerprint) DO NOTHING
+RETURNING id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+          fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+          candidate_puids, observed_at
+`
+
+type InsertFormatIdentificationParams struct {
+	ObjectHash         string
+	ObservedSha256     *string
+	ObservedSizeBytes  *int64
+	ObservedGeneration int64
+	Tool               string
+	ToolVersion        string
+	Fingerprint        string
+	SignatureSha256    string
+	Outcome            string
+	Reason             string
+	Puid               *string
+	FormatName         *string
+	FormatVersion      *string
+	Mime               *string
+	Basis              *string
+	CandidatePuids     []string
+	ObservedAt         pgtype.Timestamptz
+}
+
+// #1594: one terminal identification result, written at most once per
+// (object, fingerprint) whatever its outcome: a retry, a duplicate or a
+// competing attempt returns no row and the first stays. observed_* are
+// the complete input's digest and size, both NULL without a complete
+// read.
+func (q *Queries) InsertFormatIdentification(ctx context.Context, arg InsertFormatIdentificationParams) (StorageFormatIdentification, error) {
+	row := q.db.QueryRow(ctx, insertFormatIdentification,
+		arg.ObjectHash,
+		arg.ObservedSha256,
+		arg.ObservedSizeBytes,
+		arg.ObservedGeneration,
+		arg.Tool,
+		arg.ToolVersion,
+		arg.Fingerprint,
+		arg.SignatureSha256,
+		arg.Outcome,
+		arg.Reason,
+		arg.Puid,
+		arg.FormatName,
+		arg.FormatVersion,
+		arg.Mime,
+		arg.Basis,
+		arg.CandidatePuids,
+		arg.ObservedAt,
+	)
+	var i StorageFormatIdentification
+	err := row.Scan(
+		&i.ID,
+		&i.ObjectHash,
+		&i.ObservedSha256,
+		&i.ObservedSizeBytes,
+		&i.ObservedGeneration,
+		&i.Tool,
+		&i.ToolVersion,
+		&i.Fingerprint,
+		&i.SignatureSha256,
+		&i.Outcome,
+		&i.Reason,
+		&i.Puid,
+		&i.FormatName,
+		&i.FormatVersion,
+		&i.Mime,
+		&i.Basis,
+		&i.CandidatePuids,
+		&i.ObservedAt,
+	)
+	return i, err
+}
+
+const insertFormatIdentificationEvent = `-- name: InsertFormatIdentificationEvent :execrows
+INSERT INTO asset_preservation_events (
+    asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
+    object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
+    fixity_status, agent_name, agent_version, format_identification_id, puid
+)
+SELECT $1::uuid, 'local', 'format-identification', fi.observed_at, 'success', 'unique_byte_match', 'sha256',
+       fi.object_hash, 'original', fi.observed_generation, fi.observed_sha256, fi.observed_size_bytes,
+       'verified', fi.tool, fi.tool_version, fi.id, fi.puid
+FROM storage_format_identifications fi
+WHERE fi.id = $2::uuid AND fi.outcome = 'identified'
+ON CONFLICT (asset_id, format_identification_id) WHERE event_type = 'format-identification'
+DO NOTHING
+`
+
+type InsertFormatIdentificationEventParams struct {
+	AssetID          pgtype.UUID
+	IdentificationID pgtype.UUID
+}
+
+// #1594: the format-identification event of one identified result for
+// one local asset, its fields copied from the identification row. At
+// most one per (asset, identification); a repeat inserts nothing. The
+// database checks the binding (migration 00106).
+func (q *Queries) InsertFormatIdentificationEvent(ctx context.Context, arg InsertFormatIdentificationEventParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertFormatIdentificationEvent, arg.AssetID, arg.IdentificationID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const insertImportIntent = `-- name: InsertImportIntent :exec
 INSERT INTO storage_import_intents (lease_id, object_hash) VALUES ($1, $2)
 `
@@ -715,6 +915,37 @@ func (q *Queries) InsertVariantIfMissing(ctx context.Context, arg InsertVariantI
 	return result.RowsAffected(), nil
 }
 
+const isFormatIdentificationCandidate = `-- name: IsFormatIdentificationCandidate :one
+SELECT EXISTS (
+    SELECT 1
+    FROM storage_variants sv
+    JOIN storage_objects so ON so.hash = sv.object_hash
+    WHERE sv.variant_key = 'original'
+      AND sv.object_hash = $1::text
+      AND sv.fixity_status = 'verified'
+      AND sv.content_sha256 = sv.object_hash
+      AND sv.content_size_bytes = so.size_bytes
+      AND EXISTS (SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                   WHERE v.original_hash = sv.object_hash AND a.origin_server_id IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM storage_format_identifications fi
+                       WHERE fi.object_hash = sv.object_hash AND fi.fingerprint = $2::text)
+)::boolean AS eligible
+`
+
+type IsFormatIdentificationCandidateParams struct {
+	ObjectHash  string
+	Fingerprint string
+}
+
+// #1594: ListFormatIdentificationCandidates's predicate for one object, read
+// again at request time.
+func (q *Queries) IsFormatIdentificationCandidate(ctx context.Context, arg IsFormatIdentificationCandidateParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isFormatIdentificationCandidate, arg.ObjectHash, arg.Fingerprint)
+	var eligible bool
+	err := row.Scan(&eligible)
+	return eligible, err
+}
+
 const latestSweepRun = `-- name: LatestSweepRun :one
 SELECT id, kind, status, cursor, objects_scanned, findings_count,
        started_at, finished_at, error, triggered_by_user_ref
@@ -742,12 +973,101 @@ func (q *Queries) LatestSweepRun(ctx context.Context, kind string) (StorageSweep
 	return i, err
 }
 
+const listAssetFormatIdentifications = `-- name: ListAssetFormatIdentifications :many
+SELECT fi.id, fi.object_hash, fi.observed_sha256, fi.observed_size_bytes, fi.observed_generation,
+       fi.tool, fi.tool_version, fi.fingerprint, fi.signature_sha256, fi.outcome, fi.reason,
+       fi.puid, fi.format_name, fi.format_version, fi.mime, fi.observed_at
+FROM storage_format_identifications fi
+WHERE fi.object_hash IN (SELECT v.original_hash FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                          WHERE v.asset_id = $1::uuid AND a.origin_server_id IS NULL)
+  AND ($2::timestamptz IS NULL
+       OR (fi.observed_at, fi.id) < ($2::timestamptz, $3::uuid))
+ORDER BY fi.observed_at DESC, fi.id DESC
+LIMIT $4::int
+`
+
+type ListAssetFormatIdentificationsParams struct {
+	AssetID   pgtype.UUID
+	BeforeAt  pgtype.Timestamptz
+	BeforeID  pgtype.UUID
+	PageLimit int32
+}
+
+type ListAssetFormatIdentificationsRow struct {
+	ID                 pgtype.UUID
+	ObjectHash         string
+	ObservedSha256     *string
+	ObservedSizeBytes  *int64
+	ObservedGeneration int64
+	Tool               string
+	ToolVersion        string
+	Fingerprint        string
+	SignatureSha256    string
+	Outcome            string
+	Reason             string
+	Puid               *string
+	FormatName         *string
+	FormatVersion      *string
+	Mime               *string
+	ObservedAt         pgtype.Timestamptz
+}
+
+// #1594 (operator view): one page of the format identification results
+// of a LOCAL asset's originals: the objects its versions have as their
+// original, every fingerprint, newest first. Keyset on (observed_at, id),
+// both descending. A remote asset's scope is empty. The result row is
+// this instance's observation of its stored bytes; the declared media
+// type lives on the version (ListAssetVersionsOfOriginals).
+func (q *Queries) ListAssetFormatIdentifications(ctx context.Context, arg ListAssetFormatIdentificationsParams) ([]ListAssetFormatIdentificationsRow, error) {
+	rows, err := q.db.Query(ctx, listAssetFormatIdentifications,
+		arg.AssetID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetFormatIdentificationsRow
+	for rows.Next() {
+		var i ListAssetFormatIdentificationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ObjectHash,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.ObservedGeneration,
+			&i.Tool,
+			&i.ToolVersion,
+			&i.Fingerprint,
+			&i.SignatureSha256,
+			&i.Outcome,
+			&i.Reason,
+			&i.Puid,
+			&i.FormatName,
+			&i.FormatVersion,
+			&i.Mime,
+			&i.ObservedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAssetPreservationEvents = `-- name: ListAssetPreservationEvents :many
 SELECT id, asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
        object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
-       recorded_sha256, fixity_status, sweep_run_id, sweep_run_ref, agent_name, agent_version
+       recorded_sha256, fixity_status, sweep_run_id, sweep_run_ref, agent_name, agent_version,
+       format_identification_id, puid
 FROM asset_preservation_events
 WHERE asset_id = $1::uuid
+  AND event_type = 'fixity-check'
   AND ($2::timestamptz IS NULL
        OR (occurred_at, id) < ($2::timestamptz, $3::uuid))
 ORDER BY occurred_at DESC, id DESC
@@ -766,7 +1086,10 @@ type ListAssetPreservationEventsParams struct {
 // timestamps still have one fixed order, and a page never shifts or
 // repeats when newer events are written while an operator pages back.
 // before_at/before_id are the last row of the previous page; NULL
-// fetches the newest page.
+// fetches the newest page. Fixity-check events only: the operator API
+// is fixity-only until the format-identification view ships (#1594).
+// Every column is selected, so the row stays the table's model type;
+// format_identification_id and puid are NULL on a fixity-check row.
 func (q *Queries) ListAssetPreservationEvents(ctx context.Context, arg ListAssetPreservationEventsParams) ([]AssetPreservationEvent, error) {
 	rows, err := q.db.Query(ctx, listAssetPreservationEvents,
 		arg.AssetID,
@@ -801,6 +1124,175 @@ func (q *Queries) ListAssetPreservationEvents(ctx context.Context, arg ListAsset
 			&i.SweepRunRef,
 			&i.AgentName,
 			&i.AgentVersion,
+			&i.FormatIdentificationID,
+			&i.Puid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetPreservationEventsWithFormatIdentification = `-- name: ListAssetPreservationEventsWithFormatIdentification :many
+SELECT e.id, e.asset_id, e.source, e.event_type, e.occurred_at, e.outcome, e.outcome_reason, e.algorithm,
+       e.object_hash, e.variant_key, e.observed_generation, e.observed_sha256, e.observed_size_bytes,
+       e.recorded_sha256, e.fixity_status, e.sweep_run_id, e.sweep_run_ref, e.agent_name, e.agent_version,
+       e.format_identification_id, e.puid,
+       fi.format_name AS fi_format_name, fi.format_version AS fi_format_version, fi.mime AS fi_mime
+FROM asset_preservation_events e
+LEFT JOIN storage_format_identifications fi ON fi.id = e.format_identification_id
+WHERE e.asset_id = $1::uuid
+  AND e.event_type IN ('fixity-check', 'format-identification')
+  AND ($2::timestamptz IS NULL
+       OR (e.occurred_at, e.id) < ($2::timestamptz, $3::uuid))
+ORDER BY e.occurred_at DESC, e.id DESC
+LIMIT $4::int
+`
+
+type ListAssetPreservationEventsWithFormatIdentificationParams struct {
+	AssetID   pgtype.UUID
+	BeforeAt  pgtype.Timestamptz
+	BeforeID  pgtype.UUID
+	PageLimit int32
+}
+
+type ListAssetPreservationEventsWithFormatIdentificationRow struct {
+	ID                     pgtype.UUID
+	AssetID                pgtype.UUID
+	Source                 string
+	EventType              string
+	OccurredAt             pgtype.Timestamptz
+	Outcome                string
+	OutcomeReason          string
+	Algorithm              *string
+	ObjectHash             string
+	VariantKey             string
+	ObservedGeneration     int64
+	ObservedSha256         *string
+	ObservedSizeBytes      *int64
+	RecordedSha256         *string
+	FixityStatus           string
+	SweepRunID             pgtype.UUID
+	SweepRunRef            pgtype.UUID
+	AgentName              string
+	AgentVersion           *string
+	FormatIdentificationID pgtype.UUID
+	Puid                   *string
+	FiFormatName           *string
+	FiFormatVersion        *string
+	FiMime                 *string
+}
+
+// #1594 (operator view, opt-in): ListAssetPreservationEvents over both
+// recorded event types, fixity checks and format identifications, in the
+// same keyset order. A format-identification event is only ever written
+// for an identified result on one of the asset's local originals (the
+// database binds it, migration 00106); its identification's format
+// fields come from the result row. fi_* are NULL on a fixity-check row.
+func (q *Queries) ListAssetPreservationEventsWithFormatIdentification(ctx context.Context, arg ListAssetPreservationEventsWithFormatIdentificationParams) ([]ListAssetPreservationEventsWithFormatIdentificationRow, error) {
+	rows, err := q.db.Query(ctx, listAssetPreservationEventsWithFormatIdentification,
+		arg.AssetID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetPreservationEventsWithFormatIdentificationRow
+	for rows.Next() {
+		var i ListAssetPreservationEventsWithFormatIdentificationRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AssetID,
+			&i.Source,
+			&i.EventType,
+			&i.OccurredAt,
+			&i.Outcome,
+			&i.OutcomeReason,
+			&i.Algorithm,
+			&i.ObjectHash,
+			&i.VariantKey,
+			&i.ObservedGeneration,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.RecordedSha256,
+			&i.FixityStatus,
+			&i.SweepRunID,
+			&i.SweepRunRef,
+			&i.AgentName,
+			&i.AgentVersion,
+			&i.FormatIdentificationID,
+			&i.Puid,
+			&i.FiFormatName,
+			&i.FiFormatVersion,
+			&i.FiMime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetVersionsOfOriginals = `-- name: ListAssetVersionsOfOriginals :many
+SELECT x.id, x.number, x.origin, x.original_hash, x.original_media_type, x.created_at, x.version_count
+FROM (
+    SELECT v.id, v.number, v.origin, v.original_hash, v.original_media_type, v.created_at,
+           count(*) OVER (PARTITION BY v.original_hash) AS version_count,
+           row_number() OVER (PARTITION BY v.original_hash ORDER BY v.number DESC) AS rn
+    FROM asset_versions v
+    WHERE v.asset_id = $1::uuid AND v.original_hash = ANY ($2::text[])
+) x
+WHERE x.rn <= $3::bigint
+ORDER BY x.original_hash, x.number DESC
+`
+
+type ListAssetVersionsOfOriginalsParams struct {
+	AssetID        pgtype.UUID
+	ObjectHashes   []string
+	MaxPerOriginal int64
+}
+
+type ListAssetVersionsOfOriginalsRow struct {
+	ID                pgtype.UUID
+	Number            int64
+	Origin            string
+	OriginalHash      string
+	OriginalMediaType string
+	CreatedAt         pgtype.Timestamptz
+	VersionCount      int64
+}
+
+// #1594: the asset's versions that have one of these objects as their
+// original, at most max_per_original per object (newest first), each with
+// how many versions share that original: the provenance of a result and
+// the media type each version declared for its original.
+func (q *Queries) ListAssetVersionsOfOriginals(ctx context.Context, arg ListAssetVersionsOfOriginalsParams) ([]ListAssetVersionsOfOriginalsRow, error) {
+	rows, err := q.db.Query(ctx, listAssetVersionsOfOriginals, arg.AssetID, arg.ObjectHashes, arg.MaxPerOriginal)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetVersionsOfOriginalsRow
+	for rows.Next() {
+		var i ListAssetVersionsOfOriginalsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.Origin,
+			&i.OriginalHash,
+			&i.OriginalMediaType,
+			&i.CreatedAt,
+			&i.VersionCount,
 		); err != nil {
 			return nil, err
 		}
@@ -828,6 +1320,191 @@ ORDER BY 1
 // storage pin alone is not proof that an asset owns the bytes.
 func (q *Queries) ListAssetsReferencingObject(ctx context.Context, objectHash string) ([]pgtype.UUID, error) {
 	rows, err := q.db.Query(ctx, listAssetsReferencingObject, objectHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFormatIdentificationCandidates = `-- name: ListFormatIdentificationCandidates :many
+SELECT sv.object_hash
+FROM storage_variants sv
+JOIN storage_objects so ON so.hash = sv.object_hash
+WHERE sv.variant_key = 'original'
+  AND sv.object_hash > $1::text
+  AND sv.fixity_status = 'verified'
+  AND sv.content_sha256 = sv.object_hash
+  AND sv.content_size_bytes = so.size_bytes
+  AND EXISTS (SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+               WHERE v.original_hash = sv.object_hash AND a.origin_server_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM storage_format_identifications fi
+                   WHERE fi.object_hash = sv.object_hash AND fi.fingerprint = $2::text)
+ORDER BY sv.object_hash
+LIMIT $3
+`
+
+type ListFormatIdentificationCandidatesParams struct {
+	AfterHash   string
+	Fingerprint string
+	MaxRows     int32
+}
+
+// #1594 (aa reidentify-formats): a page of the objects eligible for a
+// format identification under fingerprint, after a cursor, in primary key
+// order: an original row that is verified with its own address as digest
+// and the object's size as verified size, that a LOCAL asset has as a
+// version's original, and that has no result (every result is terminal)
+// under this fingerprint. One row per object however many versions share
+// it. Results under other fingerprints do not matter. Keep the predicate
+// equal to IsFormatIdentificationCandidate's (test-pinned).
+func (q *Queries) ListFormatIdentificationCandidates(ctx context.Context, arg ListFormatIdentificationCandidatesParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listFormatIdentificationCandidates, arg.AfterHash, arg.Fingerprint, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var object_hash string
+		if err := rows.Scan(&object_hash); err != nil {
+			return nil, err
+		}
+		items = append(items, object_hash)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFormatIdentificationEvents = `-- name: ListFormatIdentificationEvents :many
+SELECT id, asset_id, occurred_at, object_hash, observed_generation, observed_size_bytes,
+       agent_name, agent_version, format_identification_id, puid
+FROM asset_preservation_events
+WHERE asset_id = $1::uuid AND event_type = 'format-identification'
+ORDER BY occurred_at, id
+`
+
+type ListFormatIdentificationEventsRow struct {
+	ID                     pgtype.UUID
+	AssetID                pgtype.UUID
+	OccurredAt             pgtype.Timestamptz
+	ObjectHash             string
+	ObservedGeneration     int64
+	ObservedSizeBytes      *int64
+	AgentName              string
+	AgentVersion           *string
+	FormatIdentificationID pgtype.UUID
+	Puid                   *string
+}
+
+// #1594: an asset's format-identification events, oldest first.
+func (q *Queries) ListFormatIdentificationEvents(ctx context.Context, assetID pgtype.UUID) ([]ListFormatIdentificationEventsRow, error) {
+	rows, err := q.db.Query(ctx, listFormatIdentificationEvents, assetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFormatIdentificationEventsRow
+	for rows.Next() {
+		var i ListFormatIdentificationEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AssetID,
+			&i.OccurredAt,
+			&i.ObjectHash,
+			&i.ObservedGeneration,
+			&i.ObservedSizeBytes,
+			&i.AgentName,
+			&i.AgentVersion,
+			&i.FormatIdentificationID,
+			&i.Puid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFormatIdentifications = `-- name: ListFormatIdentifications :many
+SELECT id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+       fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+       candidate_puids, observed_at
+FROM storage_format_identifications
+WHERE object_hash = $1::text
+ORDER BY observed_at, id
+`
+
+// #1594: an object's identification history, oldest first.
+func (q *Queries) ListFormatIdentifications(ctx context.Context, objectHash string) ([]StorageFormatIdentification, error) {
+	rows, err := q.db.Query(ctx, listFormatIdentifications, objectHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StorageFormatIdentification
+	for rows.Next() {
+		var i StorageFormatIdentification
+		if err := rows.Scan(
+			&i.ID,
+			&i.ObjectHash,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.ObservedGeneration,
+			&i.Tool,
+			&i.ToolVersion,
+			&i.Fingerprint,
+			&i.SignatureSha256,
+			&i.Outcome,
+			&i.Reason,
+			&i.Puid,
+			&i.FormatName,
+			&i.FormatVersion,
+			&i.Mime,
+			&i.Basis,
+			&i.CandidatePuids,
+			&i.ObservedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLocalAssetsWithOriginal = `-- name: ListLocalAssetsWithOriginal :many
+SELECT a.id FROM assets a
+WHERE a.origin_server_id IS NULL
+  AND (a.file_hash = $1::text
+       OR EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = a.id AND v.original_hash = $1::text))
+ORDER BY a.id
+FOR KEY SHARE OF a
+`
+
+// #1594: the local assets (origin_server_id IS NULL) that have the object
+// as their file or as a version's original, each once, held FOR KEY
+// SHARE. Alternates and companions are not an asset's original.
+func (q *Queries) ListLocalAssetsWithOriginal(ctx context.Context, objectHash string) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listLocalAssetsWithOriginal, objectHash)
 	if err != nil {
 		return nil, err
 	}
@@ -1185,6 +1862,37 @@ func (q *Queries) LockVariantWrite(ctx context.Context, arg LockVariantWritePara
 	return err
 }
 
+const lockVerifiedOriginalForIdentification = `-- name: LockVerifiedOriginalForIdentification :one
+SELECT sv.generation, sv.content_sha256, sv.content_size_bytes, so.size_bytes AS object_size_bytes
+FROM storage_variants sv
+JOIN storage_objects so ON so.hash = sv.object_hash
+WHERE sv.object_hash = $1::text AND sv.variant_key = 'original'
+  AND sv.fixity_status = 'verified' AND sv.content_sha256 = $1::text
+FOR SHARE OF sv, so
+`
+
+type LockVerifiedOriginalForIdentificationRow struct {
+	Generation       int64
+	ContentSha256    *string
+	ContentSizeBytes *int64
+	ObjectSizeBytes  int64
+}
+
+// #1594: the stored original an identification is recorded against, held
+// FOR SHARE until the transaction ends: its verified digest, size and
+// generation, and the object's size. No row: not a verified original.
+func (q *Queries) LockVerifiedOriginalForIdentification(ctx context.Context, objectHash string) (LockVerifiedOriginalForIdentificationRow, error) {
+	row := q.db.QueryRow(ctx, lockVerifiedOriginalForIdentification, objectHash)
+	var i LockVerifiedOriginalForIdentificationRow
+	err := row.Scan(
+		&i.Generation,
+		&i.ContentSha256,
+		&i.ContentSizeBytes,
+		&i.ObjectSizeBytes,
+	)
+	return i, err
+}
+
 const markGCEligibleIfOrphaned = `-- name: MarkGCEligibleIfOrphaned :exec
 UPDATE storage_objects
 SET gc_eligible_at = NOW() + ($2::INTERVAL)
@@ -1448,6 +2156,18 @@ type RemovePinParams struct {
 
 func (q *Queries) RemovePin(ctx context.Context, arg RemovePinParams) error {
 	_, err := q.db.Exec(ctx, removePin, arg.ObjectHash, arg.PinSubjectType, arg.PinSubjectID)
+	return err
+}
+
+const requestFormatIdentification = `-- name: RequestFormatIdentification :exec
+SELECT public.storage_format_identify_enqueue($1::text)
+`
+
+// #1594: ask for a 'storage.format_identify' job through migration
+// 00107's storage_format_identify_enqueue, so its coalescing, claim
+// coordination, attempt budget and local-only claim apply.
+func (q *Queries) RequestFormatIdentification(ctx context.Context, objectHash string) error {
+	_, err := q.db.Exec(ctx, requestFormatIdentification, objectHash)
 	return err
 }
 

@@ -343,6 +343,43 @@ $$;
 
 
 --
+-- Name: asset_preservation_events_format_identification_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_preservation_events_format_identification_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- A row without its identification or PUID is left to
+    -- asset_preservation_events_kind_check, which refuses it as the check
+    -- violation every malformed event is.
+    IF NEW.event_type <> 'format-identification' OR NEW.format_identification_id IS NULL OR NEW.puid IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.storage_format_identifications fi
+                    WHERE fi.id = NEW.format_identification_id AND fi.outcome = 'identified'
+                      AND fi.object_hash = NEW.object_hash AND fi.puid = NEW.puid
+                      AND fi.observed_size_bytes = NEW.observed_size_bytes
+                      AND fi.observed_generation = NEW.observed_generation
+                      AND fi.observed_at = NEW.occurred_at
+                      AND fi.tool = NEW.agent_name AND fi.tool_version IS NOT DISTINCT FROM NEW.agent_version) THEN
+        RAISE EXCEPTION 'asset_preservation_events: format-identification event does not match identification % (#1594)', NEW.format_identification_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.assets a
+                    WHERE a.id = NEW.asset_id AND a.origin_server_id IS NULL
+                      AND (a.file_hash = NEW.object_hash
+                           OR EXISTS (SELECT 1 FROM public.asset_versions v
+                                       WHERE v.asset_id = a.id AND v.original_hash = NEW.object_hash))) THEN
+        RAISE EXCEPTION 'asset_preservation_events: asset % has no local original % (#1594)', NEW.asset_id, NEW.object_hash
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: asset_type_acl_sweep_on_role_delete(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2517,6 +2554,167 @@ $$;
 
 
 --
+-- Name: storage_format_identification_puids_valid(text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identification_puids_valid(p text[]) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $_$
+    SELECT coalesce(bool_and(x ~ '^(x-)?fmt/[0-9]{1,6}$'), true) AND cardinality(p) <= 32
+           AND cardinality(p) = (SELECT count(DISTINCT x) FROM unnest(p) AS x)
+      FROM unnest(p) AS x;
+$_$;
+
+
+--
+-- Name: storage_format_identifications_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identifications_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM 1
+           FROM public.storage_variants sv
+           JOIN public.storage_objects so ON so.hash = sv.object_hash
+          WHERE sv.object_hash = NEW.object_hash AND sv.variant_key = 'original'
+            AND sv.fixity_status = 'verified' AND sv.content_sha256 = NEW.object_hash
+            AND sv.generation = NEW.observed_generation
+            AND (NEW.observed_size_bytes IS NULL
+                 OR (sv.content_size_bytes = NEW.observed_size_bytes AND so.size_bytes = NEW.observed_size_bytes))
+            FOR SHARE OF sv, so;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'storage_format_identifications: % is not a verified original with that generation and observed size (#1594)', NEW.object_hash
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM public.assets a
+                        WHERE a.origin_server_id IS NULL
+                          AND (a.file_hash = NEW.object_hash
+                               OR EXISTS (SELECT 1 FROM public.asset_versions v
+                                           WHERE v.asset_id = a.id AND v.original_hash = NEW.object_hash))) THEN
+            RAISE EXCEPTION 'storage_format_identifications: % is not the original of a local asset (#1594)', NEW.object_hash
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'storage_format_identifications is append-only (#1594)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    -- A DELETE only as its object goes (the cascade runs after the
+    -- object row is gone).
+    IF EXISTS (SELECT 1 FROM public.storage_objects WHERE hash = OLD.object_hash) THEN
+        RAISE EXCEPTION 'storage_format_identifications is append-only (#1594)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+
+--
+-- Name: storage_format_identify_enqueue(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identify_enqueue(p_hash text) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    k text;
+    j record;
+    inserted uuid;
+    i int := 0;
+BEGIN
+    IF p_hash IS NULL THEN
+        RETURN;
+    END IF;
+    k := 'format-identify:' || p_hash;
+    LOOP
+        i := i + 1;
+        IF i > 1000 THEN
+            RAISE EXCEPTION 'format identification of %: the request could not be queued (#1594)', p_hash
+                USING ERRCODE = 'lock_not_available';
+        END IF;
+        SELECT id, status, attempts, max_attempts INTO j FROM public.jobs
+         WHERE type = 'storage.format_identify' AND idempotency_key = k AND status IN ('pending', 'running');
+        IF FOUND THEN
+            IF j.status = 'pending' AND j.attempts < j.max_attempts THEN
+                PERFORM 1 FROM public.jobs
+                 WHERE id = j.id AND status = 'pending' AND attempts < max_attempts
+                   FOR KEY SHARE;
+                IF FOUND THEN
+                    RETURN;
+                END IF;
+                CONTINUE;
+            END IF;
+            k := k || ':after:' || j.id::text;
+            CONTINUE;
+        END IF;
+        INSERT INTO public.jobs (type, payload, priority, max_attempts, idempotency_key)
+        VALUES ('storage.format_identify', jsonb_build_object('object_hash', p_hash), 200, 3, k)
+        ON CONFLICT (type, idempotency_key)
+           WHERE ((idempotency_key IS NOT NULL) AND (status = ANY (ARRAY['pending'::text, 'running'::text])))
+        DO NOTHING
+        RETURNING id INTO inserted;
+        IF inserted IS NOT NULL THEN
+            RETURN;
+        END IF;
+    END LOOP;
+END;
+$$;
+
+
+--
+-- Name: storage_format_identify_on_original(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identify_on_original() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.variant_key <> 'original' OR NEW.fixity_status <> 'verified' OR NEW.content_sha256 IS DISTINCT FROM NEW.object_hash THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.fixity_status = 'verified' AND OLD.content_sha256 IS NOT DISTINCT FROM NEW.content_sha256
+       AND OLD.generation = NEW.generation THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('storage-format-identify:' || NEW.object_hash, 0));
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR EXISTS (SELECT 1 FROM public.asset_versions v JOIN public.assets a ON a.id = v.asset_id
+                   WHERE v.original_hash = NEW.object_hash AND a.origin_server_id IS NULL) THEN
+        PERFORM public.storage_format_identify_enqueue(NEW.object_hash);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: storage_format_identify_on_version(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identify_on_version() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM public.assets a WHERE a.id = NEW.asset_id AND a.origin_server_id IS NULL) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('storage-format-identify:' || NEW.original_hash, 0));
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR EXISTS (SELECT 1 FROM public.storage_variants sv
+                   WHERE sv.object_hash = NEW.original_hash AND sv.variant_key = 'original'
+                     AND sv.fixity_status = 'verified' AND sv.content_sha256 = NEW.original_hash) THEN
+        PERFORM public.storage_format_identify_enqueue(NEW.original_hash);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: team_closure_rebuild(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2831,15 +3029,19 @@ CREATE TABLE public.asset_preservation_events (
     sweep_run_ref uuid,
     agent_name text NOT NULL,
     agent_version text,
+    format_identification_id uuid,
+    puid text,
     CONSTRAINT asset_preservation_events_pkey PRIMARY KEY (id),
     CONSTRAINT asset_preservation_events_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
     CONSTRAINT asset_preservation_events_sweep_run_ref_fkey FOREIGN KEY (sweep_run_ref) REFERENCES public.storage_sweep_runs(id) ON DELETE SET NULL,
-    -- Only this instance's own fixity checks, for now (see the header).
+    -- #1594 (migration 00106): the identification a format-identification event records.
+    CONSTRAINT asset_preservation_events_format_identification_fkey FOREIGN KEY (format_identification_id) REFERENCES public.storage_format_identifications(id),
+    -- Only this instance's own events: fixity checks and, since 00106, format identifications.
     CONSTRAINT asset_preservation_events_source_check CHECK (source = 'local'::text),
-    CONSTRAINT asset_preservation_events_event_type_check CHECK (event_type = 'fixity-check'::text),
-    -- Each reason is bound to its outcome and to the evidence it claims.
+    CONSTRAINT asset_preservation_events_event_type_check CHECK (event_type = ANY (ARRAY['fixity-check'::text, 'format-identification'::text])),
+    -- Each fixity-check reason is bound to its outcome and to the evidence it claims.
     CONSTRAINT asset_preservation_events_outcome_check
-        CHECK (CASE outcome_reason
+        CHECK (event_type <> 'fixity-check'::text OR CASE outcome_reason
                    WHEN 'digest_match' THEN outcome = 'success'::text AND recorded_sha256 IS NOT NULL
                         AND observed_sha256 IS NOT NULL AND observed_sha256 = recorded_sha256
                         AND fixity_status = 'verified'::text
@@ -2872,7 +3074,16 @@ CREATE TABLE public.asset_preservation_events (
     CONSTRAINT asset_preservation_events_sweep_run_check
         CHECK (sweep_run_ref IS NULL OR sweep_run_ref = sweep_run_id),
     CONSTRAINT asset_preservation_events_agent_check
-        CHECK (length(agent_name) >= 1 AND length(agent_name) <= 128 AND (agent_version IS NULL OR length(agent_version) <= 64))
+        CHECK (length(agent_name) >= 1 AND length(agent_name) <= 128 AND (agent_version IS NULL OR length(agent_version) <= 64)),
+    -- Each type's own columns (00106).
+    CONSTRAINT asset_preservation_events_kind_check
+        CHECK ((event_type = 'fixity-check'::text AND format_identification_id IS NULL AND puid IS NULL)
+               OR (event_type = 'format-identification'::text AND format_identification_id IS NOT NULL
+                   AND puid IS NOT NULL AND puid ~ '^(x-)?fmt/[0-9]{1,6}$'::text AND outcome = 'success'::text
+                   AND outcome_reason = 'unique_byte_match'::text AND variant_key = 'original'::text
+                   AND algorithm IS NOT NULL AND algorithm = 'sha256'::text
+                   AND observed_sha256 IS NOT NULL AND observed_sha256 = object_hash AND recorded_sha256 IS NULL
+                   AND fixity_status = 'verified'::text AND sweep_run_id IS NULL AND sweep_run_ref IS NULL))
 );
 
 
@@ -2880,7 +3091,7 @@ CREATE TABLE public.asset_preservation_events (
 -- Name: TABLE asset_preservation_events; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.asset_preservation_events IS 'An asset''s preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Only local fixity-check events today. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.';
+COMMENT ON TABLE public.asset_preservation_events IS 'An asset''s preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Local fixity-check events, and local format-identification events for a verified identification of the asset''s original (#1594), each type with its own constraints. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.';
 
 
 --
@@ -2898,6 +3109,13 @@ CREATE UNIQUE INDEX asset_preservation_events_sweep_item_key
 
 CREATE INDEX asset_preservation_events_asset_idx
     ON public.asset_preservation_events USING btree (asset_id, occurred_at DESC);
+
+
+--
+-- Name: asset_preservation_events_format_identification_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX asset_preservation_events_format_identification_key ON public.asset_preservation_events USING btree (asset_id, format_identification_id) WHERE (event_type = 'format-identification'::text);
 
 
 --
@@ -5694,6 +5912,57 @@ CREATE TABLE public.site_text (
 
 
 --
+-- Name: storage_format_identifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.storage_format_identifications (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    object_hash text NOT NULL,
+    observed_sha256 text,
+    observed_size_bytes bigint,
+    observed_generation bigint NOT NULL,
+    tool text NOT NULL,
+    tool_version text NOT NULL,
+    fingerprint text NOT NULL,
+    signature_sha256 text NOT NULL,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    puid text,
+    format_name text,
+    format_version text,
+    mime text,
+    basis text,
+    candidate_puids text[] DEFAULT '{}'::text[] NOT NULL,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT storage_format_identifications_candidates_check CHECK (public.storage_format_identification_puids_valid(candidate_puids)),
+    CONSTRAINT storage_format_identifications_format_check CHECK ((((outcome = 'identified'::text) AND (format_name IS NOT NULL) AND (length(format_name) <= 512) AND (COALESCE(length(format_version), 0) <= 512) AND (COALESCE(length(mime), 0) <= 512) AND (length(basis) <= 512)) OR ((outcome <> 'identified'::text) AND (format_name IS NULL) AND (format_version IS NULL) AND (mime IS NULL) AND (basis IS NULL)))),
+    CONSTRAINT storage_format_identifications_identifier_check CHECK (((length(tool) >= 1) AND (length(tool) <= 64) AND (length(tool_version) >= 1) AND (length(tool_version) <= 64) AND (fingerprint ~ '^formatid-v1:[0-9a-f]{64}$'::text) AND (signature_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT storage_format_identifications_observed_check CHECK (((object_hash ~ '^[0-9a-f]{64}$'::text) AND (observed_generation >= 1) AND ((observed_sha256 IS NULL) = (observed_size_bytes IS NULL)) AND ((observed_sha256 IS NULL) OR ((observed_sha256 = object_hash) AND (observed_size_bytes >= 0))) AND ((outcome = 'failed'::text) OR (observed_sha256 IS NOT NULL)))),
+    CONSTRAINT storage_format_identifications_outcome_check CHECK (
+CASE outcome
+    WHEN 'identified'::text THEN ((reason = 'unique_byte_match'::text) AND (puid IS NOT NULL) AND (puid ~ '^(x-)?fmt/[0-9]{1,6}$'::text) AND (basis IS NOT NULL) AND (basis ~~ 'byte match%'::text) AND (cardinality(candidate_puids) = 0))
+    WHEN 'ambiguous'::text THEN ((reason = 'multiple_matches'::text) AND (puid IS NULL) AND (cardinality(candidate_puids) >= 2))
+    WHEN 'unknown'::text THEN ((puid IS NULL) AND
+    CASE reason
+        WHEN 'weak_match'::text THEN (cardinality(candidate_puids) >= 1)
+        WHEN 'no_match'::text THEN (cardinality(candidate_puids) = 0)
+        WHEN 'empty_input'::text THEN ((cardinality(candidate_puids) = 0) AND (observed_size_bytes IS NOT NULL) AND (observed_size_bytes = 0))
+        ELSE false
+    END)
+    WHEN 'failed'::text THEN ((puid IS NULL) AND (cardinality(candidate_puids) = 0) AND (reason = ANY (ARRAY['too_large'::text, 'timeout'::text, 'canceled'::text, 'resource_limit'::text, 'detector_error'::text, 'tool_error'::text, 'protocol_error'::text, 'output_overflow'::text, 'input_error'::text, 'helper_unavailable'::text, 'unsupported_platform'::text])))
+    ELSE false
+END)
+);
+
+
+--
+-- Name: TABLE storage_format_identifications; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.storage_format_identifications IS 'This instance''s format identifications of its local stored originals (#1594): append-only; one terminal result per (object, fingerprint), the first written; observed digest and size only from a complete read. The declared media type is elsewhere and unchanged.';
+
+
+--
 -- Name: storage_objects; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6992,6 +7261,14 @@ ALTER TABLE ONLY public.sessions
 
 ALTER TABLE ONLY public.site_text
     ADD CONSTRAINT site_text_pkey PRIMARY KEY (key, language);
+
+
+--
+-- Name: storage_format_identifications storage_format_identifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.storage_format_identifications
+    ADD CONSTRAINT storage_format_identifications_pkey PRIMARY KEY (id);
 
 
 --
@@ -8712,6 +8989,20 @@ CREATE INDEX sessions__user_ref_idx ON public.sessions USING btree (user_ref) WH
 
 
 --
+-- Name: storage_format_identifications_object_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX storage_format_identifications_object_idx ON public.storage_format_identifications USING btree (object_hash, observed_at DESC);
+
+
+--
+-- Name: storage_format_identifications_result_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX storage_format_identifications_result_key ON public.storage_format_identifications USING btree (object_hash, fingerprint);
+
+
+--
 -- Name: storage_objects__gc_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9031,6 +9322,13 @@ CREATE TRIGGER asset_field_value_search_text AFTER INSERT OR DELETE OR UPDATE ON
 --
 
 CREATE TRIGGER asset_preservation_events_append_only_trg BEFORE INSERT OR DELETE OR UPDATE ON public.asset_preservation_events FOR EACH ROW EXECUTE FUNCTION public.asset_preservation_events_append_only();
+
+
+--
+-- Name: asset_preservation_events asset_preservation_events_format_identification_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_preservation_events_format_identification_trg BEFORE INSERT ON public.asset_preservation_events FOR EACH ROW EXECUTE FUNCTION public.asset_preservation_events_format_identification_check();
 
 
 --
@@ -9479,6 +9777,27 @@ CREATE TRIGGER posts_search_text AFTER INSERT OR UPDATE OF title, description ON
 --
 
 CREATE TRIGGER social_sweep_after_post_delete AFTER DELETE ON public.posts FOR EACH ROW EXECUTE FUNCTION public.social_sweep_on_post_delete();
+
+
+--
+-- Name: storage_format_identifications storage_format_identifications_guard_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_format_identifications_guard_trg BEFORE INSERT OR DELETE OR UPDATE ON public.storage_format_identifications FOR EACH ROW EXECUTE FUNCTION public.storage_format_identifications_guard();
+
+
+--
+-- Name: storage_variants storage_format_identify_on_original_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_format_identify_on_original_trg AFTER INSERT OR UPDATE ON public.storage_variants FOR EACH ROW EXECUTE FUNCTION public.storage_format_identify_on_original();
+
+
+--
+-- Name: asset_versions storage_format_identify_on_version_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_format_identify_on_version_trg AFTER INSERT ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.storage_format_identify_on_version();
 
 
 --
@@ -10227,6 +10546,14 @@ ALTER TABLE ONLY public.sessions
 
 ALTER TABLE ONLY public.site_text
     ADD CONSTRAINT site_text_updated_by_user_ref_fkey FOREIGN KEY (updated_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
+-- Name: storage_format_identifications storage_format_identifications_object_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.storage_format_identifications
+    ADD CONSTRAINT storage_format_identifications_object_fkey FOREIGN KEY (object_hash) REFERENCES public.storage_objects(hash) ON DELETE CASCADE;
 
 
 --

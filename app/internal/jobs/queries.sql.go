@@ -310,6 +310,7 @@ WITH picked AS (
     SELECT id
       FROM jobs
      WHERE status = 'pending'
+       AND type <> 'storage.format_identify'
        AND ($3::TEXT[] IS NULL
             OR cardinality($3::TEXT[]) = 0
             OR type = ANY($3::TEXT[]))
@@ -344,6 +345,9 @@ type ClaimJobBatchParams struct {
 
 // Like ClaimNextJob but returns up to `limit` rows for batched
 // external-worker pulls. Same FOR UPDATE SKIP LOCKED semantics.
+// storage.format_identify is never handed out here, whatever the scope
+// (#1594): it reads this instance's stored originals and is fulfilled
+// locally only.
 func (q *Queries) ClaimJobBatch(ctx context.Context, arg ClaimJobBatchParams) ([]Job, error) {
 	rows, err := q.db.Query(ctx, claimJobBatch,
 		arg.ClaimedBy,

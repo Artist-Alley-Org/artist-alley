@@ -88,10 +88,14 @@ RETURNING j.id, j.type, j.payload, j.status, j.priority, j.attempts, j.max_attem
 -- name: ClaimJobBatch :many
 -- Like ClaimNextJob but returns up to `limit` rows for batched
 -- external-worker pulls. Same FOR UPDATE SKIP LOCKED semantics.
+-- storage.format_identify is never handed out here, whatever the scope
+-- (#1594): it reads this instance's stored originals and is fulfilled
+-- locally only.
 WITH picked AS (
     SELECT id
       FROM jobs
      WHERE status = 'pending'
+       AND type <> 'storage.format_identify'
        AND (sqlc.narg('scope_types')::TEXT[] IS NULL
             OR cardinality(sqlc.narg('scope_types')::TEXT[]) = 0
             OR type = ANY(sqlc.narg('scope_types')::TEXT[]))

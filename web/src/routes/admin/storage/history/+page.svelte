@@ -5,8 +5,11 @@
   //
   // The operator types or pastes an asset id and reads the fixity
   // checks the checksum sweep recorded for it, newest first, one page
-  // at a time. Reads gate on system.storage.read server-side; the admin
-  // layout already hides this route from anyone who cannot open it.
+  // at a time, with the format-identification events (#1594), and,
+  // separately, the asset's format identification results: every
+  // attempt on its local originals, identified or not. Reads gate on
+  // system.storage.read server-side; the admin layout already hides
+  // this route from anyone who cannot open it.
   //
   // `?asset=<id>` makes a lookup linkable. Paging is keyset (the API
   // only moves to older events), so "Newer" walks back a trail of the
@@ -21,11 +24,18 @@
     CursorTrail,
     HISTORY_PAGE_SIZE,
     eventDetails,
+    eventTypeLabel,
+    identificationDetails,
+    identificationOutcomeLabel,
+    identificationReasonLabel,
+    identificationTone,
     outcomeLabel,
     parseAssetId,
     rangeLabel,
     reasonLabel,
     variantLabel,
+    type FormatIdentificationHistoryPage,
+    type OutcomeTone,
     type PreservationEvent,
     type PreservationEventPage,
   } from '$lib/admin/preservationHistory';
@@ -39,6 +49,17 @@
   let trail = new CursorTrail();
   let pageNo = $state(1);
   let resultsHeading = $state<HTMLHeadingElement | null>(null);
+
+  // The format identification results: their own request guard, cursor
+  // trail and states, so a slow or failed read of one list never
+  // changes the other.
+  let idLoading = $state(false);
+  let idError = $state('');
+  let idResult = $state<FormatIdentificationHistoryPage | null>(null);
+  let idTrail = new CursorTrail();
+  let idPageNo = $state(1);
+  let idSeq = 0;
+  let idInflight: AbortController | null = null;
 
   // Only the LATEST request may change what is on screen. An operator
   // can submit a second asset (Enter keeps working) or page again while
@@ -66,7 +87,10 @@
     if (fresh) result = null;
     try {
       const r = await api.GET('/admin/storage/assets/{id}/preservation-events', {
-        params: { path: { id }, query: { limit: HISTORY_PAGE_SIZE, ...(cursor ? { cursor } : {}) } },
+        params: {
+          path: { id },
+          query: { limit: HISTORY_PAGE_SIZE, include_format_identification: true, ...(cursor ? { cursor } : {}) },
+        },
         signal: ctl.signal,
       });
       if (mine !== seq) return;
@@ -95,6 +119,61 @@
     if (mine === seq) resultsHeading?.focus();
   }
 
+  /** Loads one page of the format identification results, under the
+   *  same rules as load(): only the latest request changes the screen,
+   *  and the trail moves only with a page that loaded. */
+  async function loadIdentifications(id: string, cursor: string | null, commit: () => void, fresh: boolean) {
+    const mine = ++idSeq;
+    idInflight?.abort();
+    const ctl = new AbortController();
+    idInflight = ctl;
+    idLoading = true;
+    idError = '';
+    if (fresh) idResult = null;
+    try {
+      const r = await api.GET('/admin/storage/assets/{id}/format-identifications', {
+        params: { path: { id }, query: { limit: HISTORY_PAGE_SIZE, ...(cursor ? { cursor } : {}) } },
+        signal: ctl.signal,
+      });
+      if (mine !== idSeq) return;
+      if (r.error) {
+        const status = r.response.status;
+        if (status === 404) idError = 'No asset has this ID.';
+        else if (status === 403) idError = 'You need the storage read permission to see format identification results.';
+        else if (status === 400) idError = 'This page of the results is out of date. Start again from the newest results.';
+        else idError = 'Could not load the format identification results.';
+        return;
+      }
+      commit();
+      idResult = r.data as FormatIdentificationHistoryPage;
+      idPageNo = idTrail.page;
+    } catch {
+      if (mine !== idSeq) return;
+      idError = 'Could not reach the server. Check your connection and try again.';
+    } finally {
+      if (mine === idSeq) {
+        idLoading = false;
+        idInflight = null;
+      }
+    }
+  }
+
+  async function idOlder() {
+    const next = idResult?.next_cursor;
+    if (!assetId || !next) return;
+    await loadIdentifications(assetId, next, () => idTrail.older(next), false);
+  }
+
+  async function idNewer() {
+    if (!assetId || !idTrail.canGoNewer) return;
+    await loadIdentifications(assetId, idTrail.previous, () => idTrail.newer(), false);
+  }
+
+  async function idRestart() {
+    if (!assetId) return;
+    await loadIdentifications(assetId, null, () => idTrail.reset(), false);
+  }
+
   async function lookup(e?: SubmitEvent) {
     e?.preventDefault();
     const id = parseAssetId(input);
@@ -106,6 +185,7 @@
     input = id;
     assetId = id;
     void goto(`?asset=${id}`, { replace: true, reset: false });
+    void loadIdentifications(id, null, () => idTrail.reset(), true);
     await load(id, null, () => trail.reset(), true);
   }
 
@@ -129,7 +209,7 @@
     return new Date(iso).toLocaleString();
   }
 
-  function tone(o: PreservationEvent['outcome']): string {
+  function tone(o: PreservationEvent['outcome'] | OutcomeTone): string {
     if (o === 'success') return 'border-success/40 bg-success-container text-on-success-container';
     if (o === 'warning') return 'border-warning/40 bg-warning-container text-on-warning-container';
     return 'border-danger/40 bg-danger-container text-on-danger-container';
@@ -153,6 +233,11 @@
     <a class="text-accent hover:underline" href="/admin/storage/checksums">checksum sweep</a> writes one entry for each
     file it checks, on every asset that uses that file, so bytes shared by two assets appear in both histories. An
     entry describes what the sweep saw at the time; the file may have changed since.
+  </p>
+  <p class="mt-1 max-w-3xl text-sm text-fg-muted">
+    The history also lists each format identification of the asset's own original files: what the stored bytes
+    were found to be. It is not a checksum check. Below it, the format identification results list every attempt,
+    including the ones that did not identify a format, beside the media type each version declared.
   </p>
 </header>
 
@@ -205,7 +290,7 @@
     {#if result.items.length === 0}
       <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
         No preservation events have been recorded for this asset yet. They appear after a checksum sweep checks its
-        files.
+        files, or when the format of one of its original files is identified.
       </p>
     {:else}
       <ol class="space-y-2">
@@ -222,6 +307,7 @@
                 {/if}
                 {outcomeLabel(e.outcome)}
               </span>
+              <span class="rounded border border-border px-1.5 py-0.5 text-xs">{eventTypeLabel(e.event_type)}</span>
               <span class="font-medium">{variantLabel(e)}</span>
               <span class="text-xs text-fg-muted">generation {e.observed_generation}</span>
               <time class="ml-auto whitespace-nowrap text-xs text-fg-muted" datetime={e.occurred_at}>{fmt(e.occurred_at)}</time>
@@ -252,3 +338,72 @@
     <p class="text-sm text-fg-muted">Loading the history…</p>
   {/if}
 </section>
+
+{#if assetId}
+  <section class="mt-8" aria-live="polite" aria-busy={idLoading} aria-labelledby="format-identification-heading">
+    <h3 id="format-identification-heading" class="text-lg font-semibold">Format identification</h3>
+    <p class="mb-2 mt-1 max-w-3xl text-sm text-fg-muted">
+      What this server's identifier found the asset's stored original files to be, newest first. The identified
+      format describes the bytes; the declared media type is what was claimed when each version was stored. Results
+      under an earlier tool or signature version stay listed.
+    </p>
+
+    {#if idError}
+      <div role="alert" class="mb-3 rounded border border-danger/40 bg-danger-container px-3 py-2 text-sm text-on-danger-container">
+        {idError}
+        {#if idError.startsWith('This page of the results')}
+          <button type="button" onclick={idRestart} class="ml-2 underline">Show the newest results</button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if idResult}
+      {#if !idResult.asset_is_local}
+        <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
+          This asset was received from another server. Its original files are identified there, not here, so this
+          server has no format identification results for it.
+        </p>
+      {:else if idResult.items.length === 0}
+        <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
+          No format identification has been recorded for this asset's original files yet. An identification runs after
+          an original is stored and verified, or when an operator requests one.
+        </p>
+      {:else}
+        <p class="mb-2 text-sm font-medium">{rangeLabel(idPageNo, idResult.items.length, idResult.total, 'Results')}</p>
+        <ol class="space-y-2">
+          {#each idResult.items as r (r.id)}
+            <li class="rounded border border-border bg-surface p-3 text-sm">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${tone(identificationTone(r.outcome))}`}>
+                  {identificationOutcomeLabel(r.outcome)}
+                </span>
+                <span class="font-medium">Original</span>
+                <span class="text-xs text-fg-muted">generation {r.observed_generation}</span>
+                <time class="ml-auto whitespace-nowrap text-xs text-fg-muted" datetime={r.observed_at}>{fmt(r.observed_at)}</time>
+              </div>
+              <p class="mt-1">{identificationReasonLabel(r.reason)}</p>
+              <dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
+                {#each identificationDetails(r) as d (d.label)}
+                  <div class="flex gap-2"><dt class="text-fg-muted">{d.label}</dt><dd class={d.mono ? 'font-mono' : ''} title={d.title}>{d.value}</dd></div>
+                {/each}
+              </dl>
+            </li>
+          {/each}
+        </ol>
+        {#if idPageNo > 1 || idResult.next_cursor}
+          <nav class="mt-3 flex items-center gap-2" aria-label="Format identification pages">
+            <button type="button" onclick={idNewer} disabled={idLoading || idPageNo <= 1} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
+              Newer
+            </button>
+            <span class="text-xs text-fg-muted">Page {idPageNo}</span>
+            <button type="button" onclick={idOlder} disabled={idLoading || !idResult.next_cursor} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
+              Older
+            </button>
+          </nav>
+        {/if}
+      {/if}
+    {:else if idLoading}
+      <p class="text-sm text-fg-muted">Loading the format identification results…</p>
+    {/if}
+  </section>
+{/if}

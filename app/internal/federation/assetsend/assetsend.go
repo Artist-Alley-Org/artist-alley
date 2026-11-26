@@ -35,10 +35,12 @@
 // and the asset's tier, mature flag and AI provenance. Since #1577 it also
 // carries the baseline descriptive members captured when the announcement
 // was recorded, under the peer emission policy in descriptive.go, and
-// re-checked against current privacy on every delivery. Nothing a caller
-// supplies becomes a claim. A sealed file set never changes, so every
-// retry of the same activity sends the same version, file set and
-// descriptive bytes.
+// re-checked against current privacy on every delivery. Since #1594 the
+// original file may carry the §17.2.4 format identification captured
+// when the announcement was recorded (identification.go). Nothing a
+// caller supplies becomes a claim. A sealed file set never changes, so
+// every retry of the same activity sends the same version, file set,
+// identification and descriptive bytes.
 //
 // The predecessor is the asset's previous SEALED version (the greatest
 // sealed number below this one), not the version it was created over: a
@@ -171,6 +173,10 @@ type payload struct {
 	// The descriptive snapshot (#1577, descriptive.go); absent on a record
 	// from before then, which then sends no descriptive member.
 	Descriptive json.RawMessage `json:"descriptive"`
+	// The original's format identification snapshot (#1594,
+	// identification.go); absent when there was nothing to claim, or on a
+	// record from before then, which then sends no identification.
+	Identification json.RawMessage `json:"identification"`
 }
 
 // refused is a final refusal: the outbox marks the delivery not
@@ -259,13 +265,20 @@ func (s Source) Member(ctx context.Context, activityID, peerID uuid.UUID, object
 	if err != nil {
 		return nil, err
 	}
+	// The recorded identification of the original (#1594), exactly as
+	// captured, or none; never looked up now.
+	identification, err := materializeIdentification(p.Identification, sealedFiles)
+	if err != nil {
+		return nil, err
+	}
 	// The recorded descriptive members, re-checked against current
 	// privacy (#1577): a member no longer shareable refuses the activity.
 	descriptive, err := s.materializeDescriptive(ctx, p.AssetID, p.Descriptive)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := versionMember(objectURI, number, created, predecessor, basename, basenameSource, sealedFiles, sensitivity, mature, aiProvenance, descriptive)
+	raw, err := versionMember(objectURI, number, created, predecessor, basename, basenameSource, sealedFiles, sensitivity, mature, aiProvenance,
+		&announcementMembers{descriptive: descriptive, identification: identification})
 	if err != nil {
 		return nil, err
 	}
@@ -308,11 +321,20 @@ func (s Source) shareDelivered(ctx context.Context, shareID, assetID, peerID, sh
 	return refused("the aa:Share was not delivered (%s)", shareStatus)
 }
 
+// announcementMembers are what an aa:AssetVersion adds to the member that
+// an Update never carries: its recorded descriptive members (#1577) and
+// its original's recorded format identification (#1594).
+type announcementMembers struct {
+	descriptive    *descriptiveMembers
+	identification *federation.ArchivalIdentification
+}
+
 // versionMember builds and checks the aa:asset member of one sealed
 // version: its identity and predecessor, its sealed files, the tier and
-// flags given, and, for an aa:AssetVersion only, its recorded descriptive
-// members (#1577). An Update (FlagUpdateMember) passes nil: §17.2.8 keeps
-// it to mature and aiProvenance.
+// flags given, and, for an aa:AssetVersion only, announced (its recorded
+// descriptive members and the original's identification). An Update
+// (FlagUpdateMember, MetadataUpdateMembers) passes nil: §17.2.8 keeps it
+// to mature and aiProvenance.
 //
 // basename and basenameSource are the version's own immutable pair
 // (asset_versions.original_basename and original_basename_source, #1595).
@@ -322,22 +344,30 @@ func (s Source) shareDelivered(ctx context.Context, shareID, assetID, peerID, sh
 // live asset metadata nor a storage path is ever a source. The name is
 // still dropped when §17.2.2 refuses it.
 func versionMember(objectURI string, number int64, created time.Time, predecessor *int64, basename *string, basenameSource string,
-	sealedFiles []versionFile, sensitivity string, mature bool, aiProvenance string, descriptive *descriptiveMembers) (json.RawMessage, error) {
+	sealedFiles []versionFile, sensitivity string, mature bool, aiProvenance string, announced *announcementMembers) (json.RawMessage, error) {
 	filename := provenance.ArchivalOriginalFilename(basename, provenance.Source(basenameSource))
+	var descriptive *descriptiveMembers
+	var identification *federation.ArchivalIdentification
+	if announced != nil {
+		descriptive, identification = announced.descriptive, announced.identification
+	}
 	type file struct {
-		Role       string              `json:"role"`
-		ContentURI string              `json:"contentUri"`
-		Checksums  []map[string]string `json:"checksums"`
-		Size       int64               `json:"size"`
-		MediaType  string              `json:"mediaType"`
-		Filename   string              `json:"originalFilename,omitempty"`
+		Role           string                             `json:"role"`
+		ContentURI     string                             `json:"contentUri"`
+		Checksums      []map[string]string                `json:"checksums"`
+		Size           int64                              `json:"size"`
+		MediaType      string                             `json:"mediaType"`
+		Identification *federation.ArchivalIdentification `json:"identification,omitempty"`
+		Filename       string                             `json:"originalFilename,omitempty"`
 	}
 	files := make([]file, 0, len(sealedFiles))
 	for _, vf := range sealedFiles {
 		f := file{Role: vf.role, ContentURI: "cas://" + vf.hash,
 			Checksums: []map[string]string{{"algorithm": "sha256", "value": vf.hash}}, Size: vf.size, MediaType: vf.mediaType}
 		if vf.role == "original" {
-			f.Filename = filename
+			// The declared mediaType stays; the identification, when
+			// recorded, is beside it (§17.2.4), on the original only.
+			f.Filename, f.Identification = filename, identification
 		}
 		files = append(files, f)
 	}

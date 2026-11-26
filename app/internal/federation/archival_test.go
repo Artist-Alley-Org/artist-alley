@@ -14,6 +14,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -171,5 +173,55 @@ func TestVerifyFileFixity_RejectsMalformedMetadataWithoutReading(t *testing.T) {
 				t.Errorf("read %d bytes before rejecting malformed metadata; want 0", src.n)
 			}
 		})
+	}
+}
+
+// #1594: the sender's identification shape is exactly §17.2.4's: the
+// conformance vector's original carries {puid, tool: {name, version}}
+// beside its declared mediaType, and the validator refuses any other
+// identification member (an observed hash, a reason, a basis, a
+// fingerprint), a tool without its version and a malformed PUID, so no
+// such detail can be announced by mistake.
+func TestArchivalIdentification_OnlyTheDefinedMembers(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(conformanceDir, "archival-1", "asset_identification_original_valid.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Envelope map[string]json.RawMessage `json:"envelope"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	member := v.Envelope[federation.MemberArchivalAsset]
+	a, err := federation.ParseArchivalAsset(member)
+	if err != nil {
+		t.Fatalf("the sender's shape is refused: %v", err)
+	}
+	if a.Files[0].Role != "original" || a.Files[0].MediaType != "image/png" || a.Files[0].Identification == nil ||
+		a.Files[0].Identification.PUID != "fmt/43" || a.Files[0].Identification.Tool.Name != "siegfried" || a.Files[1].Identification != nil {
+		t.Fatalf("files %+v", a.Files)
+	}
+	edit := func(f func(ident map[string]any)) json.RawMessage {
+		var m map[string]any
+		_ = json.Unmarshal(member, &m)
+		f(m["files"].([]any)[0].(map[string]any)["identification"].(map[string]any))
+		out, _ := json.Marshal(m)
+		return out
+	}
+	for name, f := range map[string]func(map[string]any){
+		"an observed hash": func(i map[string]any) { i["observed_sha256"] = strings.Repeat("a", 64) },
+		"a reason":         func(i map[string]any) { i["reason"] = "unique_byte_match" },
+		"a basis":          func(i map[string]any) { i["basis"] = "byte match at [[0 4]]" },
+		"a fingerprint": func(i map[string]any) {
+			i["tool"].(map[string]any)["fingerprint"] = "formatid-v1:" + strings.Repeat("1", 64)
+		},
+		"no tool version":  func(i map[string]any) { delete(i["tool"].(map[string]any), "version") },
+		"no tool":          func(i map[string]any) { delete(i, "tool") },
+		"a malformed PUID": func(i map[string]any) { i["puid"] = "fmt/one" },
+	} {
+		if _, err := federation.ParseArchivalAsset(edit(f)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }

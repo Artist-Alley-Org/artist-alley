@@ -130,6 +130,16 @@ func main() {
 		}
 		return
 	}
+	// `aa reidentify-formats [-apply]` requests format identification of
+	// eligible stored originals under the current fingerprint (#1594).
+	// Dry run by default; the server's worker runs the jobs.
+	if len(os.Args) > 1 && os.Args[1] == "reidentify-formats" {
+		if err := runReidentifyFormats(os.Args[2:]); err != nil {
+			slog.Error("reidentify-formats failed", slog.String("err", err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
 	// `aa sweep-fixtures ...` removes rows left behind by dogfood and
 	// integration runs in a long-lived dev database (#1245). Dry run by
 	// default; -apply is required to delete.

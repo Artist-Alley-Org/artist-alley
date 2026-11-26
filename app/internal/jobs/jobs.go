@@ -133,6 +133,14 @@ const (
 	// processing event (migration 00085) and by verified variant writes
 	// outside processing; coalesced per hash.
 	TypeAssetVersionReconcile JobType = "asset.version_reconcile"
+
+	// TypeFormatIdentify identifies the format of one stored local
+	// original through the isolated helper (#1594, storage/
+	// format_identification_job.go). Requested by the database when the
+	// original is verified and a local asset version has it (migration
+	// 00107); coalesced per hash. Fulfilled by this instance only: the
+	// external batch claim never hands it out (ClaimJobBatch).
+	TypeFormatIdentify JobType = "storage.format_identify"
 )
 
 // Priority defaults. Lower numbers run sooner. Handlers can override.
