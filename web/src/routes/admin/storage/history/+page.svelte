@@ -69,6 +69,18 @@
   let seq = 0;
   let inflight: AbortController | null = null;
 
+  // The asset id that either read found no asset for. Both reads ask
+  // about the same asset, so the first 404 of the latest lookup settles
+  // it for the page: one alert, and neither results panel. It is set
+  // only by a response that is still its read's latest and is for the
+  // asset now selected, and a new lookup clears it, so a late answer
+  // about another asset never changes what is shown.
+  let missing = $state<string | null>(null);
+
+  function markMissing(id: string) {
+    if (id === assetId) missing = id;
+  }
+
   /**
    * Loads one page. `commit` runs only when THIS request succeeds and
    * is still the latest, so the cursor trail and page number change
@@ -96,7 +108,7 @@
       if (mine !== seq) return;
       if (r.error) {
         const status = r.response.status;
-        if (status === 404) error = 'No asset has this ID.';
+        if (status === 404) markMissing(id);
         else if (status === 403) error = 'You need the storage read permission to see preservation history.';
         else if (status === 400) error = 'This page of the history is out of date. Start again from the newest events.';
         else error = (r.error as { error?: string }).error || 'Could not load the preservation history.';
@@ -138,7 +150,7 @@
       if (mine !== idSeq) return;
       if (r.error) {
         const status = r.response.status;
-        if (status === 404) idError = 'No asset has this ID.';
+        if (status === 404) markMissing(id);
         else if (status === 403) idError = 'You need the storage read permission to see format identification results.';
         else if (status === 400) idError = 'This page of the results is out of date. Start again from the newest results.';
         else idError = 'Could not load the format identification results.';
@@ -184,6 +196,7 @@
     inputError = '';
     input = id;
     assetId = id;
+    missing = null;
     void goto(`?asset=${id}`, { replace: true, reset: false });
     void loadIdentifications(id, null, () => idTrail.reset(), true);
     await load(id, null, () => trail.reset(), true);
@@ -269,141 +282,147 @@
   {/if}
 </form>
 
-{#if error}
+{#if assetId && missing === assetId}
   <div role="alert" class="mb-3 rounded border border-danger/40 bg-danger-container px-3 py-2 text-sm text-on-danger-container">
-    {error}
-    {#if error.startsWith('This page of the history')}
-      <button type="button" onclick={restart} class="ml-2 underline">Show the newest events</button>
-    {/if}
+    No asset has this ID.
   </div>
-{/if}
-
-<section aria-live="polite" aria-busy={loading}>
-  {#if result}
-    <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-      <h3 bind:this={resultsHeading} tabindex="-1" class="text-lg font-semibold outline-none">
-        {rangeLabel(pageNo, result.items.length, result.total)}
-      </h3>
-      <p class="text-xs text-fg-muted">Asset <span class="font-mono">{result.asset_id}</span></p>
-    </div>
-
-    {#if result.items.length === 0}
-      <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
-        No preservation events have been recorded for this asset yet. They appear after a checksum sweep checks its
-        files, or when the format of one of its original files is identified.
-      </p>
-    {:else}
-      <ol class="space-y-2">
-        {#each result.items as e (e.id)}
-          <li class="rounded border border-border bg-surface p-3 text-sm">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${tone(e.outcome)}`}>
-                {#if e.outcome === 'success'}
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-                {:else if e.outcome === 'warning'}
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /><path d="M12 9v4M12 17h.01" /></svg>
-                {:else}
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
-                {/if}
-                {outcomeLabel(e.outcome)}
-              </span>
-              <span class="rounded border border-border px-1.5 py-0.5 text-xs">{eventTypeLabel(e.event_type)}</span>
-              <span class="font-medium">{variantLabel(e)}</span>
-              <span class="text-xs text-fg-muted">generation {e.observed_generation}</span>
-              <time class="ml-auto whitespace-nowrap text-xs text-fg-muted" datetime={e.occurred_at}>{fmt(e.occurred_at)}</time>
-            </div>
-            <p class="mt-1">{reasonLabel(e.outcome_reason)}</p>
-            <dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
-              {#each eventDetails(e) as d (d.label)}
-                <div class="flex gap-2"><dt class="text-fg-muted">{d.label}</dt><dd class={d.mono ? 'font-mono' : ''} title={d.title}>{d.value}</dd></div>
-              {/each}
-            </dl>
-          </li>
-        {/each}
-      </ol>
-    {/if}
-
-    {#if pageNo > 1 || result.next_cursor}
-      <nav class="mt-3 flex items-center gap-2" aria-label="History pages">
-        <button type="button" onclick={newer} disabled={loading || pageNo <= 1} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
-          Newer
-        </button>
-        <span class="text-xs text-fg-muted">Page {pageNo}</span>
-        <button type="button" onclick={older} disabled={loading || !result.next_cursor} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
-          Older
-        </button>
-      </nav>
-    {/if}
-  {:else if loading}
-    <p class="text-sm text-fg-muted">Loading the history…</p>
-  {/if}
-</section>
-
-{#if assetId}
-  <section class="mt-8" aria-live="polite" aria-busy={idLoading} aria-labelledby="format-identification-heading">
-    <h3 id="format-identification-heading" class="text-lg font-semibold">Format identification</h3>
-    <p class="mb-2 mt-1 max-w-3xl text-sm text-fg-muted">
-      What this server's identifier found the asset's stored original files to be, newest first. The identified
-      format describes the bytes; the declared media type is what was claimed when each version was stored. Results
-      under an earlier tool or signature version stay listed.
-    </p>
-
-    {#if idError}
+{:else}
+  <section aria-label="Preservation events" aria-live="polite" aria-busy={loading}>
+    {#if error}
       <div role="alert" class="mb-3 rounded border border-danger/40 bg-danger-container px-3 py-2 text-sm text-on-danger-container">
-        {idError}
-        {#if idError.startsWith('This page of the results')}
-          <button type="button" onclick={idRestart} class="ml-2 underline">Show the newest results</button>
+        {error}
+        {#if error.startsWith('This page of the history')}
+          <button type="button" onclick={restart} class="ml-2 underline">Show the newest events</button>
         {/if}
       </div>
     {/if}
 
-    {#if idResult}
-      {#if !idResult.asset_is_local}
+    {#if result}
+      <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <h3 bind:this={resultsHeading} tabindex="-1" class="text-lg font-semibold outline-none">
+          {rangeLabel(pageNo, result.items.length, result.total)}
+        </h3>
+        <p class="text-xs text-fg-muted">Asset <span class="font-mono">{result.asset_id}</span></p>
+      </div>
+
+      {#if result.items.length === 0}
         <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
-          This asset was received from another server. Its original files are identified there, not here, so this
-          server has no format identification results for it.
-        </p>
-      {:else if idResult.items.length === 0}
-        <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
-          No format identification has been recorded for this asset's original files yet. An identification runs after
-          an original is stored and verified, or when an operator requests one.
+          No preservation events have been recorded for this asset yet. They appear after a checksum sweep checks its
+          files, or when the format of one of its original files is identified.
         </p>
       {:else}
-        <p class="mb-2 text-sm font-medium">{rangeLabel(idPageNo, idResult.items.length, idResult.total, 'Results')}</p>
         <ol class="space-y-2">
-          {#each idResult.items as r (r.id)}
+          {#each result.items as e (e.id)}
             <li class="rounded border border-border bg-surface p-3 text-sm">
               <div class="flex flex-wrap items-center gap-2">
-                <span class={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${tone(identificationTone(r.outcome))}`}>
-                  {identificationOutcomeLabel(r.outcome)}
+                <span class={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${tone(e.outcome)}`}>
+                  {#if e.outcome === 'success'}
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                  {:else if e.outcome === 'warning'}
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /><path d="M12 9v4M12 17h.01" /></svg>
+                  {:else}
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
+                  {/if}
+                  {outcomeLabel(e.outcome)}
                 </span>
-                <span class="font-medium">Original</span>
-                <span class="text-xs text-fg-muted">generation {r.observed_generation}</span>
-                <time class="ml-auto whitespace-nowrap text-xs text-fg-muted" datetime={r.observed_at}>{fmt(r.observed_at)}</time>
+                <span class="rounded border border-border px-1.5 py-0.5 text-xs">{eventTypeLabel(e.event_type)}</span>
+                <span class="font-medium">{variantLabel(e)}</span>
+                <span class="text-xs text-fg-muted">generation {e.observed_generation}</span>
+                <time class="ml-auto whitespace-nowrap text-xs text-fg-muted" datetime={e.occurred_at}>{fmt(e.occurred_at)}</time>
               </div>
-              <p class="mt-1">{identificationReasonLabel(r.reason)}</p>
+              <p class="mt-1">{reasonLabel(e.outcome_reason)}</p>
               <dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
-                {#each identificationDetails(r) as d (d.label)}
+                {#each eventDetails(e) as d (d.label)}
                   <div class="flex gap-2"><dt class="text-fg-muted">{d.label}</dt><dd class={d.mono ? 'font-mono' : ''} title={d.title}>{d.value}</dd></div>
                 {/each}
               </dl>
             </li>
           {/each}
         </ol>
-        {#if idPageNo > 1 || idResult.next_cursor}
-          <nav class="mt-3 flex items-center gap-2" aria-label="Format identification pages">
-            <button type="button" onclick={idNewer} disabled={idLoading || idPageNo <= 1} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
-              Newer
-            </button>
-            <span class="text-xs text-fg-muted">Page {idPageNo}</span>
-            <button type="button" onclick={idOlder} disabled={idLoading || !idResult.next_cursor} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
-              Older
-            </button>
-          </nav>
-        {/if}
       {/if}
-    {:else if idLoading}
-      <p class="text-sm text-fg-muted">Loading the format identification results…</p>
+
+      {#if pageNo > 1 || result.next_cursor}
+        <nav class="mt-3 flex items-center gap-2" aria-label="History pages">
+          <button type="button" onclick={newer} disabled={loading || pageNo <= 1} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
+            Newer
+          </button>
+          <span class="text-xs text-fg-muted">Page {pageNo}</span>
+          <button type="button" onclick={older} disabled={loading || !result.next_cursor} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
+            Older
+          </button>
+        </nav>
+      {/if}
+    {:else if loading}
+      <p class="text-sm text-fg-muted">Loading the history…</p>
     {/if}
   </section>
+
+  {#if assetId}
+    <section class="mt-8" aria-live="polite" aria-busy={idLoading} aria-labelledby="format-identification-heading">
+      <h3 id="format-identification-heading" class="text-lg font-semibold">Format identification</h3>
+      <p class="mb-2 mt-1 max-w-3xl text-sm text-fg-muted">
+        What this server's identifier found the asset's stored original files to be, newest first. The identified
+        format describes the bytes; the declared media type is what was claimed when each version was stored. Results
+        under an earlier tool or signature version stay listed.
+      </p>
+
+      {#if idError}
+        <div role="alert" class="mb-3 rounded border border-danger/40 bg-danger-container px-3 py-2 text-sm text-on-danger-container">
+          {idError}
+          {#if idError.startsWith('This page of the results')}
+            <button type="button" onclick={idRestart} class="ml-2 underline">Show the newest results</button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if idResult}
+        {#if !idResult.asset_is_local}
+          <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
+            This asset was received from another server. Its original files are identified there, not here, so this
+            server has no format identification results for it.
+          </p>
+        {:else if idResult.items.length === 0}
+          <p class="rounded border border-border px-3 py-8 text-center text-sm text-fg-muted">
+            No format identification has been recorded for this asset's original files yet. An identification runs after
+            an original is stored and verified, or when an operator requests one.
+          </p>
+        {:else}
+          <p class="mb-2 text-sm font-medium">{rangeLabel(idPageNo, idResult.items.length, idResult.total, 'Results')}</p>
+          <ol class="space-y-2">
+            {#each idResult.items as r (r.id)}
+              <li class="rounded border border-border bg-surface p-3 text-sm">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-semibold ${tone(identificationTone(r.outcome))}`}>
+                    {identificationOutcomeLabel(r.outcome)}
+                  </span>
+                  <span class="font-medium">Original</span>
+                  <span class="text-xs text-fg-muted">generation {r.observed_generation}</span>
+                  <time class="ml-auto whitespace-nowrap text-xs text-fg-muted" datetime={r.observed_at}>{fmt(r.observed_at)}</time>
+                </div>
+                <p class="mt-1">{identificationReasonLabel(r.reason)}</p>
+                <dl class="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
+                  {#each identificationDetails(r) as d (d.label)}
+                    <div class="flex gap-2"><dt class="text-fg-muted">{d.label}</dt><dd class={d.mono ? 'font-mono' : ''} title={d.title}>{d.value}</dd></div>
+                  {/each}
+                </dl>
+              </li>
+            {/each}
+          </ol>
+          {#if idPageNo > 1 || idResult.next_cursor}
+            <nav class="mt-3 flex items-center gap-2" aria-label="Format identification pages">
+              <button type="button" onclick={idNewer} disabled={idLoading || idPageNo <= 1} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
+                Newer
+              </button>
+              <span class="text-xs text-fg-muted">Page {idPageNo}</span>
+              <button type="button" onclick={idOlder} disabled={idLoading || !idResult.next_cursor} class="rounded border border-border px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50">
+                Older
+              </button>
+            </nav>
+          {/if}
+        {/if}
+      {:else if idLoading}
+        <p class="text-sm text-fg-muted">Loading the format identification results…</p>
+      {/if}
+    </section>
+  {/if}
 {/if}
