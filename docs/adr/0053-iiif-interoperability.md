@@ -12,6 +12,7 @@ related:
   - "0043"
   - "0074"
   - "0083"
+  - "0104"
 tags:
   - extensibility
   - standards
@@ -153,6 +154,18 @@ place in any IIIF viewer. The coordinates depend on canvases carrying
 the real pixel size, which #196 delivered (the 1200 x 900 default now
 applies only to an asset whose size was never recorded). Placing
 received annotations is #1578; nothing here is implemented yet.
+
+## Amendment 2026-11-30: received assets are outside this surface (#1575)
+
+An asset received from a peer (#1574) is not a local asset, and this
+ADR's anonymous-first IIIF surface does not serve it. A received
+record is never listed, rendered or tiled under `/iiif/*` or
+`/api/v1/iiif/*`, and the manifest and tile caches never hold one.
+ADR 0104 governs every received view: the received read rule decided
+per request, no-store answers, and the receiver's own measured geometry
+in place of the 1200 x 900 default. The federation section above
+(remote canvas URIs, no proxy) describes assets referenced on another
+instance, not records this instance received and holds.
 
 ## Reference
 

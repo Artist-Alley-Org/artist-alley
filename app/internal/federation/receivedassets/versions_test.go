@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
 	"github.com/mscrnt/artist-alley/app/internal/federation/receivedassets"
 	"github.com/mscrnt/artist-alley/app/internal/openapi"
 	"github.com/mscrnt/artist-alley/app/internal/storage"
@@ -24,8 +25,9 @@ import (
 // supersede replaces r, a complete version 1, with a complete version 2
 // of the same asset in tier sensitivity, as the receiver's completion
 // does (#1575): in one transaction r becomes superseded (keeping its pin
-// and verified original) and the new record complete, linked to it.
-func (f *fx) supersede(r record, sensitivity string) record {
+// and verified original) and the new record complete, linked to it, its
+// original measured when geometry (width, height) is given (00108).
+func (f *fx) supersede(r record, sensitivity string, geometry ...int) record {
 	f.t.Helper()
 	ctx := context.Background()
 	body := make([]byte, 4096)
@@ -43,6 +45,12 @@ func (f *fx) supersede(r record, sensitivity string) record {
 		_, _ = f.pool.Exec(c, `DELETE FROM storage_variants WHERE object_hash = $1`, next.hash)
 		_, _ = f.pool.Exec(c, `DELETE FROM storage_objects WHERE hash = $1`, next.hash)
 	})
+	var w, h *int
+	var by *string
+	if len(geometry) == 2 {
+		gb := assetingest.GeometryBy
+		w, h, by = &geometry[0], &geometry[1], &gb
+	}
 	if err := pgx.BeginFunc(ctx, f.pool, func(tx pgx.Tx) error {
 		for _, q := range []struct {
 			sql  string
@@ -60,8 +68,9 @@ func (f *fx) supersede(r record, sensitivity string) record {
 			{`INSERT INTO storage_pins (object_hash, pin_subject_type, pin_subject_id) VALUES ($2, 'federation_received_asset', $1::text)`,
 				[]any{next.id, next.hash}},
 			{`UPDATE federation_received_asset_files SET state = 'verified', verified_at = now(),
-			    detected_media_type = 'image/png', detected_by = 'net/http.DetectContentType'
-			  WHERE received_asset_id = $1`, []any{next.id}},
+			    detected_media_type = 'image/png', detected_by = 'net/http.DetectContentType',
+			    pixel_width = $2, pixel_height = $3, geometry_by = $4
+			  WHERE received_asset_id = $1`, []any{next.id, w, h, by}},
 			{`UPDATE federation_received_assets SET state = 'superseded', superseded_at = now() WHERE id = $1`, []any{r.id}},
 			{`UPDATE federation_received_assets SET state = 'complete', completed_at = now(), authorizing_grant_id = gen_random_uuid(),
 			    predecessor_id = $2 WHERE id = $1`, []any{next.id, r.id}},
@@ -142,5 +151,35 @@ func TestAPI_OnlyTheCurrentVersionIsShown(t *testing.T) {
 			t.Fatalf("record %s after the withdrawal: not the 410 notice", r.id)
 		}
 		f.want("after the withdrawal", f.u1, r, nothing)
+	}
+}
+
+// #1575 (migration 00108): only the current version's measurement is
+// served. Version 2's geometry is served once it replaced version 1;
+// version 1's id answers the same 404 as a missing record and shows
+// nothing, while its row keeps its own measurement as retained data.
+func TestAPI_OnlyTheCurrentVersionsGeometryIsShown(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	by := assetingest.GeometryBy
+	v1 := f.complete(f.peerA, "public", 40, 30)
+	f.grant(v1, true, "", "")
+	if l, a, fl := f.geometryOf(f.u1, v1); l != "40x30 "+by || a != l || fl != l {
+		t.Fatalf("version 1: %q %q %q", l, a, fl)
+	}
+	v2 := f.supersede(v1, "public", 50, 20)
+	if l, a, fl := f.geometryOf(f.u1, v2); l != "50x20 "+by || a != l || fl != l {
+		t.Fatalf("version 2: %q %q %q", l, a, fl)
+	}
+	if l, a, fl := f.geometryOf(f.u1, v1); l != "-" || a != "-" || fl != "-" {
+		t.Fatalf("version 1 after it was replaced: %q %q %q", l, a, fl)
+	}
+	if _, ok := mustGet(t, f, f.u1, v1.id).(openapi.GetReceivedAsset404JSONResponse); !ok {
+		t.Fatal("version 1's detail is not the same 404 as a missing record")
+	}
+	var w, h *int32
+	if err := f.pool.QueryRow(ctx, `SELECT pixel_width, pixel_height FROM federation_received_asset_files WHERE received_asset_id = $1`,
+		v1.id).Scan(&w, &h); err != nil || w == nil || h == nil || *w != 40 || *h != 30 {
+		t.Fatalf("version 1's row: %v %v (%v)", w, h, err)
 	}
 }

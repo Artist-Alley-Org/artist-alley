@@ -416,6 +416,95 @@ func TestVersions_AFailedSuccessorLeavesTheCurrentVersion(t *testing.T) {
 	})
 }
 
+// #1575 (migration 00108): each version keeps its own measured geometry.
+// A pending successor has none and the current version keeps its own
+// while the successor is fetched; the completing transaction writes the
+// successor's; a rejected successor writes nothing and leaves the current
+// version's rows as they were; a withdrawal keeps every measurement as
+// retained data.
+func TestVersions_TheMeasuredGeometryFollowsTheCurrentVersion(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	add := func(w, h int) (map[string]any, string) {
+		body := imageSized(t, "png", w, h)
+		hash := f.origin.add(body)
+		return fileEntry("original", hash, len(body), "v.png"), hash
+	}
+	geometryOf := func(id uuid.UUID) string {
+		t.Helper()
+		var w, h *int32
+		var state string
+		if err := f.pool.QueryRow(ctx, `SELECT pixel_width, pixel_height, state FROM federation_received_asset_files
+			WHERE received_asset_id = $1 AND role = 'original'`, id).Scan(&w, &h, &state); err != nil {
+			t.Fatal(err)
+		}
+		if w == nil || h == nil {
+			return state + " none"
+		}
+		return fmt.Sprintf("%s %dx%d", state, *w, *h)
+	}
+	a := &asset{id: uuid.New()}
+	a.uri = f.origin.srv.URL + "/assets/" + a.id.String()
+	e1, h1 := add(40, 30)
+	a.files, a.hash = []map[string]any{e1}, []string{h1}
+	share := f.grant(f.peerID, a.uri, nil)
+	v1, err := f.receive(f.announceV(a, 1, a.files))
+	if err != nil || v1.State != assetingest.StateComplete {
+		t.Fatalf("version 1: %+v %v", v1, err)
+	}
+	if g := geometryOf(v1.RecordID); g != "verified 40x30" {
+		t.Fatalf("version 1: %s", g)
+	}
+
+	e2, _ := add(50, 20)
+	s2, err := f.schedule(f.announceV(a, 2, []map[string]any{e2}))
+	if err != nil || s2.State != assetingest.StatePending {
+		t.Fatalf("version 2 scheduled: %+v %v", s2, err)
+	}
+	if g := geometryOf(s2.RecordID); g != "pending none" {
+		t.Fatalf("pending version 2: %s", g)
+	}
+	var during string
+	assetingest.SetAfterFetch(f.ingest, func() { during = geometryOf(v1.RecordID) + " / " + geometryOf(s2.RecordID) })
+	out2, err := f.process(s2.RecordID)
+	assetingest.SetAfterFetch(f.ingest, nil)
+	if err != nil || out2.State != assetingest.StateComplete {
+		t.Fatalf("version 2: %+v %v", out2, err)
+	}
+	if during != "verified 40x30 / pending none" {
+		t.Fatalf("while version 2 was fetched: %s", during)
+	}
+	if g1, g2 := geometryOf(v1.RecordID), geometryOf(out2.RecordID); g1 != "verified 40x30" || g2 != "verified 50x20" || f.chain(a) != "1:superseded 2:complete" {
+		t.Fatalf("after version 2: %s / %s, chain %s", g1, g2, f.chain(a))
+	}
+
+	// A successor rejected by a revoke during its transfer writes
+	// nothing; the current version's rows are unchanged.
+	e3, _ := add(60, 10)
+	s3, err := f.schedule(f.announceV(a, 3, []map[string]any{e3}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetingest.SetAfterFetch(f.ingest, func() { f.revoke(f.peerID, a.uri, share) })
+	res, err := f.process(s3.RecordID)
+	assetingest.SetAfterFetch(f.ingest, nil)
+	wantReason(t, err, casfetch.ReasonRevokedDuringFetch)
+	if res.State != assetingest.StateRejected || geometryOf(s3.RecordID) != "pending none" {
+		t.Fatalf("version 3: %+v, %s", res, geometryOf(s3.RecordID))
+	}
+	if g := geometryOf(out2.RecordID); g != "verified 50x20" || f.current(a) != out2.RecordID {
+		t.Fatalf("version 2 after the rejected successor: %s", g)
+	}
+
+	// Withdrawal keeps each version's measurement.
+	if _, err := f.withdraw(f.deleteOf(a, f.tombstone(a, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if g1, g2 := geometryOf(v1.RecordID), geometryOf(out2.RecordID); g1 != "withdrawn 40x30" || g2 != "withdrawn 50x20" {
+		t.Fatalf("after the withdrawal: %s / %s", g1, g2)
+	}
+}
+
 func TestVersions_AWithdrawalStopsASuccessorAndWithdrawsEveryVersion(t *testing.T) {
 	f := newFx(t)
 

@@ -51,7 +51,7 @@ var declaredKeys = []string{"rights", "requiredStatement", "identifiers", "acces
 const summaryCols = `r.id, r.peer_id, p.instance_url, p.display_name, r.origin_asset_uri, r.version_uri, r.version_number,
 	r.sensitivity, r.received_at, r.completed_at,
 	f.position, f.role, f.object_hash, f.size_bytes, f.declared_media_type, f.declared_original_filename,
-	f.detected_media_type, f.detected_by, f.state`
+	f.detected_media_type, f.detected_by, f.pixel_width, f.pixel_height, f.geometry_by, f.state`
 
 // summaryFrom joins each record to its peer and its first original.
 const summaryFrom = `FROM federation_received_assets r
@@ -69,7 +69,7 @@ func scanSummary(row pgx.Row, extra ...any) (openapi.ReceivedAsset, error) {
 	err := row.Scan(append([]any{&id, &peer, &a.PeerUrl, &name, &a.OriginAssetUri, &a.VersionUri, &a.VersionNumber,
 		&a.Sensitivity, &a.ReceivedAt, &completed,
 		&f.Position, &role, &f.Sha256, &f.SizeBytes, &f.DeclaredMediaType, &f.DeclaredOriginalFilename,
-		&f.DetectedMediaType, &f.DetectedBy, &state}, extra...)...)
+		&f.DetectedMediaType, &f.DetectedBy, &f.PixelWidth, &f.PixelHeight, &f.GeometryBy, &state}, extra...)...)
 	if err != nil {
 		return a, err
 	}
@@ -197,7 +197,7 @@ func (h *Handler) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedA
 	}
 	d.Asset = a
 	rows, err := h.Pool.Query(ctx, `SELECT position, role, object_hash, size_bytes, declared_media_type,
-		    declared_original_filename, detected_media_type, detected_by, state
+		    declared_original_filename, detected_media_type, detected_by, pixel_width, pixel_height, geometry_by, state
 		  FROM federation_received_asset_files WHERE received_asset_id = $1 ORDER BY position`, uuid.UUID(req.Id))
 	if err != nil {
 		return nil, fmt.Errorf("receivedassets: files: %w", err)
@@ -208,7 +208,7 @@ func (h *Handler) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedA
 		var f openapi.ReceivedAssetFile
 		var role, state string
 		if err := rows.Scan(&f.Position, &role, &f.Sha256, &f.SizeBytes, &f.DeclaredMediaType, &f.DeclaredOriginalFilename,
-			&f.DetectedMediaType, &f.DetectedBy, &state); err != nil {
+			&f.DetectedMediaType, &f.DetectedBy, &f.PixelWidth, &f.PixelHeight, &f.GeometryBy, &state); err != nil {
 			return nil, fmt.Errorf("receivedassets: files: %w", err)
 		}
 		f.Role, f.State = openapi.ReceivedAssetFileRole(role), openapi.ReceivedAssetFileState(state)
