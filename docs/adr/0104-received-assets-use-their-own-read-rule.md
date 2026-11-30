@@ -22,7 +22,8 @@ excerpt: >-
   the received read rule, with no-store answers and no cached positive
   decision, and never on the anonymous IIIF surface. Its pixel size is
   measured by the receiver from the original it verified, recorded with
-  that verification, and never defaulted.
+  that verification, and never defaulted. Its IIIF manifest is served under
+  the same rule, with one canvas per measured original.
 ---
 
 # ADR 0104: Received assets use their own read rule
@@ -127,19 +128,49 @@ are exposed on `ReceivedAssetFile`, under the rule above, as
 `pixel_width`, `pixel_height` and `geometry_by`, present together or
 absent together.
 
-### Identity for later views
+### The received IIIF manifest
 
-A later canvas of a received version is identified by the version's
-record id AND the original's file position within it, so a version with
-several originals has one stable canvas per original. An identifier of
-a version that was superseded or withdrawn answers exactly like that
-version's detail: 404, or the withdrawal notice to a caller who could
-view it.
+`GET /api/v1/federation/received-assets/{id}/manifest` answers a IIIF
+Presentation 3.0 Manifest of the version, under the viewing rule above:
+
+- **Who.** Exactly who may see the detail. The rule is evaluated for the
+  signed-in caller in the one statement that reads the canvases, which
+  also refuses a record whose asset has a tombstone kept, as the detail's
+  current-metadata recheck does. The answer is `no-store`, refusals and
+  route errors included, and nothing caches it.
+- **What.** One embedded Canvas per verified original of the current
+  version that this instance measured, in file-position order, with the
+  measured width and height. An unmeasured original has no canvas. A
+  Manifest needs at least one canvas (IIIF Presentation 3.0 §3.6, §5.3),
+  so a record with none answers the same 404 as a refusal.
+- **Refusals.** A pending or rejected record, a superseded version, an
+  anonymous caller, another user's targeted grant, a revoked or expired
+  grant, a disabled peer and a `team` record all answer 404. A withdrawn
+  record answers the detail's 410 notice to a caller who could view it,
+  and 404 to anyone else.
+- **Identity.** Ids are absolute under this instance's configured site
+  base URL (`site.base_url`), never a value taken from the request or its
+  forwarding headers. With no valid base configured the manifest is not
+  served. The manifest is `{base}/api/v1/federation/received-assets/{id}/manifest`
+  and a canvas `{base}/api/v1/federation/received-assets/{id}/canvas/{position}`:
+  scoped to the version's record id and the original's file position,
+  both immutable, so an omitted file or a later version never renumbers
+  one. A canvas is embedded and its id is not served separately.
+- **Content.** Identity and bounds only, for later rendering and
+  annotation work: generic labels, no painting annotation, image service
+  or byte link, and none of the sender's claims (title, file name, media
+  type, hash). The response is `application/json`, like the other
+  received routes. The size is the header measurement above, not a
+  promise that the image renders.
+
+The version's detail and manifest cut over together: until a successor
+commits, the predecessor's manifest is served and the successor's id
+answers 404; afterwards the predecessor's id answers 404.
 
 ### Not decided here
 
-- Rendering a IIIF manifest, and whether a painting body may be shown
-  needs its own display support and byte authorization.
+- Painting bodies and image delivery on a received canvas, which need
+  their own display support and byte authorization.
 - Display compatibility of a format.
 - Authored collection links to received assets, and any search index of
   them.
@@ -163,7 +194,8 @@ view it.
 - Some received originals have no size: unsupported formats, a PNG
   whose eXIf or IEND lies beyond the 1 MiB probe, a WebP whose EXIF does,
   and damaged metadata. A view that needs a size must handle its
-  absence.
+  absence: such an original has no canvas, and a version with no
+  measured original has no manifest.
 - Received records stay out of anonymous IIIF clients' reach. They need
   the received routes and an authenticated caller.
 - A completion can read up to 1 MiB of a PNG, JPEG, GIF or WebP
@@ -194,3 +226,8 @@ view it.
   before the completing transaction, and writes it in that transaction.
 - `app/internal/federation/receivedassets/handler.go` and
   `app/api/openapi.yaml`: the optional fields on list and detail.
+- `app/internal/federation/receivedassets/manifest.go`: the manifest
+  route, its read and its ids. `handler.go` carries the configured site
+  base URL, wired from sysconfig in `app/internal/http/api.go`;
+  `app/api/openapi.yaml` declares the route and its
+  `ReceivedAssetManifest` and `ReceivedAssetCanvas` schemas.

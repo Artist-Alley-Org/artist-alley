@@ -1295,6 +1295,11 @@ func (*PanicShim) GetReceivedAsset(context.Context, openapi.GetReceivedAssetRequ
 	panic("PanicShim: GetReceivedAsset called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// GetReceivedAssetManifest panics by default; test shims override.
+func (*PanicShim) GetReceivedAssetManifest(context.Context, openapi.GetReceivedAssetManifestRequestObject) (openapi.GetReceivedAssetManifestResponseObject, error) {
+	panic("PanicShim: GetReceivedAssetManifest called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // DownloadReceivedAssetOriginal panics by default; test shims override.
 func (*PanicShim) DownloadReceivedAssetOriginal(context.Context, openapi.DownloadReceivedAssetOriginalRequestObject) (openapi.DownloadReceivedAssetOriginalResponseObject, error) {
 	panic("PanicShim: DownloadReceivedAssetOriginal called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

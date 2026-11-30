@@ -10,7 +10,10 @@
 // Released, version 2 replaces version 1 on B in one step: version 1 is
 // superseded (kept with its pin), version 2 complete and linked to it,
 // and B's user is served version 2 only. A then deletes the asset and B
-// withdraws both versions; the notice names version 2.
+// withdraws both versions; the notice names version 2. B's IIIF manifest
+// of a version (#1575) follows the same cutover: version 1's canvas until
+// version 2 commits, then version 2's under its own record, and the
+// notice after the withdrawal.
 //
 // Test-only, as in TestTwoStack_UploadToView: archival-1 and
 // original-transfer-1 are advertised for the gate only. Neither is in
@@ -91,6 +94,36 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		}
 		return "none"
 	}
+	// manifestOf is B's manifest of record id on the real route: its
+	// status and, on a 200, "WxH" of each canvas after checking its ids
+	// are B's own (#1575).
+	manifestOf := func(id string) (int, string) {
+		st, raw := served("/federation/received-assets/" + id + "/manifest")
+		if st != http.StatusOK {
+			return st, ""
+		}
+		var m struct {
+			Context string `json:"@context"`
+			ID      string `json:"id"`
+			Type    string `json:"type"`
+			Items   []struct {
+				ID     string `json:"id"`
+				Type   string `json:"type"`
+				Width  int    `json:"width"`
+				Height int    `json:"height"`
+			} `json:"items"`
+		}
+		record := g.b.url + "/api/v1/federation/received-assets/" + id
+		// The canvas is named by the original's position in the
+		// announced file set, whatever else the set holds.
+		pos := g.countOnB(`SELECT position FROM federation_received_asset_files WHERE received_asset_id = $1::uuid AND role = 'original'`, id)
+		if err := json.Unmarshal(raw, &m); err != nil || m.Context != "http://iiif.io/api/presentation/3/context.json" ||
+			m.ID != record+"/manifest" || m.Type != "Manifest" || len(m.Items) != 1 ||
+			m.Items[0].ID != fmt.Sprintf("%s/canvas/%d", record, pos) || m.Items[0].Type != "Canvas" {
+			t.Fatalf("manifest of %s: %s", id, raw)
+		}
+		return st, fmt.Sprintf("%dx%d", m.Items[0].Width, m.Items[0].Height)
+	}
 	pendingGeometry := func(id string) int {
 		return g.countOnB(`SELECT count(*) FROM federation_received_asset_files WHERE received_asset_id = $1::uuid AND pixel_width IS NOT NULL`, id)
 	}
@@ -99,6 +132,9 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	}
 	if st, raw := served("/federation/received-assets/" + id1); st != http.StatusOK || geometryOf(raw) != "96x96" {
 		t.Fatalf("version 1's measured size on B: %d %s", st, geometryOf(raw))
+	}
+	if st, size := manifestOf(id1); st != http.StatusOK || size != "96x96" {
+		t.Fatalf("version 1's manifest on B: %d %s", st, size)
 	}
 
 	// Version 2 on A, through A's real API.
@@ -168,6 +204,13 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if n := pendingGeometry(g.receivedOnB(ann2)); n != 0 {
 		t.Fatalf("pending version 2 has %d measured files", n)
 	}
+	// The manifest is still version 1's; pending version 2 has none.
+	if st, size := manifestOf(id1); st != http.StatusOK || size != "96x96" {
+		t.Fatalf("version 1's manifest during version 2's transfer: %d %s", st, size)
+	}
+	if st, _ := manifestOf(g.receivedOnB(ann2)); st != http.StatusNotFound {
+		t.Fatalf("pending version 2's manifest: %d, want 404", st)
+	}
 
 	// Released: version 2 replaces version 1.
 	releaseOnce()
@@ -191,6 +234,12 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if st, _ := served("/federation/received-assets/" + id1); st != http.StatusNotFound {
 		t.Fatalf("version 1 after it was replaced: %d, want 404", st)
 	}
+	if st, size := manifestOf(id2); st != http.StatusOK || size != "120x80" {
+		t.Fatalf("version 2's manifest: %d %s", st, size)
+	}
+	if st, _ := manifestOf(id1); st != http.StatusNotFound {
+		t.Fatalf("version 1's manifest after it was replaced: %d, want 404", st)
+	}
 	if ids := listed(); len(ids) != 1 || ids[0] != id2 {
 		t.Fatalf("listed after the replacement: %v, want version 2 only", ids)
 	}
@@ -210,6 +259,10 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		}
 		if recordPins(id) != 0 {
 			t.Fatalf("record %s keeps %d pins after the withdrawal", id, recordPins(id))
+		}
+		if st, raw := served("/federation/received-assets/" + id + "/manifest"); st != http.StatusGone ||
+			!bytes.Contains(raw, []byte(`"last_version":"`+assetURI+`/versions/2"`)) {
+			t.Fatalf("record %s's manifest after the withdrawal: %d %s", id, st, raw)
 		}
 	}
 }

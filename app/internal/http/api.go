@@ -1663,7 +1663,7 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// audience at /federation/received-assets (and the "Received" account
 	// page), never as a local asset; the original only under a grant that
 	// carries the original-file permission (receivedassets rule.go).
-	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc}
+	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg)}
 	// Phase 1.22.I-e per-recipient encryption hooks. A delivery
 	// is encrypted when the peer negotiated E2E (e2e-encrypted +
 	// nacl-box + x25519, all in KnownCapabilities since I-f) and
@@ -3474,6 +3474,12 @@ func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceive
 
 func (s *apiServer) DownloadReceivedAssetOriginal(ctx context.Context, req openapi.DownloadReceivedAssetOriginalRequestObject) (openapi.DownloadReceivedAssetOriginalResponseObject, error) {
 	return s.receivedAssets.DownloadReceivedAssetOriginal(ctx, req)
+}
+
+// #1575: a received version's IIIF manifest, under the viewing rule
+// (receivedassets manifest.go).
+func (s *apiServer) GetReceivedAssetManifest(ctx context.Context, req openapi.GetReceivedAssetManifestRequestObject) (openapi.GetReceivedAssetManifestResponseObject, error) {
+	return s.receivedAssets.GetReceivedAssetManifest(ctx, req)
 }
 
 // Phase 1.18.B-3 subtitle tracks.

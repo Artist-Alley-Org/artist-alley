@@ -30,6 +30,10 @@ import (
 type Handler struct {
 	Pool    *pgxpool.Pool
 	Storage *storage.Service
+	// SiteBaseURL is this instance's configured site base URL (sysconfig
+	// site.base_url), read per request; the manifest's ids are built on
+	// it, never on the request (manifest.go).
+	SiteBaseURL func(context.Context) string
 }
 
 // callerRef is the signed-in caller's user ref, or 0 for an anonymous or
