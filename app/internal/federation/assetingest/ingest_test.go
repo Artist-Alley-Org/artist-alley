@@ -19,6 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1075,5 +1078,95 @@ func TestReceive_IdentifiesTheVerifiedOriginals(t *testing.T) {
 	if _, err := f.pool.Exec(ctx, `UPDATE federation_received_asset_files SET detected_media_type = 'text/plain', detected_by = 'x'
 		WHERE received_asset_id = $1 AND role <> 'original'`, out.RecordID); err == nil {
 		t.Fatal("a claim-only entry accepted a detection")
+	}
+}
+
+// imageSized is a real, decodable image of w x h pixels, encoded as png
+// or jpeg.
+func imageSized(t *testing.T, format string, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	_, _ = rand.Read(img.Pix)
+	var b bytes.Buffer
+	var err error
+	if format == "jpeg" {
+		err = jpeg.Encode(&b, img, nil)
+	} else {
+		err = png.Encode(&b, img)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// #1575 (migration 00108): the receiver measures each verified original's
+// pixel geometry from the bytes it holds, in the transaction that
+// completes the record; the declared media type is not consulted, an
+// original it cannot measure keeps none (a large original of no measured
+// format still completes, identified from its first 512 bytes), a
+// claim-only entry never has one, and once written it never changes.
+func TestReceive_MeasuresTheVerifiedOriginals(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	a := &asset{id: uuid.New()}
+	a.uri = f.origin.srv.URL + "/assets/" + a.id.String()
+	jpg := imageSized(t, "jpeg", 70, 50) // declared image/png
+	unmeasurable := append([]byte{0xff, 0xd8, 0xff, 0xe0}, make([]byte, 2048)...)
+	_, _ = rand.Read(unmeasurable[4:])
+	text := bytes.Repeat([]byte("plain text, declared as image/png. "), 64<<10) // over 2 MiB
+	hj, hu, ht := f.origin.add(jpg), f.origin.add(unmeasurable), f.origin.add(text)
+	a.hash = []string{hj, hu, ht}
+	a.files = []map[string]any{fileEntry("original", hj, len(jpg), "photo.png"), fileEntry("original", hu, len(unmeasurable), "other.png"),
+		fileEntry("original", ht, len(text), "notes.png")}
+	pres := f.origin.add([]byte("preservation copy"))
+	a.files = append(a.files, fileEntry("preservation", pres, len("preservation copy"), ""))
+	f.grant(f.peerID, a.uri, nil)
+	out, err := f.receive(f.envelope(a, a.member(f.version(a), 1, "public")))
+	if err != nil || out.State != assetingest.StateComplete {
+		t.Fatalf("receive: %+v %v", out, err)
+	}
+	geometry := func(hash string) (w, h *int32, by *string) {
+		t.Helper()
+		if err := f.pool.QueryRow(ctx, `SELECT pixel_width, pixel_height, geometry_by FROM federation_received_asset_files
+			WHERE received_asset_id = $1 AND object_hash = $2`, out.RecordID, hash).Scan(&w, &h, &by); err != nil {
+			t.Fatal(err)
+		}
+		return w, h, by
+	}
+	if w, h, by := geometry(hj); w == nil || h == nil || by == nil || *w != 70 || *h != 50 || *by != assetingest.GeometryBy {
+		t.Fatalf("the jpeg declared as png measured %v x %v by %v, want 70 x 50 by %q", w, h, by, assetingest.GeometryBy)
+	}
+	if w, h, by := geometry(hu); w != nil || h != nil || by != nil {
+		t.Fatalf("an unmeasurable original measured %v x %v by %v, want none", w, h, by)
+	}
+	var detected *string
+	if err := f.pool.QueryRow(ctx, `SELECT detected_media_type FROM federation_received_asset_files
+		WHERE received_asset_id = $1 AND object_hash = $2 AND state = 'verified'`, out.RecordID, ht).Scan(&detected); err != nil ||
+		detected == nil || !strings.HasPrefix(*detected, "text/plain") {
+		t.Fatalf("the text original: verified and identified as %v (%v), want text/plain", detected, err)
+	}
+	if w, h, by := geometry(ht); w != nil || h != nil || by != nil {
+		t.Fatalf("a text original measured %v x %v by %v, want none", w, h, by)
+	}
+	if n := f.count(`SELECT count(*) FROM federation_received_asset_files WHERE received_asset_id = $1 AND role <> 'original'
+		AND (pixel_width IS NOT NULL OR geometry_by IS NOT NULL)`, out.RecordID); n != 0 {
+		t.Fatal("a claim-only entry was measured")
+	}
+	// The database keeps a measurement once written, refuses one on an
+	// original already verified without it, on a claim-only entry, and
+	// a partial or out-of-range one.
+	for name, q := range map[string]string{
+		"a measurement rewritten":     `UPDATE federation_received_asset_files SET pixel_width = 71 WHERE received_asset_id = $1 AND object_hash = '` + hj + `'`,
+		"a measurement removed":       `UPDATE federation_received_asset_files SET pixel_width = NULL, pixel_height = NULL, geometry_by = NULL WHERE received_asset_id = $1 AND object_hash = '` + hj + `'`,
+		"a measurement added later":   `UPDATE federation_received_asset_files SET pixel_width = 1, pixel_height = 1, geometry_by = 'x' WHERE received_asset_id = $1 AND object_hash = '` + hu + `'`,
+		"a claim-only entry measured": `UPDATE federation_received_asset_files SET pixel_width = 1, pixel_height = 1, geometry_by = 'x' WHERE received_asset_id = $1 AND role <> 'original'`,
+	} {
+		if _, err := f.pool.Exec(ctx, q, out.RecordID); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if w, h, _ := geometry(hj); *w != 70 || *h != 50 {
+		t.Fatalf("the measurement changed: %d x %d", *w, *h)
 	}
 }

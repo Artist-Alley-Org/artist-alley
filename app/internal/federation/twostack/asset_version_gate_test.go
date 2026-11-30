@@ -21,9 +21,13 @@ package twostack_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"strings"
@@ -70,14 +74,37 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		_ = json.Unmarshal(raw, &d)
 		return d.Asset.VersionNumber
 	}
+	// geometryOf is the measured size B serves on a detail (#1575).
+	geometryOf := func(raw []byte) string {
+		var d struct {
+			Asset struct {
+				Original struct {
+					W  *int    `json:"pixel_width"`
+					H  *int    `json:"pixel_height"`
+					By *string `json:"geometry_by"`
+				} `json:"original"`
+			} `json:"asset"`
+		}
+		_ = json.Unmarshal(raw, &d)
+		if m := d.Asset.Original; m.W != nil && m.H != nil && m.By != nil {
+			return fmt.Sprintf("%dx%d", *m.W, *m.H)
+		}
+		return "none"
+	}
+	pendingGeometry := func(id string) int {
+		return g.countOnB(`SELECT count(*) FROM federation_received_asset_files WHERE received_asset_id = $1::uuid AND pixel_width IS NOT NULL`, id)
+	}
 	if st, got := served("/federation/received-assets/" + id1 + "/original"); st != http.StatusOK || !bytes.Equal(got, o.body) {
 		t.Fatalf("version 1's original on B: %d", st)
+	}
+	if st, raw := served("/federation/received-assets/" + id1); st != http.StatusOK || geometryOf(raw) != "96x96" {
+		t.Fatalf("version 1's measured size on B: %d %s", st, geometryOf(raw))
 	}
 
 	// Version 2 on A, through A's real API.
 	g.revoke(share)
 	g.waitOnB(assetURI, "ended/revoked")
-	body2 := pngBytes(t)
+	body2 := pngSized(t, 120, 80)
 	hash2, receipt := g.uploadOnA(body2)
 	var v struct {
 		Number int `json:"number"`
@@ -133,6 +160,14 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if ids := listed(); len(ids) != 1 || ids[0] != id1 {
 		t.Fatalf("listed during the transfer: %v, want version 1 only", ids)
 	}
+	// Version 1's measured size is still the one served; version 2,
+	// pending, has none yet.
+	if st, raw := served("/federation/received-assets/" + id1); st != http.StatusOK || geometryOf(raw) != "96x96" {
+		t.Fatalf("version 1's measured size during version 2's transfer: %d %s", st, geometryOf(raw))
+	}
+	if n := pendingGeometry(g.receivedOnB(ann2)); n != 0 {
+		t.Fatalf("pending version 2 has %d measured files", n)
+	}
 
 	// Released: version 2 replaces version 1.
 	releaseOnce()
@@ -147,7 +182,7 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if recordPins(id1) != 1 || recordPins(id2) != 1 {
 		t.Fatalf("pins: version 1 %d, version 2 %d", recordPins(id1), recordPins(id2))
 	}
-	if st, raw := served("/federation/received-assets/" + id2); st != http.StatusOK || versionOf(raw) != 2 {
+	if st, raw := served("/federation/received-assets/" + id2); st != http.StatusOK || versionOf(raw) != 2 || geometryOf(raw) != "120x80" {
 		t.Fatalf("version 2's detail: %d %s", st, raw)
 	}
 	if st, got := served("/federation/received-assets/" + id2 + "/original"); st != http.StatusOK || !bytes.Equal(got, body2) {
@@ -501,4 +536,20 @@ func (g *casGate) uploadOnANamed(body []byte, name string) (hash, receipt string
 		g.t.Fatalf("A stored %s for bytes hashing to %x", up.Hash, sum)
 	}
 	return up.Hash, up.Receipt
+}
+
+// pngSized is a real, decodable PNG of w x h random opaque pixels (as
+// pngBytes, at another size).
+func pngSized(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	_, _ = rand.Read(img.Pix)
+	for i := 3; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 255
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
 }

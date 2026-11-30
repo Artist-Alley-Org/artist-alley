@@ -23120,6 +23120,26 @@ components:
         declared_original_filename: { type: string, description: "The sender's claim, a base name, never a path." }
         detected_media_type: { type: string, description: "This instance's identification of the verified bytes; absent when not identified." }
         detected_by: { type: string }
+        pixel_width:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: |
+            This instance's measurement of a verified original's displayed
+            width in pixels (#1575): the size its header declares, with
+            width and height swapped for an EXIF orientation of 5 to 8.
+            Present together with `pixel_height` and `geometry_by`, and
+            absent together when the original was not measured (an
+            unsupported format, an unreadable header, an orientation that
+            could not be established, or a record received before the
+            measurement existed). Never a default size, and not a claim
+            that the image decodes or displays.
+        pixel_height:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: This instance's measurement of a verified original's displayed height in pixels (#1575); present exactly when `pixel_width` is.
+        geometry_by: { type: string, description: "The measurement that produced `pixel_width` and `pixel_height`; present exactly when they are." }
         state: { type: string, enum: [pending, verified, not_transferred] }
     ReceivedAsset:
       type: object

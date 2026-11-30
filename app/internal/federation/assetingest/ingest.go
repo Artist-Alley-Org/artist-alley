@@ -91,9 +91,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"slices"
 	"sort"
@@ -845,25 +843,27 @@ type heldPin struct {
 	// detected is this instance's identification of the verified bytes
 	// (#1574 view: declared vs detected media type).
 	detected string
+	// geometry is this instance's measurement of the verified bytes'
+	// pixel size (#1575, geometry.go); not ok when not measured.
+	geometry geometry
 }
 
 // DetectedBy names the identification recorded as detected_by.
 const DetectedBy = "net/http.DetectContentType"
 
 // identify reads the head of a held original's verified bytes and names
-// their media type. The sender's declared type is never consulted.
-func (s *Service) identify(ctx context.Context, hash string) (string, error) {
+// their media type, and, from the same open, measures the pixel geometry
+// of a PNG, JPEG, GIF or WebP original (#1575, probeOriginal in
+// geometry.go). The sender's declared type is never consulted. The media
+// type is read exactly as before (#1574): a failure to read the first 512
+// bytes is the error; any other content is never read past them.
+func (s *Service) identify(ctx context.Context, hash string) (string, geometry, error) {
 	body, _, err := s.d.Storage.Download(ctx, hash, storage.VariantOriginal)
 	if err != nil {
-		return "", err
+		return "", geometry{}, err
 	}
 	defer body.Close()
-	head := make([]byte, 512)
-	n, err := io.ReadFull(body, head)
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	return http.DetectContentType(head[:n]), nil
+	return probeOriginal(body)
 }
 
 var errNotPending = errors.New("assetingest: the record is no longer pending")
@@ -1004,12 +1004,12 @@ func (s *Service) transfer(ctx context.Context, an *announced, id uuid.UUID, att
 	// completing transaction writes it (a failure here is a storage
 	// failure: retried, and the ingest pins are released).
 	for i := range held {
-		d, err := s.identify(ctx, held[i].hash)
+		d, g, err := s.identify(ctx, held[i].hash)
 		if err != nil {
 			release()
 			return s.fail(ctx, an.ref(), id, attempts, casfetch.ReasonStorage, true, fmt.Errorf("identify %s: %w", held[i].hash, err), nil)
 		}
-		held[i].detected = d
+		held[i].detected, held[i].geometry = d, g
 	}
 	if s.afterFetch != nil {
 		s.afterFetch()
@@ -1149,11 +1149,19 @@ func (s *Service) complete(ctx context.Context, an *announced, id uuid.UUID, att
 		}
 		// Verified, with this instance's identification of the bytes, in
 		// the same transaction that pins them (migration 00088: a complete
-		// record's originals are identified).
+		// record's originals are identified), and with their measured
+		// geometry when there is one (00108: set only here, never changed).
 		for _, h := range held {
+			var w, ht *int
+			var by *string
+			if h.geometry.ok {
+				gw, gh, gb := h.geometry.width, h.geometry.height, GeometryBy
+				w, ht, by = &gw, &gh, &gb
+			}
 			if _, err := tx.Exec(ctx, `UPDATE federation_received_asset_files
-				SET state = 'verified', verified_at = now(), detected_media_type = $3, detected_by = $4
-				WHERE received_asset_id = $1 AND role = 'original' AND object_hash = $2`, id, h.hash, h.detected, DetectedBy); err != nil {
+				SET state = 'verified', verified_at = now(), detected_media_type = $3, detected_by = $4,
+				    pixel_width = $5, pixel_height = $6, geometry_by = $7
+				WHERE received_asset_id = $1 AND role = 'original' AND object_hash = $2`, id, h.hash, h.detected, DetectedBy, w, ht, by); err != nil {
 				return err
 			}
 		}

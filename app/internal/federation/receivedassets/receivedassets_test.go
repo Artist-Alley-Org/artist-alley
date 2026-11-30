@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/mscrnt/artist-alley/app/internal/auth"
 	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
 	"github.com/mscrnt/artist-alley/app/internal/federation/inboundgrants"
 	"github.com/mscrnt/artist-alley/app/internal/federation/receivedassets"
 	"github.com/mscrnt/artist-alley/app/internal/openapi"
@@ -139,8 +141,9 @@ type record struct {
 
 // complete writes a complete received record from p for fresh bytes, in
 // one transaction, exactly as the receiver core leaves one: verified,
-// identified, pinned under the record.
-func (f *fx) complete(p peer, sensitivity string) record {
+// identified, pinned under the record, and measured when geometry (width,
+// height) is given (#1575).
+func (f *fx) complete(p peer, sensitivity string, geometry ...int) record {
 	f.t.Helper()
 	ctx := context.Background()
 	body := make([]byte, 4096)
@@ -159,15 +162,17 @@ func (f *fx) complete(p peer, sensitivity string) record {
 		_, _ = f.pool.Exec(c, `DELETE FROM storage_variants WHERE object_hash = $1`, r.hash)
 		_, _ = f.pool.Exec(c, `DELETE FROM storage_objects WHERE hash = $1`, r.hash)
 	})
-	f.insert(r, sensitivity, "complete")
+	f.insert(r, sensitivity, "complete", geometry...)
 	if err := f.svc.RemovePin(ctx, temp, r.hash); err != nil {
 		f.t.Fatal(err)
 	}
 	return r
 }
 
-// insert writes the record in state (pending, rejected or complete).
-func (f *fx) insert(r record, sensitivity, state string) {
+// insert writes the record in state (pending, rejected or complete); a
+// complete record's original is measured when geometry (width, height) is
+// given, in the update that verifies it (migration 00108).
+func (f *fx) insert(r record, sensitivity, state string, geometry ...int) {
 	f.t.Helper()
 	ctx := context.Background()
 	member := fmt.Sprintf(`{"id":%q,"rights":"http://rightsstatements.org/vocab/InC/1.0/","description":{"title":"Harbour at dusk"},"mature":false}`, r.object)
@@ -187,16 +192,26 @@ func (f *fx) insert(r record, sensitivity, state string) {
 		}
 		switch state {
 		case "complete":
-			for _, q := range []string{
-				`INSERT INTO storage_pins (object_hash, pin_subject_type, pin_subject_id) VALUES ($2, 'federation_received_asset', $1::text)`,
-				`UPDATE storage_objects SET gc_eligible_at = NULL WHERE hash = $2 AND $1::text <> ''`,
-				`UPDATE federation_received_asset_files SET state = 'verified', verified_at = now(),
-				    detected_media_type = 'image/png', detected_by = 'net/http.DetectContentType'
-				  WHERE received_asset_id = $1 AND $2::text <> ''`,
-				`UPDATE federation_received_assets SET state = 'complete', completed_at = now(), authorizing_grant_id = gen_random_uuid()
-				  WHERE id = $1 AND $2::text <> ''`,
+			var w, h *int
+			var by *string
+			if len(geometry) == 2 {
+				gb := assetingest.GeometryBy
+				w, h, by = &geometry[0], &geometry[1], &gb
+			}
+			for _, q := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO storage_pins (object_hash, pin_subject_type, pin_subject_id) VALUES ($2, 'federation_received_asset', $1::text)`, []any{r.id, r.hash}},
+				{`UPDATE storage_objects SET gc_eligible_at = NULL WHERE hash = $1`, []any{r.hash}},
+				{`UPDATE federation_received_asset_files SET state = 'verified', verified_at = now(),
+				    detected_media_type = 'image/png', detected_by = 'net/http.DetectContentType',
+				    pixel_width = $2, pixel_height = $3, geometry_by = $4
+				  WHERE received_asset_id = $1`, []any{r.id, w, h, by}},
+				{`UPDATE federation_received_assets SET state = 'complete', completed_at = now(), authorizing_grant_id = gen_random_uuid()
+				  WHERE id = $1`, []any{r.id}},
 			} {
-				if _, err := tx.Exec(ctx, q, r.id, r.hash); err != nil {
+				if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
 					return err
 				}
 			}
@@ -899,4 +914,119 @@ func TestAPI_DeclaredFlagsFollowTheNewestRevision(t *testing.T) {
 	f.grant(team, true, "", "")
 	f.want("a team record with no revision", f.u1, team, nothing)
 	f.want("the public record", f.u1, r, everything)
+}
+
+// geometryOf is what caller is served of r's measured geometry, on the
+// list item, the detail's asset and the detail's file row, as
+// "WxH by" or "none"; "-" where the answer is not a 200 that shows r.
+// Each answer is checked to be no-store.
+func (f *fx) geometryOf(caller int64, r record) (listed, asset, file string) {
+	f.t.Helper()
+	show := func(g openapi.ReceivedAssetFile) string {
+		switch {
+		case g.PixelWidth == nil && g.PixelHeight == nil && g.GeometryBy == nil:
+			return "none"
+		case g.PixelWidth == nil || g.PixelHeight == nil || g.GeometryBy == nil:
+			f.t.Fatalf("a partial geometry: %+v", g)
+		}
+		return fmt.Sprintf("%dx%d %s", *g.PixelWidth, *g.PixelHeight, *g.GeometryBy)
+	}
+	listed, asset, file = "-", "-", "-"
+	list, err := f.h.ListReceivedAssets(as(caller), openapi.ListReceivedAssetsRequestObject{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if l, ok := list.(openapi.ListReceivedAssets200JSONResponse); ok {
+		noStore(f.t, "list", l.Headers.CacheControl)
+		for _, it := range l.Body.Items {
+			if uuid.UUID(it.Id) == r.id {
+				listed = show(it.Original)
+			}
+		}
+	}
+	get, err := f.h.GetReceivedAsset(as(caller), openapi.GetReceivedAssetRequestObject{Id: r.id})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if d, ok := get.(openapi.GetReceivedAsset200JSONResponse); ok {
+		noStore(f.t, "detail", d.Headers.CacheControl)
+		asset = show(d.Body.Asset.Original)
+		if len(d.Body.Files) != 1 {
+			f.t.Fatalf("%d file rows", len(d.Body.Files))
+		}
+		file = show(d.Body.Files[0])
+	}
+	return listed, asset, file
+}
+
+// #1575 (migration 00108): the receiver's measured geometry is part of the
+// record the read rule already decides. A caller who may view the record
+// is served it, both values together, on the list and the detail; a
+// record never measured shows none of the fields; anyone the rule refuses
+// (anonymous, another recipient, after a revoke or an expiry) is served
+// nothing of it, and a withdrawal notice carries no geometry. Every
+// answer is no-store.
+func TestAPI_MeasuredGeometryIsShownOnlyUnderTheReadRule(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	by := assetingest.GeometryBy
+	want := func(name string, caller int64, r record, l, a, fl string) {
+		t.Helper()
+		if gl, ga, gf := f.geometryOf(caller, r); gl != l || ga != a || gf != fl {
+			t.Errorf("%s (caller %d): list %q, asset %q, file %q; want %q, %q, %q", name, caller, gl, ga, gf, l, a, fl)
+		}
+	}
+	measured := "40x30 " + by
+
+	wide := f.complete(f.peerA, "public", 40, 30)
+	share := f.grant(wide, true, "", "")
+	want("peer-wide, u1", f.u1, wide, measured, measured, measured)
+	want("peer-wide, u2", f.u2, wide, measured, measured, measured)
+	want("anonymous", 0, wide, "-", "-", "-")
+
+	plain := f.complete(f.peerA, "public")
+	f.grant(plain, true, "", "")
+	want("never measured", f.u1, plain, "none", "none", "none")
+
+	viewOnly := f.complete(f.peerA, "public", 40, 30)
+	f.grant(viewOnly, false, "", "")
+	want("view-only grant", f.u1, viewOnly, measured, measured, measured)
+
+	targeted := f.complete(f.peerA, "public", 40, 30)
+	f.grant(targeted, true, localBase+"/users/"+f.u1Name, "")
+	want("targeted, its recipient", f.u1, targeted, measured, measured, measured)
+	want("targeted, another user", f.u2, targeted, "-", "-", "-")
+
+	f.revoke(wide, share)
+	want("after the revoke", f.u1, wide, "-", "-", "-")
+
+	expiring := f.complete(f.peerA, "public", 40, 30)
+	f.grant(expiring, true, "", "")
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET expires_at = now() - interval '1 minute'
+		WHERE peer_id = $1 AND object_uri = $2`, expiring.peer.id, expiring.object); err != nil {
+		t.Fatal(err)
+	}
+	want("after the expiry", f.u1, expiring, "-", "-", "-")
+
+	withdrawn := f.complete(f.peerA, "public", 40, 30)
+	f.grant(withdrawn, true, "", "")
+	f.withdraw(withdrawn, nil)
+	want("withdrawn", f.u1, withdrawn, "-", "-", "-")
+	notice, ok := mustGet(t, f, f.u1, withdrawn.id).(openapi.GetReceivedAsset410JSONResponse)
+	if !ok {
+		t.Fatal("no withdrawal notice")
+	}
+	raw, err := json.Marshal(notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "pixel_") || strings.Contains(string(raw), "geometry_by") {
+		t.Fatalf("the withdrawal notice carries geometry: %s", raw)
+	}
+	// The withdrawn row keeps its measurement as retained data.
+	var w, h *int32
+	if err := f.pool.QueryRow(ctx, `SELECT pixel_width, pixel_height FROM federation_received_asset_files WHERE received_asset_id = $1`,
+		withdrawn.id).Scan(&w, &h); err != nil || w == nil || h == nil || *w != 40 || *h != 30 {
+		t.Fatalf("the withdrawn row's measurement: %v %v (%v)", w, h, err)
+	}
 }

@@ -2047,9 +2047,12 @@ $$;
 -- Name: federation_received_asset_files_update_check(); Type: FUNCTION; Schema: public; Owner: -
 --
 
--- The file set is written with its record and changes only by being
--- verified while the record is pending, or (00091) by an original being
--- withdrawn with its record, keeping when it was verified and identified.
+-- The file set is written with its record and changes only by an original
+-- being verified while the record is pending (and, 00108, measured in the
+-- same update), by an original or a verified access copy being withdrawn
+-- with its record (keeping when it was verified, identified and
+-- measured), or (00104) by an access copy of the asset's current complete
+-- version recording a failure or being verified, once.
 CREATE FUNCTION public.federation_received_asset_files_update_check() RETURNS trigger
     LANGUAGE plpgsql
     AS $$
@@ -2071,7 +2074,10 @@ BEGIN
     IF OLD.state = ANY (ARRAY['pending'::text, 'verified'::text]) AND NEW.state = 'withdrawn'
        AND NEW.verified_at IS NOT DISTINCT FROM OLD.verified_at
        AND NEW.detected_media_type IS NOT DISTINCT FROM OLD.detected_media_type
-       AND NEW.detected_by IS NOT DISTINCT FROM OLD.detected_by THEN
+       AND NEW.detected_by IS NOT DISTINCT FROM OLD.detected_by
+       AND NEW.pixel_width IS NOT DISTINCT FROM OLD.pixel_width
+       AND NEW.pixel_height IS NOT DISTINCT FROM OLD.pixel_height
+       AND NEW.geometry_by IS NOT DISTINCT FROM OLD.geometry_by THEN
         IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'withdrawn') THEN
             RAISE EXCEPTION 'received asset file %/%: its record is not withdrawn (#1575)', OLD.received_asset_id, OLD."position"
                 USING ERRCODE = 'integrity_constraint_violation';
@@ -2080,6 +2086,7 @@ BEGIN
     END IF;
     IF OLD.role = 'access' AND OLD.state = 'not_transferred'
        AND NEW.detected_media_type IS NULL AND NEW.detected_by IS NULL
+       AND NEW.pixel_width IS NULL AND NEW.pixel_height IS NULL AND NEW.geometry_by IS NULL
        AND ((NEW.state = 'not_transferred' AND NEW.access_failure_reason IS NOT NULL AND NEW.verified_at IS NULL)
             OR (NEW.state = 'verified' AND NEW.access_failure_reason IS NULL AND NEW.verified_at IS NOT NULL)) THEN
         IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'complete') THEN
@@ -4435,6 +4442,9 @@ CREATE TABLE public.federation_received_asset_files (
     detected_media_type text,
     detected_by text,
     access_failure_reason text,
+    pixel_width integer,
+    pixel_height integer,
+    geometry_by text,
     CONSTRAINT federation_received_asset_files_pkey PRIMARY KEY (received_asset_id, "position"),
     CONSTRAINT federation_received_asset_files_received_asset_id_fkey FOREIGN KEY (received_asset_id) REFERENCES public.federation_received_assets(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_asset_files_position_check CHECK ("position" >= 0 AND "position" < 256),
@@ -4477,7 +4487,14 @@ CREATE TABLE public.federation_received_asset_files (
         'revoked_during_fetch'::text, 'lease_lost'::text, 'storage_error'::text]))),
     -- A withdrawn access row was verified, and keeps when.
     CONSTRAINT federation_received_asset_files_access_withdrawn_check CHECK (
-        role <> 'access'::text OR state <> 'withdrawn'::text OR verified_at IS NOT NULL)
+        role <> 'access'::text OR state <> 'withdrawn'::text OR verified_at IS NOT NULL),
+    -- The receiver's measured geometry of a verified original (00108):
+    -- all or nothing, bounded, kept on withdrawal.
+    CONSTRAINT federation_received_asset_files_geometry_check CHECK (
+        ((pixel_width IS NULL) = (pixel_height IS NULL)) AND ((pixel_width IS NULL) = (geometry_by IS NULL))
+        AND (pixel_width IS NULL OR (role = 'original'::text AND state = ANY (ARRAY['verified'::text, 'withdrawn'::text])
+             AND pixel_width >= 1 AND pixel_width <= 65535 AND pixel_height >= 1 AND pixel_height <= 65535
+             AND octet_length(geometry_by) >= 1 AND octet_length(geometry_by) <= 128)))
 );
 
 
@@ -4493,6 +4510,27 @@ COMMENT ON COLUMN public.federation_received_asset_files.detected_media_type IS 
 --
 
 COMMENT ON COLUMN public.federation_received_asset_files.detected_by IS 'The tool that produced detected_media_type (#1574).';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.pixel_width; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.pixel_width IS 'The receiver''s measurement of a verified original''s displayed width in pixels (#1575, ADR 0104): the header''s width, swapped with its height for an EXIF orientation of 5 to 8. Set with its verification, never changed; NULL when not measured.';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.pixel_height; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.pixel_height IS 'The receiver''s measurement of a verified original''s displayed height in pixels (#1575, ADR 0104). Set with pixel_width, never changed; NULL when not measured.';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.geometry_by; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.geometry_by IS 'The measurement that produced pixel_width and pixel_height (#1575).';
 
 
 --

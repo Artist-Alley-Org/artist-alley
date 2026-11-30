@@ -795,6 +795,12 @@ type FederationReceivedAssetFile struct {
 	DetectedBy *string
 	// Why the last attempt to receive this access copy failed (#1597, spec v1 §16.7): a bounded transfer reason, only on a not_transferred access row. NULL: unattempted (every row written before 00104), or not an access row.
 	AccessFailureReason *string
+	// The receiver's measurement of a verified original's displayed width in pixels (#1575, ADR 0104): the header's width, swapped with its height for an EXIF orientation of 5 to 8. Set with its verification, never changed; NULL when not measured.
+	PixelWidth *int32
+	// The receiver's measurement of a verified original's displayed height in pixels (#1575, ADR 0104). Set with pixel_width, never changed; NULL when not measured.
+	PixelHeight *int32
+	// The measurement that produced pixel_width and pixel_height (#1575).
+	GeometryBy *string
 }
 
 // The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance's recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.
