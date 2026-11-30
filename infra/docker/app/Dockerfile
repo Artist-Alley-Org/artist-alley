@@ -46,6 +46,13 @@ RUN CGO_ENABLED=1 GOOS=linux GOFLAGS="${GOFLAGS}" GOMAXPROCS="${GOMAXPROCS}" go 
     -ldflags "-s -w -X main.Version=${BUILD_VERSION}" \
     -o /out/aa \
     ./cmd/aa
+# The format identification helper (#1594), static and pure Go, with the
+# reviewed signature embedded (see the root Dockerfile).
+RUN CGO_ENABLED=0 GOOS=linux GOFLAGS="${GOFLAGS}" GOMAXPROCS="${GOMAXPROCS}" go build \
+    -trimpath \
+    -ldflags "-s -w" \
+    -o /out/aa-format-identify \
+    ./cmd/aa-format-identify
 
 # ---- threejs-deps stage ---------------------------------------------------
 # Install the headless three.js preview worker's node_modules (puppeteer
@@ -141,6 +148,9 @@ ENV MALLOC_ARENA_MAX=2
 USER app
 WORKDIR /app
 COPY --from=build --chown=app:app /out/aa /app/aa
+# Format identification helper (#1594): fixed path, root-owned.
+COPY --from=build /out/aa-format-identify /usr/local/libexec/artist-alley/aa-format-identify
+COPY app/internal/formatid/signature/NOTICE /usr/share/doc/artist-alley/formatid/NOTICE
 
 EXPOSE 8080
 

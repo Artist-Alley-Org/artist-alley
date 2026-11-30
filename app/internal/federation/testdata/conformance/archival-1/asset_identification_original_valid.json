@@ -1,0 +1,66 @@
+{
+  "description": "aa:AssetVersion as the reference sender builds it (#1594): the original file carries the sender's own format identification, a PRONOM PUID and the tool, beside its declared mediaType (a claim, here different from the identified format); the access copy carries none. Accepted.",
+  "spec": "v1.md \u00a717.2.2, \u00a717.2.4",
+  "stage": "schema",
+  "negotiated": true,
+  "envelope": {
+    "@context": "https://artist-alley.org/protocol/v1",
+    "type": "aa:AssetVersion",
+    "id": "https://studio-a.example/activities/aa-assetversion-identification-1",
+    "actor": "https://studio-a.example/users/alice",
+    "published": "2026-11-26T10:00:00Z",
+    "object": "https://studio-a.example/assets/3c9e2b14-6a7d-4f8e-9b21-5d4c3e2f1a0b",
+    "aa:asset": {
+      "id": "https://studio-a.example/assets/3c9e2b14-6a7d-4f8e-9b21-5d4c3e2f1a0b",
+      "version": {
+        "id": "https://studio-a.example/assets/3c9e2b14-6a7d-4f8e-9b21-5d4c3e2f1a0b/versions/1",
+        "number": 1,
+        "created": "2026-11-26T09:00:00Z",
+        "predecessor": null
+      },
+      "files": [
+        {
+          "role": "original",
+          "contentUri": "cas://acbd59b57ce983fcf8eb879e9a8224bc180af3298d787d71d7df0c724d06ff3f",
+          "checksums": [
+            {
+              "algorithm": "sha256",
+              "value": "acbd59b57ce983fcf8eb879e9a8224bc180af3298d787d71d7df0c724d06ff3f"
+            }
+          ],
+          "size": 2048,
+          "mediaType": "image/png",
+          "identification": {
+            "puid": "fmt/43",
+            "tool": {
+              "name": "siegfried",
+              "version": "1.11.9"
+            }
+          }
+        },
+        {
+          "role": "access",
+          "contentUri": "cas://a0f261d111c094850c7d1b056b66c46fea82eb284705285c22a27eecad865525",
+          "checksums": [
+            {
+              "algorithm": "sha256",
+              "value": "a0f261d111c094850c7d1b056b66c46fea82eb284705285c22a27eecad865525"
+            }
+          ],
+          "size": 512,
+          "mediaType": "image/webp"
+        }
+      ],
+      "sensitivity": "public",
+      "mature": false
+    }
+  },
+  "expected": {
+    "outcome": "accept",
+    "reason": ""
+  },
+  "enforcement": {
+    "now": "federation.ValidateArchivalMembers (pure schema and placement check)",
+    "pending": "#1580: inbox and parser enforcement"
+  }
+}

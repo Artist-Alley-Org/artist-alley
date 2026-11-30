@@ -25,6 +25,7 @@ require (
 	github.com/pgvector/pgvector-go v0.4.1
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/qmuntal/gltf v0.28.0
+	github.com/richardlehane/siegfried v1.11.9
 	github.com/srwiley/oksvg v0.0.0-20221011165216-be6e8873101c
 	github.com/srwiley/rasterx v0.0.0-20220730225603-2ab79fcdd4ef
 	github.com/taylorskalyo/goreader v0.0.0-00010101000000-000000000000
@@ -76,7 +77,14 @@ require (
 	github.com/mattn/go-runewidth v0.0.31 // indirect
 	github.com/mfridman/interpolate v0.2.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.33 // indirect
+	github.com/richardlehane/characterize v1.0.0 // indirect
+	github.com/richardlehane/match v1.0.5 // indirect
+	github.com/richardlehane/mscfb v1.0.9 // indirect
+	github.com/richardlehane/msoleps v1.0.6 // indirect
+	github.com/richardlehane/xmldetect v1.0.2 // indirect
 	github.com/rogpeppe/go-internal v1.15.0 // indirect
+	github.com/ross-spencer/spargo v0.4.1 // indirect
+	github.com/ross-spencer/wikiprov v1.0.0 // indirect
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/stangelandcl/ppmd v0.1.1 // indirect

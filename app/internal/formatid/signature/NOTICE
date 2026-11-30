@@ -1,0 +1,24 @@
+Format identification data and tool (#1594)
+
+formats.sig in this directory is a signature file built with roy from
+siegfried v1.11.9 (https://github.com/richardlehane/siegfried), and the
+aa-format-identify helper links the siegfried library to read it.
+
+siegfried
+  Copyright 2024 Richard Lehane, Ross Spencer
+  Licensed under the Apache License, Version 2.0
+  https://github.com/richardlehane/siegfried/blob/v1.11.9/LICENSE.txt
+
+PRONOM format signatures
+  formats.sig is derived from DROID_SignatureFile_V125.xml, as shipped in
+  siegfried v1.11.9 (cmd/roy/data), which is PRONOM data from The
+  National Archives (UK).
+  Contains public sector information licensed under the Open Government
+  Licence v3.0.
+  https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/
+  https://www.nationalarchives.gov.uk/PRONOM/
+
+Packaged artifact (this file is the reviewed build; rebuilding with roy
+does not reproduce its bytes, because roy serialises a timestamp and map
+order): see manifest.json for the semantic inputs and
+formatid.ArtifactSHA256 for this artifact's checksum.

@@ -31,6 +31,7 @@ import (
 	"github.com/mscrnt/artist-alley/app/internal/email/digest"
 	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
 	"github.com/mscrnt/artist-alley/app/internal/federation/receivedassets"
+	"github.com/mscrnt/artist-alley/app/internal/formatid"
 	"github.com/mscrnt/artist-alley/app/internal/http/handlers"
 	"github.com/mscrnt/artist-alley/app/internal/http/middleware"
 	"github.com/mscrnt/artist-alley/app/internal/iiif"
@@ -265,6 +266,15 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		Ladder: func(ctx context.Context) (sysconfig.PreviewConfig, error) { return sysCfg.GetPreviews(ctx) },
 	}
 	jobRegistry.Register(versionReconciler)
+	// #1594: format identification of each newly eligible local original
+	// (a verified original a local asset version has), requested by the
+	// database (migration 00107) and run through the isolated helper at
+	// its fixed image path. Without the helper an attempt is retried and
+	// never recorded; it never blocks an upload or a seal.
+	// The path is the images' (formatid.DefaultHelperPath on Linux; the
+	// constant is repeated here because that one is Linux-only).
+	formatRunner := formatid.NewRunner("/usr/local/libexec/artist-alley/aa-format-identify")
+	jobRegistry.Register(storage.NewFormatIdentifyHandler(storageSvc, formatRunner, formatRunner.MaxBytes, logger))
 	// Audiobook post-processing — Phase B-2 stubs. Registered so
 	// the dispatcher knows the type names + the admin queue page
 	// renders them; the actual ffmpeg work is a TODO in

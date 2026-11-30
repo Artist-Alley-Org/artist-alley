@@ -19,18 +19,29 @@
 // The two request-ordering cases (a slow answer for an earlier lookup,
 // a failed page change) answer from page.route with synthetic pages, so
 // their timing is decided by the test, not the network, and they write
-// nothing either.
+// nothing either. Their synthetic assets do not exist on the server, so
+// the page's format identification read is answered too, with an empty
+// list; unanswered, its 404 would report the asset as unknown.
+// Every history assertion is scoped to the named "Preservation events"
+// region: the format identification results beside it have their own
+// heading, list, pages and errors.
 // The paging, ordering, wording and access rules are pinned below the
 // browser: Go tests on a real database (internal/storage history_test,
 // internal/http TestStorageAdmin_PreservationHistory) and the vitest
 // suite for the labels (web/src/lib/admin/preservationHistory.test.ts).
 
 import { test, expect } from '../../helpers/test';
-import type { Route } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import { loginAsAdminViaUI } from '../../helpers/auth';
 import { expectPageRendersCleanly } from '../../helpers/assertions';
 
 const HISTORY_ROUTE = '**/api/v1/admin/storage/assets/*/preservation-events*';
+const IDENTIFICATIONS_ROUTE = '**/api/v1/admin/storage/assets/*/format-identifications*';
+
+/** The region every history assertion is scoped to. */
+function eventsRegion(page: Page) {
+  return page.getByRole('region', { name: 'Preservation events', exact: true });
+}
 
 /** A synthetic, schema-shaped event; `variant` makes it recognisable. */
 function fakeEvent(n: number, variant: string) {
@@ -58,6 +69,22 @@ function fakeEvent(n: number, variant: string) {
 
 function fakePage(asset: string, items: object[], total: number, next: string | null) {
   return { asset_id: asset, items, total, next_cursor: next };
+}
+
+/** Answers a synthetic asset's format identification read: a local
+ *  asset with no results recorded. */
+async function stubNoIdentifications(page: Page): Promise<void> {
+  await page.route(IDENTIFICATIONS_ROUTE, async (route) => {
+    const asset = new URL(route.request().url()).pathname.split('/').at(-2) ?? '';
+    await fulfillQuietly(route, {
+      asset_id: asset,
+      asset_is_local: true,
+      current_fingerprint: `formatid-v1:${'0'.repeat(64)}`,
+      items: [],
+      total: 0,
+      next_cursor: null,
+    });
+  });
 }
 
 async function fulfillQuietly(route: Route, body: object, status = 200): Promise<void> {
@@ -105,7 +132,12 @@ test.describe('preservation history (#1598)', () => {
     await page.goto('/admin/storage/history');
     await page.getByLabel('Asset ID').fill('00000000-0000-4000-8000-000000001598');
     await page.getByRole('button', { name: 'Show history' }).click();
-    await expect(page.getByRole('alert')).toHaveText(/No asset has this ID\./);
+    // Both reads answer 404; the page says so once and shows no results.
+    const alert = page.getByRole('alert');
+    await expect(alert).toHaveCount(1);
+    await expect(alert).toHaveText(/No asset has this ID\./);
+    await expect(eventsRegion(page)).toHaveCount(0);
+    await expect(page.getByRole('region', { name: 'Format identification', exact: true })).toHaveCount(0);
     await expect(page.getByRole('heading', { level: 3 })).toHaveCount(0);
   });
 
@@ -119,14 +151,16 @@ test.describe('preservation history (#1598)', () => {
 
     await page.goto(`/admin/storage/history?asset=${id}`);
     await expect(page.getByLabel('Asset ID')).toHaveValue(id);
-    const heading = page.getByRole('heading', { level: 3 });
+    const history = eventsRegion(page);
+    const heading = history.getByRole('heading', { level: 3 });
     await expect(heading).toHaveText(/^(No events \(0 in total\)|Events 1–\d+ of \d+)$/);
-    await expect(page.getByText(`Asset ${id}`)).toBeVisible();
+    await expect(history.getByText(`Asset ${id}`)).toBeVisible();
+    await expect(history.getByRole('alert')).toHaveCount(0);
 
-    const items = page.locator('main ol > li');
+    const items = history.locator('ol > li');
     const n = await items.count();
     if (n === 0) {
-      await expect(page.getByText(/No preservation events have been recorded for this asset yet\./)).toBeVisible();
+      await expect(history.getByText(/No preservation events have been recorded for this asset yet\./)).toBeVisible();
     } else {
       expect(n).toBeLessThanOrEqual(25); // one bounded page
       for (let i = 0; i < n; i++) {
@@ -152,25 +186,29 @@ test.describe('preservation history (#1598)', () => {
       }
       await fulfillQuietly(route, fakePage(B, [fakeEvent(2, 'from-b')], 1, null));
     });
+    await stubNoIdentifications(page);
 
     await page.goto('/admin/storage/history');
+    const history = eventsRegion(page);
     const input = page.getByLabel('Asset ID');
     await input.fill(A);
     await input.press('Enter');
     await input.fill(B);
     await input.press('Enter'); // the form still submits while A is out
-    await expect(page.getByText(`Asset ${B}`)).toBeVisible();
-    await expect(page.getByText('Derivative: from-b')).toBeVisible();
+    await expect(history.getByText(`Asset ${B}`)).toBeVisible();
+    await expect(history.getByText('Derivative: from-b')).toBeVisible();
 
     expect(heldA).not.toBeNull();
     await fulfillQuietly(heldA!, fakePage(A, [fakeEvent(1, 'from-a')], 1, null));
     // Give a stale response every chance to land before asserting it did not.
     await page.waitForTimeout(300);
-    await expect(page.getByText('Derivative: from-a')).toHaveCount(0);
-    await expect(page.getByText(`Asset ${B}`)).toBeVisible();
-    await expect(page.getByRole('heading', { level: 3 })).toHaveText('Events 1–1 of 1');
+    await expect(history.getByText('Derivative: from-a')).toHaveCount(0);
+    await expect(history.getByText(`Asset ${B}`)).toBeVisible();
+    await expect(history.getByRole('heading', { level: 3 })).toHaveText('Events 1–1 of 1');
+    await expect(history.locator('ol > li')).toHaveCount(1);
     await expect(input).toHaveValue(B);
     await expect(page).toHaveURL(new RegExp(`asset=${B}$`));
+    await expect(history.getByRole('alert')).toHaveCount(0);
     await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Show history' })).toBeEnabled();
   });
@@ -187,31 +225,33 @@ test.describe('preservation history (#1598)', () => {
       if (olderCalls === 1) return fulfillQuietly(route, { error: 'storage read failed, try again' }, 500);
       return fulfillQuietly(route, fakePage(C, second, 27, null));
     });
+    await stubNoIdentifications(page);
 
     await page.goto(`/admin/storage/history?asset=${C}`);
-    const heading = page.getByRole('heading', { level: 3 });
+    const history = eventsRegion(page);
+    const heading = history.getByRole('heading', { level: 3 });
     await expect(heading).toHaveText('Events 1–25 of 27');
-    await expect(page.getByText('Page 1')).toBeVisible();
+    await expect(history.getByText('Page 1')).toBeVisible();
 
-    const older = page.getByRole('button', { name: 'Older' });
+    const older = history.getByRole('button', { name: 'Older' });
     await older.click();
-    await expect(page.getByRole('alert')).toContainText('storage read failed, try again');
+    await expect(history.getByRole('alert')).toContainText('storage read failed, try again');
     // Still the page that is on screen, numbered as such, retryable.
     await expect(heading).toHaveText('Events 1–25 of 27');
-    await expect(page.getByText('Page 1')).toBeVisible();
-    await expect(page.getByText('Derivative: p1-00')).toBeVisible();
+    await expect(history.getByText('Page 1')).toBeVisible();
+    await expect(history.getByText('Derivative: p1-00')).toBeVisible();
     await expect(older).toBeEnabled();
-    await expect(page.getByRole('button', { name: 'Newer' })).toBeDisabled();
+    await expect(history.getByRole('button', { name: 'Newer' })).toBeDisabled();
 
     await older.click(); // the retry
     await expect(heading).toHaveText('Events 26–27 of 27');
-    await expect(page.getByText('Page 2')).toBeVisible();
-    await expect(page.getByText('Derivative: p2-01')).toBeVisible();
-    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(history.getByText('Page 2')).toBeVisible();
+    await expect(history.getByText('Derivative: p2-01')).toBeVisible();
+    await expect(history.getByRole('alert')).toHaveCount(0);
     expect(olderCalls).toBe(2);
 
-    await page.getByRole('button', { name: 'Newer' }).click();
+    await history.getByRole('button', { name: 'Newer' }).click();
     await expect(heading).toHaveText('Events 1–25 of 27');
-    await expect(page.getByText('Page 1')).toBeVisible();
+    await expect(history.getByText('Page 1')).toBeVisible();
   });
 });

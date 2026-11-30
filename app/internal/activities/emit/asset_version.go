@@ -41,6 +41,12 @@ type AssetVersionRef struct {
 	// Descriptive is the announcement's descriptive snapshot (#1577),
 	// recorded as the payload's "descriptive" member; nil records none.
 	Descriptive any
+	// Identification is the snapshot of the format identification of the
+	// version's sealed original (#1594, spec v1 §17.2.4), captured when
+	// the announcement is recorded and recorded as the payload's
+	// "identification" member; nil records none, and the announcement then
+	// never carries one, whatever is identified later.
+	Identification any
 }
 
 // AssetFlags are an asset's mature and aiProvenance claims (§17.2).
@@ -75,6 +81,9 @@ func AssetVersion(actor ActorContext, ref AssetVersionRef) Emission {
 	ref.Flags.put(payload)
 	if ref.Descriptive != nil {
 		payload["descriptive"] = ref.Descriptive
+	}
+	if ref.Identification != nil {
+		payload["identification"] = ref.Identification
 	}
 	return Emission{
 		Activity: activities.Input{

@@ -16,6 +16,9 @@
 .env.*
 !.env.example
 
+# Local agent handoff mailbox and its private evidence: never build input.
+.chat-handoff/
+
 # Test artefacts + reports
 *.log
 coverage.*

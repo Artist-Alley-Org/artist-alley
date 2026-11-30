@@ -35,6 +35,7 @@ import (
 	"github.com/mscrnt/artist-alley/app/internal/cache"
 	"github.com/mscrnt/artist-alley/app/internal/federation"
 	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
+	"github.com/mscrnt/artist-alley/app/internal/formatid"
 )
 
 const secretNote = "operator-only note SECRET-1580"
@@ -652,4 +653,88 @@ func TestWireProjection_AccessTransferFromTheGrantPath(t *testing.T) {
 	if got := members(t, federation.ShareObjectKindPost, false, true, all...); got[federation.MemberAccessTransfer] != nil {
 		t.Fatal("aa:accessTransfer sent on a post share")
 	}
+}
+
+// #1594: a version whose sealed original this instance identified goes
+// to a peer that negotiated archival-1, actor-signed, with the original's
+// §17.2.4 identification: exactly {puid, tool: {name, version}}, beside
+// the declared mediaType and the file's own checksum and size. No other
+// identification detail (reason, basis, fingerprint, signature digest,
+// observed bytes, result id) leaves, and no local member of the record
+// is on the wire.
+func TestWireProjection_AssetVersionCarriesOnlyTheIdentificationClaim(t *testing.T) {
+	f := newAVFx(t)
+	ctx := context.Background()
+	a := f.newAsset("public", true)
+	if _, err := f.pool.Exec(ctx, `UPDATE storage_variants SET generation = 1 WHERE object_hash = $1 AND variant_key = 'original'`, a.hash); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM jobs WHERE type = 'storage.format_identify' AND payload->>'object_hash' = $1`, a.hash)
+	})
+	var resultID uuid.UUID
+	if err := f.pool.QueryRow(ctx, `INSERT INTO storage_format_identifications (object_hash, observed_sha256, observed_size_bytes, observed_generation,
+		    tool, tool_version, fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis)
+		VALUES ($1, $1, 3, 1, $2, $3, $4, $5, 'identified', 'unique_byte_match', 'fmt/43', 'JPEG File Interchange Format', '1.01', 'image/jpeg',
+		    'byte match at [[0 3]] SECRET-BASIS') RETURNING id`,
+		a.hash, formatid.Tool, formatid.ToolVersion, formatid.ExpectedFingerprint, formatid.ArtifactSHA256).Scan(&resultID); err != nil {
+		t.Fatal(err)
+	}
+	f.grant(a, true)
+	f.worker.RunOnce(ctx)
+	f.worker.RunOnce(ctx)
+	if got := f.stub.types(); len(got) != 2 || got[1] != string(federation.ActivityAAAssetVersion) {
+		t.Fatalf("sent %v", got)
+	}
+	env := f.stub.last()
+	if _, ok := env["signature"]; !ok {
+		t.Fatal("the announcement is not actor-signed")
+	}
+	for _, local := range []string{"identification", "share_id", "version_id", federation.AssetVersionMemberKey} {
+		if _, ok := env[local]; ok {
+			t.Errorf("the local member %q is on the wire", local)
+		}
+	}
+	m, err := federation.ParseArchivalAsset(env[federation.MemberArchivalAsset])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Files) != 1 {
+		t.Fatalf("files %+v", m.Files)
+	}
+	orig := m.Files[0]
+	if orig.Role != "original" || orig.MediaType != "image/png" || orig.ContentURI != "cas://"+a.hash || *orig.Size != 3 ||
+		len(orig.Checksums) != 1 || orig.Checksums[0].Value != a.hash {
+		t.Fatalf("original %+v", orig)
+	}
+	var raw struct {
+		Files []map[string]json.RawMessage `json:"files"`
+	}
+	if err := json.Unmarshal(env[federation.MemberArchivalAsset], &raw); err != nil {
+		t.Fatal(err)
+	}
+	want := `{"puid":"fmt/43","tool":{"name":"` + formatid.Tool + `","version":"` + formatid.ToolVersion + `"}}`
+	var got any
+	_ = json.Unmarshal(raw.Files[0]["identification"], &got)
+	if gb, _ := json.Marshal(got); string(gb) != mustCanon(t, want) {
+		t.Fatalf("identification on the wire %s, want %s", raw.Files[0]["identification"], want)
+	}
+	body, _ := json.Marshal(env)
+	for _, leak := range []string{"SECRET-BASIS", "byte match", "unique_byte_match", formatid.ExpectedFingerprint, formatid.ArtifactSHA256,
+		resultID.String(), "JPEG File Interchange", "image/jpeg", "observed", "fingerprint"} {
+		if strings.Contains(string(body), leak) {
+			t.Fatalf("the envelope carries %q", leak)
+		}
+	}
+}
+
+// mustCanon re-encodes a JSON document with sorted keys.
+func mustCanon(t *testing.T, s string) string {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal([]byte(s), &v); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
 }

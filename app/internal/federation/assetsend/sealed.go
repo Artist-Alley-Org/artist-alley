@@ -76,6 +76,7 @@ import (
 	"github.com/mscrnt/artist-alley/app/internal/activities"
 	"github.com/mscrnt/artist-alley/app/internal/activities/emit"
 	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/mscrnt/artist-alley/app/internal/formatid"
 )
 
 // Sealed is the asset whose current version was sealed in this
@@ -236,8 +237,20 @@ func announce(ctx context.Context, tx pgx.Tx, w *activities.Writer, actor emit.A
 	}
 	ids := make([]uuid.UUID, 0, len(versions))
 	for _, v := range versions {
+		// The original's format identification each announcement recorded
+		// now carries (#1594, identification.go), read under the same
+		// lock; nothing to claim records none.
+		var identification any
+		snap, err := captureIdentification(ctx, tx, assetID, v, formatid.ExpectedFingerprint)
+		if err != nil {
+			return nil, err
+		}
+		if snap != nil {
+			identification = snap
+		}
 		em := emit.AssetVersion(actor, emit.AssetVersionRef{AssetID: assetID, VersionID: v, ShareID: to.shareID,
-			ShareActivityID: to.shareActivityID, PeerURL: to.peerURL, Flags: &flags, Descriptive: descriptive})
+			ShareActivityID: to.shareActivityID, PeerURL: to.peerURL, Flags: &flags, Descriptive: descriptive,
+			Identification: identification})
 		row, err := w.RecordActivity(ctx, tx, em.Activity)
 		if err != nil {
 			return nil, fmt.Errorf("assetsend: record aa:AssetVersion: %w", err)

@@ -305,7 +305,7 @@ func (h *AdminHandler) ListSweepFindings(ctx context.Context, runID uuid.UUID, f
 type PreservationEvent struct {
 	ID            uuid.UUID
 	Source        string // "local" (the only source recorded today)
-	EventType     string // a §17.4 token; "fixity-check" today
+	EventType     string // a §17.4 token: "fixity-check", or "format-identification" when asked for (#1594)
 	OccurredAt    time.Time
 	Outcome       string // success | warning | failure
 	OutcomeReason string // closed vocabulary (migration 00083)
@@ -326,6 +326,30 @@ type PreservationEvent struct {
 	SweepRunPresent bool
 	AgentName       string
 	AgentVersion    *string
+	// FormatIdentification is set on a format-identification event
+	// only: the identified result it records (#1594).
+	FormatIdentification *PreservationFormatIdentification
+}
+
+// PreservationFormatIdentification is what a format-identification
+// event records: one identified result of this instance's stored
+// original (never an ambiguous, unknown or failed attempt; those are
+// results without an event).
+type PreservationFormatIdentification struct {
+	ID            uuid.UUID
+	PUID          string
+	FormatName    string
+	FormatVersion *string
+	MIME          *string
+}
+
+// PreservationHistoryOptions widens a history read beyond the default.
+type PreservationHistoryOptions struct {
+	// IncludeFormatIdentification lists format-identification events
+	// with the fixity checks (#1594). Off: fixity checks only, as every
+	// caller before it reads them. A cursor is valid only in the mode
+	// that issued it.
+	IncludeFormatIdentification bool
 }
 
 // PreservationHistory is one page of an asset's history, newest first.
@@ -344,24 +368,45 @@ var ErrHistoryAssetNotFound = errors.New("storage: asset not found")
 // building an export can never receive the same events twice.
 var ErrHistoryCursor = errors.New("storage: invalid preservation history cursor")
 
-const historyCursorVersion = "h1"
+const (
+	historyCursorVersion = "h1"
+	// historyCursorWithFormatIdentification marks a cursor of the
+	// history that includes format-identification events (#1594): a
+	// position in one listing says nothing about what the other has
+	// before it, so neither mode accepts the other's cursors.
+	historyCursorWithFormatIdentification = "h2"
+	// formatIdentificationCursorVersion marks a cursor of an asset's
+	// format identification results (#1594).
+	formatIdentificationCursorVersion = "f1"
+)
 
 // historyCursor is the last row of a page: base64url of
 // "h1:<asset>:<occurred_at unix microseconds>:<event id>". The asset is
 // part of it so a cursor cannot be replayed against another history.
 // PostgreSQL keeps microseconds, so the timestamp round-trips exactly.
 func historyCursor(asset uuid.UUID, at time.Time, id uuid.UUID) string {
-	raw := strings.Join([]string{historyCursorVersion, asset.String(), strconv.FormatInt(at.UnixMicro(), 10), id.String()}, ":")
-	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+	return keysetCursor(historyCursorVersion, asset, at, id)
 }
 
 func parseHistoryCursor(asset uuid.UUID, s string) (time.Time, uuid.UUID, error) {
+	return parseKeysetCursor(historyCursorVersion, asset, s)
+}
+
+// keysetCursor and parseKeysetCursor are the cursor format of an
+// asset-scoped (time, id) keyset listing, tagged with the listing's
+// version. A cursor for another asset or another listing is refused.
+func keysetCursor(version string, asset uuid.UUID, at time.Time, id uuid.UUID) string {
+	raw := strings.Join([]string{version, asset.String(), strconv.FormatInt(at.UnixMicro(), 10), id.String()}, ":")
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func parseKeysetCursor(version string, asset uuid.UUID, s string) (time.Time, uuid.UUID, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
 		return time.Time{}, uuid.Nil, ErrHistoryCursor
 	}
 	parts := strings.Split(string(raw), ":")
-	if len(parts) != 4 || parts[0] != historyCursorVersion {
+	if len(parts) != 4 || parts[0] != version {
 		return time.Time{}, uuid.Nil, ErrHistoryCursor
 	}
 	a, err := uuid.Parse(parts[1])
@@ -380,49 +425,83 @@ func parseHistoryCursor(asset uuid.UUID, s string) (time.Time, uuid.UUID, error)
 }
 
 // ListPreservationEvents returns one page of an asset's preservation
-// history, newest first, ordered by (occurred_at, id) so equal
-// timestamps page deterministically. limit is clamped to 1..200
+// history (fixity checks), newest first, ordered by (occurred_at, id) so
+// equal timestamps page deterministically. limit is clamped to 1..200
 // (default 50). An asset that exists with no events is an empty page,
 // not an error; one that does not exist is ErrHistoryAssetNotFound.
 func (h *AdminHandler) ListPreservationEvents(ctx context.Context, assetID uuid.UUID, cursor string, limit int32) (PreservationHistory, error) {
+	return h.ListPreservationEventsWith(ctx, assetID, cursor, limit, PreservationHistoryOptions{})
+}
+
+// ListPreservationEventsWith is ListPreservationEvents with options: with
+// IncludeFormatIdentification, format-identification events are listed
+// and counted with the fixity checks, in the same order (#1594).
+func (h *AdminHandler) ListPreservationEventsWith(ctx context.Context, assetID uuid.UUID, cursor string, limit int32, opts PreservationHistoryOptions) (PreservationHistory, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	params := ListAssetPreservationEventsParams{
-		AssetID:   pgtype.UUID{Bytes: assetID, Valid: true},
-		PageLimit: limit + 1, // one extra row says whether a next page exists
+	version := historyCursorVersion
+	if opts.IncludeFormatIdentification {
+		version = historyCursorWithFormatIdentification
 	}
+	asset := pgtype.UUID{Bytes: assetID, Valid: true}
+	var beforeAt pgtype.Timestamptz
+	var beforeID pgtype.UUID
 	if cursor != "" {
-		at, id, err := parseHistoryCursor(assetID, cursor)
+		at, id, err := parseKeysetCursor(version, assetID, cursor)
 		if err != nil {
 			return PreservationHistory{}, err
 		}
-		params.BeforeAt = pgtype.Timestamptz{Time: at, Valid: true}
-		params.BeforeID = pgtype.UUID{Bytes: id, Valid: true}
+		beforeAt = pgtype.Timestamptz{Time: at, Valid: true}
+		beforeID = pgtype.UUID{Bytes: id, Valid: true}
 	}
-	exists, err := h.q.AssetRowExists(ctx, params.AssetID)
+	exists, err := h.q.AssetRowExists(ctx, asset)
 	if err != nil {
 		return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: asset: %w", err)
 	}
 	if !exists {
 		return PreservationHistory{}, ErrHistoryAssetNotFound
 	}
-	rows, err := h.q.ListAssetPreservationEvents(ctx, params)
-	if err != nil {
-		return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: %w", err)
+	pageLimit := limit + 1 // one extra row says whether a next page exists
+	var events []PreservationEvent
+	var total int64
+	if opts.IncludeFormatIdentification {
+		rows, err := h.q.ListAssetPreservationEventsWithFormatIdentification(ctx, ListAssetPreservationEventsWithFormatIdentificationParams{
+			AssetID: asset, BeforeAt: beforeAt, BeforeID: beforeID, PageLimit: pageLimit,
+		})
+		if err != nil {
+			return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: %w", err)
+		}
+		for _, r := range rows {
+			events = append(events, preservationEventWithFormatIdentificationFromRow(r))
+		}
+		total, err = h.q.CountAssetPreservationEventsWithFormatIdentification(ctx, asset)
+		if err != nil {
+			return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: count: %w", err)
+		}
+	} else {
+		rows, err := h.q.ListAssetPreservationEvents(ctx, ListAssetPreservationEventsParams{
+			AssetID: asset, BeforeAt: beforeAt, BeforeID: beforeID, PageLimit: pageLimit,
+		})
+		if err != nil {
+			return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: %w", err)
+		}
+		for _, r := range rows {
+			events = append(events, preservationEventFromRow(r))
+		}
+		total, err = h.q.CountAssetPreservationEvents(ctx, asset)
+		if err != nil {
+			return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: count: %w", err)
+		}
 	}
-	total, err := h.q.CountAssetPreservationEvents(ctx, params.AssetID)
-	if err != nil {
-		return PreservationHistory{}, fmt.Errorf("storage.ListPreservationEvents: count: %w", err)
-	}
-	out := PreservationHistory{Total: total, Items: make([]PreservationEvent, 0, min(len(rows), int(limit)))}
-	for i, r := range rows {
+	out := PreservationHistory{Total: total, Items: make([]PreservationEvent, 0, min(len(events), int(limit)))}
+	for i, e := range events {
 		if i == int(limit) {
 			last := out.Items[len(out.Items)-1]
-			out.NextCursor = historyCursor(assetID, last.OccurredAt, last.ID)
+			out.NextCursor = keysetCursor(version, assetID, last.OccurredAt, last.ID)
 			break
 		}
-		out.Items = append(out.Items, preservationEventFromRow(r))
+		out.Items = append(out.Items, e)
 	}
 	return out, nil
 }
@@ -450,6 +529,28 @@ func preservationEventFromRow(r AssetPreservationEvent) PreservationEvent {
 	if r.SweepRunID.Valid {
 		run := uuid.UUID(r.SweepRunID.Bytes)
 		e.SweepRunID = &run
+	}
+	return e
+}
+
+// preservationEventWithFormatIdentificationFromRow converts a row of the
+// listing that includes format-identification events. The common fields
+// are the event row's own; a format-identification event (and only one)
+// carries its identified result.
+func preservationEventWithFormatIdentificationFromRow(r ListAssetPreservationEventsWithFormatIdentificationRow) PreservationEvent {
+	e := preservationEventFromRow(AssetPreservationEvent{
+		ID: r.ID, AssetID: r.AssetID, Source: r.Source, EventType: r.EventType, OccurredAt: r.OccurredAt,
+		Outcome: r.Outcome, OutcomeReason: r.OutcomeReason, Algorithm: r.Algorithm, ObjectHash: r.ObjectHash,
+		VariantKey: r.VariantKey, ObservedGeneration: r.ObservedGeneration, ObservedSha256: r.ObservedSha256,
+		ObservedSizeBytes: r.ObservedSizeBytes, RecordedSha256: r.RecordedSha256, FixityStatus: r.FixityStatus,
+		SweepRunID: r.SweepRunID, SweepRunRef: r.SweepRunRef, AgentName: r.AgentName, AgentVersion: r.AgentVersion,
+		FormatIdentificationID: r.FormatIdentificationID, Puid: r.Puid,
+	})
+	if r.EventType == "format-identification" && r.FormatIdentificationID.Valid && r.Puid != nil && r.FiFormatName != nil {
+		e.FormatIdentification = &PreservationFormatIdentification{
+			ID: uuid.UUID(r.FormatIdentificationID.Bytes), PUID: *r.Puid, FormatName: *r.FiFormatName,
+			FormatVersion: r.FiFormatVersion, MIME: r.FiMime,
+		}
 	}
 	return e
 }

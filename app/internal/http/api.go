@@ -5090,7 +5090,10 @@ func (s *apiServer) ListAssetPreservationEvents(ctx context.Context, req openapi
 	if req.Params.Cursor != nil {
 		cursor = *req.Params.Cursor
 	}
-	page, err := s.storageAdmin.ListPreservationEvents(ctx, req.Id, cursor, limit)
+	opts := storage.PreservationHistoryOptions{
+		IncludeFormatIdentification: req.Params.IncludeFormatIdentification != nil && *req.Params.IncludeFormatIdentification,
+	}
+	page, err := s.storageAdmin.ListPreservationEventsWith(ctx, req.Id, cursor, limit, opts)
 	switch {
 	case errors.Is(err, storage.ErrHistoryAssetNotFound):
 		return openapi.ListAssetPreservationEvents404JSONResponse{
@@ -5141,6 +5144,81 @@ func preservationEventToAPI(e storage.PreservationEvent) openapi.PreservationEve
 	if e.SweepRunID != nil {
 		id := *e.SweepRunID
 		out.SweepRunId = &id
+	}
+	if fi := e.FormatIdentification; fi != nil {
+		out.FormatIdentification = &openapi.PreservationEventFormatIdentification{
+			Id: fi.ID, Puid: fi.PUID, FormatName: fi.FormatName, FormatVersion: fi.FormatVersion, Mime: fi.MIME,
+		}
+	}
+	return out
+}
+
+// ListAssetFormatIdentifications is the operator's read of one asset's
+// format identification results (#1594): the results of the objects its
+// own versions have as their original, every fingerprint, newest first.
+// The same gate as every storage read; scoped to the asset, never to a
+// bare object hash; empty, and marked not local, for a remote asset.
+func (s *apiServer) ListAssetFormatIdentifications(ctx context.Context, req openapi.ListAssetFormatIdentificationsRequestObject) (openapi.ListAssetFormatIdentificationsResponseObject, error) {
+	if auth.IdentityFromContext(ctx) == nil {
+		return openapi.ListAssetFormatIdentifications401JSONResponse{
+			UnauthorizedJSONResponse: openapi.UnauthorizedJSONResponse{Error: "authentication required"},
+		}, nil
+	}
+	if s.storageReadDenied(ctx) {
+		return openapi.ListAssetFormatIdentifications403JSONResponse{
+			ForbiddenJSONResponse: openapi.ForbiddenJSONResponse{Error: storage.CapStorageRead + " required"},
+		}, nil
+	}
+	var limit int32
+	if req.Params.Limit != nil {
+		limit = int32(*req.Params.Limit)
+	}
+	cursor := ""
+	if req.Params.Cursor != nil {
+		cursor = *req.Params.Cursor
+	}
+	page, err := s.storageAdmin.ListFormatIdentifications(ctx, req.Id, cursor, limit)
+	switch {
+	case errors.Is(err, storage.ErrHistoryAssetNotFound):
+		return openapi.ListAssetFormatIdentifications404JSONResponse{
+			NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "asset not found"},
+		}, nil
+	case errors.Is(err, storage.ErrHistoryCursor):
+		return openapi.ListAssetFormatIdentifications400JSONResponse{
+			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: "invalid cursor for this asset's format identifications"},
+		}, nil
+	case err != nil:
+		return nil, err
+	}
+	out := openapi.ListAssetFormatIdentifications200JSONResponse{
+		AssetId: req.Id, AssetIsLocal: page.AssetIsLocal, CurrentFingerprint: page.CurrentFingerprint,
+		Items: make([]openapi.FormatIdentificationResult, 0, len(page.Items)), Total: page.Total,
+	}
+	for _, e := range page.Items {
+		out.Items = append(out.Items, formatIdentificationToAPI(e))
+	}
+	if page.NextCursor != "" {
+		next := page.NextCursor
+		out.NextCursor = &next
+	}
+	return out, nil
+}
+
+func formatIdentificationToAPI(e storage.FormatIdentificationEntry) openapi.FormatIdentificationResult {
+	out := openapi.FormatIdentificationResult{
+		Id: e.ID, ObjectHash: e.ObjectHash,
+		Outcome: e.Outcome, Reason: e.Reason,
+		Puid: e.PUID, FormatName: e.FormatName, FormatVersion: e.FormatVersion, Mime: e.MIME,
+		Tool: e.Tool, ToolVersion: e.ToolVersion, Fingerprint: e.Fingerprint, SignatureSha256: e.SignatureSHA256,
+		IsCurrentFingerprint: e.IsCurrentFingerprint, ObservedAt: e.ObservedAt, ObservedGeneration: e.ObservedGeneration,
+		ObservedSha256: e.ObservedSHA256, ObservedSizeBytes: e.ObservedSize,
+		Versions: make([]openapi.FormatIdentificationVersion, 0, len(e.Versions)), VersionCount: e.VersionCount,
+	}
+	for _, v := range e.Versions {
+		out.Versions = append(out.Versions, openapi.FormatIdentificationVersion{
+			VersionId: v.ID, Number: v.Number, Origin: v.Origin,
+			DeclaredMediaType: v.DeclaredMediaType, CreatedAt: v.CreatedAt,
+		})
 	}
 	return out
 }

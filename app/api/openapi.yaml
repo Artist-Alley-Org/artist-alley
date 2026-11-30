@@ -13284,11 +13284,25 @@ paths:
       description: |
         Read-only, paginated preservation history of one asset (#1598,
         ADR 0101, spec v1 §17.4): the append-only events this instance
-        recorded about it, newest first. Today every event is a local
-        `fixity-check` written by the checksum sweep: one for each
-        stored (object, variant) it checked, on every asset that
+        recorded about it, newest first. By default every event listed
+        is a local `fixity-check` written by the checksum sweep: one for
+        each stored (object, variant) it checked, on every asset that
         references the object, so bytes shared by two assets appear in
         both histories.
+
+        With `include_format_identification=true` (#1594) the page also
+        lists `format-identification` events, in the same order, and
+        `total` counts both kinds. Such an event records one identified
+        result of the format identification of this instance's own
+        stored original (see listAssetFormatIdentifications): the
+        identified format is in `format_identification`, the bytes read
+        in `observed_sha256` and `observed_size_bytes`. It is not a
+        checksum comparison: `recorded_sha256` and `sweep_run_id` are
+        null and `sweep_run_present` is false. Attempts that did not
+        identify a format (ambiguous, unknown, failed) are results
+        without an event. Cursors of the two modes are not
+        interchangeable: a cursor issued with one value of the parameter
+        is refused with 400 under the other.
 
         Ordered by `occurred_at`, then `id`, both newest first, so
         events with the same timestamp keep one fixed order and a page
@@ -13328,12 +13342,84 @@ paths:
           required: false
           description: The `next_cursor` of the previous page of this asset's history.
           schema: { type: string, maxLength: 512 }
+        - name: include_format_identification
+          in: query
+          required: false
+          description: Also list `format-identification` events (#1594). Off by default.
+          schema: { type: boolean, default: false }
       responses:
         "200":
           description: A page of the asset's preservation history, newest first, plus the total.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PreservationEventPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /admin/storage/assets/{id}/format-identifications:
+    get:
+      operationId: listAssetFormatIdentifications
+      summary: An asset's format identification history
+      description: |
+        Read-only, paginated format identification results (#1594) of one
+        LOCAL asset's stored originals: the objects this asset's versions
+        have as their original, under every identifier fingerprint (a
+        result under an earlier tool or signature version stays listed),
+        newest first. Every outcome is listed: `identified`, `ambiguous`,
+        `unknown` and `failed`. Each result is this instance's
+        observation of its stored bytes. It never replaces the media type
+        a version declared for its original, which is listed beside it in
+        `versions[].declared_media_type`; when the asset's versions have
+        different originals, each result names its own object and the
+        versions that have it.
+
+        `puid`, `format_name`, `format_version` and `mime` are set on an
+        `identified` result only. `observed_sha256` and
+        `observed_size_bytes` are the bytes read, present only after a
+        complete read; a failed attempt may have none. Reasons are a
+        closed vocabulary: no storage path, helper or backend error text
+        or credential is returned.
+
+        The scope is the asset: there is no lookup by object hash. A
+        remote asset is identified by its origin, not here: its page is
+        empty with `asset_is_local` false.
+
+        Ordered by `observed_at`, then `id`, both newest first. Pass
+        `next_cursor` back as `cursor`; a malformed cursor, or one
+        issued for another asset or another listing, is refused with
+        400. Gated on `system.storage.read` (or `system.admin`); 404 when
+        no asset row has the id.
+      tags: [admin, storage]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The asset id.
+          schema: { type: string, format: uuid }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the previous page of this asset's results.
+          schema: { type: string, maxLength: 512 }
+      responses:
+        "200":
+          description: A page of the asset's format identification results, newest first, plus the total.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FormatIdentificationHistoryPage" }
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -25483,16 +25569,21 @@ components:
           description: Who recorded it. `local` is this instance; it is the only source recorded today.
         event_type:
           type: string
-          enum: [fixity-check]
-          description: The spec §17.4 event token. Only fixity checks are recorded today.
+          enum: [fixity-check, format-identification]
+          description: |
+            The spec §17.4 event token. `format-identification` is listed
+            only with `include_format_identification=true` (#1594).
         occurred_at: { type: string, format: date-time }
         outcome:
           type: string
           enum: [success, warning, failure]
         outcome_reason:
           type: string
-          enum: [digest_match, no_recorded_digest, checksum_mismatch, size_mismatch, missing_object, read_error]
-          description: Why the outcome is what it is. A closed vocabulary, never free text.
+          enum: [digest_match, no_recorded_digest, checksum_mismatch, size_mismatch, missing_object, read_error, unique_byte_match]
+          description: |
+            Why the outcome is what it is. A closed vocabulary, never free
+            text. `unique_byte_match` is a format-identification event's:
+            exactly one format's byte signature matched.
         object_hash:
           type: string
           pattern: "^[0-9a-f]{64}$"
@@ -25526,8 +25617,113 @@ components:
           description: The checksum sweep run that made the observation. Kept after the run record is deleted.
         sweep_run_present:
           type: boolean
-          description: Whether the sweep run record still exists.
+          description: Whether the sweep run record still exists. Always false on a format-identification event, which no sweep made.
         agent: { $ref: "#/components/schemas/PreservationEventAgent" }
+        format_identification:
+          allOf:
+            - $ref: "#/components/schemas/PreservationEventFormatIdentification"
+          nullable: true
+          description: The identified result a `format-identification` event records (#1594). Absent or null on a fixity check.
+    PreservationEventFormatIdentification:
+      type: object
+      description: The identified format a format-identification event records (#1594).
+      required: [id, puid, format_name]
+      properties:
+        id: { type: string, format: uuid, description: The result's id in the asset's format identification history. }
+        puid: { type: string, description: "The PRONOM unique identifier of the format, for example `fmt/11`." }
+        format_name: { type: string }
+        format_version: { type: string, nullable: true }
+        mime: { type: string, nullable: true, description: "The identified format's MIME type, not the media type the version declared." }
+    FormatIdentificationHistoryPage:
+      type: object
+      description: One page of a local asset's format identification results (#1594), newest first.
+      required: [asset_id, asset_is_local, current_fingerprint, items, total, next_cursor]
+      properties:
+        asset_id: { type: string, format: uuid }
+        asset_is_local:
+          type: boolean
+          description: False for an asset received from a peer. Its originals are not identified here, and the page is empty.
+        current_fingerprint:
+          type: string
+          description: The identifier fingerprint this server's worker records results under.
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FormatIdentificationResult" }
+        total:
+          type: integer
+          format: int64
+          description: Results in the whole scope, independent of the cursor.
+        next_cursor:
+          type: string
+          nullable: true
+          description: Pass as `cursor` for the next page. Null on the last page.
+    FormatIdentificationResult:
+      type: object
+      description: |
+        One terminal format identification result of a stored original
+        (#1594): what this instance's identifier observed of the bytes,
+        once per (object, fingerprint). The declared media type is the
+        version's, in `versions`.
+      required: [id, object_hash, outcome, reason, tool, tool_version, fingerprint, signature_sha256, is_current_fingerprint, observed_at, observed_generation, versions, version_count]
+      properties:
+        id: { type: string, format: uuid }
+        object_hash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+          description: The identified original's content address. Never a storage path.
+        outcome:
+          type: string
+          description: |
+            One of `identified` (exactly one format matched), `ambiguous`
+            (several matched), `unknown` (none matched clearly) or
+            `failed` (the attempt could not identify these bytes; see
+            `reason`). A closed vocabulary; it is a string, not an enum,
+            so that adding it renames no existing generated constant.
+        reason:
+          type: string
+          description: |
+            Why the outcome is what it is. A closed vocabulary, never free
+            text: `unique_byte_match` (identified); `multiple_matches`
+            (ambiguous); `weak_match`, `no_match` or `empty_input`
+            (unknown); `too_large`, `timeout`, `canceled`,
+            `resource_limit`, `detector_error`, `tool_error`,
+            `protocol_error`, `output_overflow`, `input_error`,
+            `helper_unavailable` or `unsupported_platform` (failed).
+        puid: { type: string, nullable: true, description: "The PRONOM unique identifier. Set on an `identified` result only." }
+        format_name: { type: string, nullable: true, description: Set on an `identified` result only. }
+        format_version: { type: string, nullable: true, description: "Set on an `identified` result only, when the format has a version." }
+        mime: { type: string, nullable: true, description: "The identified format's MIME type. Set on an `identified` result only, when the format has one." }
+        tool: { type: string, example: siegfried }
+        tool_version: { type: string }
+        fingerprint: { type: string, description: "The identifier fingerprint (tool, version and signature) the result was recorded under." }
+        signature_sha256: { type: string, description: SHA-256 of the signature file the identifier used. }
+        is_current_fingerprint: { type: boolean, description: "Whether `fingerprint` is the current one; an earlier tool or signature version's results stay listed." }
+        observed_at: { type: string, format: date-time }
+        observed_generation: { type: integer, format: int64, description: The original row's generation when it was read. }
+        observed_sha256: { type: string, nullable: true, description: SHA-256 of the bytes read. Null when the attempt did not read them completely. }
+        observed_size_bytes: { type: integer, format: int64, nullable: true, description: Size of the bytes read. Null when the attempt did not read them completely. }
+        versions:
+          type: array
+          description: The asset's versions that have this object as their original, newest first, at most 20.
+          items: { $ref: "#/components/schemas/FormatIdentificationVersion" }
+        version_count:
+          type: integer
+          format: int64
+          description: How many of the asset's versions have this object as their original.
+    FormatIdentificationVersion:
+      type: object
+      description: One of the asset's versions whose original a result identified.
+      required: [version_id, number, origin, declared_media_type, created_at]
+      properties:
+        version_id: { type: string, format: uuid }
+        number: { type: integer, format: int64 }
+        origin:
+          type: string
+          description: "How the version was made, as AssetVersion.origin: `ingest`, `replacement`, `rendition` or `backfill_current`."
+        declared_media_type:
+          type: string
+          description: The media type this version declared for its original when it was stored. Not checked against the bytes; compare it with the result's identified format.
+        created_at: { type: string, format: date-time }
     PreservationEventAgent:
       type: object
       description: The software that recorded the event (spec §17.4 `agents[].software`).

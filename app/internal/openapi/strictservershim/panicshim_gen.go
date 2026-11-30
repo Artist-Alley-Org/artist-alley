@@ -570,6 +570,11 @@ func (*PanicShim) SeedCreateUser(context.Context, openapi.SeedCreateUserRequestO
 	panic("PanicShim: SeedCreateUser called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// ListAssetFormatIdentifications panics by default; test shims override.
+func (*PanicShim) ListAssetFormatIdentifications(context.Context, openapi.ListAssetFormatIdentificationsRequestObject) (openapi.ListAssetFormatIdentificationsResponseObject, error) {
+	panic("PanicShim: ListAssetFormatIdentifications called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListAssetPreservationEvents panics by default; test shims override.
 func (*PanicShim) ListAssetPreservationEvents(context.Context, openapi.ListAssetPreservationEventsRequestObject) (openapi.ListAssetPreservationEventsResponseObject, error) {
 	panic("PanicShim: ListAssetPreservationEvents called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

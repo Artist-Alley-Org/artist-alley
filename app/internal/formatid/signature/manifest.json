@@ -1,0 +1,35 @@
+{
+  "schema": "artist-alley/formatid-manifest/1",
+  "tool": {
+    "name": "siegfried",
+    "module": "github.com/richardlehane/siegfried",
+    "version": "v1.11.9"
+  },
+  "signature_sources": [
+    {
+      "file": "DROID_SignatureFile_V125.xml",
+      "from": "github.com/richardlehane/siegfried@v1.11.9/cmd/roy/data",
+      "pronom_binary_signature_version": 125,
+      "sha256": "c7c328dd0e131947667e9b94294c5d47e0b6ec8ec3040b7fd542ac605ecc6ec5"
+    }
+  ],
+  "container_signatures": null,
+  "build": {
+    "tool": "roy (github.com/richardlehane/siegfried/cmd/roy@v1.11.9)",
+    "args": ["build", "-noreports", "-droid", "DROID_SignatureFile_V125.xml", "-nocontainer", "-noname", "-nomime", "-notext", "-noxml", "-noriff", "-multi", "comprehensive", "-bof", "65536", "-eof", "65536", "formats.sig"]
+  },
+  "identifier_details": "DROID_SignatureFile_V125.xml; max BOF 65536; max EOF 65536; no container signatures; multi set to comprehensive (3); no text matcher; no filename matcher; no MIME matcher; no XML matcher; no RIFF matcher; built without reports",
+  "matching_policy": {
+    "evidence": "PRONOM byte signatures only",
+    "multi": "comprehensive",
+    "max_bof_bytes": 65536,
+    "max_eof_bytes": 65536,
+    "container": false,
+    "filename": false,
+    "declared_mime": false,
+    "text": false,
+    "xml": false,
+    "riff": false
+  },
+  "classification_policy": "formatid.Classify revision 1: identified only for exactly one distinct known PUID whose basis is a byte match, with no warning and no detector error; more than one distinct PUID is ambiguous; no known PUID, or a weak match, is unknown; empty input is unknown; a detector, protocol, resource, timeout or size failure is failed; only identified carries a PUID. Any change to this policy, the sources, the build arguments or the tool version is a new manifest and so a new fingerprint."
+}

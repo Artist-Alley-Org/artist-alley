@@ -169,27 +169,29 @@ type AssetFieldValueHistory struct {
 	SetBy            string             `json:"set_by"`
 }
 
-// An asset's preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Only local fixity-check events today. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.
+// An asset's preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Local fixity-check events, and local format-identification events for a verified identification of the asset's original (#1594), each type with its own constraints. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.
 type AssetPreservationEvent struct {
-	ID                 pgtype.UUID        `json:"id"`
-	AssetID            pgtype.UUID        `json:"asset_id"`
-	Source             string             `json:"source"`
-	EventType          string             `json:"event_type"`
-	OccurredAt         pgtype.Timestamptz `json:"occurred_at"`
-	Outcome            string             `json:"outcome"`
-	OutcomeReason      string             `json:"outcome_reason"`
-	Algorithm          *string            `json:"algorithm"`
-	ObjectHash         string             `json:"object_hash"`
-	VariantKey         string             `json:"variant_key"`
-	ObservedGeneration int64              `json:"observed_generation"`
-	ObservedSha256     *string            `json:"observed_sha256"`
-	ObservedSizeBytes  *int64             `json:"observed_size_bytes"`
-	RecordedSha256     *string            `json:"recorded_sha256"`
-	FixityStatus       string             `json:"fixity_status"`
-	SweepRunID         pgtype.UUID        `json:"sweep_run_id"`
-	SweepRunRef        pgtype.UUID        `json:"sweep_run_ref"`
-	AgentName          string             `json:"agent_name"`
-	AgentVersion       *string            `json:"agent_version"`
+	ID                     pgtype.UUID        `json:"id"`
+	AssetID                pgtype.UUID        `json:"asset_id"`
+	Source                 string             `json:"source"`
+	EventType              string             `json:"event_type"`
+	OccurredAt             pgtype.Timestamptz `json:"occurred_at"`
+	Outcome                string             `json:"outcome"`
+	OutcomeReason          string             `json:"outcome_reason"`
+	Algorithm              *string            `json:"algorithm"`
+	ObjectHash             string             `json:"object_hash"`
+	VariantKey             string             `json:"variant_key"`
+	ObservedGeneration     int64              `json:"observed_generation"`
+	ObservedSha256         *string            `json:"observed_sha256"`
+	ObservedSizeBytes      *int64             `json:"observed_size_bytes"`
+	RecordedSha256         *string            `json:"recorded_sha256"`
+	FixityStatus           string             `json:"fixity_status"`
+	SweepRunID             pgtype.UUID        `json:"sweep_run_id"`
+	SweepRunRef            pgtype.UUID        `json:"sweep_run_ref"`
+	AgentName              string             `json:"agent_name"`
+	AgentVersion           *string            `json:"agent_version"`
+	FormatIdentificationID pgtype.UUID        `json:"format_identification_id"`
+	Puid                   *string            `json:"puid"`
 }
 
 // Subtitle / caption tracks attached to video or audio assets. NOT first-class assets — excluded from asset counts. FK + CASCADE binds tracks to their parent. Phase 1.18.B-3.
@@ -1385,6 +1387,28 @@ type SiteText struct {
 	Value            string             `json:"value"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 	UpdatedByUserRef *int64             `json:"updated_by_user_ref"`
+}
+
+// This instance's format identifications of its local stored originals (#1594): append-only; one terminal result per (object, fingerprint), the first written; observed digest and size only from a complete read. The declared media type is elsewhere and unchanged.
+type StorageFormatIdentification struct {
+	ID                 pgtype.UUID        `json:"id"`
+	ObjectHash         string             `json:"object_hash"`
+	ObservedSha256     *string            `json:"observed_sha256"`
+	ObservedSizeBytes  *int64             `json:"observed_size_bytes"`
+	ObservedGeneration int64              `json:"observed_generation"`
+	Tool               string             `json:"tool"`
+	ToolVersion        string             `json:"tool_version"`
+	Fingerprint        string             `json:"fingerprint"`
+	SignatureSha256    string             `json:"signature_sha256"`
+	Outcome            string             `json:"outcome"`
+	Reason             string             `json:"reason"`
+	Puid               *string            `json:"puid"`
+	FormatName         *string            `json:"format_name"`
+	FormatVersion      *string            `json:"format_version"`
+	Mime               *string            `json:"mime"`
+	Basis              *string            `json:"basis"`
+	CandidatePuids     []string           `json:"candidate_puids"`
+	ObservedAt         pgtype.Timestamptz `json:"observed_at"`
 }
 
 // A verified import about to Put bytes to the backend (#72). Inserted before the Put, deleted in the transaction that records object, variant and pin. A stale intent is reconciled under the per-hash import lock: the bytes are deleted only when no storage_objects row and no live intent for the hash exist.

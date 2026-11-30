@@ -516,12 +516,17 @@ DO NOTHING;
 -- timestamps still have one fixed order, and a page never shifts or
 -- repeats when newer events are written while an operator pages back.
 -- before_at/before_id are the last row of the previous page; NULL
--- fetches the newest page.
+-- fetches the newest page. Fixity-check events only: the operator API
+-- is fixity-only until the format-identification view ships (#1594).
+-- Every column is selected, so the row stays the table's model type;
+-- format_identification_id and puid are NULL on a fixity-check row.
 SELECT id, asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
        object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
-       recorded_sha256, fixity_status, sweep_run_id, sweep_run_ref, agent_name, agent_version
+       recorded_sha256, fixity_status, sweep_run_id, sweep_run_ref, agent_name, agent_version,
+       format_identification_id, puid
 FROM asset_preservation_events
 WHERE asset_id = sqlc.arg(asset_id)::uuid
+  AND event_type = 'fixity-check'
   AND (sqlc.narg(before_at)::timestamptz IS NULL
        OR (occurred_at, id) < (sqlc.narg(before_at)::timestamptz, sqlc.narg(before_id)::uuid))
 ORDER BY occurred_at DESC, id DESC
@@ -529,9 +534,216 @@ LIMIT sqlc.arg(page_limit)::int;
 
 -- name: CountAssetPreservationEvents :one
 -- #1598: how many events an asset's history holds (cursor-independent).
-SELECT count(*) FROM asset_preservation_events WHERE asset_id = sqlc.arg(asset_id)::uuid;
+-- Fixity-check events only, as ListAssetPreservationEvents (#1594).
+SELECT count(*) FROM asset_preservation_events WHERE asset_id = sqlc.arg(asset_id)::uuid AND event_type = 'fixity-check';
 
 -- name: AssetRowExists :one
 -- #1598: whether an asset row exists at all. A soft-deleted asset still
 -- has a row, and its preservation history stays readable to operators.
 SELECT EXISTS (SELECT 1 FROM assets WHERE id = sqlc.arg(asset_id)::uuid);
+
+-- name: LockVerifiedOriginalForIdentification :one
+-- #1594: the stored original an identification is recorded against, held
+-- FOR SHARE until the transaction ends: its verified digest, size and
+-- generation, and the object's size. No row: not a verified original.
+SELECT sv.generation, sv.content_sha256, sv.content_size_bytes, so.size_bytes AS object_size_bytes
+FROM storage_variants sv
+JOIN storage_objects so ON so.hash = sv.object_hash
+WHERE sv.object_hash = sqlc.arg(object_hash)::text AND sv.variant_key = 'original'
+  AND sv.fixity_status = 'verified' AND sv.content_sha256 = sqlc.arg(object_hash)::text
+FOR SHARE OF sv, so;
+
+-- name: ListLocalAssetsWithOriginal :many
+-- #1594: the local assets (origin_server_id IS NULL) that have the object
+-- as their file or as a version's original, each once, held FOR KEY
+-- SHARE. Alternates and companions are not an asset's original.
+SELECT a.id FROM assets a
+WHERE a.origin_server_id IS NULL
+  AND (a.file_hash = sqlc.arg(object_hash)::text
+       OR EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = a.id AND v.original_hash = sqlc.arg(object_hash)::text))
+ORDER BY a.id
+FOR KEY SHARE OF a;
+
+-- name: InsertFormatIdentification :one
+-- #1594: one terminal identification result, written at most once per
+-- (object, fingerprint) whatever its outcome: a retry, a duplicate or a
+-- competing attempt returns no row and the first stays. observed_* are
+-- the complete input's digest and size, both NULL without a complete
+-- read.
+INSERT INTO storage_format_identifications (
+    object_hash, observed_sha256, observed_size_bytes, observed_generation,
+    tool, tool_version, fingerprint, signature_sha256, outcome, reason,
+    puid, format_name, format_version, mime, basis, candidate_puids, observed_at
+) VALUES (
+    sqlc.arg(object_hash)::text, sqlc.narg(observed_sha256)::text, sqlc.narg(observed_size_bytes)::bigint, sqlc.arg(observed_generation)::bigint,
+    sqlc.arg(tool)::text, sqlc.arg(tool_version)::text, sqlc.arg(fingerprint)::text, sqlc.arg(signature_sha256)::text,
+    sqlc.arg(outcome)::text, sqlc.arg(reason)::text,
+    sqlc.narg(puid)::text, sqlc.narg(format_name)::text, sqlc.narg(format_version)::text, sqlc.narg(mime)::text, sqlc.narg(basis)::text,
+    sqlc.arg(candidate_puids)::text[], sqlc.arg(observed_at)::timestamptz
+)
+ON CONFLICT (object_hash, fingerprint) DO NOTHING
+RETURNING id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+          fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+          candidate_puids, observed_at;
+
+-- name: GetFormatIdentificationResult :one
+-- #1594: the one terminal result for (object, fingerprint), if any.
+SELECT id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+       fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+       candidate_puids, observed_at
+FROM storage_format_identifications
+WHERE object_hash = sqlc.arg(object_hash)::text AND fingerprint = sqlc.arg(fingerprint)::text;
+
+-- name: ListFormatIdentifications :many
+-- #1594: an object's identification history, oldest first.
+SELECT id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+       fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+       candidate_puids, observed_at
+FROM storage_format_identifications
+WHERE object_hash = sqlc.arg(object_hash)::text
+ORDER BY observed_at, id;
+
+-- name: InsertFormatIdentificationEvent :execrows
+-- #1594: the format-identification event of one identified result for
+-- one local asset, its fields copied from the identification row. At
+-- most one per (asset, identification); a repeat inserts nothing. The
+-- database checks the binding (migration 00106).
+INSERT INTO asset_preservation_events (
+    asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
+    object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
+    fixity_status, agent_name, agent_version, format_identification_id, puid
+)
+SELECT sqlc.arg(asset_id)::uuid, 'local', 'format-identification', fi.observed_at, 'success', 'unique_byte_match', 'sha256',
+       fi.object_hash, 'original', fi.observed_generation, fi.observed_sha256, fi.observed_size_bytes,
+       'verified', fi.tool, fi.tool_version, fi.id, fi.puid
+FROM storage_format_identifications fi
+WHERE fi.id = sqlc.arg(identification_id)::uuid AND fi.outcome = 'identified'
+ON CONFLICT (asset_id, format_identification_id) WHERE event_type = 'format-identification'
+DO NOTHING;
+
+-- name: ListFormatIdentificationEvents :many
+-- #1594: an asset's format-identification events, oldest first.
+SELECT id, asset_id, occurred_at, object_hash, observed_generation, observed_size_bytes,
+       agent_name, agent_version, format_identification_id, puid
+FROM asset_preservation_events
+WHERE asset_id = sqlc.arg(asset_id)::uuid AND event_type = 'format-identification'
+ORDER BY occurred_at, id;
+
+-- name: ListFormatIdentificationCandidates :many
+-- #1594 (aa reidentify-formats): a page of the objects eligible for a
+-- format identification under fingerprint, after a cursor, in primary key
+-- order: an original row that is verified with its own address as digest
+-- and the object's size as verified size, that a LOCAL asset has as a
+-- version's original, and that has no result (every result is terminal)
+-- under this fingerprint. One row per object however many versions share
+-- it. Results under other fingerprints do not matter. Keep the predicate
+-- equal to IsFormatIdentificationCandidate's (test-pinned).
+SELECT sv.object_hash
+FROM storage_variants sv
+JOIN storage_objects so ON so.hash = sv.object_hash
+WHERE sv.variant_key = 'original'
+  AND sv.object_hash > sqlc.arg(after_hash)::text
+  AND sv.fixity_status = 'verified'
+  AND sv.content_sha256 = sv.object_hash
+  AND sv.content_size_bytes = so.size_bytes
+  AND EXISTS (SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+               WHERE v.original_hash = sv.object_hash AND a.origin_server_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM storage_format_identifications fi
+                   WHERE fi.object_hash = sv.object_hash AND fi.fingerprint = sqlc.arg(fingerprint)::text)
+ORDER BY sv.object_hash
+LIMIT sqlc.arg(max_rows);
+
+-- name: IsFormatIdentificationCandidate :one
+-- #1594: ListFormatIdentificationCandidates's predicate for one object, read
+-- again at request time.
+SELECT EXISTS (
+    SELECT 1
+    FROM storage_variants sv
+    JOIN storage_objects so ON so.hash = sv.object_hash
+    WHERE sv.variant_key = 'original'
+      AND sv.object_hash = sqlc.arg(object_hash)::text
+      AND sv.fixity_status = 'verified'
+      AND sv.content_sha256 = sv.object_hash
+      AND sv.content_size_bytes = so.size_bytes
+      AND EXISTS (SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                   WHERE v.original_hash = sv.object_hash AND a.origin_server_id IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM storage_format_identifications fi
+                       WHERE fi.object_hash = sv.object_hash AND fi.fingerprint = sqlc.arg(fingerprint)::text)
+)::boolean AS eligible;
+
+-- name: RequestFormatIdentification :exec
+-- #1594: ask for a 'storage.format_identify' job through migration
+-- 00107's storage_format_identify_enqueue, so its coalescing, claim
+-- coordination, attempt budget and local-only claim apply.
+SELECT public.storage_format_identify_enqueue(sqlc.arg(object_hash)::text);
+
+-- name: ListAssetPreservationEventsWithFormatIdentification :many
+-- #1594 (operator view, opt-in): ListAssetPreservationEvents over both
+-- recorded event types, fixity checks and format identifications, in the
+-- same keyset order. A format-identification event is only ever written
+-- for an identified result on one of the asset's local originals (the
+-- database binds it, migration 00106); its identification's format
+-- fields come from the result row. fi_* are NULL on a fixity-check row.
+SELECT e.id, e.asset_id, e.source, e.event_type, e.occurred_at, e.outcome, e.outcome_reason, e.algorithm,
+       e.object_hash, e.variant_key, e.observed_generation, e.observed_sha256, e.observed_size_bytes,
+       e.recorded_sha256, e.fixity_status, e.sweep_run_id, e.sweep_run_ref, e.agent_name, e.agent_version,
+       e.format_identification_id, e.puid,
+       fi.format_name AS fi_format_name, fi.format_version AS fi_format_version, fi.mime AS fi_mime
+FROM asset_preservation_events e
+LEFT JOIN storage_format_identifications fi ON fi.id = e.format_identification_id
+WHERE e.asset_id = sqlc.arg(asset_id)::uuid
+  AND e.event_type IN ('fixity-check', 'format-identification')
+  AND (sqlc.narg(before_at)::timestamptz IS NULL
+       OR (e.occurred_at, e.id) < (sqlc.narg(before_at)::timestamptz, sqlc.narg(before_id)::uuid))
+ORDER BY e.occurred_at DESC, e.id DESC
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: CountAssetPreservationEventsWithFormatIdentification :one
+-- #1594: CountAssetPreservationEvents over both recorded event types.
+SELECT count(*) FROM asset_preservation_events
+WHERE asset_id = sqlc.arg(asset_id)::uuid AND event_type IN ('fixity-check', 'format-identification');
+
+-- name: GetAssetLocality :one
+-- #1594: whether an asset row exists and is this instance's own (no
+-- origin server). pgx.ErrNoRows: no row has the id.
+SELECT (origin_server_id IS NULL)::boolean AS is_local FROM assets WHERE id = sqlc.arg(asset_id)::uuid;
+
+-- name: ListAssetFormatIdentifications :many
+-- #1594 (operator view): one page of the format identification results
+-- of a LOCAL asset's originals: the objects its versions have as their
+-- original, every fingerprint, newest first. Keyset on (observed_at, id),
+-- both descending. A remote asset's scope is empty. The result row is
+-- this instance's observation of its stored bytes; the declared media
+-- type lives on the version (ListAssetVersionsOfOriginals).
+SELECT fi.id, fi.object_hash, fi.observed_sha256, fi.observed_size_bytes, fi.observed_generation,
+       fi.tool, fi.tool_version, fi.fingerprint, fi.signature_sha256, fi.outcome, fi.reason,
+       fi.puid, fi.format_name, fi.format_version, fi.mime, fi.observed_at
+FROM storage_format_identifications fi
+WHERE fi.object_hash IN (SELECT v.original_hash FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                          WHERE v.asset_id = sqlc.arg(asset_id)::uuid AND a.origin_server_id IS NULL)
+  AND (sqlc.narg(before_at)::timestamptz IS NULL
+       OR (fi.observed_at, fi.id) < (sqlc.narg(before_at)::timestamptz, sqlc.narg(before_id)::uuid))
+ORDER BY fi.observed_at DESC, fi.id DESC
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: CountAssetFormatIdentifications :one
+-- #1594: how many results ListAssetFormatIdentifications's scope holds.
+SELECT count(*) FROM storage_format_identifications fi
+WHERE fi.object_hash IN (SELECT v.original_hash FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                          WHERE v.asset_id = sqlc.arg(asset_id)::uuid AND a.origin_server_id IS NULL);
+
+-- name: ListAssetVersionsOfOriginals :many
+-- #1594: the asset's versions that have one of these objects as their
+-- original, at most max_per_original per object (newest first), each with
+-- how many versions share that original: the provenance of a result and
+-- the media type each version declared for its original.
+SELECT x.id, x.number, x.origin, x.original_hash, x.original_media_type, x.created_at, x.version_count
+FROM (
+    SELECT v.id, v.number, v.origin, v.original_hash, v.original_media_type, v.created_at,
+           count(*) OVER (PARTITION BY v.original_hash) AS version_count,
+           row_number() OVER (PARTITION BY v.original_hash ORDER BY v.number DESC) AS rn
+    FROM asset_versions v
+    WHERE v.asset_id = sqlc.arg(asset_id)::uuid AND v.original_hash = ANY (sqlc.arg(object_hashes)::text[])
+) x
+WHERE x.rn <= sqlc.arg(max_per_original)::bigint
+ORDER BY x.original_hash, x.number DESC;
