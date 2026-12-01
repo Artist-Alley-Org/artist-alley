@@ -3482,6 +3482,12 @@ func (s *apiServer) GetReceivedAssetManifest(ctx context.Context, req openapi.Ge
 	return s.receivedAssets.GetReceivedAssetManifest(ctx, req)
 }
 
+// #1575: the original a received manifest's painting annotation names,
+// under the original-file rule (receivedassets manifest.go).
+func (s *apiServer) GetReceivedAssetOriginalAtPosition(ctx context.Context, req openapi.GetReceivedAssetOriginalAtPositionRequestObject) (openapi.GetReceivedAssetOriginalAtPositionResponseObject, error) {
+	return s.receivedAssets.GetReceivedAssetOriginalAtPosition(ctx, req)
+}
+
 // Phase 1.18.B-3 subtitle tracks.
 func (s *apiServer) ListSubtitleTracks(ctx context.Context, req openapi.ListSubtitleTracksRequestObject) (openapi.ListSubtitleTracksResponseObject, error) {
 	return s.subtitlesHTTP.ListSubtitleTracks(ctx, req)

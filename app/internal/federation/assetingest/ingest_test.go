@@ -1100,6 +1100,92 @@ func imageSized(t *testing.T, format string, w, h int) []byte {
 	return b.Bytes()
 }
 
+// jpegOriented is a JPEG of w x h pixels carrying an EXIF APP1 segment
+// whose IFD0 names one orientation (a benign, minimal little-endian TIFF).
+func jpegOriented(t *testing.T, w, h int, orientation uint16) []byte {
+	t.Helper()
+	j := imageSized(t, "jpeg", w, h)
+	tiff := []byte{'I', 'I', 0x2a, 0x00, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, byte(orientation), byte(orientation >> 8), 0, 0, 0, 0, 0, 0}
+	payload := append([]byte("Exif\x00\x00"), tiff...)
+	seg := []byte{0xff, 0xe1, byte((len(payload) + 2) >> 8), byte(len(payload) + 2)}
+	out := append([]byte{}, j[:2]...) // SOI
+	out = append(out, seg...)
+	out = append(out, payload...)
+	return append(out, j[2:]...)
+}
+
+// #1575 (migration 00109): the receiver validates the display of each
+// verified original it identified as an untransformed JPEG, from the bytes
+// it holds, and records it with the verification. A JPEG that decodes to
+// its measured size is validated; a JPEG with a rotating orientation, an
+// ordinary JPEG cut short (its header still measurable), and a PNG are
+// measured but not validated, and the record completes all the same; a
+// claim-only entry never has one, and a validation is never added later.
+func TestReceive_ValidatesTheDisplayOfAnUntransformedJPEG(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	a := &asset{id: uuid.New()}
+	a.uri = f.origin.srv.URL + "/assets/" + a.id.String()
+	good := imageSized(t, "jpeg", 96, 64)
+	rotated := jpegOriented(t, 96, 64, 6)
+	full := imageSized(t, "jpeg", 160, 120)
+	cut := full[:len(full)*3/5]
+	pngBody := imageSized(t, "png", 40, 30)
+	hg, hr, hc, hp := f.origin.add(good), f.origin.add(rotated), f.origin.add(cut), f.origin.add(pngBody)
+	a.hash = []string{hg, hr, hc, hp}
+	a.files = []map[string]any{fileEntry("original", hg, len(good), "good.jpg"), fileEntry("original", hr, len(rotated), "rotated.jpg"),
+		fileEntry("original", hc, len(cut), "cut.jpg"), fileEntry("original", hp, len(pngBody), "flat.png")}
+	pres := f.origin.add([]byte("preservation copy"))
+	a.files = append(a.files, fileEntry("preservation", pres, len("preservation copy"), ""))
+	f.grant(f.peerID, a.uri, nil)
+	out, err := f.receive(f.envelope(a, a.member(f.version(a), 1, "public")))
+	if err != nil || out.State != assetingest.StateComplete {
+		t.Fatalf("receive: %+v %v", out, err)
+	}
+	row := func(hash string) string {
+		t.Helper()
+		var w, h *int32
+		var shown *string
+		var state string
+		if err := f.pool.QueryRow(ctx, `SELECT state, pixel_width, pixel_height, display_validated_by FROM federation_received_asset_files
+			WHERE received_asset_id = $1 AND object_hash = $2`, out.RecordID, hash).Scan(&state, &w, &h, &shown); err != nil {
+			t.Fatal(err)
+		}
+		g := "unmeasured"
+		if w != nil && h != nil {
+			g = fmt.Sprintf("%dx%d", *w, *h)
+		}
+		v := "unvalidated"
+		if shown != nil {
+			v = *shown
+		}
+		return state + " " + g + " " + v
+	}
+	for name, c := range map[string]struct{ hash, want string }{
+		"the matching jpeg":           {hg, "verified 96x64 " + assetingest.DisplayValidatedBy},
+		"the rotated jpeg":            {hr, "verified 64x96 unvalidated"},
+		"the jpeg cut short":          {hc, "verified 160x120 unvalidated"},
+		"the png":                     {hp, "verified 40x30 unvalidated"},
+		"the preservation claim only": {pres, "not_transferred unmeasured unvalidated"},
+	} {
+		if got := row(c.hash); got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
+		}
+	}
+	for name, q := range map[string]string{
+		"a validation removed":         `UPDATE federation_received_asset_files SET display_validated_by = NULL WHERE received_asset_id = $1 AND object_hash = '` + hg + `'`,
+		"a validation added later":     `UPDATE federation_received_asset_files SET display_validated_by = 'x' WHERE received_asset_id = $1 AND object_hash = '` + hc + `'`,
+		"a claim-only entry validated": `UPDATE federation_received_asset_files SET display_validated_by = 'x' WHERE received_asset_id = $1 AND role <> 'original'`,
+	} {
+		if _, err := f.pool.Exec(ctx, q, out.RecordID); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if got := row(hg); got != "verified 96x64 "+assetingest.DisplayValidatedBy {
+		t.Fatalf("the validation changed: %s", got)
+	}
+}
+
 // #1575 (migration 00108): the receiver measures each verified original's
 // pixel geometry from the bytes it holds, in the transaction that
 // completes the record; the declared media type is not consulted, an

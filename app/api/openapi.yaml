@@ -1053,12 +1053,20 @@ paths:
         `{base}/api/v1/federation/received-assets/{id}/canvas/{position}`:
         scoped to this version's record and the file's position in it, so
         an omitted file or a later version never renumbers it. Canvases
-        are embedded and their ids are not served separately. They carry
-        identity and bounds only, for later rendering and annotation: no
-        painting annotation, image service or byte link, and no sender
-        metadata. The size is the header measurement, not a promise that
-        the image renders. Ids are absolute under this instance's
+        are embedded and their ids are not served separately. A canvas
+        carries identity and bounds, and no sender metadata. The size is
+        the header measurement. Ids are absolute under this instance's
         configured site base URL, never one taken from the request.
+
+        A canvas also carries one painting annotation, decided in the same
+        read, only when the caller may receive the original now (the same
+        live grant carries the original-file permission) AND this instance
+        validated its display: a JPEG it decoded, whole, to exactly the
+        canvas size (ADR 0104). The annotation's body is that original at
+        `{base}/api/v1/federation/received-assets/{id}/originals/{position}`,
+        `image/jpeg`, with the canvas size; it is checked again on every
+        request. A view-only grant, and any other original, keeps the
+        canvas without one. No image service is offered.
 
         Every refusal is the same 404: no such record, pending or rejected,
         an earlier version a later one replaced, a `team` record, not
@@ -1088,6 +1096,72 @@ paths:
             signed-in, public-tier, connected-peer and live-grant rule as a
             200); anyone else gets the same 404, so the notice reveals
             nothing. No manifest is served for a withdrawn record.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
+
+  /federation/received-assets/{id}/originals/{position}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: position
+        in: path
+        required: true
+        description: The original's position in the version's announced file set.
+        schema: { type: integer, minimum: 0, maximum: 255 }
+    get:
+      operationId: getReceivedAssetOriginalAtPosition
+      summary: A received original that can be painted on its canvas (#1575)
+      description: |
+        Streams the verified original at this position of this version, the
+        image a received manifest's painting annotation names. Allowed only
+        when the record is viewable AND the same live grant carries the
+        original-file permission, decided on this request: a revoke, an
+        expiry, a regrant without the original or a later version refuses
+        the next request, whatever an earlier manifest said.
+
+        Only an original this instance verified, measured, identified as a
+        JPEG and whose whole image it decoded to exactly its measured size
+        (display validation, ADR 0104) is served here, as `image/jpeg`.
+        A malformed position, and an integer outside 0 to 255, is 400. A
+        position in that range without an eligible original the caller may
+        receive (any other original, no original there, or any refusal) is
+        the same 404, except a withdrawn record's notice (410) to a caller
+        who could view it. The record's first original stays downloadable at
+        `/original`, as before.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The verified JPEG bytes.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, as on every refusal of these routes. Each answer is decided on its request and no HTTP cache may store it.
+              schema: { type: string }
+            X-Content-Type-Options:
+              description: Always `nosniff`.
+              schema: { type: string }
+            Content-Security-Policy:
+              description: "Always `default-src 'none'; sandbox; base-uri 'none'; form-action 'none'`: opened directly, the image can fetch, script, frame or navigate nothing."
+              schema: { type: string }
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: |
+            The origin withdrew this asset (spec v1 §17.3). Given only to a
+            caller who could view the record while its grant lasts (the same
+            signed-in, public-tier, connected-peer and live-grant rule as a
+            200); anyone else gets the same 404, so the notice reveals
+            nothing. No original is served for a withdrawn record.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
@@ -23324,9 +23398,11 @@ components:
     ReceivedAssetManifest:
       type: object
       description: |
-        A IIIF Presentation 3.0 Manifest of a received version (#1575). Its
-        canvases describe identity and bounds only; they carry no painting
-        annotation.
+        A IIIF Presentation 3.0 Manifest of a received version (#1575). Every
+        canvas carries its identity and measured bounds. A canvas may also
+        carry one painting annotation, when its original is a JPEG whose
+        display this instance validated and the caller's live grant carries
+        the original-file permission (see the manifest route).
       required: ["@context", id, type, label, items]
       properties:
         "@context":
@@ -23349,8 +23425,9 @@ components:
       type: object
       description: |
         One measured verified original as an embedded IIIF Canvas: its
-        identity and its measured bounds, for later rendering and
-        annotation. No painting annotation is included.
+        identity and its measured bounds, and, only when the caller may
+        receive the original and its display was validated, one painting
+        annotation.
       required: [id, type, label, width, height]
       properties:
         id:
@@ -23371,6 +23448,72 @@ components:
           minimum: 1
           maximum: 65535
           description: The original's measured height in pixels (`pixel_height`).
+        items:
+          type: array
+          minItems: 1
+          maxItems: 1
+          description: Present only when the canvas is painted (see the manifest route).
+          items: { $ref: "#/components/schemas/ReceivedAssetAnnotationPage" }
+    ReceivedAssetAnnotationPage:
+      type: object
+      description: The canvas's one page of painting annotations.
+      required: [id, type, items]
+      properties:
+        id:
+          type: string
+          format: uri
+          description: "`{canvas id}/page`."
+        type:
+          type: string
+          enum: [AnnotationPage]
+        items:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items: { $ref: "#/components/schemas/ReceivedAssetPaintingAnnotation" }
+    ReceivedAssetPaintingAnnotation:
+      type: object
+      description: Paints the canvas with its validated original.
+      required: [id, type, motivation, body, target]
+      properties:
+        id:
+          type: string
+          format: uri
+          description: "`{canvas id}/painting`."
+        type:
+          type: string
+          enum: [Annotation]
+        motivation:
+          type: string
+          enum: [painting]
+        body: { $ref: "#/components/schemas/ReceivedAssetImageBody" }
+        target:
+          type: string
+          format: uri
+          description: The canvas id.
+    ReceivedAssetImageBody:
+      type: object
+      description: The original a canvas is painted with, served by `getReceivedAssetOriginalAtPosition`.
+      required: [id, type, format, width, height]
+      properties:
+        id:
+          type: string
+          format: uri
+          description: "`{base}/api/v1/federation/received-assets/{id}/originals/{position}`."
+        type:
+          type: string
+          description: "Always `Image`."
+        format:
+          type: string
+          enum: [image/jpeg]
+        width:
+          type: integer
+          minimum: 1
+          maximum: 65535
+        height:
+          type: integer
+          minimum: 1
+          maximum: 65535
     ReceivedAssetList:
       type: object
       required: [items]

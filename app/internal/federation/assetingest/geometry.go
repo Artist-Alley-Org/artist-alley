@@ -96,8 +96,13 @@ const GeometryProbeBytes = 1 << 20
 const MaxGeometryDimension = 65535
 
 // geometry is a measured size; ok is false when nothing was measured.
+// orientation is the EXIF orientation the measurement established (1 to
+// 8; 1 when the container carries none), set only when ok. The display
+// validation (jpeg_display.go) needs it: only an untransformed (1) JPEG
+// is decoded to the same size as its canvas.
 type geometry struct {
 	width, height int
+	orientation   int
 	ok            bool
 }
 
@@ -124,25 +129,36 @@ func geometryFormat(head []byte) string {
 // on, to at most GeometryProbeBytes. A failure past the first
 // identifyBytes only leaves the geometry unmeasured.
 func probeOriginal(body io.Reader) (string, geometry, error) {
+	detected, g, _, err := probe(body)
+	return detected, g, err
+}
+
+// probe is probeOriginal, also returning the bytes it read from body, in
+// order: the stream continues exactly after them, so a later reader of
+// the same open (the display validation) starts from the original's
+// first byte by reading prefix and then body. prefix is nil only with an
+// error, or after an extension read failed (then nothing further is
+// read from body).
+func probe(body io.Reader) (detected string, g geometry, prefix []byte, err error) {
 	head := make([]byte, identifyBytes)
 	n, err := io.ReadFull(body, head)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return "", geometry{}, err
+		return "", geometry{}, nil, err
 	}
-	detected := http.DetectContentType(head[:n])
+	detected = http.DetectContentType(head[:n])
 	if geometryFormat(head[:n]) == "" {
-		return detected, geometry{}, nil
+		return detected, geometry{}, head[:n], nil
 	}
 	if g := measureGeometry(head[:n]); g.ok || n < identifyBytes {
-		return detected, g, nil // settled, or the whole original was read
+		return detected, g, head[:n], nil // settled, or the whole original was read
 	}
 	buf := make([]byte, GeometryProbeBytes)
 	copy(buf, head)
 	m, err := io.ReadFull(body, buf[identifyBytes:])
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return detected, geometry{}, nil
+		return detected, geometry{}, nil, nil
 	}
-	return detected, measureGeometry(buf[:identifyBytes+m]), nil
+	return detected, measureGeometry(buf[:identifyBytes+m]), buf[:identifyBytes+m], nil
 }
 
 // measureGeometry measures the original whose first bytes are prefix (at
@@ -180,7 +196,7 @@ func measureGeometry(prefix []byte) geometry {
 	if orientation >= 5 {
 		w, h = h, w
 	}
-	return geometry{width: w, height: h, ok: true}
+	return geometry{width: w, height: h, orientation: orientation, ok: true}
 }
 
 // orientationOf reads the orientation from an EXIF (TIFF) payload with

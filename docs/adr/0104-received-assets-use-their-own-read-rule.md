@@ -23,7 +23,8 @@ excerpt: >-
   decision, and never on the anonymous IIIF surface. Its pixel size is
   measured by the receiver from the original it verified, recorded with
   that verification, and never defaulted. Its IIIF manifest is served under
-  the same rule, with one canvas per measured original.
+  the same rule, with one canvas per measured original, painted only with
+  an original the caller may receive and whose display was validated.
 ---
 
 # ADR 0104: Received assets use their own read rule
@@ -128,6 +129,53 @@ are exposed on `ReceivedAssetFile`, under the rule above, as
 `pixel_width`, `pixel_height` and `geometry_by`, present together or
 absent together.
 
+### Display validation
+
+Three facts about a received original are kept apart, and none implies
+the next:
+
+- **Fixity:** the bytes are the ones the sender listed (spec v1 §17.6).
+- **Identification and measurement:** this instance's media type sniff
+  and the size the header declares (above).
+- **Display validation:** the whole image decodes, on this instance, to
+  exactly its measured size. Only this says a viewer can paint the
+  original at its canvas size.
+
+The receiver records the third as `display_validated_by` on the file row
+(migration 00109), in the same update and transaction as the
+verification and the measurement:
+
+- **Scope.** The first scope is JPEG only, and only untransformed: an
+  original this instance identified as `image/jpeg`, measured, whose EXIF
+  orientation is 1 (none, or 1), so the decoded size and the canvas size
+  must agree. GIF, PNG, WebP and a JPEG with any other orientation are
+  not validated.
+- **Budgets.** Every limit is checked from the verified size and the
+  measured size before anything is allocated or decoded:
+  - at most 64 MiB per original, the preview pipeline's ceiling for
+    reading back a rendition before decoding it;
+  - at most 4096 x 4096 pixels per original, the largest rendition the
+    preview pipeline makes by default;
+  - at most four such originals' bytes and pixels per record, whatever
+    its file count;
+  - one decode at a time in the process.
+- **Where.** In the import attempt, from the open that already reads the
+  held original's verified bytes for its type and size, continuing from
+  the bytes that probe read. Nothing is fetched again, and it runs
+  outside the completing transaction and outside any HTTP request. A
+  cancelled attempt ends it with the attempt's error, as a read failure
+  there always has.
+- **Meaning.** A value is set only on a verified original identified as
+  a JPEG and measured, never changes afterwards, and is kept on
+  withdrawal. Its absence means "not validated", never "invalid": a
+  skipped or failed validation changes nothing else about the original,
+  its transfer, its availability or its version's acceptance. Rows
+  written before 00109 read as not validated, and nothing is backfilled.
+
+The value itself is internal: no route or schema exposes it. The
+manifest's painting and the original-at-position route below use it as
+their eligibility.
+
 ### The received IIIF manifest
 
 `GET /api/v1/federation/received-assets/{id}/manifest` answers a IIIF
@@ -156,12 +204,47 @@ Presentation 3.0 Manifest of the version, under the viewing rule above:
   scoped to the version's record id and the original's file position,
   both immutable, so an omitted file or a later version never renumbers
   one. A canvas is embedded and its id is not served separately.
-- **Content.** Identity and bounds only, for later rendering and
-  annotation work: generic labels, no painting annotation, image service
-  or byte link, and none of the sender's claims (title, file name, media
-  type, hash). The response is `application/json`, like the other
-  received routes. The size is the header measurement above, not a
-  promise that the image renders.
+- **Content.** Identity and bounds, generic labels, and none of the
+  sender's claims (title, file name, media type, hash). The response is
+  `application/json`, like the other received routes. The size is the
+  header measurement above.
+- **Painting.** A canvas carries one painting annotation (one
+  AnnotationPage `{canvas}/page`, one Annotation `{canvas}/painting`
+  targeting the canvas) only when, in the same read, the caller may
+  receive the original (the bytes rule above: the same live grant carries
+  the original-file permission) AND the original is paintable: a verified,
+  measured original this instance identified as a JPEG and whose display
+  it validated (above). The body is that original, `image/jpeg`, with the
+  canvas size, at
+  `{base}/api/v1/federation/received-assets/{id}/originals/{position}`.
+  A view-only grant, and every other original (other formats, an
+  unvalidated or older JPEG), keeps the canvas without one. No image
+  service, rendition, access copy or sender URL is ever offered.
+
+#### The original at a position
+
+`GET /api/v1/federation/received-assets/{id}/originals/{position}`
+serves the body a painting names, the original inline, under the bytes
+rule:
+
+- **Decision.** One statement, on every request: the bytes rule
+  (OriginalReadable) for the record, the manifest's tombstone exclusion,
+  and the same paintable conditions for the original at that position of
+  that version. A manifest is never a pass: a revoke, an expiry, a
+  downgrade, a successor's cutover or a withdrawal refuses the next
+  request.
+- **Answers.** 200 `image/jpeg` with the verified bytes from the local
+  store, `Content-Length`, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff` and the instance logo's
+  `Content-Security-Policy` (`default-src 'none'; sandbox; base-uri
+  'none'; form-action 'none'`). Every other original, every position
+  without one and every refusal is the same 404; a withdrawn record
+  answers the detail's 410 notice to a caller who could view it. A
+  position outside the file set's range (0 to 255) is 400, as is a
+  malformed one.
+- **Scope.** Only an untransformed, display-validated JPEG is served
+  here. The first-original download (`/original`, octet-stream) is
+  unchanged.
 
 The version's detail and manifest cut over together: until a successor
 commits, the predecessor's manifest is served and the successor's id
@@ -169,9 +252,8 @@ answers 404; afterwards the predecessor's id answers 404.
 
 ### Not decided here
 
-- Painting bodies and image delivery on a received canvas, which need
-  their own display support and byte authorization.
-- Display compatibility of a format.
+- Painting, display validation and display compatibility of any format
+  other than an untransformed JPEG.
 - Authored collection links to received assets, and any search index of
   them.
 - Thumbnails, and whether a caller whose grant lacks the original
@@ -231,3 +313,16 @@ answers 404; afterwards the predecessor's id answers 404.
   base URL, wired from sysconfig in `app/internal/http/api.go`;
   `app/api/openapi.yaml` declares the route and its
   `ReceivedAssetManifest` and `ReceivedAssetCanvas` schemas.
+- `app/internal/db/migrations/00109_federation_received_asset_display_validation.sql`:
+  the `display_validated_by` column, its check, and the update check that
+  sets it only with verification and keeps it on withdrawal.
+- `app/internal/federation/assetingest/jpeg_display.go`: the bounded JPEG
+  display validation. `geometry.go` keeps the measured orientation and
+  the bytes its probe read; `ingest.go` runs the validation in the
+  identification's open and writes the result in the completing
+  transaction.
+- `app/internal/federation/receivedassets/manifest.go`: the painting in
+  the manifest's read and the original-at-position route, sharing one
+  eligibility (`paintableSQL`); wired in `app/internal/http/api.go` and
+  declared in `app/api/openapi.yaml` (`getReceivedAssetOriginalAtPosition`
+  and the painting schemas).

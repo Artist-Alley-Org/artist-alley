@@ -846,6 +846,10 @@ type heldPin struct {
 	// geometry is this instance's measurement of the verified bytes'
 	// pixel size (#1575, geometry.go); not ok when not measured.
 	geometry geometry
+	// displayValidated is true when the whole original decoded, here, to
+	// exactly that size (#1575, jpeg_display.go); false when it was not
+	// validated, which changes nothing else.
+	displayValidated bool
 }
 
 // DetectedBy names the identification recorded as detected_by.
@@ -853,17 +857,33 @@ const DetectedBy = "net/http.DetectContentType"
 
 // identify reads the head of a held original's verified bytes and names
 // their media type, and, from the same open, measures the pixel geometry
-// of a PNG, JPEG, GIF or WebP original (#1575, probeOriginal in
-// geometry.go). The sender's declared type is never consulted. The media
-// type is read exactly as before (#1574): a failure to read the first 512
-// bytes is the error; any other content is never read past them.
-func (s *Service) identify(ctx context.Context, hash string) (string, geometry, error) {
+// of a PNG, JPEG, GIF or WebP original (#1575, probe in geometry.go). The
+// sender's declared type is never consulted. The media type is read
+// exactly as before (#1574): a failure to read the first 512 bytes is the
+// error; any other content is never read past them.
+//
+// An untransformed JPEG within the display budgets, and within what is
+// left of its record's budget, is then decoded from the same open, on
+// from the bytes the probe read (jpeg_display.go); validated reports
+// whether it decoded to exactly its measured size. Only a cancelled ctx
+// makes that step an error.
+func (s *Service) identify(ctx context.Context, hash string, size int64, budget *displayBudget) (detected string, g geometry, validated bool, err error) {
 	body, _, err := s.d.Storage.Download(ctx, hash, storage.VariantOriginal)
 	if err != nil {
-		return "", geometry{}, err
+		return "", geometry{}, false, err
 	}
 	defer body.Close()
-	return probeOriginal(body)
+	detected, g, prefix, err := probe(body)
+	if err != nil {
+		return "", geometry{}, false, err
+	}
+	if prefix != nil && displayEligible(detected, g, size) && budget.take(size, int64(g.width)*int64(g.height)) {
+		validated, err = validateJPEGDisplay(ctx, prefix, body, size, g)
+		if err != nil {
+			return "", geometry{}, false, err
+		}
+	}
+	return detected, g, validated, nil
 }
 
 var errNotPending = errors.New("assetingest: the record is no longer pending")
@@ -1002,14 +1022,16 @@ func (s *Service) transfer(ctx context.Context, an *announced, id uuid.UUID, att
 	}
 	// Identify each verified original from its stored bytes, before the
 	// completing transaction writes it (a failure here is a storage
-	// failure: retried, and the ingest pins are released).
+	// failure: retried, and the ingest pins are released). The display
+	// validation shares one budget across the record's originals.
+	budget := newDisplayBudget()
 	for i := range held {
-		d, g, err := s.identify(ctx, held[i].hash)
+		d, g, v, err := s.identify(ctx, held[i].hash, held[i].size, budget)
 		if err != nil {
 			release()
 			return s.fail(ctx, an.ref(), id, attempts, casfetch.ReasonStorage, true, fmt.Errorf("identify %s: %w", held[i].hash, err), nil)
 		}
-		held[i].detected, held[i].geometry = d, g
+		held[i].detected, held[i].geometry, held[i].displayValidated = d, g, v
 	}
 	if s.afterFetch != nil {
 		s.afterFetch()
@@ -1153,15 +1175,19 @@ func (s *Service) complete(ctx context.Context, an *announced, id uuid.UUID, att
 		// geometry when there is one (00108: set only here, never changed).
 		for _, h := range held {
 			var w, ht *int
-			var by *string
+			var by, shown *string
 			if h.geometry.ok {
 				gw, gh, gb := h.geometry.width, h.geometry.height, GeometryBy
 				w, ht, by = &gw, &gh, &gb
+				if h.displayValidated {
+					dv := DisplayValidatedBy
+					shown = &dv
+				}
 			}
 			if _, err := tx.Exec(ctx, `UPDATE federation_received_asset_files
 				SET state = 'verified', verified_at = now(), detected_media_type = $3, detected_by = $4,
-				    pixel_width = $5, pixel_height = $6, geometry_by = $7
-				WHERE received_asset_id = $1 AND role = 'original' AND object_hash = $2`, id, h.hash, h.detected, DetectedBy, w, ht, by); err != nil {
+				    pixel_width = $5, pixel_height = $6, geometry_by = $7, display_validated_by = $8
+				WHERE received_asset_id = $1 AND role = 'original' AND object_hash = $2`, id, h.hash, h.detected, DetectedBy, w, ht, by, shown); err != nil {
 				return err
 			}
 		}
