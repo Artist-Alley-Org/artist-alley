@@ -13,7 +13,22 @@
   // Like /account/shared, this is the ONLY place these appear: received
   // records are not local assets and never reach browse or search. File
   // names and types here are the sender's claims unless labelled detected.
-  import { onMount } from 'svelte';
+  //
+  // Search (#1575): `q` in the URL narrows the same list on the server (the
+  // first original's file name or the current title the detail shows). The
+  // committed URL is the only source of the query: submitting or Clear
+  // navigates, and results load only once that navigation has committed
+  // (afterNavigate), so a cancelled or failed navigation leaves the results
+  // that belong to the address still shown. Back and forward and a shared
+  // link load their query the same way. Other parameters and the fragment
+  // are kept as they are. An absent `q` is the full list; a `q` present in
+  // the URL is sent as it stands, even empty, and the server answers for
+  // it. A committed change of query drops the previous results and cursor
+  // at once, "load more" keeps the committed query, and an answer for an
+  // older request never replaces or extends a newer one. The length limit
+  // is the server's (200 characters after trimming), so the box sets none.
+  import { afterNavigate, goto } from '$app/navigation';
+  import { page } from '$app/state';
   import { site } from '$stores/site.svelte';
   import { api } from '$api/client';
   import { t } from '$stores/lang.svelte';
@@ -27,35 +42,106 @@
   let loadingMore = $state(false);
   let loaded = $state(false);
   let error = $state<string | null>(null);
+  // The committed URL's `q` the shown results are for (null when the URL
+  // has none), and the text in the box.
+  let activeQ = $state<string | null>(null);
+  let draft = $state('');
+  let started = false;
+  // Every request carries the sequence number current when it was made;
+  // an answer for an older one is dropped.
+  let seq = 0;
 
-  onMount(() => {
-    void load(null);
+  /** The committed URL's `q`: null when absent, otherwise as it stands. */
+  function committedQ(): string | null {
+    return page.url.searchParams.has('q') ? page.url.searchParams.get('q') : null;
+  }
+
+  afterNavigate(() => {
+    const q = committedQ();
+    if (!started || q !== activeQ) start(q);
   });
 
-  async function load(cursor: string | null): Promise<void> {
+  /** Show the committed q's first page, dropping whatever was shown before. */
+  function start(q: string | null): void {
+    started = true;
+    activeQ = q;
+    draft = q ?? '';
+    seq++;
+    items = [];
+    nextCursor = null;
+    error = null;
+    loaded = false;
+    loadingMore = false;
+    void load(q, null, seq);
+  }
+
+  async function load(q: string | null, cursor: string | null, mine: number): Promise<void> {
     if (cursor) loadingMore = true;
     else loading = true;
     error = null;
     try {
       const query: Record<string, string | number> = { limit: PAGE };
       if (cursor) query.cursor = cursor;
+      if (q !== null) query.q = q;
       const r = await api.GET('/federation/received-assets', {
         params: { query: query as never },
       });
+      if (mine !== seq) return;
       if (r.error || !r.data) {
         error = (r.error as { error?: string } | undefined)?.error ?? t('common.failed_to_load');
         return;
       }
-      const page = (r.data.items ?? []) as ReceivedAsset[];
-      items = cursor ? [...items, ...page] : page;
+      const got = (r.data.items ?? []) as ReceivedAsset[];
+      items = cursor ? [...items, ...got] : got;
       nextCursor = (r.data.next_cursor as string | null | undefined) ?? null;
     } catch (e) {
+      if (mine !== seq) return;
       error = e instanceof Error ? e.message : t('common.failed_to_load');
     } finally {
-      loading = false;
-      loadingMore = false;
-      loaded = true;
+      if (mine === seq) {
+        loading = false;
+        loadingMore = false;
+        loaded = true;
+      }
     }
+  }
+
+  /**
+   * The committed address with `q` set (or removed for null). Every other
+   * parameter is kept byte for byte and in place, and so is the fragment.
+   */
+  function addressWith(q: string | null): string {
+    const url = page.url;
+    const kept: string[] = [];
+    let placed = false;
+    for (const part of url.search.slice(1).split('&')) {
+      if (!part) continue;
+      if (!new URLSearchParams(part).has('q')) {
+        kept.push(part);
+      } else if (q !== null && !placed) {
+        kept.push(`q=${encodeURIComponent(q)}`);
+        placed = true;
+      }
+    }
+    if (q !== null && !placed) kept.push(`q=${encodeURIComponent(q)}`);
+    return `${url.pathname}${kept.length ? `?${kept.join('&')}` : ''}${url.hash}`;
+  }
+
+  /**
+   * Navigate to the trimmed text as q, or to the full list for a blank one.
+   * Nothing is loaded here: afterNavigate loads once the address commits.
+   */
+  function search(text: string): void {
+    const next = text.trim() || null;
+    if (next === committedQ()) return;
+    // A cancelled or failed navigation commits nothing, so the shown
+    // results still belong to the address in the bar.
+    goto(addressWith(next), { reset: false }).catch(() => {});
+  }
+
+  function onSubmit(e: SubmitEvent): void {
+    e.preventDefault();
+    search(draft);
   }
 
   const showEmpty = $derived(loaded && items.length === 0 && !error);
@@ -68,12 +154,42 @@
   <p class="mt-1 text-sm text-fg-muted">{t('account.received.intro')}</p>
 </header>
 
+<form role="search" class="mb-4 flex flex-wrap items-center gap-2" onsubmit={onSubmit} data-testid="received-search">
+  <label for="received-search-q" class="sr-only">{t('account.received.search_label')}</label>
+  <input
+    id="received-search-q"
+    type="search"
+    class="min-w-0 flex-1 rounded-md border border-border bg-surface px-3 py-2 text-sm"
+    placeholder={t('account.received.search_placeholder')}
+    bind:value={draft}
+    data-testid="received-search-input"
+  />
+  <button type="submit" class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover">
+    {t('account.received.search_submit')}
+  </button>
+  {#if activeQ !== null}
+    <button
+      type="button"
+      class="rounded-md px-3 py-2 text-sm text-fg-muted hover:bg-state-hover"
+      onclick={() => search('')}
+      data-testid="received-search-clear"
+    >
+      {t('account.received.search_clear')}
+    </button>
+  {/if}
+</form>
+
 {#if loading}
   <p class="text-sm text-fg-muted">{t('common.loading')}</p>
 {:else if error}
   <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">
     {error}
   </p>
+{:else if showEmpty && activeQ !== null}
+  <div class="rounded-xl border border-dashed border-border p-12 text-center" data-testid="received-search-empty">
+    <p class="font-medium text-fg">{t('account.received.search_empty', { q: activeQ })}</p>
+    <p class="mt-1 text-sm text-fg-muted">{t('account.received.search_hint')}</p>
+  </div>
 {:else if showEmpty}
   <div class="rounded-xl border border-dashed border-border p-12 text-center" data-testid="received-empty">
     <p class="font-medium text-fg">{t('account.received.empty')}</p>
@@ -112,7 +228,7 @@
       <button
         type="button"
         class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
-        onclick={() => void load(nextCursor)}
+        onclick={() => void load(activeQ, nextCursor, seq)}
         disabled={loadingMore}
       >
         {loadingMore ? t('common.loading') : t('account.received.load_more')}

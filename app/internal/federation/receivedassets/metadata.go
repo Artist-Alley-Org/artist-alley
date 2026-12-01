@@ -36,15 +36,19 @@ import (
 	"github.com/mscrnt/artist-alley/app/internal/openapi"
 )
 
-// boundPublicSQL is true when the snapshot's own version ($5, file set
-// $6) is held for r's peer and asset as public, complete or superseded:
-// the origin's tier of that version is the minimum tier of the claims
-// kept with it (§17.2), whatever the current version's tier is.
-const boundPublicSQL = `EXISTS (SELECT 1 FROM federation_received_assets b
+// boundPublicSQL is true when the snapshot's own version (versionExpr,
+// file set fileSetExpr) is held for r's peer and asset as public, complete
+// or superseded: the origin's tier of that version is the minimum tier of
+// the claims kept with it (§17.2), whatever the current version's tier is.
+// The detail's recheck binds it to the chosen snapshot's values, and the
+// list's search to the same snapshot's columns (search.go).
+func boundPublicSQL(versionExpr, fileSetExpr string) string {
+	return `EXISTS (SELECT 1 FROM federation_received_assets b
 	                WHERE b.peer_id = r.peer_id AND b.origin_asset_uri = r.origin_asset_uri
-	                  AND b.version_uri = $5 AND b.file_set_sha256 = $6
+	                  AND b.version_uri = ` + versionExpr + ` AND b.file_set_sha256 = ` + fileSetExpr + `
 	                  AND b.state IN ('` + assetingest.StateComplete + `', '` + assetingest.StateSuperseded + `')
 	                  AND b.sensitivity = 'public')`
+}
 
 // currentMetadata is record id's current_metadata for caller, or nil when
 // none is shown. visible is false when the record is no longer viewable
@@ -58,11 +62,10 @@ func (h *Handler) currentMetadata(ctx context.Context, caller int64, id, peerID 
 		return nil, true, nil
 	}
 	var bound bool
-	err = h.Pool.QueryRow(ctx, `SELECT `+boundPublicSQL+`
+	err = h.Pool.QueryRow(ctx, `SELECT `+boundPublicSQL("$5", "$6")+`
 		  FROM federation_received_assets r
 		 WHERE r.id = $2 AND r.peer_id = $3 AND r.origin_asset_uri = $4 AND `+ViewableSQL("r", "$1")+`
-		   AND NOT EXISTS (SELECT 1 FROM federation_received_tombstones t
-		                    WHERE t.peer_id = r.peer_id AND t.origin_asset_uri = r.origin_asset_uri)`,
+		   AND `+noTombstoneSQL,
 		caller, id, m.PeerID, m.AssetURI, m.VersionURI, m.FileSetSHA256).Scan(&bound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil

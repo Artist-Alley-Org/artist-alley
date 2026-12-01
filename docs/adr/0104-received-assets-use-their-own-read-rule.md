@@ -250,12 +250,42 @@ The version's detail and manifest cut over together: until a successor
 commits, the predecessor's manifest is served and the successor's id
 answers 404; afterwards the predecessor's id answers 404.
 
+### Searching the received list
+
+`GET /api/v1/federation/received-assets?q=...` narrows the list the
+caller already gets. It is receiver-only: nothing is asked of a peer.
+
+- **Where.** A conjunct of the list's own statement, after the viewing
+  rule and before the order, the cursor and the limit. Nothing is
+  indexed, cached or kept between requests, so a successor's cutover, an
+  accepted revision, a revoke, an expiry and a withdrawal change the next
+  answer with nothing to invalidate. Without `q` the list is unchanged.
+- **What matches.** `q` must be a case-insensitive literal substring of
+  one of the two texts the caller is already shown for the record:
+  - the file name of its first original, as the list shows it;
+  - the title of its current metadata snapshot, chosen exactly as the
+    detail's `current_metadata` is: the same selection of the newest
+    snapshot bound to a version held as complete or superseded, with no
+    tombstone kept, and the same check that its version is held as
+    public. List and detail share one expression of each.
+
+  A null title matches nothing. When the detail withholds the newest
+  snapshot, no older snapshot stands in. The record's declared
+  description is never matched: the detail shows it only as the
+  original record's claims, never as current. A record whose asset has a
+  tombstone kept never matches.
+- **Input.** `q` is trimmed of surrounding white space and must then be
+  1 to 200 characters of valid text; anything else is 400. It is always a
+  bound parameter, and `%`, `_` and `\` are ordinary characters.
+- **Answers.** The same `no-store` answers as the unfiltered list, and
+  `cursor` pages through the results of the same `q`.
+
 ### Not decided here
 
 - Painting, display validation and display compatibility of any format
   other than an untransformed JPEG.
 - Authored collection links to received assets, and any search index of
-  them.
+  them (the list's search above keeps no index).
 - Thumbnails, and whether a caller whose grant lacks the original
   permission may see a rendition this instance makes from the original.
 - Any wire change, and capability advertisement (spec v1 §16.2).
@@ -326,3 +356,8 @@ answers 404; afterwards the predecessor's id answers 404.
   eligibility (`paintableSQL`); wired in `app/internal/http/api.go` and
   declared in `app/api/openapi.yaml` (`getReceivedAssetOriginalAtPosition`
   and the painting schemas).
+- `app/internal/federation/receivedassets/search.go`: the list's search,
+  sharing the snapshot selection (`assetingest.CurrentSnapshotFrom`) and
+  the public-version check (`boundPublicSQL`) with the detail; `q` on
+  `listReceivedAssets` in `app/api/openapi.yaml`, and the search form on
+  the account's "Received" page.

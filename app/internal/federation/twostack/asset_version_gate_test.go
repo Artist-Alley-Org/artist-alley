@@ -37,6 +37,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -56,8 +57,25 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		return g.countOnB(`SELECT count(*) FROM storage_pins WHERE pin_subject_type = 'federation_received_asset' AND pin_subject_id = $1`, id)
 	}
 	served := func(path string) (int, []byte) { return g.getOnB(member, path) }
-	listed := func() []string {
-		st, raw := served("/federation/received-assets")
+	var searched func(q string) []string
+	// nameOnB is the declared file name of record id's original on B, as
+	// B's list shows it.
+	nameOnB := func(id string) string {
+		var name string
+		if err := g.b.pool.QueryRow(ctx, `SELECT declared_original_filename FROM federation_received_asset_files
+			WHERE received_asset_id = $1::uuid AND role = 'original'`, id).Scan(&name); err != nil {
+			t.Fatalf("name of %s: %v", id, err)
+		}
+		return name
+	}
+	listed := func() []string { return searched("") }
+	// searched is B's list for q ("" for none) (#1575 search).
+	searched = func(q string) []string {
+		path := "/federation/received-assets"
+		if q != "" {
+			path += "?q=" + url.QueryEscape(q)
+		}
+		st, raw := served(path)
 		var l struct {
 			Items []struct {
 				ID string `json:"id"`
@@ -232,6 +250,17 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if ids := listed(); len(ids) != 1 || ids[0] != id1 {
 		t.Fatalf("listed during the transfer: %v, want version 1 only", ids)
 	}
+	// Searching B finds version 1 by its listed name, and nothing of the
+	// pending version 2 (#1575).
+	name1, name2 := nameOnB(id1), nameOnB(g.receivedOnB(ann2))
+	if ids := searched(name1); len(ids) != 1 || ids[0] != id1 {
+		t.Fatalf("searching %q during the transfer: %v, want version 1", name1, ids)
+	}
+	if !strings.Contains(strings.ToLower(name1), strings.ToLower(name2)) {
+		if ids := searched(name2); len(ids) != 0 {
+			t.Fatalf("searching %q during the transfer: %v, want nothing", name2, ids)
+		}
+	}
 	// Version 1's measured size is still the one served; version 2,
 	// pending, has none yet.
 	if st, raw := served("/federation/received-assets/" + id1); st != http.StatusOK || geometryOf(raw) != "96x96" {
@@ -288,6 +317,16 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	}
 	if ids := listed(); len(ids) != 1 || ids[0] != id2 {
 		t.Fatalf("listed after the replacement: %v, want version 2 only", ids)
+	}
+	// After the cutover, searching finds version 2 by its own name, and
+	// version 1's name finds only what version 2 also matches.
+	if ids := searched(name2); len(ids) != 1 || ids[0] != id2 {
+		t.Fatalf("searching %q after the replacement: %v, want version 2", name2, ids)
+	}
+	if !strings.Contains(strings.ToLower(name2), strings.ToLower(name1)) {
+		if ids := searched(name1); len(ids) != 0 {
+			t.Fatalf("searching %q after the replacement: %v, want nothing", name1, ids)
+		}
 	}
 	led := g.ledgerOnB(id2)
 	if len(led) == 0 || led[len(led)-1] != "ingestion/success/" {

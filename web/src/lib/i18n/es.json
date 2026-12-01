@@ -27,6 +27,14 @@
   },
   "account": {
     "title": "Cuenta",
+    "received": {
+      "search_label": "Buscar recursos recibidos",
+      "search_placeholder": "Nombre de archivo o título",
+      "search_submit": "Buscar",
+      "search_clear": "Borrar búsqueda",
+      "search_empty": "Nada de lo recibido coincide con «{q}».",
+      "search_hint": "La búsqueda mira el nombre de archivo de cada recurso y su título actual."
+    },
     "sections": {
       "profile": "Perfil",
       "preferences": "Preferencias",
