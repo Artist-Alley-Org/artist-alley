@@ -143,11 +143,25 @@ func (h *Handler) ListReceivedAssets(ctx context.Context, req openapi.ListReceiv
 		}
 		after, afterID = &t, id
 	}
+	term, refusal := searchTerm(req.Params.Q)
+	if refusal != "" {
+		return openapi.ListReceivedAssets400JSONResponse{
+			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: refusal},
+		}, nil
+	}
+	// The search (search.go), when asked for, is a conjunct of this same
+	// statement: after the viewing rule, before the order, cursor and limit.
+	args := []any{caller, after, afterID, limit + 1}
+	search := ""
+	if req.Params.Q != nil {
+		args = append(args, term)
+		search = searchSQL("$5")
+	}
 	rows, err := h.Pool.Query(ctx, `SELECT `+summaryCols+` `+summaryFrom+`
-		WHERE `+ViewableSQL("r", "$1")+`
+		WHERE `+ViewableSQL("r", "$1")+search+`
 		  AND ($2::timestamptz IS NULL OR (r.completed_at, r.id) < ($2::timestamptz, $3::uuid))
 		ORDER BY r.completed_at DESC, r.id DESC
-		LIMIT $4`, caller, after, afterID, limit+1)
+		LIMIT $4`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("receivedassets: list: %w", err)
 	}

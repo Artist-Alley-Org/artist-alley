@@ -906,6 +906,17 @@ paths:
         refusal would hide a later regrant, a cached record would outlive
         its grant. no-store keeps HTTP caches from storing a copy; it
         cannot recall bytes a client already received.
+
+        `q` narrows this same list, in the same statement, after the rule
+        above and before the order, the cursor and the limit (#1575). A
+        record matches when `q` is a case-insensitive literal substring of
+        its first original's file name as listed here, or of the title of
+        its current metadata snapshot, chosen exactly as the detail's
+        `current_metadata` is (a null title, or a snapshot the detail
+        withholds, matches nothing; no older snapshot and no declared
+        claim stands in). A record whose asset was withdrawn never
+        matches. Nothing is indexed or kept between requests. Receiver
+        only: no peer is asked.
       tags: [federation, account]
       security:
         - cookieAuth: []
@@ -918,6 +929,11 @@ paths:
         - name: cursor
           in: query
           required: false
+          schema: { type: string }
+        - name: q
+          in: query
+          required: false
+          description: Search text, trimmed of surrounding white space; 1 to 200 characters once trimmed, or 400. Keep the same `q` with a `cursor` to page through its results.
           schema: { type: string }
       responses:
         "200":

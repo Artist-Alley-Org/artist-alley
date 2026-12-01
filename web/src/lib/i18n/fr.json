@@ -252,6 +252,16 @@
   "demo": {
     "banner": "Démo en lecture seule. Vos modifications ne seront pas enregistrées."
   },
+  "account": {
+    "received": {
+      "search_label": "Rechercher dans les ressources reçues",
+      "search_placeholder": "Nom de fichier ou titre",
+      "search_submit": "Rechercher",
+      "search_clear": "Effacer la recherche",
+      "search_empty": "Aucune ressource reçue ne correspond à « {q} ».",
+      "search_hint": "La recherche porte sur le nom de fichier de chaque ressource et sur son titre actuel."
+    }
+  },
   "common": {
     "save": "Enregistrer",
     "cancel": "Annuler",

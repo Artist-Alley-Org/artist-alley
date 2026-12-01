@@ -322,6 +322,32 @@ type MetadataRevision struct {
 	ReceivedAt           time.Time
 }
 
+// CurrentSnapshotFrom is the one selection of an asset's current snapshot:
+// a " FROM ... LIMIT 1" tail over the aliases m (the kept snapshot) and r
+// (its revision), for the peer and asset given as SQL expressions. The
+// newest snapshot by its published time, then by activity URI, among
+// those bound to a version of the asset held here as complete or
+// superseded, with no tombstone kept for the asset. It is CurrentMetadata's
+// query, and the received list's search (receivedassets, #1575) matches
+// against exactly this snapshot, so the two cannot choose differently.
+//
+// Inside it, r is the revision: a caller embedding it in a statement with
+// its own alias r passes expressions that do not name that r.
+func CurrentSnapshotFrom(peerExpr, assetExpr string) string {
+	return `
+		  FROM federation_received_asset_metadata m
+		  JOIN federation_received_asset_revisions r ON r.id = m.revision_id
+		 WHERE r.peer_id = ` + peerExpr + ` AND r.origin_asset_uri = ` + assetExpr + `
+		   AND EXISTS (SELECT 1 FROM federation_received_assets a
+		                WHERE a.peer_id = r.peer_id AND a.origin_asset_uri = r.origin_asset_uri
+		                  AND a.version_uri = r.version_uri AND a.file_set_sha256 = r.file_set_sha256
+		                  AND a.state IN ('` + StateComplete + `', '` + StateSuperseded + `'))
+		   AND NOT EXISTS (SELECT 1 FROM federation_received_tombstones t
+		                    WHERE t.peer_id = r.peer_id AND t.origin_asset_uri = r.origin_asset_uri)
+		 ORDER BY m.published_seconds DESC, m.published_nanos DESC, r.activity_uri COLLATE "C" DESC
+		 LIMIT 1`
+}
+
 // CurrentMetadata returns the asset's current snapshot from peerID (the
 // file header), or nil when none is current. A snapshot of four nulls is
 // returned as one: it clears every claim, which is not the same as no
@@ -338,18 +364,8 @@ func (s *Service) CurrentMetadata(ctx context.Context, peerID uuid.UUID, assetUR
 	err := s.d.Pool.QueryRow(ctx, `SELECT r.id, r.peer_id, r.origin_asset_uri, r.activity_uri, r.actor_uri,
 		    m.snapshot, m.published_seconds, m.published_nanos, r.version_uri, r.file_set_sha256,
 		    m.origin_signer_key_id, m.origin_signature_algorithm, m.origin_signature_value,
-		    m.recipient_signer_key_id, m.received_at
-		  FROM federation_received_asset_metadata m
-		  JOIN federation_received_asset_revisions r ON r.id = m.revision_id
-		 WHERE r.peer_id = $1 AND r.origin_asset_uri = $2
-		   AND EXISTS (SELECT 1 FROM federation_received_assets a
-		                WHERE a.peer_id = r.peer_id AND a.origin_asset_uri = r.origin_asset_uri
-		                  AND a.version_uri = r.version_uri AND a.file_set_sha256 = r.file_set_sha256
-		                  AND a.state IN ('`+StateComplete+`', '`+StateSuperseded+`'))
-		   AND NOT EXISTS (SELECT 1 FROM federation_received_tombstones t
-		                    WHERE t.peer_id = r.peer_id AND t.origin_asset_uri = r.origin_asset_uri)
-		 ORDER BY m.published_seconds DESC, m.published_nanos DESC, r.activity_uri COLLATE "C" DESC
-		 LIMIT 1`, peerID, assetURI).Scan(&m.RevisionID, &m.PeerID, &m.AssetURI, &m.ActivityURI, &m.ActorURI,
+		    m.recipient_signer_key_id, m.received_at`+
+		CurrentSnapshotFrom("$1", "$2"), peerID, assetURI).Scan(&m.RevisionID, &m.PeerID, &m.AssetURI, &m.ActivityURI, &m.ActorURI,
 		&snap, &m.PublishedSeconds, &m.PublishedNanos, &m.VersionURI, &m.FileSetSHA256,
 		&m.OriginSignerKeyID, &m.OriginSignatureAlgorithm, &m.OriginSignatureValue, &m.RecipientSignerKeyID, &m.ReceivedAt)
 	if errors.Is(err, pgx.ErrNoRows) {

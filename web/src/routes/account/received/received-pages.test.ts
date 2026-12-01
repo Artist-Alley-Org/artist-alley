@@ -15,7 +15,7 @@
 // assets), the previous record and its link disappear at once and a late
 // answer for the old id never overwrites the new one.
 
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const ID = '7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c';
@@ -64,17 +64,40 @@ type Answer = { data?: unknown; error?: unknown; response: { status: number } };
 const ok = (data: unknown): Answer => ({ data, error: undefined, response: { status: 200 } });
 const gone = (): Answer => ({ data: undefined, error: { error: 'received asset not found' }, response: { status: 404 } });
 
+type ListQuery = { limit?: number; cursor?: string; q?: string };
+
 const state = vi.hoisted(() => ({
   list: [] as unknown[],
+  // When set, the list GET answers this (a value or a promise) for the query.
+  listAnswer: null as null | ((q: ListQuery) => unknown),
+  listAsked: [] as ListQuery[],
   // id -> the answer (or a promise of it) the detail GET returns.
   detail: new Map<string, Answer | Promise<Answer>>(),
   asked: [] as string[],
+  page: { params: { id: '7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c' }, url: new URL('http://x/account/received') },
+  gotos: [] as { url: string; opts: unknown }[],
+  // The afterNavigate callbacks of the mounted page.
+  after: [] as (() => void)[],
+  // What goto does with a navigation: commits it, rejects it (a failed or
+  // aborted navigation), resolves without committing it (a cancelled one),
+  // or holds it until the test releases it.
+  navMode: 'commit' as 'commit' | 'reject' | 'cancel' | 'hold',
+  held: [] as (() => void)[],
+  // A navigation committing to url, as SvelteKit does it for goto, a link
+  // or back and forward: the address changes, then afterNavigate runs.
+  commit(url: string): void {
+    this.page.url = new URL(url, this.page.url);
+    for (const fn of this.after) fn();
+  },
 }));
 
 vi.mock('$api/client', () => ({
   api: {
-    GET: async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+    GET: async (path: string, opts?: { params?: { path?: { id?: string }; query?: ListQuery } }) => {
       if (path === '/federation/received-assets') {
+        const q = { ...(opts?.params?.query ?? {}) };
+        state.listAsked.push(q);
+        if (state.listAnswer) return await state.listAnswer(q);
         return { data: { items: state.list }, error: undefined, response: { status: 200 } };
       }
       const id = opts?.params?.path?.id ?? '';
@@ -84,7 +107,37 @@ vi.mock('$api/client', () => ({
   },
 }));
 
-vi.mock('$app/state', () => ({ page: { params: { id: '7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c' }, url: new URL('http://x/') } }));
+vi.mock('$app/state', () => ({ page: state.page }));
+
+// SvelteKit runs an afterNavigate callback once the page has mounted and
+// again after each navigation that commits. goto is recorded and, per
+// state.navMode, commits (the address changes, then the callbacks run),
+// rejects, resolves without committing, or waits to be released.
+vi.mock('$app/navigation', () => ({
+  afterNavigate: (fn: () => void) => {
+    state.after.push(fn);
+    queueMicrotask(fn);
+  },
+  goto: (url: string, opts?: unknown): Promise<void> => {
+    state.gotos.push({ url, opts });
+    switch (state.navMode) {
+      case 'reject':
+        return Promise.reject(new Error('navigation aborted'));
+      case 'cancel':
+        return Promise.resolve();
+      case 'hold':
+        return new Promise<void>((resolve) =>
+          state.held.push(() => {
+            state.commit(url);
+            resolve();
+          }),
+        );
+      default:
+        state.commit(url);
+        return Promise.resolve();
+    }
+  },
+}));
 
 vi.mock('$stores/lang.svelte', () => ({ t: (key: string) => key }));
 
@@ -102,8 +155,15 @@ function deferred(): { promise: Promise<Answer>; resolve: (a: Answer) => void } 
 
 beforeEach(() => {
   state.list = [];
+  state.listAnswer = null;
+  state.listAsked = [];
   state.detail = new Map();
   state.asked = [];
+  state.page.url = new URL('http://x/account/received');
+  state.gotos = [];
+  state.after = [];
+  state.navMode = 'commit';
+  state.held = [];
 });
 
 describe('/account/received (rendered)', () => {
@@ -121,6 +181,253 @@ describe('/account/received (rendered)', () => {
   it('says so when nothing was received', async () => {
     render(ListPage);
     await waitFor(() => expect(screen.getByTestId('received-empty')).toBeTruthy());
+  });
+});
+
+// The page's search reads its query only from the committed address: a
+// navigation the mock does not commit (rejected, cancelled or still held)
+// must leave the shown results, and their next page, with the old address.
+describe('/account/received search (rendered, #1575)', () => {
+  const answer = (items: unknown[], next: string | null = null): Answer => ({
+    data: { items, next_cursor: next },
+    error: undefined,
+    response: { status: 200 },
+  });
+  const refused = (reason: string): Answer => ({ data: undefined, error: { error: reason }, response: { status: 400 } });
+  const ids = (c: HTMLElement) =>
+    [...c.querySelectorAll<HTMLAnchorElement>('[data-testid="received-item"]')].map((a) => a.getAttribute('href'));
+  const box = (c: HTMLElement) => c.querySelector<HTMLInputElement>('[data-testid="received-search-input"]');
+  const clearButton = (c: HTMLElement) => c.querySelector<HTMLButtonElement>('[data-testid="received-search-clear"]');
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+
+  async function submit(c: HTMLElement, text: string): Promise<void> {
+    const input = box(c);
+    expect(input).not.toBeNull();
+    await fireEvent.input(input as HTMLInputElement, { target: { value: text } });
+    await fireEvent.submit(c.querySelector('[data-testid="received-search"]') as HTMLFormElement);
+  }
+
+  it('has a labelled search box with no length attribute, and no clear button without a query', async () => {
+    const { container } = render(ListPage);
+    await waitFor(() => expect(state.listAsked.length).toBe(1));
+    const input = box(container);
+    expect(input?.hasAttribute('maxlength')).toBe(false);
+    expect(input?.getAttribute('type')).toBe('search');
+    expect(screen.getByLabelText('account.received.search_label')).toBe(input);
+    expect(container.querySelector('[data-testid="received-search"]')?.getAttribute('role')).toBe('search');
+    expect(clearButton(container)).toBeNull();
+    expect(state.listAsked).toEqual([{ limit: 50 }]);
+  });
+
+  it('submitting navigates with the trimmed q, keeping the other parameters and the fragment, and loads it once committed', async () => {
+    state.page.url = new URL('http://x/account/received?tab=mine&sort=new%20est#frag');
+    state.listAnswer = (q) => answer(q.q === 'harbour dusk' ? [summary(ID, 'harbour.jpg')] : [summary(ID, 'harbour.jpg'), summary(ID2, 'other.png')]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toHaveLength(2));
+    await submit(container, '  harbour dusk  ');
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    expect(state.gotos).toEqual([{ url: '/account/received?tab=mine&sort=new%20est&q=harbour%20dusk#frag', opts: { reset: false } }]);
+    expect(state.page.url.searchParams.get('q')).toBe('harbour dusk');
+    expect(state.listAsked).toEqual([{ limit: 50 }, { limit: 50, q: 'harbour dusk' }]);
+    // Submitting the committed query again neither navigates nor reloads.
+    await submit(container, 'harbour dusk ');
+    await settle();
+    expect(state.gotos).toHaveLength(1);
+    expect(state.listAsked).toHaveLength(2);
+  });
+
+  it('a new query replaces q in place and leaves everything else in the address as it was', async () => {
+    state.page.url = new URL('http://x/account/received?tab=mine&q=old&view=list#frag');
+    state.listAnswer = () => answer([]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(state.listAsked).toEqual([{ limit: 50, q: 'old' }]));
+    await submit(container, 'new & more');
+    await waitFor(() => expect(state.listAsked.at(-1)).toEqual({ limit: 50, q: 'new & more' }));
+    expect(state.gotos.map((g) => g.url)).toEqual(['/account/received?tab=mine&q=new%20%26%20more&view=list#frag']);
+  });
+
+  it('a q in the URL loads that search, says when nothing matches, and Clear returns to the full list keeping the rest of the address', async () => {
+    state.page.url = new URL('http://x/account/received?q=nothing%20here&tab=mine#frag');
+    state.listAnswer = (q) => answer(q.q ? [] : [summary(ID, 'harbour.jpg')]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(container.querySelector('[data-testid="received-search-empty"]')).not.toBeNull());
+    expect(container.querySelector('[data-testid="received-empty"]')).toBeNull();
+    expect(state.listAsked[0]).toEqual({ limit: 50, q: 'nothing here' });
+    expect(box(container)?.value).toBe('nothing here');
+    await fireEvent.click(clearButton(container) as HTMLButtonElement);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    expect(state.gotos.map((g) => g.url)).toEqual(['/account/received?tab=mine#frag']);
+    expect(state.listAsked.at(-1)).toEqual({ limit: 50 });
+    expect(box(container)?.value).toBe('');
+    expect(clearButton(container)).toBeNull();
+  });
+
+  it('back and forward load the query of the address they commit, with no navigation of their own', async () => {
+    state.listAnswer = (q) => answer(q.q === 'harbour' ? [summary(ID, 'harbour.jpg')] : [summary(ID, 'harbour.jpg'), summary(ID2, 'other.png')]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toHaveLength(2));
+    await submit(container, 'harbour');
+    await waitFor(() => expect(ids(container)).toHaveLength(1));
+    state.commit('/account/received'); // back
+    await waitFor(() => expect(ids(container)).toHaveLength(2));
+    expect(box(container)?.value).toBe('');
+    expect(clearButton(container)).toBeNull();
+    state.commit('/account/received?q=harbour'); // forward
+    await waitFor(() => expect(ids(container)).toHaveLength(1));
+    expect(box(container)?.value).toBe('harbour');
+    expect(state.listAsked).toEqual([{ limit: 50 }, { limit: 50, q: 'harbour' }, { limit: 50 }, { limit: 50, q: 'harbour' }]);
+    expect(state.gotos).toHaveLength(1);
+  });
+
+  it('a rejected navigation leaves the results of the address still shown, and asks for nothing', async () => {
+    state.listAnswer = (q) => answer(q.q ? [summary(ID2, 'night.png')] : [summary(ID, 'harbour.jpg')]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    state.navMode = 'reject';
+    await submit(container, 'night');
+    await settle();
+    expect(state.gotos.map((g) => g.url)).toEqual(['/account/received?q=night']);
+    expect(state.page.url.search).toBe('');
+    expect(state.listAsked).toEqual([{ limit: 50 }]);
+    expect(ids(container)).toEqual([`/account/received/${ID}`]);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(clearButton(container)).toBeNull();
+    // Trying again once navigation works loads the query.
+    state.navMode = 'commit';
+    await submit(container, 'night');
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID2}`]));
+  });
+
+  it('a cancelled navigation keeps the results and their next page with the old address', async () => {
+    state.page.url = new URL('http://x/account/received?q=harbour');
+    state.listAnswer = (q) =>
+      q.cursor === 'c1' ? answer([summary(ID2, 'harbour-2.png')]) : answer(q.q === 'harbour' ? [summary(ID, 'harbour.jpg')] : [], q.q === 'harbour' ? 'c1' : null);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toHaveLength(1));
+    state.navMode = 'cancel';
+    await submit(container, 'night');
+    await settle();
+    expect(state.gotos).toHaveLength(1);
+    expect(state.listAsked).toEqual([{ limit: 50, q: 'harbour' }]);
+    expect(ids(container)).toEqual([`/account/received/${ID}`]);
+    expect(clearButton(container)).not.toBeNull();
+    await fireEvent.click(screen.getByText('account.received.load_more'));
+    await waitFor(() => expect(ids(container)).toHaveLength(2));
+    expect(state.listAsked.at(-1)).toEqual({ limit: 50, cursor: 'c1', q: 'harbour' });
+  });
+
+  it('while a navigation is pending the old results stay, and the new query loads only when it commits', async () => {
+    state.listAnswer = (q) => answer(q.q === 'night' ? [summary(ID2, 'night.png')] : [summary(ID, 'harbour.jpg')]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    state.navMode = 'hold';
+    await submit(container, 'night');
+    await settle();
+    expect(state.listAsked).toEqual([{ limit: 50 }]);
+    expect(ids(container)).toEqual([`/account/received/${ID}`]);
+    state.held.shift()?.();
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID2}`]));
+    expect(state.listAsked.at(-1)).toEqual({ limit: 50, q: 'night' });
+  });
+
+  it('a committed new query drops the old results at once, and a late answer for the old query never replaces the new one', async () => {
+    const slow = deferred();
+    state.listAnswer = (q) => (q.q === 'old' ? slow.promise : answer(q.q === 'new' ? [summary(ID2, 'new.png')] : [summary(ID, 'first.jpg')]));
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    await submit(container, 'old');
+    await waitFor(() => expect(ids(container)).toEqual([]));
+    expect(screen.getByText('common.loading')).toBeTruthy();
+    await submit(container, 'new');
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID2}`]));
+    slow.resolve(answer([summary(ID, 'old.jpg')]));
+    await settle();
+    expect(ids(container)).toEqual([`/account/received/${ID2}`]);
+    expect(container.textContent).not.toContain('old.jpg');
+  });
+
+  it('a late first page for an address left by back never replaces the page it went back to', async () => {
+    const slow = deferred();
+    state.listAnswer = (q) => (q.q === 'slow' ? slow.promise : answer([summary(ID, 'all.jpg')]));
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toHaveLength(1));
+    await submit(container, 'slow');
+    await waitFor(() => expect(ids(container)).toEqual([]));
+    state.commit('/account/received'); // back
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    slow.resolve(answer([summary(ID2, 'slow.png')]));
+    await settle();
+    expect(ids(container)).toEqual([`/account/received/${ID}`]);
+  });
+
+  it('load more keeps the committed query and appends its next page', async () => {
+    state.page.url = new URL('http://x/account/received?q=harbour');
+    state.listAnswer = (q) =>
+      q.cursor === 'c1' ? answer([summary(ID2, 'harbour-2.png')]) : answer([summary(ID, 'harbour.jpg')], 'c1');
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toHaveLength(1));
+    await fireEvent.click(screen.getByText('account.received.load_more'));
+    await waitFor(() => expect(ids(container)).toHaveLength(2));
+    expect(state.listAsked).toEqual([
+      { limit: 50, q: 'harbour' },
+      { limit: 50, cursor: 'c1', q: 'harbour' },
+    ]);
+  });
+
+  it('a next page loaded for an older query is never appended once the query changes', async () => {
+    const more = deferred();
+    state.page.url = new URL('http://x/account/received?q=harbour');
+    state.listAnswer = (q) =>
+      q.cursor === 'c1' ? more.promise : answer(q.q === 'night' ? [summary(ID2, 'night.png')] : [summary(ID, 'harbour.jpg')], q.q === 'harbour' ? 'c1' : null);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toHaveLength(1));
+    await fireEvent.click(screen.getByText('account.received.load_more'));
+    await submit(container, 'night');
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID2}`]));
+    more.resolve(answer([summary(ID, 'harbour-older.jpg')]));
+    await settle();
+    expect(ids(container)).toEqual([`/account/received/${ID2}`]);
+    expect(container.textContent).not.toContain('harbour-older.jpg');
+    expect(screen.queryByText('account.received.load_more')).toBeNull();
+  });
+
+  it('an explicitly empty q is sent as it is and answered by the server, unlike an absent one, and Clear removes it', async () => {
+    state.page.url = new URL('http://x/account/received?q=');
+    state.listAnswer = (q) => ('q' in q ? refused('q must be 1 to 200 characters') : answer([summary(ID, 'harbour.jpg')]));
+    const { container } = render(ListPage);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('q must be 1 to 200 characters'));
+    expect(state.listAsked).toEqual([{ limit: 50, q: '' }]);
+    expect(clearButton(container)).not.toBeNull();
+    await fireEvent.click(clearButton(container) as HTMLButtonElement);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    expect(state.gotos.map((g) => g.url)).toEqual(['/account/received']);
+    expect(state.listAsked.at(-1)).toEqual({ limit: 50 });
+  });
+
+  it("a refused query shows the server's reason, and a blank box clears the filter", async () => {
+    state.page.url = new URL('http://x/account/received?q=x');
+    state.listAnswer = (q) => (q.q ? refused('q must be 1 to 200 characters') : answer([summary(ID, 'harbour.jpg')]));
+    const { container } = render(ListPage);
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('q must be 1 to 200 characters'));
+    await submit(container, '   ');
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    expect(state.gotos.map((g) => g.url)).toEqual(['/account/received']);
+    expect(state.listAsked.at(-1)).toEqual({ limit: 50 });
+  });
+
+  it('a query of 200 characters outside the Basic Multilingual Plane is sent whole', async () => {
+    const q = '😀𝄞'.repeat(100);
+    expect([...q]).toHaveLength(200);
+    expect(q.length).toBe(400);
+    state.listAnswer = (asked) => answer(asked.q === q ? [summary(ID2, 'emoji.png')] : [summary(ID, 'harbour.jpg')]);
+    const { container } = render(ListPage);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID}`]));
+    await submit(container, ` ${q} `);
+    await waitFor(() => expect(ids(container)).toEqual([`/account/received/${ID2}`]));
+    expect(box(container)?.value).toBe(q);
+    expect(state.gotos.map((g) => g.url)).toEqual([`/account/received?q=${encodeURIComponent(q)}`]);
+    expect(state.page.url.searchParams.get('q')).toBe(q);
+    expect(state.listAsked.at(-1)).toEqual({ limit: 50, q });
   });
 });
 
