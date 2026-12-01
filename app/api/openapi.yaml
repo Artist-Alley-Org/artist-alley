@@ -1028,6 +1028,70 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
 
+  /federation/received-assets/{id}/manifest:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getReceivedAssetManifest
+      summary: A IIIF Presentation 3.0 manifest of a received asset (#1575)
+      description: |
+        The record's verified originals as IIIF Presentation 3.0 canvases,
+        under the same rule as the detail: signed in, the current complete
+        version, the `public` tier, a connected and enabled sending peer,
+        and a live, unexpired grant of the asset that is peer-wide or names
+        the caller. The rule is evaluated in the query that reads the
+        canvases, on this request; nothing is cached. Received records are
+        never served on the anonymous `/iiif` mount (ADR 0104).
+
+        Each canvas is one verified original that this instance measured
+        (`pixel_width` and `pixel_height` on `ReceivedAssetFile`), in
+        file-position order; an original that was not measured has no
+        canvas. A canvas id is
+        `{base}/api/v1/federation/received-assets/{id}/canvas/{position}`:
+        scoped to this version's record and the file's position in it, so
+        an omitted file or a later version never renumbers it. Canvases
+        are embedded and their ids are not served separately. They carry
+        identity and bounds only, for later rendering and annotation: no
+        painting annotation, image service or byte link, and no sender
+        metadata. The size is the header measurement, not a promise that
+        the image renders. Ids are absolute under this instance's
+        configured site base URL, never one taken from the request.
+
+        Every refusal is the same 404: no such record, pending or rejected,
+        an earlier version a later one replaced, a `team` record, not
+        granted to the caller, or a record with no measured original. A
+        withdrawn record answers the same 410 notice as the detail to a
+        caller who could view it.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The manifest, with at least one canvas.
+          headers:
+            Cache-Control:
+              description: Always `no-store`, as on every refusal of these routes. Each answer is decided on its request and no HTTP cache may store it.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetManifest" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: |
+            The origin withdrew this asset (spec v1 §17.3). Given only to a
+            caller who could view the record while its grant lasts (the same
+            signed-in, public-tier, connected-peer and live-grant rule as a
+            200); anyone else gets the same 404, so the notice reveals
+            nothing. No manifest is served for a withdrawn record.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
+
   /federation/peers/visible:
     get:
       operationId: getFederationPeersVisible
@@ -23257,6 +23321,56 @@ components:
       additionalProperties:
         type: array
         items: { type: string }
+    ReceivedAssetManifest:
+      type: object
+      description: |
+        A IIIF Presentation 3.0 Manifest of a received version (#1575). Its
+        canvases describe identity and bounds only; they carry no painting
+        annotation.
+      required: ["@context", id, type, label, items]
+      properties:
+        "@context":
+          type: string
+          description: "Always `http://iiif.io/api/presentation/3/context.json`."
+        id:
+          type: string
+          format: uri
+          description: "`{base}/api/v1/federation/received-assets/{id}/manifest`, absolute under this instance's configured site base URL."
+        type:
+          type: string
+          enum: [Manifest]
+        label: { $ref: "#/components/schemas/ReceivedAssetMetadataLanguageMap" }
+        items:
+          type: array
+          minItems: 1
+          description: One canvas per measured verified original, in file-position order.
+          items: { $ref: "#/components/schemas/ReceivedAssetCanvas" }
+    ReceivedAssetCanvas:
+      type: object
+      description: |
+        One measured verified original as an embedded IIIF Canvas: its
+        identity and its measured bounds, for later rendering and
+        annotation. No painting annotation is included.
+      required: [id, type, label, width, height]
+      properties:
+        id:
+          type: string
+          format: uri
+          description: "`{base}/api/v1/federation/received-assets/{id}/canvas/{position}`: stable for this version's record and the file's position; not served separately."
+        type:
+          type: string
+          enum: [Canvas]
+        label: { $ref: "#/components/schemas/ReceivedAssetMetadataLanguageMap" }
+        width:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The original's measured width in pixels (`pixel_width`).
+        height:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The original's measured height in pixels (`pixel_height`).
     ReceivedAssetList:
       type: object
       required: [items]
