@@ -1440,7 +1440,13 @@ paths:
         - `object_kind`+`object_id`: "who has access to this object?"
         - `peer_id`: "what am I sharing with this peer?"
         - `grantor_user_ref`: "what shares did this user grant?"
-        Returns only ACTIVE shares. Gated on `system.admin`.
+        Returns only ACTIVE shares. Requires `federation.read` or
+        `system.admin`.
+
+        For a `system.admin` caller each share also carries `delivery`:
+        what this instance observed about sending the grant's aa:Share to
+        the share's own peer and recipient (#1583). It is omitted for
+        every other caller.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -1492,17 +1498,22 @@ paths:
         with the existing share.
 
         Permission: caller must own the object OR have
-        system.admin. Restricted objects require target_user_url
-        (NaCl envelope wrap needs a key).
+        system.admin. A share with no `target_user_url` is recorded for
+        any object, but restricted and embargoed content is only ever
+        sent encrypted to a named recipient whose key this instance
+        holds, on a peer that negotiated end-to-end encryption; without
+        that its aa:Share is not sent, and never in plaintext.
 
         `allow_original` (default false) is a separate permission to
         receive original files; see the field. 400 when it is set on a
         kind without files or on a restricted or embargoed asset; 404
         when it is set on an asset that does not exist.
 
-        Remote instances do not act on shares yet: today only likes and
-        comments take effect between paired instances (see the ArchivePub
-        overview, "What works today").
+        share-lifecycle-1 is what lets a peer process a grant and its
+        revocation; this instance is not told whether the peer applied
+        them. No original file moves between instances yet. Revoking
+        stops new access; it cannot take back anything the peer already
+        received.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -1546,6 +1557,13 @@ paths:
         copyright and credit fields (free text, context only).
         Same permission as granting: the object's owner, or
         `system.admin`.
+
+        With `peer_id`, a `system.admin` caller also gets
+        `delivery_forecast` (#1583): whether the grant's aa:Share would be
+        sent now, read from this instance's own records without changing
+        anything or contacting the peer. It is omitted for every other
+        caller and without `peer_id`, and it never affects whether the
+        grant is accepted.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -1561,6 +1579,16 @@ paths:
           in: query
           required: true
           schema: { type: string, format: uuid }
+        - name: peer_id
+          in: query
+          required: false
+          description: The peer the grant would go to. Needed for `delivery_forecast`.
+          schema: { type: string, format: uuid }
+        - name: target_user_url
+          in: query
+          required: false
+          description: The named recipient the grant would carry, as it would be stored. Omit for none.
+          schema: { type: string }
       responses:
         "200":
           description: Grant context.
@@ -23542,8 +23570,10 @@ components:
       type: object
       description: |
         One federation_shares row. Pairing alone shares nothing; each
-        row here is an explicit per-object grant. Remote instances do
-        not act on these grants yet.
+        row here is an explicit per-object grant. share-lifecycle-1 is
+        what lets a peer process the grant; this instance is not told
+        whether it applied it. `delivery` (system.admin only) says what
+        this instance observed about sending it.
       required:
         - id
         - grantor_user_ref
@@ -23604,6 +23634,107 @@ components:
             §7.5.7). Always the stored value; false for every share made
             without it. Independent of `scope` and of `allow_original`:
             neither implies the other.
+        delivery:
+          $ref: "#/components/schemas/FederationShareDelivery"
+
+    FederationShareDelivery:
+      type: object
+      description: |
+        What this instance observed about sending a share's grant (its
+        aa:Share, `granted_activity_id`) to the share's own peer and
+        recipient (#1583). Present on GET /admin/federation/shares for a
+        `system.admin` caller only. It reports this instance's own send,
+        never what the peer did with it: no state means the peer applied
+        the grant, found the recipient, or received any file.
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [pending, queued, delivered, refused, failed, cancelled, unknown]
+          x-enum-varnames:
+            - FederationShareDeliveryStatePending
+            - FederationShareDeliveryStateQueued
+            - FederationShareDeliveryStateDelivered
+            - FederationShareDeliveryStateRefused
+            - FederationShareDeliveryStateFailed
+            - FederationShareDeliveryStateCancelled
+            - FederationShareDeliveryStateUnknown
+          description: |
+            `pending`: recorded, not yet routed for sending.
+            `queued`: waiting for its first or next attempt.
+            `delivered`: the peer's inbox accepted it. Not that the peer
+            applied it.
+            `refused`: not sent, because the content's tier requires
+            encryption and encrypted delivery to this recipient was not
+            possible. Not retried automatically.
+            `failed`: sending stopped (rejected by the peer, retries used
+            up, or it could not be sent).
+            `cancelled`: the peer was defederated before delivery.
+            `unknown`: this instance has no record of how it was handled,
+            for example when dispatch decided not to queue it (that
+            decision is not kept as a delivery record).
+        encrypted:
+          type: boolean
+          description: Present only when `state` is `delivered`; whether it was sent encrypted.
+
+    FederationShareDeliveryForecast:
+      type: object
+      description: |
+        Whether a grant's aa:Share would be sent now, from this instance's
+        own records (#1583): the peer's state and stored negotiation, the
+        object's tier as dispatch resolves it, whether this instance can
+        encrypt, whether it already holds a named recipient's key and, for
+        an encrypted send, whether the granting user has a current key
+        record. Each is read only when the outcome depends on it. A
+        snapshot of readiness, not a promise: the key record is checked to
+        exist, not used, so whether encrypting and sending work is only
+        known when it is sent, and the share list reports what happened.
+        Even a delivered grant does not show that the peer applied it.
+      required: [outcome]
+      properties:
+        outcome:
+          type: string
+          enum: [encrypted, plaintext, not_sent, unknown]
+          x-enum-varnames:
+            - FederationShareDeliveryForecastOutcomeEncrypted
+            - FederationShareDeliveryForecastOutcomePlaintext
+            - FederationShareDeliveryForecastOutcomeNotSent
+            - FederationShareDeliveryForecastOutcomeUnknown
+          description: |
+            `encrypted`: every input checked allows sending it encrypted.
+            `plaintext`: it would be sent unencrypted; its tier allows it.
+            `not_sent`: it would not be sent; `reason` says why.
+            `unknown`: something needed could not be read.
+        reason:
+          type: string
+          enum:
+            - peer_unavailable
+            - share_profile_not_negotiated
+            - encryption_unavailable
+            - peer_without_encryption
+            - no_named_recipient
+            - recipient_key_missing
+          x-enum-varnames:
+            - FederationShareDeliveryForecastReasonPeerUnavailable
+            - FederationShareDeliveryForecastReasonShareProfileNotNegotiated
+            - FederationShareDeliveryForecastReasonEncryptionUnavailable
+            - FederationShareDeliveryForecastReasonPeerWithoutEncryption
+            - FederationShareDeliveryForecastReasonNoNamedRecipient
+            - FederationShareDeliveryForecastReasonRecipientKeyMissing
+          description: |
+            Present only when `outcome` is `not_sent`.
+            `peer_unavailable`: the peer is not enabled and connected.
+            `share_profile_not_negotiated`: the peer did not negotiate
+            share-lifecycle-1, so it is not sent shares.
+            `encryption_unavailable`: the tier requires encryption and
+            this instance cannot encrypt it now (no at-rest key loaded, or
+            no current key record for the granting user).
+            `peer_without_encryption`: the tier requires encryption and the
+            peer did not negotiate end-to-end encryption.
+            `no_named_recipient`: the tier requires encryption, which needs
+            a named recipient.
+            `recipient_key_missing`: the tier requires encryption and this
+            instance does not hold the named recipient's key.
 
     FederationShareGrantContext:
       type: object
@@ -23620,6 +23751,8 @@ components:
           type: string
           enum: [asset, post, collection, workspace, brand_kit]
         object_id: { type: string, format: uuid }
+        delivery_forecast:
+          $ref: "#/components/schemas/FederationShareDeliveryForecast"
         title:
           type: string
           nullable: true

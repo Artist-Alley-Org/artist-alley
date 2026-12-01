@@ -1671,14 +1671,17 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// go in plaintext and restricted / embargo / unresolved rows
 	// are refused (outbox.ChoosePathFor, #1525). The tier used is
 	// rechecked against the object just before each send.
-	wireOutboxDeliveryEncryption(s.outboxDelivery, pool, s.peers,
-		func(ctx context.Context, actorURI string) ([]byte, int32, error) {
-			k, err := remoteHandler.GetEncryptionKey(ctx, actorURI)
-			if err != nil {
-				return nil, 0, err
-			}
-			return k.Key[:], k.Version, nil
-		}, auditRec)
+	recipientEncKey := func(ctx context.Context, actorURI string) ([]byte, int32, error) {
+		k, err := remoteHandler.GetEncryptionKey(ctx, actorURI)
+		if err != nil {
+			return nil, 0, err
+		}
+		return k.Key[:], k.Version, nil
+	}
+	wireOutboxDeliveryEncryption(s.outboxDelivery, pool, s.peers, recipientEncKey, auditRec)
+	// #1583: the grant form's pre-grant delivery forecast reads the same
+	// inputs dispatch and delivery use, through the same lookups.
+	s.sharesAdmin.SetDeliveryForecast(deliveryForecastObserver(pool, s.peers, recipientEncKey, atrest.Initialised))
 	// Cross-package "who owns this post?" lookup so inbound
 	// Like/Comment can fire the post-author notification
 	// without social importing posts (which already imports
@@ -2291,6 +2294,86 @@ func wireOutboxDeliveryEncryption(w *outbox.Worker, pool *pgxpool.Pool, peers *p
 	w.SetRecipientEncKey(recipientKey)
 	w.SetAudit(auditRec)
 	w.SetSensitivityLookup(outboxSensitivityLookup(pool))
+}
+
+// deliveryForecastObserver builds, for the grant form's delivery forecast
+// (#1583), a probe over the inputs the dispatcher and the delivery worker
+// would use for a grant's aa:Share now. Building it reads nothing; each
+// read runs only when shares.DecideForecast reaches the step that needs
+// it. Every read is local: nothing is written or queued, no peer is
+// contacted and no key is refreshed.
+//
+//   - Peer: the registry the worker reads (enabled, connected, and the
+//     stored negotiation: share-lifecycle-1 and end-to-end encryption). A
+//     peer that does not exist is not usable.
+//   - Tier: exactly as the dispatcher resolves it. An object the lookup
+//     cannot resolve (an unsupported kind, a missing object) is
+//     outbox.SensitivityUnresolved, never public; a failed read is an
+//     error.
+//   - RecipientKey: whether this instance already holds the named
+//     recipient's key, through the worker's own reader (local records
+//     only). Absent, unknown and malformed keys are "not held"; any other
+//     failure is an error.
+//   - SenderKey: whether the grantor has a current wrapped key record
+//     (the worker's sender-key condition). Its presence only: it is not
+//     unwrapped here, so it says nothing about whether sealing will work.
+//   - LocalEncryption: the resolver's at-rest check, in memory.
+func deliveryForecastObserver(pool *pgxpool.Pool, peers *peer.Registry, recipientKey outbox.RecipientEncKeyFunc, localEncryption func() bool) shares.ForecastObserver {
+	return func(_ context.Context, q shares.ForecastQuery) shares.ForecastProbe {
+		return shares.ForecastProbe{
+			LocalEncryption: localEncryption(),
+			Recipient:       q.Recipient,
+			Peer: func(ctx context.Context) (shares.ForecastPeer, error) {
+				p, err := peers.ByID(ctx, q.PeerID)
+				switch {
+				case errors.Is(err, peer.ErrPeerNotFound):
+					return shares.ForecastPeer{}, nil
+				case err != nil:
+					return shares.ForecastPeer{}, fmt.Errorf("forecast: peer: %w", err)
+				}
+				return shares.ForecastPeer{
+					Usable:         p.Enabled && p.Status == federation.PeerStatusConnected,
+					ShareLifecycle: p.Capabilities.Has(peer.CapShareLifecycle1),
+					E2E:            p.Capabilities.SupportsE2E(),
+				}, nil
+			},
+			Tier: func(ctx context.Context) (outbox.Sensitivity, error) {
+				// The share kind names the activity's object kind (emit.Share).
+				tier, err := objectSensitivity(ctx, pool, string(q.ObjectKind), q.ObjectID)
+				switch {
+				case err == nil && tier != "":
+					return outbox.Sensitivity(tier), nil
+				case err == nil, errors.Is(err, pgx.ErrNoRows), errors.Is(err, errSensitivityKindUnsupported):
+					return outbox.SensitivityUnresolved, nil
+				}
+				return "", fmt.Errorf("forecast: tier: %w", err)
+			},
+			RecipientKey: func(ctx context.Context) (bool, error) {
+				if recipientKey == nil {
+					return false, nil
+				}
+				_, _, err := recipientKey(ctx, q.Recipient)
+				switch {
+				case err == nil:
+					return true, nil
+				case errors.Is(err, remote.ErrNoEncryptionKey), errors.Is(err, remote.ErrNoActor), errors.Is(err, remote.ErrEncryptionKeyMalformed):
+					return false, nil
+				}
+				return false, fmt.Errorf("forecast: recipient key: %w", err)
+			},
+			SenderKey: func(ctx context.Context) (bool, error) {
+				var has bool
+				if err := pool.QueryRow(ctx, `
+					SELECT EXISTS (SELECT 1 FROM federation_user_keys
+					                WHERE user_ref = $1 AND is_current = TRUE
+					                  AND version >= 1 AND octet_length(private_key_enc) > 0)`,
+					q.GrantorRef).Scan(&has); err != nil {
+					return false, fmt.Errorf("forecast: sender key record: %w", err)
+				}
+				return has, nil
+			},
+		}
+	}
 }
 
 // inboxSensitivityLookup returns the per-object sensitivity

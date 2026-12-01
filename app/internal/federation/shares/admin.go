@@ -74,6 +74,10 @@ type AdminHandler struct {
 	pendingHandshakeCounter PendingHandshakeCounter
 	suggestionCounter       SuggestionCounter
 	peerDisplay             PeerDisplay
+
+	// forecast reads the inputs of the grant context's delivery
+	// forecast (#1583, delivery_forecast.go). Nil leaves it out.
+	forecast ForecastObserver
 }
 
 // NewAdminHandler wires the admin surface. All five callbacks
@@ -146,25 +150,65 @@ func (h *AdminHandler) ListFederationShares(
 			}
 			return nil, err
 		}
-		return openapi.ListFederationShares200JSONResponse(toShareList(shares)), nil
+		list, err := h.shareListFor(ctx, id, shares)
+		if err != nil {
+			return nil, err
+		}
+		return openapi.ListFederationShares200JSONResponse(list), nil
 	case req.Params.PeerId != nil:
 		shares, err := h.registry.ListByPeer(ctx, uuid.UUID(*req.Params.PeerId), limit)
 		if err != nil {
 			return nil, err
 		}
-		return openapi.ListFederationShares200JSONResponse(toShareList(shares)), nil
+		list, err := h.shareListFor(ctx, id, shares)
+		if err != nil {
+			return nil, err
+		}
+		return openapi.ListFederationShares200JSONResponse(list), nil
 	case req.Params.GrantorUserRef != nil:
 		shares, err := h.registry.ListByGrantor(ctx, *req.Params.GrantorUserRef, limit)
 		if err != nil {
 			return nil, err
 		}
-		return openapi.ListFederationShares200JSONResponse(toShareList(shares)), nil
+		list, err := h.shareListFor(ctx, id, shares)
+		if err != nil {
+			return nil, err
+		}
+		return openapi.ListFederationShares200JSONResponse(list), nil
 	}
 	return openapi.ListFederationShares400JSONResponse{
 		BadRequestJSONResponse: openapi.BadRequestJSONResponse{
 			Error: "exactly one filter required: (object_kind+object_id) | peer_id | grantor_user_ref",
 		},
 	}, nil
+}
+
+// shareListFor is the list body for the caller. A system.admin caller
+// also gets each share's observed grant delivery (#1583, DeliveryOf);
+// any other caller allowed to list (federation.read) gets the shares
+// exactly as before, with `delivery` omitted.
+func (h *AdminHandler) shareListFor(ctx context.Context, id *auth.Identity, in []Share) (openapi.FederationShareList, error) {
+	out := toShareList(in)
+	if len(in) == 0 || !id.Can(capAdmin) {
+		return out, nil
+	}
+	deliveries, err := h.registry.DeliveryOf(ctx, in)
+	if err != nil {
+		return openapi.FederationShareList{}, err
+	}
+	for i := range in {
+		d, ok := deliveries[in[i].ID]
+		if !ok {
+			continue
+		}
+		v := openapi.FederationShareDelivery{State: openapi.FederationShareDeliveryState(d.State)}
+		if d.State == DeliveryDelivered {
+			enc := d.Encrypted
+			v.Encrypted = &enc
+		}
+		out.Items[i].Delivery = &v
+	}
+	return out, nil
 }
 
 // --- POST /admin/federation/shares (grant) ------------------------------
@@ -746,6 +790,29 @@ func (h *AdminHandler) GetFederationShareGrantContext(
 		}
 	default:
 		refuse(openapi.FederationShareGrantContextOriginalRefusal("kind_without_bytes"))
+	}
+	// #1583: the pre-grant delivery forecast, for system.admin only and
+	// only for a chosen peer. An owner without system.admin gets the
+	// context above unchanged, with no further lookup. The forecast is
+	// advisory: GrantFederationShare does not read it.
+	if h.forecast != nil && req.Params.PeerId != nil && caller.Can(capAdmin) {
+		recipient := ""
+		if req.Params.TargetUserUrl != nil {
+			recipient = *req.Params.TargetUserUrl
+		}
+		f := h.forecastFor(ctx, ForecastQuery{
+			ObjectKind: kind,
+			ObjectID:   objectID,
+			PeerID:     uuid.UUID(*req.Params.PeerId),
+			Recipient:  recipient,
+			GrantorRef: caller.UserRef,
+		})
+		v := openapi.FederationShareDeliveryForecast{Outcome: openapi.FederationShareDeliveryForecastOutcome(f.Outcome)}
+		if f.Reason != ForecastReasonNone {
+			r := openapi.FederationShareDeliveryForecastReason(f.Reason)
+			v.Reason = &r
+		}
+		out.DeliveryForecast = &v
 	}
 	return openapi.GetFederationShareGrantContext200JSONResponse(out), nil
 }
