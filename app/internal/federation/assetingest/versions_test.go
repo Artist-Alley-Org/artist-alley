@@ -416,6 +416,76 @@ func TestVersions_AFailedSuccessorLeavesTheCurrentVersion(t *testing.T) {
 	})
 }
 
+// #1575 (migration 00109): each version keeps its own display validation.
+// Version 1, a PNG, is measured and not validated. While version 2, a
+// JPEG, is fetched it is pending with none; the completing transaction
+// writes it as validated, version 1 keeps its own row as it was, and a
+// withdrawal keeps both rows' values as retained data.
+func TestVersions_TheDisplayValidationFollowsTheCurrentVersion(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	shownOf := func(id uuid.UUID) string {
+		t.Helper()
+		var w *int32
+		var shown *string
+		var state string
+		if err := f.pool.QueryRow(ctx, `SELECT pixel_width, display_validated_by, state FROM federation_received_asset_files
+			WHERE received_asset_id = $1 AND role = 'original'`, id).Scan(&w, &shown, &state); err != nil {
+			t.Fatal(err)
+		}
+		g, v := "unmeasured", "unvalidated"
+		if w != nil {
+			g = "measured"
+		}
+		if shown != nil {
+			v = *shown
+		}
+		return state + " " + g + " " + v
+	}
+	a := &asset{id: uuid.New()}
+	a.uri = f.origin.srv.URL + "/assets/" + a.id.String()
+	p1 := imageSized(t, "png", 40, 30)
+	h1 := f.origin.add(p1)
+	a.files, a.hash = []map[string]any{fileEntry("original", h1, len(p1), "v1.png")}, []string{h1}
+	f.grant(f.peerID, a.uri, nil)
+	v1, err := f.receive(f.announceV(a, 1, a.files))
+	if err != nil || v1.State != assetingest.StateComplete {
+		t.Fatalf("version 1: %+v %v", v1, err)
+	}
+	if got := shownOf(v1.RecordID); got != "verified measured unvalidated" {
+		t.Fatalf("version 1: %s", got)
+	}
+
+	j2 := imageSized(t, "jpeg", 50, 20)
+	h2 := f.origin.add(j2)
+	s2, err := f.schedule(f.announceV(a, 2, []map[string]any{fileEntry("original", h2, len(j2), "v2.jpg")}))
+	if err != nil || s2.State != assetingest.StatePending {
+		t.Fatalf("version 2 scheduled: %+v %v", s2, err)
+	}
+	var during string
+	assetingest.SetAfterFetch(f.ingest, func() { during = shownOf(v1.RecordID) + " / " + shownOf(s2.RecordID) })
+	out2, err := f.process(s2.RecordID)
+	assetingest.SetAfterFetch(f.ingest, nil)
+	if err != nil || out2.State != assetingest.StateComplete {
+		t.Fatalf("version 2: %+v %v", out2, err)
+	}
+	if during != "verified measured unvalidated / pending unmeasured unvalidated" {
+		t.Fatalf("while version 2 was fetched: %s", during)
+	}
+	if g1, g2 := shownOf(v1.RecordID), shownOf(out2.RecordID); g1 != "verified measured unvalidated" ||
+		g2 != "verified measured "+assetingest.DisplayValidatedBy || f.chain(a) != "1:superseded 2:complete" {
+		t.Fatalf("after version 2: %s / %s, chain %s", g1, g2, f.chain(a))
+	}
+
+	if _, err := f.withdraw(f.deleteOf(a, f.tombstone(a, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if g1, g2 := shownOf(v1.RecordID), shownOf(out2.RecordID); g1 != "withdrawn measured unvalidated" ||
+		g2 != "withdrawn measured "+assetingest.DisplayValidatedBy {
+		t.Fatalf("after the withdrawal: %s / %s", g1, g2)
+	}
+}
+
 // #1575 (migration 00108): each version keeps its own measured geometry.
 // A pending successor has none and the current version keeps its own
 // while the successor is fetched; the completing transaction writes the

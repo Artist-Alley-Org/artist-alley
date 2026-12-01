@@ -2077,7 +2077,8 @@ BEGIN
        AND NEW.detected_by IS NOT DISTINCT FROM OLD.detected_by
        AND NEW.pixel_width IS NOT DISTINCT FROM OLD.pixel_width
        AND NEW.pixel_height IS NOT DISTINCT FROM OLD.pixel_height
-       AND NEW.geometry_by IS NOT DISTINCT FROM OLD.geometry_by THEN
+       AND NEW.geometry_by IS NOT DISTINCT FROM OLD.geometry_by
+       AND NEW.display_validated_by IS NOT DISTINCT FROM OLD.display_validated_by THEN
         IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'withdrawn') THEN
             RAISE EXCEPTION 'received asset file %/%: its record is not withdrawn (#1575)', OLD.received_asset_id, OLD."position"
                 USING ERRCODE = 'integrity_constraint_violation';
@@ -2087,6 +2088,7 @@ BEGIN
     IF OLD.role = 'access' AND OLD.state = 'not_transferred'
        AND NEW.detected_media_type IS NULL AND NEW.detected_by IS NULL
        AND NEW.pixel_width IS NULL AND NEW.pixel_height IS NULL AND NEW.geometry_by IS NULL
+       AND NEW.display_validated_by IS NULL
        AND ((NEW.state = 'not_transferred' AND NEW.access_failure_reason IS NOT NULL AND NEW.verified_at IS NULL)
             OR (NEW.state = 'verified' AND NEW.access_failure_reason IS NULL AND NEW.verified_at IS NOT NULL)) THEN
         IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'complete') THEN
@@ -4445,6 +4447,7 @@ CREATE TABLE public.federation_received_asset_files (
     pixel_width integer,
     pixel_height integer,
     geometry_by text,
+    display_validated_by text,
     CONSTRAINT federation_received_asset_files_pkey PRIMARY KEY (received_asset_id, "position"),
     CONSTRAINT federation_received_asset_files_received_asset_id_fkey FOREIGN KEY (received_asset_id) REFERENCES public.federation_received_assets(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_asset_files_position_check CHECK ("position" >= 0 AND "position" < 256),
@@ -4494,7 +4497,13 @@ CREATE TABLE public.federation_received_asset_files (
         ((pixel_width IS NULL) = (pixel_height IS NULL)) AND ((pixel_width IS NULL) = (geometry_by IS NULL))
         AND (pixel_width IS NULL OR (role = 'original'::text AND state = ANY (ARRAY['verified'::text, 'withdrawn'::text])
              AND pixel_width >= 1 AND pixel_width <= 65535 AND pixel_height >= 1 AND pixel_height <= 65535
-             AND octet_length(geometry_by) >= 1 AND octet_length(geometry_by) <= 128)))
+             AND octet_length(geometry_by) >= 1 AND octet_length(geometry_by) <= 128))),
+    -- The receiver's display validation of a verified original (00109):
+    -- only on a measured JPEG, bounded, kept on withdrawal.
+    CONSTRAINT federation_received_asset_files_display_check CHECK (
+        display_validated_by IS NULL OR (role = 'original'::text AND state = ANY (ARRAY['verified'::text, 'withdrawn'::text])
+             AND detected_media_type IS NOT DISTINCT FROM 'image/jpeg'::text AND pixel_width IS NOT NULL
+             AND octet_length(display_validated_by) >= 1 AND octet_length(display_validated_by) <= 128))
 );
 
 
@@ -4531,6 +4540,13 @@ COMMENT ON COLUMN public.federation_received_asset_files.pixel_height IS 'The re
 --
 
 COMMENT ON COLUMN public.federation_received_asset_files.geometry_by IS 'The measurement that produced pixel_width and pixel_height (#1575).';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.display_validated_by; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.display_validated_by IS 'The receiver''s display validation of a verified original (#1575, ADR 0104): the validation that decoded the whole image, here, to exactly pixel_width by pixel_height. Set with its verification, never changed; NULL when not validated, which says nothing else about the original.';
 
 
 --

@@ -801,6 +801,8 @@ type FederationReceivedAssetFile struct {
 	PixelHeight *int32
 	// The measurement that produced pixel_width and pixel_height (#1575).
 	GeometryBy *string
+	// The receiver's display validation of a verified original (#1575, ADR 0104): the validation that decoded the whole image, here, to exactly pixel_width by pixel_height. Set with its verification, never changed; NULL when not validated, which says nothing else about the original.
+	DisplayValidatedBy *string
 }
 
 // The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance's recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.

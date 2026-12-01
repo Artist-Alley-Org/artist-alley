@@ -16,6 +16,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -41,10 +44,32 @@ func (f *fx) manifestHandler(base string) *receivedassets.Handler {
 }
 
 // fileSpec is one entry of a multi-file record: an original (measured
-// when w and h are set) or a claim of another role.
+// when w and h are set; a JPEG, really encoded, when jpeg is set, and
+// display-validated when validated is set too, migration 00109) or a
+// claim of another role.
 type fileSpec struct {
-	role string
-	w, h int
+	role            string
+	w, h            int
+	jpeg, validated bool
+}
+
+func original(w, h int) fileSpec     { return fileSpec{role: "original", w: w, h: h} }
+func claim(role string) fileSpec     { return fileSpec{role: role} }
+func jpegOriginal(w, h int) fileSpec { return fileSpec{role: "original", w: w, h: h, jpeg: true} }
+func paintableJPEG(w, h int) fileSpec {
+	return fileSpec{role: "original", w: w, h: h, jpeg: true, validated: true}
+}
+func encodedJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = byte(i * 7)
+	}
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
 }
 
 // multi writes a record from p with the files in specs at positions 0..n,
@@ -52,6 +77,13 @@ type fileSpec struct {
 // original uploaded, pinned, verified, identified and (when given)
 // measured in the one transaction that completes the record.
 func (f *fx) multi(p peer, sensitivity, state string, specs ...fileSpec) record {
+	f.t.Helper()
+	r, _ := f.multiBodies(p, sensitivity, state, specs...)
+	return r
+}
+
+// multiBodies is multi, also returning each position's bytes.
+func (f *fx) multiBodies(p peer, sensitivity, state string, specs ...fileSpec) (record, [][]byte) {
 	f.t.Helper()
 	ctx := context.Background()
 	r := record{id: uuid.New(), peer: p}
@@ -61,10 +93,15 @@ func (f *fx) multi(p peer, sensitivity, state string, specs ...fileSpec) record 
 		size int
 	}
 	files := make([]held, len(specs))
+	bodies := make([][]byte, len(specs))
 	for i, s := range specs {
 		body := make([]byte, 2048)
 		_, _ = rand.Read(body)
 		copy(body, []byte("\x89PNG\r\n\x1a\n"))
+		if s.jpeg {
+			body = encodedJPEG(f.t, s.w, s.h)
+		}
+		bodies[i] = body
 		sum := sha256.Sum256(body)
 		files[i] = held{hex.EncodeToString(sum[:]), len(body)}
 		if s.role != "original" {
@@ -116,10 +153,18 @@ func (f *fx) multi(p peer, sensitivity, state string, specs ...fileSpec) record 
 				continue
 			}
 			var w, h *int
-			var by *string
+			var by, shown *string
 			if s.w > 0 {
 				gb := assetingest.GeometryBy
 				w, h, by = &specs[i].w, &specs[i].h, &gb
+			}
+			detected := "image/png"
+			if s.jpeg {
+				detected = "image/jpeg"
+			}
+			if s.validated {
+				dv := assetingest.DisplayValidatedBy
+				shown = &dv
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO storage_pins (object_hash, pin_subject_type, pin_subject_id)
 				VALUES ($2, 'federation_received_asset', $1::text)`, r.id, files[i].hash); err != nil {
@@ -129,9 +174,9 @@ func (f *fx) multi(p peer, sensitivity, state string, specs ...fileSpec) record 
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE federation_received_asset_files SET state = 'verified', verified_at = now(),
-				    detected_media_type = 'image/png', detected_by = 'net/http.DetectContentType',
-				    pixel_width = $3, pixel_height = $4, geometry_by = $5
-				  WHERE received_asset_id = $1 AND position = $2`, r.id, i, w, h, by); err != nil {
+				    detected_media_type = $6, detected_by = 'net/http.DetectContentType',
+				    pixel_width = $3, pixel_height = $4, geometry_by = $5, display_validated_by = $7
+				  WHERE received_asset_id = $1 AND position = $2`, r.id, i, w, h, by, detected, shown); err != nil {
 				return err
 			}
 		}
@@ -141,7 +186,7 @@ func (f *fx) multi(p peer, sensitivity, state string, specs ...fileSpec) record 
 	}); err != nil {
 		f.t.Fatalf("multi %s record: %v", state, err)
 	}
-	return r
+	return r, bodies
 }
 
 // manifestOf calls the handler for caller and record id.
@@ -198,11 +243,11 @@ func TestManifest_CanvasesOfTheMeasuredOriginalsInPositionOrder(t *testing.T) {
 	f := newFx(t)
 	h := f.manifestHandler(localBase + "/")
 	r := f.multi(f.peerA, "public", "complete",
-		fileSpec{"original", 640, 480},
-		fileSpec{"preservation", 0, 0},
-		fileSpec{"original", 0, 0},
-		fileSpec{"original", 90, 160},
-		fileSpec{"access", 0, 0})
+		original(640, 480),
+		claim("preservation"),
+		original(0, 0),
+		original(90, 160),
+		claim("access"))
 	f.grant(r, false, "", "")
 	if got := canvases(t, h, f.u1, r); got != "0:640x480,3:90x160" {
 		t.Fatalf("canvases %q", got)
@@ -259,7 +304,7 @@ func TestManifest_CanvasesOfTheMeasuredOriginalsInPositionOrder(t *testing.T) {
 func TestManifest_PendingSupersededAndTheSuccessor(t *testing.T) {
 	f := newFx(t)
 	h := f.manifestHandler(localBase)
-	pending := f.multi(f.peerA, "public", "pending", fileSpec{"original", 0, 0})
+	pending := f.multi(f.peerA, "public", "pending", original(0, 0))
 	f.grant(pending, true, "", "")
 	if got := canvases(t, h, f.u1, pending); got != "404" {
 		t.Fatalf("pending: %q, want 404", got)
@@ -458,6 +503,14 @@ func (m manifestRoute) GetReceivedAssetManifest(ctx context.Context, req openapi
 	return m.h.GetReceivedAssetManifest(ctx, req)
 }
 
+func (m manifestRoute) GetReceivedAssetOriginalAtPosition(ctx context.Context, req openapi.GetReceivedAssetOriginalAtPositionRequestObject) (openapi.GetReceivedAssetOriginalAtPositionResponseObject, error) {
+	return m.h.GetReceivedAssetOriginalAtPosition(ctx, req)
+}
+
+func (m manifestRoute) DownloadReceivedAssetOriginal(ctx context.Context, req openapi.DownloadReceivedAssetOriginalRequestObject) (openapi.DownloadReceivedAssetOriginalResponseObject, error) {
+	return m.h.DownloadReceivedAssetOriginal(ctx, req)
+}
+
 func routed(h *receivedassets.Handler) http.Handler {
 	r := chi.NewRouter()
 	r.Route("/api/v1", func(r chi.Router) {
@@ -522,6 +575,330 @@ func TestManifest_EveryAnswerOfTheRouteIsNoStore(t *testing.T) {
 	reason := "withdrawn"
 	f.withdraw(r, &reason)
 	if rec := get(srv, path, f.u1); rec.Code != http.StatusGone {
+		t.Fatalf("withdrawn: %d", rec.Code)
+	}
+}
+
+// paintings is "position>bodyURL" for each painted canvas of caller's
+// manifest of r, in order, after checking every painting's shape; "404"
+// or "410" for a refusal.
+func paintings(t *testing.T, h *receivedassets.Handler, caller int64, r record) string {
+	t.Helper()
+	got, ok := manifestOf(t, h, caller, r.id).(openapi.GetReceivedAssetManifest200JSONResponse)
+	if !ok {
+		return canvases(t, h, caller, r)
+	}
+	recordURL := localBase + "/api/v1/federation/received-assets/" + r.id.String()
+	var out []string
+	for _, c := range got.Body.Items {
+		if c.Items == nil {
+			continue
+		}
+		pages := *c.Items
+		if len(pages) != 1 || pages[0].Id != c.Id+"/page" || pages[0].Type != openapi.AnnotationPage || len(pages[0].Items) != 1 {
+			t.Fatalf("canvas %s pages %+v", c.Id, pages)
+		}
+		a := pages[0].Items[0]
+		pos := strings.TrimPrefix(c.Id, recordURL+"/canvas/")
+		if a.Id != c.Id+"/painting" || a.Type != openapi.Annotation || a.Motivation != openapi.Painting || a.Target != c.Id ||
+			a.Body.Id != recordURL+"/originals/"+pos || a.Body.Type != "Image" || a.Body.Format != openapi.Imagejpeg ||
+			a.Body.Width != c.Width || a.Body.Height != c.Height {
+			t.Fatalf("painting %+v on canvas %+v", a, c)
+		}
+		out = append(out, pos+">"+strings.TrimPrefix(a.Body.Id, recordURL))
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(out, ",")
+}
+
+// bytesAt is the byte route's answer for caller at position: "200" with
+// the body checked against want and every header, or the status.
+func bytesAt(t *testing.T, h *receivedassets.Handler, caller int64, r record, position int, want []byte) string {
+	t.Helper()
+	got, err := h.GetReceivedAssetOriginalAtPosition(as(caller), openapi.GetReceivedAssetOriginalAtPositionRequestObject{Id: r.id, Position: position})
+	if err != nil {
+		t.Fatalf("original %d of %s for %d: %v", position, r.id, caller, err)
+	}
+	switch o := got.(type) {
+	case openapi.GetReceivedAssetOriginalAtPosition200ImagejpegResponse:
+		b, _ := io.ReadAll(o.Body)
+		if c, ok := o.Body.(io.Closer); ok {
+			_ = c.Close()
+		}
+		noStore(t, "original at position", o.Headers.CacheControl)
+		if !bytes.Equal(b, want) || o.ContentLength != int64(len(want)) || o.Headers.XContentTypeOptions == nil || *o.Headers.XContentTypeOptions != "nosniff" ||
+			o.Headers.ContentSecurityPolicy == nil || *o.Headers.ContentSecurityPolicy != "default-src 'none'; sandbox; base-uri 'none'; form-action 'none'" {
+			t.Fatalf("original %d: %d bytes (want %d), length %d, headers %+v", position, len(b), len(want), o.ContentLength, o.Headers)
+		}
+		return "200"
+	case openapi.GetReceivedAssetOriginalAtPosition400JSONResponse:
+		return "400"
+	case openapi.GetReceivedAssetOriginalAtPosition404JSONResponse:
+		return "404"
+	case openapi.GetReceivedAssetOriginalAtPosition410JSONResponse:
+		return "410"
+	default:
+		t.Fatalf("original at position answer %T", got)
+		return ""
+	}
+}
+
+// Only a display-validated JPEG is painted and served at its own
+// position: other types, an unvalidated JPEG, claims and positions with
+// no original stay metadata-only and 404, a position outside the file
+// set's range is 400, and the first-original download is unchanged.
+func TestPainting_OnlyValidatedJPEGsArePaintedAndServedByPosition(t *testing.T) {
+	f := newFx(t)
+	h := f.manifestHandler(localBase)
+	r, bodies := f.multiBodies(f.peerA, "public", "complete",
+		paintableJPEG(64, 48),
+		claim("preservation"),
+		original(40, 30),
+		paintableJPEG(32, 24),
+		jpegOriginal(50, 50))
+	f.grant(r, true, "", "")
+	if got := canvases(t, h, f.u1, r); got != "0:64x48,2:40x30,3:32x24,4:50x50" {
+		t.Fatalf("canvases %q", got)
+	}
+	if got := paintings(t, h, f.u1, r); got != "0>/originals/0,3>/originals/3" {
+		t.Fatalf("paintings %q", got)
+	}
+	for pos, want := range map[int]string{0: "200", 3: "200", 1: "404", 2: "404", 4: "404", 5: "404", 255: "404", -1: "400", 256: "400"} {
+		var body []byte
+		if pos >= 0 && pos < len(bodies) {
+			body = bodies[pos]
+		}
+		if got := bytesAt(t, h, f.u1, r, pos, body); got != want {
+			t.Errorf("position %d: %s, want %s", pos, got, want)
+		}
+	}
+	// The first-original download is unchanged: the first verified
+	// original by position, as octet-stream.
+	orig, err := h.DownloadReceivedAssetOriginal(as(f.u1), openapi.DownloadReceivedAssetOriginalRequestObject{Id: r.id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, ok := orig.(openapi.DownloadReceivedAssetOriginal200ApplicationoctetStreamResponse)
+	if !ok {
+		t.Fatalf("first original: %T", orig)
+	}
+	b, _ := io.ReadAll(o.Body)
+	if !bytes.Equal(b, bodies[0]) {
+		t.Fatal("the first-original download is not position 0's bytes")
+	}
+	// A record with no validated original is never painted.
+	plain := f.multi(f.peerA, "public", "complete", jpegOriginal(64, 48), original(40, 30))
+	f.grant(plain, true, "", "")
+	if got := paintings(t, h, f.u1, plain); got != "none" {
+		t.Fatalf("unvalidated record painted %q", got)
+	}
+	// Bytes missing from the store answer the generic 404.
+	if err := f.svc.Backend.Delete(context.Background(), hashAt(t, f, r, 3), storage.VariantOriginal); err != nil {
+		t.Fatal(err)
+	}
+	if got := bytesAt(t, h, f.u1, r, 3, nil); got != "404" {
+		t.Fatalf("missing bytes: %s", got)
+	}
+}
+
+func hashAt(t *testing.T, f *fx, r record, position int) string {
+	t.Helper()
+	var hash string
+	if err := f.pool.QueryRow(context.Background(), `SELECT object_hash FROM federation_received_asset_files
+		WHERE received_asset_id = $1 AND position = $2`, r.id, position).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	return hash
+}
+
+// A caller who may only view keeps the metadata-only manifest and never
+// gets a painting URL; the original rule decides each manifest and each
+// byte request on its own, so a downgrade, an expiry or a revoke between
+// a manifest and its bytes refuses the bytes, and a regrant restores them.
+func TestPainting_TheOriginalRuleDecidesEveryRequest(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	h := f.manifestHandler(localBase)
+	r, bodies := f.multiBodies(f.peerA, "public", "complete", paintableJPEG(64, 48))
+	g1 := f.grant(r, false, "", "")
+	if p, b := paintings(t, h, f.u1, r), bytesAt(t, h, f.u1, r, 0, nil); p != "none" || b != "404" {
+		t.Fatalf("view-only grant: paintings %s, bytes %s", p, b)
+	}
+	g2 := f.grant(r, true, "", g1)
+	if p, b := paintings(t, h, f.u1, r), bytesAt(t, h, f.u1, r, 0, bodies[0]); p != "0>/originals/0" || b != "200" {
+		t.Fatalf("original grant: paintings %s, bytes %s", p, b)
+	}
+	if p, b := paintings(t, h, 0, r), bytesAt(t, h, 0, r, 0, nil); p != "404" || b != "404" {
+		t.Fatalf("anonymous: %s %s", p, b)
+	}
+	// The manifest says paint; the grant is downgraded before the bytes.
+	if p := paintings(t, h, f.u1, r); p != "0>/originals/0" {
+		t.Fatalf("before the downgrade: %s", p)
+	}
+	g3 := f.grant(r, false, "", g2)
+	if b := bytesAt(t, h, f.u1, r, 0, nil); b != "404" {
+		t.Fatalf("bytes after a downgrade: %s", b)
+	}
+	if p := paintings(t, h, f.u1, r); p != "none" {
+		t.Fatalf("manifest after a downgrade: %s", p)
+	}
+	g4 := f.grant(r, true, "", g3)
+	if b := bytesAt(t, h, f.u1, r, 0, bodies[0]); b != "200" {
+		t.Fatalf("regranted: %s", b)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET expires_at = now() - interval '1 minute'
+		WHERE peer_id = $1 AND object_uri = $2 AND state = 'live'`, f.peerA.id, r.object); err != nil {
+		t.Fatal(err)
+	}
+	if p, b := paintings(t, h, f.u1, r), bytesAt(t, h, f.u1, r, 0, nil); p != "404" || b != "404" {
+		t.Fatalf("expired: %s %s", p, b)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET expires_at = NULL
+		WHERE peer_id = $1 AND object_uri = $2 AND state = 'live'`, f.peerA.id, r.object); err != nil {
+		t.Fatal(err)
+	}
+	if b := bytesAt(t, h, f.u1, r, 0, bodies[0]); b != "200" {
+		t.Fatalf("unexpired: %s", b)
+	}
+	f.revoke(r, g4)
+	if p, b := paintings(t, h, f.u1, r), bytesAt(t, h, f.u1, r, 0, nil); p != "404" || b != "404" {
+		t.Fatalf("revoked: %s %s", p, b)
+	}
+
+	// A targeted original grant paints and serves its recipient only; a
+	// grant from another peer, the team tier and a disabled peer serve
+	// nobody.
+	targeted, tb := f.multiBodies(f.peerA, "public", "complete", paintableJPEG(64, 48))
+	f.grant(targeted, true, localBase+"/users/"+f.u1Name, "")
+	if p, b := paintings(t, h, f.u1, targeted), bytesAt(t, h, f.u1, targeted, 0, tb[0]); p != "0>/originals/0" || b != "200" {
+		t.Fatalf("targeted recipient: %s %s", p, b)
+	}
+	if p, b := paintings(t, h, f.u2, targeted), bytesAt(t, h, f.u2, targeted, 0, nil); p != "404" || b != "404" {
+		t.Fatalf("another user: %s %s", p, b)
+	}
+	unrelated := f.multi(f.peerA, "public", "complete", paintableJPEG(64, 48))
+	f.grantFrom(f.peerX, unrelated)
+	if b := bytesAt(t, h, f.u1, unrelated, 0, nil); b != "404" {
+		t.Fatalf("another peer's grant: %s", b)
+	}
+	team := f.multi(f.peerA, "team", "complete", paintableJPEG(64, 48))
+	f.grant(team, true, "", "")
+	if b := bytesAt(t, h, f.u1, team, 0, nil); b != "404" {
+		t.Fatalf("team tier: %s", b)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, f.peerA.id); err != nil {
+		t.Fatal(err)
+	}
+	if b := bytesAt(t, h, f.u1, targeted, 0, nil); b != "404" {
+		t.Fatalf("disabled peer: %s", b)
+	}
+}
+
+// A pending version has no bytes; a version a later one replaced answers
+// 404 for its bytes and its manifest; a withdrawn record answers the
+// detail's notice to a caller who could view it, and 404 to anyone else.
+func TestPainting_PendingSupersededAndWithdrawn(t *testing.T) {
+	f := newFx(t)
+	h := f.manifestHandler(localBase)
+	pending := f.multi(f.peerA, "public", "pending", paintableJPEG(64, 48))
+	f.grant(pending, true, "", "")
+	if b := bytesAt(t, h, f.u1, pending, 0, nil); b != "404" {
+		t.Fatalf("pending: %s", b)
+	}
+	v1, b1 := f.multiBodies(f.peerA, "public", "complete", paintableJPEG(64, 48))
+	f.grant(v1, true, "", "")
+	if b := bytesAt(t, h, f.u1, v1, 0, b1[0]); b != "200" {
+		t.Fatalf("version 1: %s", b)
+	}
+	v2 := f.supersede(v1, "public", 120, 80)
+	if p, b := paintings(t, h, f.u1, v1), bytesAt(t, h, f.u1, v1, 0, nil); p != "404" || b != "404" {
+		t.Fatalf("version 1 after it was replaced: %s %s", p, b)
+	}
+	if p := paintings(t, h, f.u1, v2); p != "none" {
+		t.Fatalf("an unvalidated successor painted %s", p)
+	}
+
+	w, wb := f.multiBodies(f.peerA, "public", "complete", paintableJPEG(64, 48))
+	f.grant(w, true, localBase+"/users/"+f.u1Name, "")
+	if b := bytesAt(t, h, f.u1, w, 0, wb[0]); b != "200" {
+		t.Fatalf("before the withdrawal: %s", b)
+	}
+	reason := "withdrawn by the artist"
+	f.withdraw(w, &reason)
+	got, err := h.GetReceivedAssetOriginalAtPosition(as(f.u1), openapi.GetReceivedAssetOriginalAtPositionRequestObject{Id: w.id, Position: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice, ok := got.(openapi.GetReceivedAssetOriginalAtPosition410JSONResponse)
+	if !ok {
+		t.Fatalf("recipient after withdrawal: %T", got)
+	}
+	detail, ok := mustGet(t, f, f.u1, w.id).(openapi.GetReceivedAsset410JSONResponse)
+	if !ok {
+		t.Fatal("the detail does not answer the notice")
+	}
+	a, _ := json.Marshal(notice)
+	b, _ := json.Marshal(detail)
+	if !bytes.Equal(a, b) {
+		t.Fatalf("notice %s, detail %s", a, b)
+	}
+	for _, caller := range []int64{f.u2, 0} {
+		if b := bytesAt(t, h, caller, w, 0, nil); b != "404" {
+			t.Fatalf("caller %d after the withdrawal: %s", caller, b)
+		}
+	}
+}
+
+// Through the generated route, behind NoStore: the JPEG with its headers,
+// and no-store on every answer, the binder's 400 for a malformed or
+// non-numeric position, the 400 for a position out of range, the 404 and
+// the 410 included; the first-original download keeps octet-stream.
+func TestPainting_EveryAnswerOfTheByteRouteIsNoStore(t *testing.T) {
+	f := newFx(t)
+	r, bodies := f.multiBodies(f.peerA, "public", "complete", paintableJPEG(64, 48), original(40, 30))
+	f.grant(r, true, "", "")
+	srv := routed(f.manifestHandler(localBase))
+	get := func(path string, caller int64) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if caller > 0 {
+			req.Header.Set("X-Test-User", strconv.FormatInt(caller, 10))
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("GET %s (caller %d): %d with Cache-Control %q", path, caller, rec.Code, cc)
+		}
+		return rec
+	}
+	base := "/api/v1/federation/received-assets/" + r.id.String()
+	rec := get(base+"/originals/0", f.u1)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/jpeg" || rec.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		rec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox; base-uri 'none'; form-action 'none'" ||
+		rec.Header().Get("Content-Length") != strconv.Itoa(len(bodies[0])) || !bytes.Equal(rec.Body.Bytes(), bodies[0]) {
+		t.Fatalf("200: %d %v", rec.Code, rec.Header())
+	}
+	for path, want := range map[string]int{
+		base + "/originals/1":   http.StatusNotFound,
+		base + "/originals/x":   http.StatusBadRequest,
+		base + "/originals/1.5": http.StatusBadRequest,
+		base + "/originals/256": http.StatusBadRequest,
+		base + "/originals/-1":  http.StatusBadRequest,
+		"/api/v1/federation/received-assets/not-a-uuid/originals/0": http.StatusBadRequest,
+	} {
+		if rec := get(path, f.u1); rec.Code != want {
+			t.Errorf("GET %s: %d, want %d", path, rec.Code, want)
+		}
+	}
+	if rec := get(base+"/originals/0", 0); rec.Code != http.StatusNotFound {
+		t.Fatalf("anonymous: %d", rec.Code)
+	}
+	if rec := get(base+"/original", f.u1); rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("the first-original download: %d %s", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	f.withdraw(r, nil)
+	if rec := get(base+"/originals/0", f.u1); rec.Code != http.StatusGone {
 		t.Fatalf("withdrawn: %d", rec.Code)
 	}
 }

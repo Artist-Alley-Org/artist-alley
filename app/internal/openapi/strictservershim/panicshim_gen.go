@@ -1305,6 +1305,11 @@ func (*PanicShim) DownloadReceivedAssetOriginal(context.Context, openapi.Downloa
 	panic("PanicShim: DownloadReceivedAssetOriginal called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// GetReceivedAssetOriginalAtPosition panics by default; test shims override.
+func (*PanicShim) GetReceivedAssetOriginalAtPosition(context.Context, openapi.GetReceivedAssetOriginalAtPositionRequestObject) (openapi.GetReceivedAssetOriginalAtPositionResponseObject, error) {
+	panic("PanicShim: GetReceivedAssetOriginalAtPosition called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListFields panics by default; test shims override.
 func (*PanicShim) ListFields(context.Context, openapi.ListFieldsRequestObject) (openapi.ListFieldsResponseObject, error) {
 	panic("PanicShim: ListFields called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

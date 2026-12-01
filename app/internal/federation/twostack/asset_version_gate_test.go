@@ -13,7 +13,10 @@
 // withdraws both versions; the notice names version 2. B's IIIF manifest
 // of a version (#1575) follows the same cutover: version 1's canvas until
 // version 2 commits, then version 2's under its own record, and the
-// notice after the withdrawal.
+// notice after the withdrawal. Version 2 is a JPEG that B validates on
+// import, so its canvas is painted and its original served at its
+// position (the PNG version 1 is not); version 2's original is 404 while
+// it is fetched and 410 after the withdrawal.
 //
 // Test-only, as in TestTwoStack_UploadToView: archival-1 and
 // original-transfer-1 are advertised for the gate only. Neither is in
@@ -30,6 +33,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
@@ -94,13 +98,17 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		}
 		return "none"
 	}
+	// originalPos is the position of record id's original on B.
+	originalPos := func(id string) int {
+		return g.countOnB(`SELECT position FROM federation_received_asset_files WHERE received_asset_id = $1::uuid AND role = 'original'`, id)
+	}
 	// manifestOf is B's manifest of record id on the real route: its
-	// status and, on a 200, "WxH" of each canvas after checking its ids
-	// are B's own (#1575).
-	manifestOf := func(id string) (int, string) {
+	// status, on a 200 "WxH" of each canvas after checking its ids are B's
+	// own, and the painting body's id ("" when it is not painted) (#1575).
+	manifestOf := func(id string) (int, string, string) {
 		st, raw := served("/federation/received-assets/" + id + "/manifest")
 		if st != http.StatusOK {
-			return st, ""
+			return st, "", ""
 		}
 		var m struct {
 			Context string `json:"@context"`
@@ -111,6 +119,18 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 				Type   string `json:"type"`
 				Width  int    `json:"width"`
 				Height int    `json:"height"`
+				Items  []struct {
+					Items []struct {
+						Motivation string `json:"motivation"`
+						Target     string `json:"target"`
+						Body       struct {
+							ID     string `json:"id"`
+							Format string `json:"format"`
+							Width  int    `json:"width"`
+							Height int    `json:"height"`
+						} `json:"body"`
+					} `json:"items"`
+				} `json:"items"`
 			} `json:"items"`
 		}
 		record := g.b.url + "/api/v1/federation/received-assets/" + id
@@ -122,7 +142,20 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 			m.Items[0].ID != fmt.Sprintf("%s/canvas/%d", record, pos) || m.Items[0].Type != "Canvas" {
 			t.Fatalf("manifest of %s: %s", id, raw)
 		}
-		return st, fmt.Sprintf("%dx%d", m.Items[0].Width, m.Items[0].Height)
+		c := m.Items[0]
+		painted := ""
+		if len(c.Items) > 0 {
+			a := c.Items[0].Items[0]
+			if len(c.Items) != 1 || len(c.Items[0].Items) != 1 || a.Motivation != "painting" || a.Target != c.ID ||
+				a.Body.Format != "image/jpeg" || a.Body.Width != c.Width || a.Body.Height != c.Height {
+				t.Fatalf("painting of %s: %s", id, raw)
+			}
+			painted = a.Body.ID
+		}
+		return st, fmt.Sprintf("%dx%d", c.Width, c.Height), painted
+	}
+	originalAt := func(id string) string {
+		return fmt.Sprintf("/federation/received-assets/%s/originals/%d", id, originalPos(id))
 	}
 	pendingGeometry := func(id string) int {
 		return g.countOnB(`SELECT count(*) FROM federation_received_asset_files WHERE received_asset_id = $1::uuid AND pixel_width IS NOT NULL`, id)
@@ -133,20 +166,23 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if st, raw := served("/federation/received-assets/" + id1); st != http.StatusOK || geometryOf(raw) != "96x96" {
 		t.Fatalf("version 1's measured size on B: %d %s", st, geometryOf(raw))
 	}
-	if st, size := manifestOf(id1); st != http.StatusOK || size != "96x96" {
-		t.Fatalf("version 1's manifest on B: %d %s", st, size)
+	if st, size, painted := manifestOf(id1); st != http.StatusOK || size != "96x96" || painted != "" {
+		t.Fatalf("version 1's manifest on B: %d %s painted %q", st, size, painted)
+	}
+	if st, _ := served(originalAt(id1)); st != http.StatusNotFound {
+		t.Fatalf("version 1 (a PNG) served at its position: %d", st)
 	}
 
 	// Version 2 on A, through A's real API.
 	g.revoke(share)
 	g.waitOnB(assetURI, "ended/revoked")
-	body2 := pngSized(t, 120, 80)
+	body2 := jpegSized(t, 120, 80)
 	hash2, receipt := g.uploadOnA(body2)
 	var v struct {
 		Number int `json:"number"`
 	}
 	if st := g.api(g.a, http.MethodPost, "/assets/"+o.asset.String()+"/versions", map[string]any{
-		"file_hash": hash2, "upload_receipt": receipt, "expected_version": 1, "file_extension": "png"}, &v); st != http.StatusCreated || v.Number != 2 {
+		"file_hash": hash2, "upload_receipt": receipt, "expected_version": 1, "file_extension": "jpg"}, &v); st != http.StatusCreated || v.Number != 2 {
 		t.Fatalf("version 2 on A: %d %+v", st, v)
 	}
 	g.sealedOnA(o)
@@ -205,11 +241,14 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		t.Fatalf("pending version 2 has %d measured files", n)
 	}
 	// The manifest is still version 1's; pending version 2 has none.
-	if st, size := manifestOf(id1); st != http.StatusOK || size != "96x96" {
+	if st, size, _ := manifestOf(id1); st != http.StatusOK || size != "96x96" {
 		t.Fatalf("version 1's manifest during version 2's transfer: %d %s", st, size)
 	}
-	if st, _ := manifestOf(g.receivedOnB(ann2)); st != http.StatusNotFound {
+	if st, _, _ := manifestOf(g.receivedOnB(ann2)); st != http.StatusNotFound {
 		t.Fatalf("pending version 2's manifest: %d, want 404", st)
+	}
+	if st, _ := served(originalAt(g.receivedOnB(ann2))); st != http.StatusNotFound {
+		t.Fatalf("pending version 2's original at its position: %d, want 404", st)
 	}
 
 	// Released: version 2 replaces version 1.
@@ -234,11 +273,18 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 	if st, _ := served("/federation/received-assets/" + id1); st != http.StatusNotFound {
 		t.Fatalf("version 1 after it was replaced: %d, want 404", st)
 	}
-	if st, size := manifestOf(id2); st != http.StatusOK || size != "120x80" {
-		t.Fatalf("version 2's manifest: %d %s", st, size)
+	st, size, painted := manifestOf(id2)
+	if st != http.StatusOK || size != "120x80" || painted != g.b.url+"/api/v1"+originalAt(id2) {
+		t.Fatalf("version 2's manifest: %d %s painted %q", st, size, painted)
 	}
-	if st, _ := manifestOf(id1); st != http.StatusNotFound {
+	if st, got := served(originalAt(id2)); st != http.StatusOK || !bytes.Equal(got, body2) {
+		t.Fatalf("version 2's painted original: %d", st)
+	}
+	if st, _, _ := manifestOf(id1); st != http.StatusNotFound {
 		t.Fatalf("version 1's manifest after it was replaced: %d, want 404", st)
+	}
+	if st, _ := served(originalAt(id1)); st != http.StatusNotFound {
+		t.Fatalf("version 1's original at its position after it was replaced: %d, want 404", st)
 	}
 	if ids := listed(); len(ids) != 1 || ids[0] != id2 {
 		t.Fatalf("listed after the replacement: %v, want version 2 only", ids)
@@ -263,6 +309,10 @@ func TestTwoStack_AssetVersionSuccessor(t *testing.T) {
 		if st, raw := served("/federation/received-assets/" + id + "/manifest"); st != http.StatusGone ||
 			!bytes.Contains(raw, []byte(`"last_version":"`+assetURI+`/versions/2"`)) {
 			t.Fatalf("record %s's manifest after the withdrawal: %d %s", id, st, raw)
+		}
+		if st, raw := served(originalAt(id)); st != http.StatusGone ||
+			!bytes.Contains(raw, []byte(`"last_version":"`+assetURI+`/versions/2"`)) {
+			t.Fatalf("record %s's original at its position after the withdrawal: %d %s", id, st, raw)
 		}
 	}
 }
@@ -589,6 +639,20 @@ func (g *casGate) uploadOnANamed(body []byte, name string) (hash, receipt string
 		g.t.Fatalf("A stored %s for bytes hashing to %x", up.Hash, sum)
 	}
 	return up.Hash, up.Receipt
+}
+
+// jpegSized is an opaque w x h JPEG of random-looking pixels.
+func jpegSized(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	if _, err := rand.Read(img.Pix); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	if err := jpeg.Encode(&b, img, nil); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
 }
 
 // pngSized is a real, decodable PNG of w x h random opaque pixels (as
