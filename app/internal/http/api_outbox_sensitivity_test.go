@@ -38,15 +38,20 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mscrnt/artist-alley/app/internal/activities"
 	"github.com/mscrnt/artist-alley/app/internal/assets"
 	"github.com/mscrnt/artist-alley/app/internal/atrest"
 	"github.com/mscrnt/artist-alley/app/internal/audit"
+	"github.com/mscrnt/artist-alley/app/internal/auth"
 	"github.com/mscrnt/artist-alley/app/internal/cache"
 	"github.com/mscrnt/artist-alley/app/internal/federation"
 	"github.com/mscrnt/artist-alley/app/internal/federation/inbox"
 	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
 	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
+	"github.com/mscrnt/artist-alley/app/internal/federation/remote"
+	"github.com/mscrnt/artist-alley/app/internal/federation/shares"
 	"github.com/mscrnt/artist-alley/app/internal/federation/userkeys"
+	"github.com/mscrnt/artist-alley/app/internal/openapi"
 	"github.com/mscrnt/artist-alley/app/internal/users"
 )
 
@@ -562,4 +567,338 @@ func TestObjectSensitivity_Coverage(t *testing.T) {
 	if got, err := in(ctx, "post", uuid.New()); err != nil || got != inbox.SensitivityNotFound {
 		t.Errorf("inbound missing post: %q, %v; want not_found", got, err)
 	}
+}
+
+// --- #1583: the grant form's delivery forecast, production wiring ------
+
+// forecastRig is the shares admin handler as boot builds it, with the
+// production forecast observer (deliveryForecastObserver) over the real
+// peer registry, the dispatcher's sensitivity lookup and the worker's
+// recipient-key reader (remote.Handler.GetEncryptionKey), on synthetic
+// rows. Nothing reaches a peer.
+type forecastRig struct {
+	pool     *pgxpool.Pool
+	handler  *shares.AdminHandler
+	adminRef int64
+	localEnc bool
+	// failKeys makes the worker's recipient-key reader fail (as a
+	// broken key store would); keyCalls counts every call to it.
+	failKeys  bool
+	keyCalls  int
+	cleanups  []func()
+	actorBase string
+}
+
+func newForecastRig(t *testing.T) *forecastRig {
+	t.Helper()
+	pool := openPoolForSensitivity(t)
+	t.Cleanup(pool.Close)
+	initAtrestForOutboxWiring(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := cache.NewRegistry(pool, logger)
+	t.Cleanup(reg.Stop)
+	peers := peer.NewRegistry(pool, logger, reg)
+	remoteHandler := remote.NewHandler(pool, logger, reg)
+	rig := &forecastRig{pool: pool, localEnc: true}
+	recipientEncKey := func(ctx context.Context, actorURI string) ([]byte, int32, error) {
+		rig.keyCalls++
+		if rig.failKeys {
+			return nil, 0, errors.New("simulated key store failure")
+		}
+		k, err := remoteHandler.GetEncryptionKey(ctx, actorURI)
+		if err != nil {
+			return nil, 0, err
+		}
+		return k.Key[:], k.Version, nil
+	}
+	h := shares.NewAdminHandler(shares.NewRegistry(pool, logger, reg), activities.NewWriter(pool, logger, nil),
+		audit.NewRecorder(pool, logger), shares.NewObjectOwnerResolver(pool), peerLookupFor(peers),
+		func(context.Context) string { return wiringBaseURL }, func(context.Context, int64) string { return "forecast-admin" })
+	h.SetDeliveryForecast(deliveryForecastObserver(pool, peers, recipientEncKey, func() bool { return rig.localEnc }))
+	rig.handler = h
+	ctx := context.Background()
+	username := "forecast-" + uuid.NewString()[:8]
+	if err := pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'Forecast', 1) RETURNING ref`, username).Scan(&rig.adminRef); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	t.Cleanup(func() {
+		c := context.Background()
+		for i := len(rig.cleanups) - 1; i >= 0; i-- {
+			rig.cleanups[i]()
+		}
+		_, _ = pool.Exec(c, `DELETE FROM federation_shares WHERE grantor_user_ref = $1`, rig.adminRef)
+		_, _ = pool.Exec(c, `DELETE FROM activities WHERE actor_user_ref = $1`, rig.adminRef)
+		_, _ = pool.Exec(c, `DELETE FROM federation_user_keys WHERE user_ref = $1`, rig.adminRef)
+		_, _ = pool.Exec(c, `DELETE FROM "user" WHERE ref = $1`, rig.adminRef)
+	})
+	return rig
+}
+
+// senderKey gives the admin (the grantor) a current encryption key.
+func (r *forecastRig) senderKey(t *testing.T) {
+	t.Helper()
+	pub, wrapped, err := userkeys.Generate()
+	if err != nil {
+		t.Fatalf("sender keypair: %v", err)
+	}
+	if _, err := r.pool.Exec(context.Background(),
+		`INSERT INTO federation_user_keys (user_ref, version, algorithm, public_key, private_key_enc, is_current)
+		 VALUES ($1, 1, 'naclbox-x25519-v1', $2, $3, TRUE)`, r.adminRef, pub, wrapped); err != nil {
+		t.Fatalf("seed sender key: %v", err)
+	}
+}
+
+// peer inserts a peer with the stored negotiation caps, enabled and in
+// status, and returns its id and URL.
+func (r *forecastRig) peer(t *testing.T, caps string, enabled bool, status string) (uuid.UUID, string) {
+	t.Helper()
+	url := "https://forecast-" + uuid.NewString()[:8] + ".example"
+	var id uuid.UUID
+	if err := r.pool.QueryRow(context.Background(),
+		`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+		    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref, capabilities)
+		 VALUES ($1, 'Forecast Peer', '', 'connected', 'plaintext', $2, $3, $4, $5::jsonb) RETURNING id`,
+		url, enabled, status, r.adminRef, caps).Scan(&id); err != nil {
+		t.Fatalf("seed peer: %v", err)
+	}
+	r.cleanups = append(r.cleanups, func() {
+		c := context.Background()
+		_, _ = r.pool.Exec(c, `DELETE FROM federation_remote_actors WHERE peer_id = $1`, id)
+		_, _ = r.pool.Exec(c, `DELETE FROM federation_shares WHERE peer_id = $1`, id)
+		_, _ = r.pool.Exec(c, `DELETE FROM federation_peers WHERE id = $1`, id)
+	})
+	return id, url
+}
+
+// remoteActor records a remote actor on peer, with an encryption key or
+// without one.
+func (r *forecastRig) remoteActor(t *testing.T, peerID uuid.UUID, actorURI string, withKey bool) {
+	t.Helper()
+	if withKey {
+		pub, _, err := userkeys.Generate()
+		if err != nil {
+			t.Fatalf("recipient keypair: %v", err)
+		}
+		if _, err := r.pool.Exec(context.Background(),
+			`INSERT INTO federation_remote_actors (actor_uri, peer_id, encryption_public_key, encryption_public_key_version, encryption_public_key_updated_at)
+			 VALUES ($1, $2, $3, 1, now())`, actorURI, peerID, pub); err != nil {
+			t.Fatalf("seed remote actor: %v", err)
+		}
+		return
+	}
+	if _, err := r.pool.Exec(context.Background(),
+		`INSERT INTO federation_remote_actors (actor_uri, peer_id) VALUES ($1, $2)`, actorURI, peerID); err != nil {
+		t.Fatalf("seed remote actor: %v", err)
+	}
+}
+
+func (r *forecastRig) admin() context.Context {
+	return auth.WithIdentity(context.Background(), &auth.Identity{UserRef: r.adminRef, Username: "forecast-admin",
+		AuthMethod: "session", Capabilities: []string{"system.admin"}})
+}
+
+// context asks the normal grant-context handler, as caller.
+func (r *forecastRig) context(t *testing.T, ctx context.Context, kind string, obj uuid.UUID, peerID *uuid.UUID, target string) openapi.FederationShareGrantContext {
+	t.Helper()
+	params := openapi.GetFederationShareGrantContextParams{
+		ObjectKind: openapi.GetFederationShareGrantContextParamsObjectKind(kind),
+		ObjectId:   obj,
+	}
+	if peerID != nil {
+		params.PeerId = peerID
+	}
+	if target != "" {
+		params.TargetUserUrl = &target
+	}
+	resp, err := r.handler.GetFederationShareGrantContext(ctx, openapi.GetFederationShareGrantContextRequestObject{Params: params})
+	if err != nil {
+		t.Fatalf("grant context: %v", err)
+	}
+	ok, isOK := resp.(openapi.GetFederationShareGrantContext200JSONResponse)
+	if !isOK {
+		t.Fatalf("grant context: expected 200, got %T", resp)
+	}
+	return openapi.FederationShareGrantContext(ok)
+}
+
+func wantForecast(t *testing.T, name string, c openapi.FederationShareGrantContext, outcome, reason string) {
+	t.Helper()
+	if c.DeliveryForecast == nil {
+		t.Fatalf("%s: no forecast, want %s/%s", name, outcome, reason)
+	}
+	got := string(c.DeliveryForecast.Outcome) + "/"
+	if c.DeliveryForecast.Reason != nil {
+		got += string(*c.DeliveryForecast.Reason)
+	}
+	if got != outcome+"/"+reason {
+		t.Fatalf("%s: forecast %s, want %s/%s", name, got, outcome, reason)
+	}
+}
+
+const (
+	capsFull      = `["e2e-encrypted","nacl-box","x25519","share-lifecycle-1"]`
+	capsNoE2E     = `["share-lifecycle-1"]`
+	capsNoProfile = `["e2e-encrypted","nacl-box","x25519"]`
+)
+
+func TestDeliveryForecast_ProductionWiring(t *testing.T) {
+	rig := newForecastRig(t)
+	ctx := context.Background()
+	admin := rig.admin()
+	restricted := insertAssetAtTier(t, ctx, rig.pool, "restricted")
+	public := insertAssetAtTier(t, ctx, rig.pool, "public")
+
+	full, fullURL := rig.peer(t, capsFull, true, "connected")
+	alice, bob, carol := fullURL+"/users/alice", fullURL+"/users/bob", fullURL+"/users/carol"
+	rig.remoteActor(t, full, alice, true)
+	rig.remoteActor(t, full, bob, false)
+
+	// The grantor has no key yet: an encrypted send is not possible.
+	wantForecast(t, "restricted, no sender key", rig.context(t, admin, "asset", restricted, &full, alice), "not_sent", "encryption_unavailable")
+	wantForecast(t, "public, no sender key", rig.context(t, admin, "asset", public, &full, alice), "plaintext", "")
+	rig.senderKey(t)
+
+	wantForecast(t, "restricted, key held", rig.context(t, admin, "asset", restricted, &full, alice), "encrypted", "")
+	wantForecast(t, "public, key held", rig.context(t, admin, "asset", public, &full, alice), "encrypted", "")
+	wantForecast(t, "public, no recipient", rig.context(t, admin, "asset", public, &full, ""), "plaintext", "")
+	wantForecast(t, "restricted, no recipient", rig.context(t, admin, "asset", restricted, &full, ""), "not_sent", "no_named_recipient")
+	wantForecast(t, "restricted, recipient without key", rig.context(t, admin, "asset", restricted, &full, bob), "not_sent", "recipient_key_missing")
+	wantForecast(t, "restricted, unknown recipient", rig.context(t, admin, "asset", restricted, &full, carol), "not_sent", "recipient_key_missing")
+
+	noE2E, _ := rig.peer(t, capsNoE2E, true, "connected")
+	wantForecast(t, "restricted, peer without e2e", rig.context(t, admin, "asset", restricted, &noE2E, alice), "not_sent", "peer_without_encryption")
+	wantForecast(t, "public, peer without e2e", rig.context(t, admin, "asset", public, &noE2E, alice), "plaintext", "")
+
+	noProfile, _ := rig.peer(t, capsNoProfile, true, "connected")
+	wantForecast(t, "no share-lifecycle-1", rig.context(t, admin, "asset", public, &noProfile, ""), "not_sent", "share_profile_not_negotiated")
+
+	disabled, _ := rig.peer(t, capsFull, false, "connected")
+	wantForecast(t, "disabled peer", rig.context(t, admin, "asset", public, &disabled, ""), "not_sent", "peer_unavailable")
+	pending, _ := rig.peer(t, capsFull, true, "pending_inbound")
+	wantForecast(t, "unconnected peer", rig.context(t, admin, "asset", public, &pending, ""), "not_sent", "peer_unavailable")
+	missing := uuid.New()
+	wantForecast(t, "unknown peer", rig.context(t, admin, "asset", public, &missing, ""), "not_sent", "peer_unavailable")
+
+	// A kind the dispatcher cannot resolve is unresolved, never public:
+	// it needs encryption like restricted.
+	ws := uuid.New()
+	wantForecast(t, "unresolved kind, no recipient", rig.context(t, admin, "workspace", ws, &full, ""), "not_sent", "no_named_recipient")
+	wantForecast(t, "unresolved kind, key held", rig.context(t, admin, "workspace", ws, &full, alice), "encrypted", "")
+
+	// No local encryption: a tier that requires it is skipped; public
+	// falls back to plaintext.
+	rig.localEnc = false
+	wantForecast(t, "restricted, no local encryption", rig.context(t, admin, "asset", restricted, &full, alice), "not_sent", "encryption_unavailable")
+	wantForecast(t, "public, no local encryption", rig.context(t, admin, "asset", public, &full, alice), "plaintext", "")
+	rig.localEnc = true
+
+	// Omitted peer: no forecast, the context is otherwise the same.
+	c := rig.context(t, admin, "asset", restricted, nil, alice)
+	if c.DeliveryForecast != nil {
+		t.Fatalf("forecast without peer_id: %+v", *c.DeliveryForecast)
+	}
+	if c.OriginalAllowed || c.OriginalRefusal == nil || string(*c.OriginalRefusal) != "sensitivity_refused" {
+		t.Fatalf("restricted asset original fields changed: %+v", c)
+	}
+
+	// A forecast of "not sent" does not stop the grant, and the list
+	// reports the observed state, not the forecast.
+	resp, err := rig.handler.GrantFederationShare(admin, openapi.GrantFederationShareRequestObject{Body: &openapi.FederationShareCreate{
+		ObjectKind: openapi.FederationShareCreateObjectKind("asset"), ObjectId: restricted, PeerId: full,
+		Scope: openapi.FederationShareCreateScope("view"),
+	}})
+	if err != nil {
+		t.Fatalf("grant: %v", err)
+	}
+	created, ok := resp.(openapi.GrantFederationShare201JSONResponse)
+	if !ok {
+		t.Fatalf("grant after a not_sent forecast: expected 201, got %T", resp)
+	}
+	kind := openapi.ListFederationSharesParamsObjectKind("asset")
+	lr, err := rig.handler.ListFederationShares(admin, openapi.ListFederationSharesRequestObject{Params: openapi.ListFederationSharesParams{ObjectKind: &kind, ObjectId: &restricted}})
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	items := lr.(openapi.ListFederationShares200JSONResponse).Items
+	if len(items) != 1 || items[0].Id != created.Id || items[0].Delivery == nil || items[0].Delivery.State != openapi.FederationShareDeliveryStatePending {
+		t.Fatalf("list after grant: %+v", items)
+	}
+	// The forecast wrote nothing: the only federation rows for the peer
+	// are the grant's own, and no remote key row was added.
+	var outboxRows, actors int
+	_ = rig.pool.QueryRow(ctx, `SELECT count(*) FROM federation_outbox WHERE peer_id = $1`, full).Scan(&outboxRows)
+	_ = rig.pool.QueryRow(ctx, `SELECT count(*) FROM federation_remote_actors WHERE peer_id = $1`, full).Scan(&actors)
+	if outboxRows != 0 || actors != 2 {
+		t.Fatalf("forecast side effects: outbox rows %d, remote actors %d", outboxRows, actors)
+	}
+}
+
+// An object owner without system.admin gets the context as before: no
+// forecast, even with a peer named.
+func TestDeliveryForecast_OwnerGetsNoForecast(t *testing.T) {
+	rig := newForecastRig(t)
+	full, _ := rig.peer(t, capsFull, true, "connected")
+	postID := uuid.New()
+	if _, err := rig.pool.Exec(context.Background(),
+		`INSERT INTO posts (id, author_user_ref, title, visibility) VALUES ($1, $2, 'Forecast owner', 'explicit-share')`,
+		postID, rig.adminRef); err != nil {
+		t.Fatalf("seed post: %v", err)
+	}
+	rig.cleanups = append(rig.cleanups, func() {
+		_, _ = rig.pool.Exec(context.Background(), `DELETE FROM posts WHERE id = $1`, postID)
+	})
+	owner := auth.WithIdentity(context.Background(), &auth.Identity{UserRef: rig.adminRef, Username: "forecast-admin", AuthMethod: "session"})
+	c := rig.context(t, owner, "post", postID, &full, "")
+	if c.DeliveryForecast != nil {
+		t.Fatalf("owner without system.admin got a forecast: %+v", *c.DeliveryForecast)
+	}
+	if c.OriginalAllowed || c.OriginalRefusal == nil || string(*c.OriginalRefusal) != "kind_without_bytes" {
+		t.Fatalf("owner context changed: %+v", c)
+	}
+}
+
+// #1583 correction: a known result is never hidden by a lookup the
+// outcome does not need. With the recipient-key reader failing, an E2E
+// peer without share-lifecycle-1 and a disabled or unconnected E2E peer
+// still give their own reasons without calling it, as does a restricted
+// object without local encryption; a needed key read that fails is
+// unknown.
+func TestDeliveryForecast_KnownReasonsSkipUnneededReads(t *testing.T) {
+	rig := newForecastRig(t)
+	ctx := context.Background()
+	admin := rig.admin()
+	restricted := insertAssetAtTier(t, ctx, rig.pool, "restricted")
+	public := insertAssetAtTier(t, ctx, rig.pool, "public")
+	rig.senderKey(t)
+	rig.failKeys = true
+
+	noProfile, npURL := rig.peer(t, capsNoProfile, true, "connected")
+	wantForecast(t, "e2e peer without the profile", rig.context(t, admin, "asset", restricted, &noProfile, npURL+"/users/a"), "not_sent", "share_profile_not_negotiated")
+	disabled, dURL := rig.peer(t, capsFull, false, "connected")
+	wantForecast(t, "disabled e2e peer", rig.context(t, admin, "asset", restricted, &disabled, dURL+"/users/a"), "not_sent", "peer_unavailable")
+	pending, pURL := rig.peer(t, capsFull, true, "pending_inbound")
+	wantForecast(t, "unconnected e2e peer", rig.context(t, admin, "asset", restricted, &pending, pURL+"/users/a"), "not_sent", "peer_unavailable")
+	full, fURL := rig.peer(t, capsFull, true, "connected")
+	wantForecast(t, "restricted, e2e, no recipient", rig.context(t, admin, "asset", restricted, &full, ""), "not_sent", "no_named_recipient")
+	rig.localEnc = false
+	wantForecast(t, "restricted, no local encryption", rig.context(t, admin, "asset", restricted, &full, fURL+"/users/a"), "not_sent", "encryption_unavailable")
+	// #1583 correction 3: without local encryption a tier that allows
+	// plaintext is plaintext, even on an E2E peer with a named recipient,
+	// and no key is read.
+	team := insertAssetAtTier(t, ctx, rig.pool, "team")
+	wantForecast(t, "public, no local encryption, e2e peer, named recipient", rig.context(t, admin, "asset", public, &full, fURL+"/users/a"), "plaintext", "")
+	wantForecast(t, "team, no local encryption, e2e peer, named recipient", rig.context(t, admin, "asset", team, &full, fURL+"/users/a"), "plaintext", "")
+	rig.localEnc = true
+	if rig.keyCalls != 0 {
+		t.Fatalf("the recipient-key reader was called %d times for outcomes that do not need it", rig.keyCalls)
+	}
+
+	// Needed reads: a failing key read for a named recipient on a usable
+	// E2E peer with the profile is unknown, whatever the tier.
+	wantForecast(t, "restricted, key read fails", rig.context(t, admin, "asset", restricted, &full, fURL+"/users/a"), "unknown", "")
+	wantForecast(t, "public, key read fails", rig.context(t, admin, "asset", public, &full, fURL+"/users/a"), "unknown", "")
+	if rig.keyCalls != 2 {
+		t.Fatalf("recipient-key reads %d, want 2", rig.keyCalls)
+	}
+	rig.failKeys = false
 }

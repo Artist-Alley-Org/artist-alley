@@ -234,6 +234,45 @@
         "outcome_kept_local": "local conservé ; non adopté",
         "outcome_skipped": "ignoré ; non adopté"
       }
+    },
+    "federation": {
+      "shares": {
+        "col_delivery": "Livraison",
+        "delivery_note": "La livraison montre ce que cette instance a fait de chaque partage : si le serveur du pair l'a accepté. Elle ne montre pas si le pair l'a appliqué ni quels fichiers il détient. Révoquer arrête les nouveaux accès mais ne peut pas reprendre ce que le pair a déjà reçu.",
+        "delivery_pending": "En attente d'envoi",
+        "delivery_pending_hint": "Enregistré ici, pas encore pris en charge pour l'envoi.",
+        "delivery_queued": "En file d'attente",
+        "delivery_queued_hint": "En attente de sa première tentative ou de la suivante.",
+        "delivery_delivered_plain": "Livré",
+        "delivery_delivered_encrypted": "Livré, chiffré",
+        "delivery_delivered_hint": "Le serveur du pair l'a accepté. Cela ne montre pas si le pair l'a appliqué.",
+        "delivery_refused": "Non envoyé",
+        "delivery_refused_hint": "Ce contenu ne peut être envoyé que chiffré, et ce n'était pas possible pour ce destinataire. Il ne sera pas renvoyé de lui-même.",
+        "delivery_failed": "Échec",
+        "delivery_failed_hint": "L'envoi s'est arrêté. La page de la boîte d'envoi donne les détails.",
+        "delivery_cancelled": "Annulé",
+        "delivery_cancelled_hint": "Le pair a été déconnecté avant l'envoi.",
+        "delivery_unknown": "Inconnu",
+        "delivery_unknown_hint": "Cette instance n'a aucune trace de la façon dont il a été traité.",
+        "delivery_hidden": "Visible par les administrateurs uniquement.",
+        "forecast_heading": "Préparation de la livraison",
+        "forecast_check": "Vérifier la préparation de la livraison",
+        "forecast_checking": "Vérification…",
+        "forecast_needs_peer": "Choisissez un pair pour vérifier la préparation de la livraison.",
+        "forecast_encrypted": "Prêt à être envoyé chiffré.",
+        "forecast_plaintext": "Serait envoyé non chiffré. Le niveau de ce contenu le permet.",
+        "forecast_not_sent": "Ne serait pas envoyé pour l'instant.",
+        "forecast_unknown": "La préparation ne peut pas être vérifiée pour l'instant.",
+        "forecast_reason_peer_unavailable": "Le pair n'est pas activé et connecté.",
+        "forecast_reason_share_profile_not_negotiated": "Le pair n'a pas accepté de recevoir des partages de cette instance.",
+        "forecast_reason_encryption_unavailable": "Ce contenu ne peut être envoyé que chiffré, et cette instance ne peut pas le chiffrer pour l'instant.",
+        "forecast_reason_peer_without_encryption": "Ce contenu ne peut être envoyé que chiffré, et le pair n'a pas mis en place le chiffrement de bout en bout.",
+        "forecast_reason_no_named_recipient": "Ce contenu ne peut être envoyé que chiffré à une personne nommée. Ajoutez un destinataire et vérifiez à nouveau.",
+        "forecast_reason_recipient_key_missing": "Ce contenu ne peut être envoyé que chiffré, et cette instance n'a pas la clé du destinataire.",
+        "forecast_unavailable": "La préparation de la livraison n'est pas disponible pour ce compte.",
+        "forecast_error": "Impossible de vérifier la préparation de la livraison : {error}",
+        "forecast_note": "C'est un instantané de la préparation actuelle, pas une promesse. Il vérifie que votre clé de chiffrement est enregistrée ici, pas qu'elle fonctionnera. L'envoi est décidé au moment de l'envoi, la liste ci-dessous montre ce qui s'est réellement passé, et même un partage livré ne montre pas que le pair l'a appliqué. Vous pouvez accorder le partage dans tous les cas."
+      }
     }
   },
   "collection_fields": {
@@ -269,5 +308,12 @@
     "hide_password": "Masquer le mot de passe",
     "password_shown": "Mot de passe affiché",
     "password_hidden": "Mot de passe masqué"
+  },
+  "federation": {
+    "banner_aria_label": "Envoi du contenu restreint et sous embargo",
+    "page_headline": "Le contenu restreint et sous embargo n'est envoyé que chiffré.",
+    "page_body": "Il ne part que vers une personne nommée, sur un pair qui a mis en place le chiffrement de bout en bout avec cette instance, et seulement quand cette instance a la clé de cette personne. Sinon, le partage est quand même enregistré ici mais n'est pas envoyé, et rien ne le renvoie plus tard de lui-même. La livraison de chaque partage, plus bas, montre ce qui s'est réellement passé.",
+    "grant_headline": "Cet objet est {sensitivity}, il n'est donc envoyé que chiffré.",
+    "grant_body": "Il ne part que vers la personne nommée ci-dessous, si son pair a mis en place le chiffrement de bout en bout avec cette instance et que cette instance a sa clé. Sinon, le partage est enregistré mais n'est pas envoyé."
   }
 }

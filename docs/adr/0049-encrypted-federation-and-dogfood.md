@@ -65,6 +65,23 @@ the soak is clean.
 > pinned from the sending peer's actor document. Peers on an earlier
 > release are refused until they upgrade. Key rotation is still open
 > (#1581).
+>
+> **Operational note (2026-12-01, #1583):** the operator share screen
+> no longer says encrypted federation is unsupported or that held-back
+> activity will be delivered later. Restricted and embargoed activity
+> is sent only encrypted, to a named recipient whose key this instance
+> holds, on a peer that negotiated end-to-end encryption; otherwise it
+> is not sent, either because dispatch skips it (for example when this
+> instance cannot encrypt, or the peer did not negotiate
+> share-lifecycle-1) or because the delivery worker refuses it for that
+> recipient, and nothing resends it automatically. For `system.admin`,
+> the admin share list now reports what this instance observed about
+> sending each grant: pending, queued, delivered, refused, failed,
+> cancelled or unknown, and the grant form can check beforehand whether
+> a grant would be sent now. That check is a snapshot, not a promise.
+> "Delivered" means the peer's inbox accepted it, not that the peer
+> applied it, and revoking a grant stops new access without recalling
+> what a peer already received. The accepted decision is unchanged.
 
 The frontmatter `status: accepted` reflects the project's ADR
 convention (no `implemented` value is used anywhere else in

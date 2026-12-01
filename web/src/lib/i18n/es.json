@@ -261,6 +261,45 @@
         "outcome_kept_local": "se mantuvo el local; no adoptado",
         "outcome_skipped": "omitido; no adoptado"
       }
+    },
+    "federation": {
+      "shares": {
+        "col_delivery": "Entrega",
+        "delivery_note": "La entrega muestra lo que esta instancia hizo con cada permiso: si el servidor del par lo aceptó. No muestra si el par lo aplicó ni qué archivos tiene. Revocar detiene el acceso nuevo, pero no puede recuperar lo que el par ya recibió.",
+        "delivery_pending": "Pendiente de envío",
+        "delivery_pending_hint": "Registrado aquí, aún no se ha tomado para enviarlo.",
+        "delivery_queued": "En cola",
+        "delivery_queued_hint": "Esperando su primer intento o el siguiente.",
+        "delivery_delivered_plain": "Entregado",
+        "delivery_delivered_encrypted": "Entregado, cifrado",
+        "delivery_delivered_hint": "El servidor del par lo aceptó. Eso no indica si el par lo aplicó.",
+        "delivery_refused": "No enviado",
+        "delivery_refused_hint": "Este contenido solo puede enviarse cifrado, y eso no fue posible para este destinatario. No se reenviará por sí solo.",
+        "delivery_failed": "Fallido",
+        "delivery_failed_hint": "El envío se detuvo. La página de la bandeja de salida tiene los detalles.",
+        "delivery_cancelled": "Cancelado",
+        "delivery_cancelled_hint": "El par se desconectó antes del envío.",
+        "delivery_unknown": "Desconocido",
+        "delivery_unknown_hint": "Esta instancia no tiene registro de cómo se gestionó.",
+        "delivery_hidden": "Solo visible para administradores.",
+        "forecast_heading": "Preparación para la entrega",
+        "forecast_check": "Comprobar la preparación para la entrega",
+        "forecast_checking": "Comprobando…",
+        "forecast_needs_peer": "Elige un par para comprobar la preparación para la entrega.",
+        "forecast_encrypted": "Listo para enviarse cifrado.",
+        "forecast_plaintext": "Se enviaría sin cifrar. El nivel de este contenido lo permite.",
+        "forecast_not_sent": "No se enviaría en este momento.",
+        "forecast_unknown": "No se puede comprobar la preparación en este momento.",
+        "forecast_reason_peer_unavailable": "El par no está activado y conectado.",
+        "forecast_reason_share_profile_not_negotiated": "El par no ha aceptado recibir permisos de esta instancia.",
+        "forecast_reason_encryption_unavailable": "Este contenido solo puede enviarse cifrado, y esta instancia no puede cifrarlo ahora.",
+        "forecast_reason_peer_without_encryption": "Este contenido solo puede enviarse cifrado, y el par no ha configurado el cifrado de extremo a extremo.",
+        "forecast_reason_no_named_recipient": "Este contenido solo puede enviarse cifrado a una persona concreta. Añade un destinatario y vuelve a comprobarlo.",
+        "forecast_reason_recipient_key_missing": "Este contenido solo puede enviarse cifrado, y esta instancia no tiene la clave del destinatario.",
+        "forecast_unavailable": "La preparación para la entrega no está disponible para esta cuenta.",
+        "forecast_error": "No se pudo comprobar la preparación para la entrega: {error}",
+        "forecast_note": "Es una instantánea de la preparación actual, no una promesa. Comprueba que tu clave de cifrado consta aquí, no que vaya a funcionar. Si se envía se decide al enviarlo, la lista de abajo muestra lo que ocurrió realmente, e incluso un permiso entregado no indica que el par lo haya aplicado. Puedes conceder el permiso en cualquier caso."
+      }
     }
   },
   "collection_fields": {
@@ -286,5 +325,12 @@
     "hide_password": "Ocultar contraseña",
     "password_shown": "Contraseña visible",
     "password_hidden": "Contraseña oculta"
+  },
+  "federation": {
+    "banner_aria_label": "Cómo se envía el contenido restringido y embargado",
+    "page_headline": "El contenido restringido y embargado solo se envía cifrado.",
+    "page_body": "Solo llega a una persona concreta, en un par que haya configurado el cifrado de extremo a extremo con esta instancia, y solo cuando esta instancia tiene la clave de esa persona. Si no es posible, el permiso queda registrado aquí pero no se envía, y nada lo reenvía más tarde por sí solo. La entrega de cada permiso, más abajo, muestra lo que ocurrió realmente.",
+    "grant_headline": "Este objeto es {sensitivity}, así que solo se envía cifrado.",
+    "grant_body": "Solo llega a la persona indicada abajo, si su par configuró el cifrado de extremo a extremo con esta instancia y esta instancia tiene su clave. Si no, el permiso se registra pero no se envía."
   }
 }

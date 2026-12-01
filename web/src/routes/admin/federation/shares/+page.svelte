@@ -28,6 +28,21 @@
   // original-file permission can be set at all. The toggle starts off
   // and stays disabled until that answer says it may be set; the
   // server refuses a disallowed one regardless.
+  //
+  // #1583: for a system.admin caller each listed share carries
+  // `delivery`, what this instance observed about sending the grant to
+  // its own peer and recipient. It is shown as reported, never guessed:
+  // a share without it (a federation.read caller) says so. A new grant's
+  // 201 is the local record only; the list reload shows its delivery.
+  //
+  // #1583: "Check delivery readiness" asks the grant context, with the
+  // chosen peer and recipient, for `delivery_forecast`: a snapshot of
+  // whether the grant would be sent now. It is asked for only on that
+  // explicit click, never per keystroke. Any edit of the object, peer or
+  // recipient hides it, and an answer is applied only if it is the newest
+  // check AND still names the object, peer and recipient in the form, so
+  // a late answer for earlier inputs never shows, even if the same inputs
+  // come back. Granting never depends on it.
 
   import { onMount } from 'svelte';
   import { api } from '$api/client';
@@ -58,11 +73,34 @@
     created_at: string;
     updated_at: string;
     allow_original: boolean;
+    delivery?: ShareDelivery | null;
+  }
+
+  type DeliveryState = 'pending' | 'queued' | 'delivered' | 'refused' | 'failed' | 'cancelled' | 'unknown';
+
+  interface ShareDelivery {
+    state: DeliveryState;
+    encrypted?: boolean;
+  }
+
+  type ForecastOutcome = 'encrypted' | 'plaintext' | 'not_sent' | 'unknown';
+  type ForecastReason =
+    | 'peer_unavailable'
+    | 'share_profile_not_negotiated'
+    | 'encryption_unavailable'
+    | 'peer_without_encryption'
+    | 'no_named_recipient'
+    | 'recipient_key_missing';
+
+  interface DeliveryForecast {
+    outcome: ForecastOutcome;
+    reason?: ForecastReason | null;
   }
 
   interface GrantContext {
     object_kind: string;
     object_id: string;
+    delivery_forecast?: DeliveryForecast | null;
     title?: string | null;
     sensitivity?: string | null;
     original_allowed: boolean;
@@ -102,6 +140,15 @@
   let grantError = $state('');
   let grantNotice = $state('');
 
+  // Delivery readiness (#1583). `forecastShown` is set once an answer for
+  // the current inputs arrived; `forecast` is null when that answer had
+  // none (not available to this account).
+  let forecast = $state<DeliveryForecast | null>(null);
+  let forecastShown = $state(false);
+  let forecastBusy = $state(false);
+  let forecastError = $state('');
+  let forecastGeneration = 0;
+
   // Only an enabled, connected peer can receive a share (the server
   // refuses any other), so the form offers no other.
   let grantablePeers = $derived(peers.filter((p) => p.enabled && p.status === 'connected'));
@@ -128,6 +175,86 @@
     grantLookupBusy = false;
     grantNotice = '';
     grantError = '';
+    resetForecast();
+  }
+
+  // Any edit of the object, peer or recipient: hide the readiness and
+  // drop any answer still on its way.
+  function resetForecast(): void {
+    forecastGeneration += 1;
+    forecast = null;
+    forecastShown = false;
+    forecastBusy = false;
+    forecastError = '';
+  }
+
+  const FORECAST_OUTCOMES: readonly ForecastOutcome[] = ['encrypted', 'plaintext', 'not_sent', 'unknown'];
+  const FORECAST_REASONS: readonly ForecastReason[] = [
+    'peer_unavailable',
+    'share_profile_not_negotiated',
+    'encryption_unavailable',
+    'peer_without_encryption',
+    'no_named_recipient',
+    'recipient_key_missing',
+  ];
+
+  function forecastOutcomeText(f: DeliveryForecast): string {
+    const o = FORECAST_OUTCOMES.includes(f.outcome) ? f.outcome : 'unknown';
+    return t(`admin.federation.shares.forecast_${o}`);
+  }
+
+  function forecastReasonText(f: DeliveryForecast): string {
+    if (f.outcome !== 'not_sent' || !f.reason || !FORECAST_REASONS.includes(f.reason)) return '';
+    return t(`admin.federation.shares.forecast_reason_${f.reason}`);
+  }
+
+  async function checkForecast(): Promise<void> {
+    const kind = grantKind;
+    const id = grantObjectId.trim();
+    const peer = grantPeerId;
+    const recipient = grantRecipient.trim();
+    if (!id) {
+      forecastError = t('admin.federation.shares.need_object');
+      return;
+    }
+    if (!peer) {
+      forecastError = t('admin.federation.shares.forecast_needs_peer');
+      return;
+    }
+    resetForecast();
+    const generation = forecastGeneration;
+    forecastBusy = true;
+    const r = await api.GET('/admin/federation/shares/grant-context', {
+      params: {
+        query: {
+          object_kind: kind,
+          object_id: id,
+          peer_id: peer,
+          ...(recipient ? { target_user_url: recipient } : {}),
+        },
+      },
+    });
+    // Stale: a newer check started, or an input changed since this one.
+    if (
+      generation !== forecastGeneration ||
+      kind !== grantKind ||
+      id !== grantObjectId.trim() ||
+      peer !== grantPeerId ||
+      recipient !== grantRecipient.trim()
+    ) {
+      return;
+    }
+    forecastBusy = false;
+    if (r.error) {
+      forecastError = t('admin.federation.shares.forecast_error', {
+        error: (r.error as { error?: string }).error ?? String(r.response.status),
+      });
+      return;
+    }
+    const c = r.data as GrantContext;
+    if (!sameObject(c, kind, id)) return;
+    forecast = c.delivery_forecast ?? null;
+    forecastShown = true;
   }
 
   async function lookupGrantContext(): Promise<void> {
@@ -308,6 +435,35 @@
     return lit === key ? k : lit;
   }
 
+  const DELIVERY_STATES: readonly DeliveryState[] = [
+    'pending',
+    'queued',
+    'delivered',
+    'refused',
+    'failed',
+    'cancelled',
+    'unknown',
+  ];
+
+  // The reported state, or unknown for a value this build does not know.
+  function deliveryState(d: ShareDelivery): DeliveryState {
+    return DELIVERY_STATES.includes(d.state) ? d.state : 'unknown';
+  }
+
+  function deliveryLabel(d: ShareDelivery): string {
+    const st = deliveryState(d);
+    if (st === 'delivered') {
+      return d.encrypted
+        ? t('admin.federation.shares.delivery_delivered_encrypted')
+        : t('admin.federation.shares.delivery_delivered_plain');
+    }
+    return t(`admin.federation.shares.delivery_${st}`);
+  }
+
+  function deliveryHint(d: ShareDelivery): string {
+    return t(`admin.federation.shares.delivery_${deliveryState(d)}_hint`);
+  }
+
   function expiryLabel(s: Share): string {
     if (!s.expires_at) return t('admin.federation.shares.expiry_none');
     const d = new Date(s.expires_at);
@@ -371,6 +527,10 @@
       </button>
     </div>
 
+    {#if currentContext?.sensitivity}
+      <RestrictedShareBanner mode="grant" sensitivity={currentContext.sensitivity} />
+    {/if}
+
     {#if currentContext}
       <div class="rounded border border-border bg-bg p-3 text-sm" data-testid="share-grant-context" aria-live="polite">
         <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
@@ -407,7 +567,12 @@
     <div class="flex flex-wrap items-end gap-3">
       <label class="flex flex-col text-sm">
         <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_label')}</span>
-        <select bind:value={grantPeerId} class="rounded border border-border-strong bg-bg px-3 py-2" name="grant_peer">
+        <select
+          bind:value={grantPeerId}
+          onchange={resetForecast}
+          class="rounded border border-border-strong bg-bg px-3 py-2"
+          name="grant_peer"
+        >
           <option value="">{t('admin.federation.shares.grant_peer_pick')}</option>
           {#each grantablePeers as p (p.id)}
             <option value={p.id}>{p.display_name} ({p.instance_url})</option>
@@ -442,6 +607,7 @@
       <input
         type="url"
         bind:value={grantRecipient}
+        oninput={resetForecast}
         class="w-full max-w-xl rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
         placeholder="https://peer.example/users/name"
         name="grant_recipient"
@@ -476,6 +642,36 @@
         {/if}
         <span>{t('admin.federation.shares.grant_original_not_live')}</span>
       </div>
+    </div>
+
+    <div class="rounded border border-border p-3" data-testid="share-grant-forecast">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="text-sm font-medium">{t('admin.federation.shares.forecast_heading')}</span>
+        <button
+          type="button"
+          class="rounded border border-border-strong px-3 py-1 text-sm hover:bg-bg disabled:opacity-50"
+          disabled={forecastBusy}
+          onclick={checkForecast}
+        >
+          {forecastBusy ? t('admin.federation.shares.forecast_checking') : t('admin.federation.shares.forecast_check')}
+        </button>
+      </div>
+      <div role="status" aria-live="polite" class="mt-2 flex flex-col gap-1 text-sm">
+        {#if forecastShown}
+          {#if forecast}
+            <span class="font-medium" data-forecast-outcome={forecast.outcome}>{forecastOutcomeText(forecast)}</span>
+            {#if forecastReasonText(forecast)}
+              <span>{forecastReasonText(forecast)}</span>
+            {/if}
+          {:else}
+            <span class="text-fg-muted">{t('admin.federation.shares.forecast_unavailable')}</span>
+          {/if}
+        {/if}
+        {#if forecastError}
+          <span class="text-danger">{forecastError}</span>
+        {/if}
+      </div>
+      <p class="mt-1 text-xs text-fg-muted">{t('admin.federation.shares.forecast_note')}</p>
     </div>
 
     <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_no_recall')}</p>
@@ -584,6 +780,7 @@
 {#if shares.length === 0 && !loading && !error}
   <p class="text-sm text-fg-muted">{t('admin.federation.shares.empty')}</p>
 {:else if shares.length > 0}
+  <p class="mb-2 text-xs text-fg-muted" data-testid="share-delivery-note">{t('admin.federation.shares.delivery_note')}</p>
   <div class="overflow-x-auto rounded border border-border">
     <table class="min-w-full text-sm">
       <thead class="bg-bg-soft text-left text-xs uppercase tracking-wide text-fg-muted">
@@ -595,6 +792,7 @@
           <th class="px-3 py-2">{t('admin.federation.shares.col_original')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_granted')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_expires')}</th>
+          <th class="px-3 py-2">{t('admin.federation.shares.col_delivery')}</th>
           <th class="px-3 py-2 text-right">{t('admin.federation.shares.col_actions')}</th>
         </tr>
       </thead>
@@ -619,6 +817,14 @@
             </td>
             <td class="px-3 py-2 text-xs text-fg-muted">{new Date(s.granted_at).toLocaleString()}</td>
             <td class="px-3 py-2 text-xs text-fg-muted">{expiryLabel(s)}</td>
+            <td class="px-3 py-2" data-testid="share-delivery-cell">
+              {#if s.delivery}
+                <div class="font-medium" data-delivery-state={deliveryState(s.delivery)}>{deliveryLabel(s.delivery)}</div>
+                <div class="text-xs text-fg-muted">{deliveryHint(s.delivery)}</div>
+              {:else}
+                <span class="text-xs text-fg-muted">{t('admin.federation.shares.delivery_hidden')}</span>
+              {/if}
+            </td>
             <td class="px-3 py-2 text-right">
               <button
                 type="button"
