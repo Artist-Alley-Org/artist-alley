@@ -4,7 +4,7 @@
 # output into the Go binary via //go:embed — there is no prod image
 # for this service.
 
-FROM node:24-alpine
+FROM node:25-alpine
 
 ARG UID=1000
 ARG GID=1000
