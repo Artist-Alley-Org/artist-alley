@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Kenneth Blossom
 
-// Integration tests for the Phase 1.22.I-f retained-key fallback
-// walk in [DecryptForUser]. Real Postgres (skips without
-// AA_DB_PASSWORD); the userkeys.ListUserKeysForDecrypt query
-// + the atrest unwrap path are both exercised end to end.
+// Integration tests for [DecryptForUser]: exact recipient-key
+// version selection (#1581) over the current key and retained keys
+// inside their grace window. Real Postgres (skips without
+// AA_DB_PASSWORD); the userkeys.GetUserKeyForDecrypt query + the
+// atrest unwrap path are both exercised end to end.
 
 package inbox_test
 
@@ -164,7 +165,7 @@ func TestDecryptForUser_CurrentKey_AttemptCountOne(t *testing.T) {
 	plaintext := []byte(`{"content":"hi"}`)
 	senderPub, nonce, ciphertext := encryptForRecipient(t, plaintext, recipientPub)
 
-	res, err := inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
+	res, err := inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
 	if err != nil {
 		t.Fatalf("DecryptForUser: %v", err)
 	}
@@ -179,9 +180,9 @@ func TestDecryptForUser_CurrentKey_AttemptCountOne(t *testing.T) {
 	}
 }
 
-// --- retained-key fallback ----------------------------------------
+// --- retained version, selected directly -------------------------
 
-func TestDecryptForUser_RetainedKey_FallbackAttemptCountTwo(t *testing.T) {
+func TestDecryptForUser_RetainedVersion_SelectedInOneAttempt(t *testing.T) {
 	pool := openPool(t)
 	t.Cleanup(pool.Close)
 	ctx := context.Background()
@@ -196,7 +197,9 @@ func TestDecryptForUser_RetainedKey_FallbackAttemptCountTwo(t *testing.T) {
 	plaintext := []byte(`{"content":"in-flight during rotation"}`)
 	senderPub, nonce, ciphertext := encryptForRecipient(t, plaintext, v1Pub)
 
-	res, err := inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
+	// The envelope names recipient_key_version 1, the key it was
+	// sealed to; that key is opened directly, without trying v2.
+	res, err := inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
 	if err != nil {
 		t.Fatalf("DecryptForUser: %v", err)
 	}
@@ -206,18 +209,15 @@ func TestDecryptForUser_RetainedKey_FallbackAttemptCountTwo(t *testing.T) {
 	if res.DecryptedWithKeyVersion != 1 {
 		t.Errorf("DecryptedWithKeyVersion = %d, want 1 (retained key)", res.DecryptedWithKeyVersion)
 	}
-	// Attempt #1 is the current key (v2, doesn't match); attempt
-	// #2 is the retained v1 (matches). Walk order is is_current
-	// DESC first.
-	if res.AttemptCount != 2 {
-		t.Errorf("AttemptCount = %d, want 2 (current tried first then retained)", res.AttemptCount)
+	if res.AttemptCount != 1 {
+		t.Errorf("AttemptCount = %d, want 1 (the named version only)", res.AttemptCount)
 	}
 }
 
-func TestDecryptForUser_OldestRetainedKey_AttemptCountIsRowPosition(t *testing.T) {
+func TestDecryptForUser_OldestRetainedVersion_SelectedInOneAttempt(t *testing.T) {
 	// Three retained keys + one current; the sender used the
-	// oldest retained. Walk: current → retained v3 → retained v2
-	// → retained v1 (success). Attempt count = 4.
+	// oldest retained (v1) and names it. Only v1 is tried, so the
+	// attempt count stays 1 however many newer keys exist.
 	pool := openPool(t)
 	t.Cleanup(pool.Close)
 	ctx := context.Background()
@@ -231,15 +231,15 @@ func TestDecryptForUser_OldestRetainedKey_AttemptCountIsRowPosition(t *testing.T
 	plaintext := []byte(`{"content":"oldest sender"}`)
 	senderPub, nonce, ciphertext := encryptForRecipient(t, plaintext, v1Pub)
 
-	res, err := inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
+	res, err := inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
 	if err != nil {
 		t.Fatalf("DecryptForUser: %v", err)
 	}
 	if res.DecryptedWithKeyVersion != 1 {
 		t.Errorf("DecryptedWithKeyVersion = %d, want 1", res.DecryptedWithKeyVersion)
 	}
-	if res.AttemptCount != 4 {
-		t.Errorf("AttemptCount = %d, want 4 (current + 2 newer retained + 1 oldest retained)", res.AttemptCount)
+	if res.AttemptCount != 1 {
+		t.Errorf("AttemptCount = %d, want 1 (the named version only)", res.AttemptCount)
 	}
 }
 
@@ -262,7 +262,7 @@ func TestDecryptForUser_NoKeyWorks_ErrEncryptionDecryptFailed(t *testing.T) {
 	plaintext := []byte(`{"content":"x"}`)
 	senderPub, nonce, ciphertext := encryptForRecipient(t, plaintext, otherPub)
 
-	_, err = inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
+	_, err = inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
 	if !errors.Is(err, federation.ErrEncryptionDecryptFailed) {
 		t.Errorf("err = %v, want ErrEncryptionDecryptFailed", err)
 	}
@@ -276,10 +276,10 @@ func TestDecryptForUser_NoReceiverKey_TypedError(t *testing.T) {
 	ctx := context.Background()
 	userRef := fixtureUser(t, ctx, pool)
 
-	senderPub := make([]byte, federation.NaClBoxKeyLen) // dummy 32-byte; ListUserKeysForDecrypt returns empty before we use it
+	senderPub := make([]byte, federation.NaClBoxKeyLen) // dummy 32-byte; no key is found before it is used
 	nonce := make([]byte, federation.NaClBoxNonceLen)
 	ciphertext := make([]byte, 16)
-	_, err := inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
+	_, err := inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
 	if !errors.Is(err, inbox.ErrNoReceiverKey) {
 		t.Errorf("err = %v, want ErrNoReceiverKey", err)
 	}
@@ -296,7 +296,7 @@ func TestDecryptForUser_EmptySenderPubkey_TypedError(t *testing.T) {
 	userRef := fixtureUser(t, ctx, pool)
 	_, _ = seedUserKey(t, ctx, pool, userRef, 1, true, time.Time{})
 
-	_, err := inbox.DecryptForUser(ctx, pool, userRef, nil, make([]byte, 24), make([]byte, 16))
+	_, err := inbox.DecryptForUser(ctx, pool, userRef, 1, nil, make([]byte, 24), make([]byte, 16))
 	if !errors.Is(err, inbox.ErrSenderKeyMissing) {
 		t.Errorf("err = %v, want ErrSenderKeyMissing", err)
 	}
@@ -317,7 +317,7 @@ func TestDecryptForUser_TamperedCiphertext_ErrEncryptionDecryptFailed(t *testing
 	// Tamper.
 	ciphertext[len(ciphertext)/2] ^= 0xFF
 
-	_, err := inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
+	_, err := inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
 	if !errors.Is(err, federation.ErrEncryptionDecryptFailed) {
 		t.Errorf("err = %v, want ErrEncryptionDecryptFailed", err)
 	}
@@ -325,11 +325,12 @@ func TestDecryptForUser_TamperedCiphertext_ErrEncryptionDecryptFailed(t *testing
 
 // --- expired-retention exclusion (1.22.I-h sweeper assumption) ----
 
-func TestDecryptForUser_ExpiredRetainedKey_NotAttempted(t *testing.T) {
+func TestDecryptForUser_ExpiredRetainedVersion_Unavailable(t *testing.T) {
 	// A retained key past its retained_until cutoff MUST NOT be
-	// tried — the I-h sweeper may not have cleaned it up yet,
-	// but the query filter is what enforces the rotation grace
-	// window contract.
+	// used. The I-h sweeper may not have cleaned it up yet, but
+	// the query filter, checked at read time, is what enforces the
+	// rotation grace window contract. The current key (v2) is not
+	// tried in its place.
 	pool := openPool(t)
 	t.Cleanup(pool.Close)
 	ctx := context.Background()
@@ -339,13 +340,13 @@ func TestDecryptForUser_ExpiredRetainedKey_NotAttempted(t *testing.T) {
 	expiredPub, _ := seedUserKey(t, ctx, pool, userRef, 1, false, time.Now().Add(-24*time.Hour))
 	_, _ = seedUserKey(t, ctx, pool, userRef, 2, true, time.Time{})
 
-	// Sender encrypted to v1 (expired). Decrypt must fail because
-	// the query filter excludes it.
+	// Sender encrypted to v1 (now expired) and names v1. Decrypt
+	// must fail because the query filter excludes it.
 	plaintext := []byte(`{"content":"too late"}`)
 	senderPub, nonce, ciphertext := encryptForRecipient(t, plaintext, expiredPub)
 
-	_, err := inbox.DecryptForUser(ctx, pool, userRef, senderPub, nonce, ciphertext)
-	if !errors.Is(err, federation.ErrEncryptionDecryptFailed) {
-		t.Errorf("err = %v, want ErrEncryptionDecryptFailed (expired retained must not be tried)", err)
+	_, err := inbox.DecryptForUser(ctx, pool, userRef, 1, senderPub, nonce, ciphertext)
+	if !errors.Is(err, inbox.ErrRecipientKeyVersionUnavailable) {
+		t.Errorf("err = %v, want ErrRecipientKeyVersionUnavailable (expired retained must not be used)", err)
 	}
 }
