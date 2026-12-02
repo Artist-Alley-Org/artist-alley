@@ -224,27 +224,50 @@ A **lifetime** of an actor row is a maximal period in which its
 `peer_id` and its signing pin (`signing_public_key`, including the
 unpinned state) do not change. No observation may be written until the
 actor row carries a stable identifier for its current lifetime.
-Milestone 2 introduces it as follows:
+Milestone 2 introduces it on its own, with no writer or reader
+(migration 00111):
 
-- **The column.** `federation_remote_actors.key_lifetime`, a `bigint`
-  that is not null. Its default is `nextval` of a dedicated,
-  non-cycling sequence, so every inserted actor row (including one
-  recreated after a delete) starts a new lifetime.
-- **Assignment on change.** A `BEFORE UPDATE OF peer_id,
-  signing_public_key` row trigger on `federation_remote_actors`, with
-  `WHEN` the old and new values are distinct, sets
-  `NEW.key_lifetime` to the next sequence value.
-  - It reads and writes no other table and cannot fail on ledger state.
-    The sequence call is its only work.
-  - A trigger is preferred over editing the two statements because it
-    also covers an operator who clears the signing columns by hand.
-  - Choosing this mechanism, or an explicit assignment in every
-    statement that changes the peer or pin, is part of the
-    milestone 2 review.
-- **Never reused.** Sequence values are never reused, so a row that
-  moves from peer A to B and back to A, or is unpinned and re-pinned
-  with the same bytes, has a different lifetime each time. Equal peer
-  ids and pin bytes never make an earlier lifetime current again.
+- **The column.** `federation_remote_actors.key_lifetime`, a positive
+  `bigint`, not null, with **no column default**. Existing rows are
+  backfilled with one value each. A dedicated `bigint` sequence
+  that does not cycle, owned by the column, supplies every value.
+- **Assignment on insert.** A `BEFORE INSERT` row trigger sets
+  `NEW.key_lifetime` to the next sequence value, overwriting any value
+  the statement supplied. Today's statements omit the column and are
+  unchanged.
+- **Assignment on change.** A `BEFORE UPDATE` row trigger, `WHEN` the
+  peer, the pin or the lifetime differs, gives a new value when
+  `peer_id` or `signing_public_key` changed (including to or from
+  NULL) and otherwise keeps the old value, so an update that tries to
+  set `key_lifetime` changes nothing.
+  - Both trigger functions are `SECURITY INVOKER`, read and write no
+    other table, and cannot fail on ledger state. The sequence call is
+    their only work.
+  - Triggers are used rather than edits to the two statements because
+    they also cover an operator who clears the signing columns by
+    hand, and statements from an older binary during a rolling deploy.
+- **Sequence accounting.** PostgreSQL computes the proposed row of an
+  `INSERT ... ON CONFLICT`, including its `BEFORE INSERT` trigger,
+  before it finds the conflict. Every attempted upsert of a remote
+  actor therefore consumes one value even when the stored lifetime
+  stays, and an aborted change leaves a gap. Gaps carry no meaning. The
+  runtime role must be able to use the sequence; in the documented
+  setup it is the role that ran the migration and owns it.
+- **Never reused within a schema epoch.** An epoch is a period in which
+  the sequence is not dropped, moved backwards or restored to an
+  earlier state. Within one, committed rows never repeat a value, so a
+  row that moves from peer A to B and back to A, or is unpinned and
+  re-pinned with the same bytes, has a different lifetime each time.
+  A down and up of 00111, a restore to an earlier state, or moving the
+  sequence starts a new epoch. Disabling these triggers, moving the
+  sequence and loading data with triggers disabled are unsupported and
+  not enforced.
+- **Data-preserving rollback.** Down drops only the column (with its
+  sequence), its check and the triggers. It refuses while either ledger
+  table holds a row, and locks the actor table before both ledger
+  tables, so no ledger row can be added between that check and the
+  drop. It never clears or rewrites a ledger table. A later writer
+  milestone owns its own rows and must roll back first.
 
 **When writers capture it.** The resolver reads `key_lifetime` in the
 same statement that reads or sets the pin:
@@ -281,8 +304,11 @@ removal is deferred and off the hot path:
 The sweep's batch size and cadence are part of decision O3. Deleting a
 peer or an actor row still cascades through the foreign keys.
 
-**Lifecycle evidence required before writers ship (milestone 2
-tests):**
+**Lifecycle evidence.** Milestone 2 ships the lifetime's own proof:
+A to B to A, a clear and a re-pin with the same bytes, deletion and
+recreation, explicit values ignored, per-upsert allocation, and a
+refused down with a ledger row present. Before writers ship
+(milestone 3 tests):
 
 - A to B to A peer changes, unpin and re-pin with the same bytes, and
   peer delete and re-pair of the same origin each give a new lifetime.
@@ -357,7 +383,7 @@ Two sources may write observations, at two different boundaries.
    - It is recorded only from an envelope whose stage 10b signature
      verified. For an encrypted envelope, the advertisement is
      available, and recorded, only after successful decryption.
-   - Because dispatch runs after storage, milestone 2 carries the
+   - Because dispatch runs after storage, milestone 3 carries the
      (verifying pin, lifetime) pair captured at stage 10b to the
      dispatch point, beside the stored envelope. If the locked actor
      row's lifetime differs, the observation is dropped and the
@@ -514,8 +540,8 @@ checks and the two `ON DELETE CASCADE` foreign keys each:
 - a matching `app/schema.sql` update;
 - **no trigger, no sequence, and no change to
   `federation_remote_actors`.** The lifetime column, its sequence and
-  trigger, the list-token sequence and the sweep all belong to
-  milestone 2.
+  triggers belong to milestone 2, the stale-lifetime sweep to
+  milestone 3, and the list-token sequence to milestone 4.
 - **no backfill.**
   - The current mirror has no verifiable provenance. Its row's
     `peer_id` may have changed since the key was written, and its
@@ -538,19 +564,23 @@ forecast, the display upsert, the signing pin and every audit event
 behave exactly as before. An installation that never runs a later
 milestone keeps exactly the single key per actor it has today.
 
-### Later milestones (observation only)
+### Later milestones
 
-- **Milestone 2, lifetime and inline observations.** The lifetime
-  column, sequence and trigger, with the lifecycle evidence above. The
-  list-token sequence and the stale-lifetime sweep. Then the monotonic
-  writer records each inline advertisement from a verified, and when
-  encrypted decrypted, envelope, under the write rules. This includes
-  the late lower versions that are dropped today. Selection is
+- **Milestone 2, the lifetime identifier alone.** The column, sequence
+  and two triggers (00111), with the lifecycle evidence above. No
+  writer, reader, capture or list token. It is testable on its own and
+  changes no observable behavior.
+- **Milestone 3, inline observations.** Capture of the lifetime with
+  every pin read, its persistence beside the stored envelope, the
+  stale-lifetime sweep, then the monotonic writer recording each inline
+  advertisement from a verified, and when encrypted decrypted,
+  envelope, under the write rules. This includes the late lower
+  versions that are dropped today. Selection is unchanged.
+- **Milestone 4, document observations.** The list-token sequence, the
+  optional list pass, the effective-pin match, the token, and the
+  application after stage 10b described above, at first contact only.
+  No new fetch trigger is added; refresh is decision O2. Selection is
   unchanged.
-- **Milestone 3, document observations.** The optional list pass, the
-  effective-pin match, the token, and the application after stage 10b
-  described above, at first contact only. No new fetch trigger is
-  added; refresh is decision O2. Selection is unchanged.
 
 Each milestone ships with ordinary single-instance tests on synthetic
 fixtures. Use, refresh and key-id checks come only after the
@@ -620,10 +650,10 @@ none is settled by this proposal:
 | Step | Proposed initially | Open owner choice | Evidence needed | Smallest next code slice |
 |---|---|---|---|---|
 | Ledger schema (milestone 1) | Yes: two empty tables, keys, checks, cascading foreign keys, down migration; no trigger, sequence, backfill or actor-table change | Table and column names | Migration up and down; both tables empty after up; trigger list and columns of `federation_remote_actors` unchanged; upsert, pin and key writes return the same results; peer and actor deletion cascade | One migration plus `schema.sql` |
-| Lifetime identifier (milestone 2, before any writer) | Yes | Trigger versus explicit assignment in each statement | A to B to A, re-pin with the same bytes, delete and re-pair, concurrent pin race; earlier-lifetime observations dropped and invisible; trigger silent on unchanged values | Column, sequence and `BEFORE UPDATE` trigger; `key_lifetime` read with every pin read |
-| Inline observations (milestone 2) | Yes, after the lifetime identifier and O3 | O3 cap value | Out-of-order, replay, conflict, concurrent writers, lifetime change between verification and dispatch; current key unchanged | Writer change inside `SetEncryptionKey`'s transaction, plus sqlc queries |
-| List token (milestone 2) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
-| Document observations (milestone 3) | Yes, after O3 and O6 | O3, O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
+| Lifetime identifier (milestone 2, alone, before any writer) | Yes | Trigger-only assignment as staged in 00111; `bigint` versus `uuid` | A to B to A, re-pin with the same bytes, delete and recreate, explicit values ignored, per-upsert allocation, rollback gap, refused down with a ledger row; statement shapes unchanged | Column, sequence, insert and update triggers, guarded down (00111) |
+| Inline observations (milestone 3) | Yes, after the lifetime identifier and O3 | O3 cap value | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch, earlier-lifetime rows invisible and swept; current key unchanged | `key_lifetime` read with every pin read and kept beside the stored envelope; writer change inside `SetEncryptionKey`'s transaction, plus sqlc queries |
+| List token (milestone 4) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
+| Document observations (milestone 4) | Yes, after O3 and O6 | O3, O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
 | Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
 | Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
 | Key-id checks | No | O5 | Reference senders emit the expected ids; mismatch reasons audited | Two equality checks before key selection |
@@ -662,11 +692,13 @@ none is settled by this proposal:
   rejected. The ledger alone fixes none of the failure modes above.
 - Starting empty means existing actors have no history until new
   traffic arrives.
-- Milestone 2 adds a column and a `BEFORE UPDATE` trigger to
-  `federation_remote_actors`, a hot table. The trigger only takes a
-  sequence value when the peer or pin really changes, but it is still
-  one more moving part on the upsert and pin path, and adding the
-  column rewrites the table once.
+- Milestone 2 adds a column and two triggers to
+  `federation_remote_actors`, a hot table. Every attempted upsert
+  consumes one sequence value, even when the stored lifetime stays, and
+  the triggers are one more moving part on the upsert and pin path.
+  The upgrade backfills every existing row while holding an exclusive
+  lock on the table, so its duration grows with the number of remote
+  actors.
 - A profile observation survives the later rejection of the envelope
   that triggered it. This is deliberate (see "Authenticated sources and
   their boundaries"), but it means the ledger can know a list from an
@@ -757,9 +789,9 @@ Milestone 1 only, when authorized:
 
 No change to `federation_remote_actors`, `app/internal/federation/remote`,
 `inbox`, `outbox`, `http`, the OpenAPI document, the frontend or the
-spec wire text. The lifetime identifier, the list token, the sweep,
-milestones 2 and 3 and every use step follow only after the decisions
-named in the decision table.
+spec wire text. The lifetime identifier (milestone 2, 00111), the
+sweep, the list token, milestones 3 and 4 and every use step follow only
+after the decisions named in the decision table.
 
 ## References
 

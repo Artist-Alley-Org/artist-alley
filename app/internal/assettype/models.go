@@ -872,6 +872,8 @@ type FederationRemoteActor struct {
 	SigningKeyID *string `json:"signing_key_id"`
 	// When the signing key was first fetched and pinned.
 	SigningKeyPinnedAt pgtype.Timestamptz `json:"signing_key_pinned_at"`
+	// Lifetime of this actor row (#1581, ADR 0105, proposed): a new value from federation_remote_actor_key_lifetime_seq on every insert and on every change of peer_id or signing_public_key, kept on any other update. Never reused while the sequence is not reset.
+	KeyLifetime int64 `json:"key_lifetime"`
 }
 
 // The federated Update (#1572) a remote comment currently shows: its signed published time and id, the order key. An Update applies only when its (published, id) is greater. No row until the first edit, and never for a local comment.

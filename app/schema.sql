@@ -1969,6 +1969,42 @@ $$;
 
 
 --
+-- Name: federation_remote_actors_key_lifetime_on_insert(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_remote_actors_key_lifetime_on_insert() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- Always a new lifetime: a supplied value is overwritten.
+    NEW.key_lifetime := nextval('public.federation_remote_actor_key_lifetime_seq'::regclass);
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_remote_actors_key_lifetime_on_update(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_remote_actors_key_lifetime_on_update() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.peer_id IS DISTINCT FROM OLD.peer_id
+       OR NEW.signing_public_key IS DISTINCT FROM OLD.signing_public_key THEN
+        NEW.key_lifetime := nextval('public.federation_remote_actor_key_lifetime_seq'::regclass);
+    ELSE
+        -- Anything else, including an attempt to set key_lifetime,
+        -- keeps the current lifetime.
+        NEW.key_lifetime := OLD.key_lifetime;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: federation_received_asset_files_write_check(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4964,7 +5000,9 @@ CREATE TABLE public.federation_remote_actors (
     signing_public_key bytea,
     signing_key_id text,
     signing_key_pinned_at timestamp with time zone,
+    key_lifetime bigint NOT NULL,
     CONSTRAINT federation_remote_actors_encryption_key_atomic CHECK ((((encryption_public_key IS NULL) AND (encryption_public_key_version IS NULL) AND (encryption_public_key_updated_at IS NULL)) OR ((encryption_public_key IS NOT NULL) AND (octet_length(encryption_public_key) = 32) AND (encryption_public_key_version IS NOT NULL) AND (encryption_public_key_version >= 1) AND (encryption_public_key_updated_at IS NOT NULL)))),
+    CONSTRAINT federation_remote_actors_key_lifetime_check CHECK ((key_lifetime >= 1)),
     CONSTRAINT federation_remote_actors_signing_key_atomic CHECK ((((signing_public_key IS NULL) AND (signing_key_id IS NULL) AND (signing_key_pinned_at IS NULL)) OR ((signing_public_key IS NOT NULL) AND (octet_length(signing_public_key) = 32) AND (signing_key_id IS NOT NULL) AND (signing_key_pinned_at IS NOT NULL))))
 );
 
@@ -5015,6 +5053,32 @@ COMMENT ON COLUMN public.federation_remote_actors.signing_key_id IS 'Key id the 
 --
 
 COMMENT ON COLUMN public.federation_remote_actors.signing_key_pinned_at IS 'When the signing key was first fetched and pinned.';
+
+
+--
+-- Name: COLUMN federation_remote_actors.key_lifetime; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_remote_actors.key_lifetime IS 'Lifetime of this actor row (#1581, ADR 0105, proposed): a new value from federation_remote_actor_key_lifetime_seq on every insert and on every change of peer_id or signing_public_key, kept on any other update. Never reused while the sequence is not reset.';
+
+
+--
+-- Name: federation_remote_actor_key_lifetime_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.federation_remote_actor_key_lifetime_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: federation_remote_actor_key_lifetime_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.federation_remote_actor_key_lifetime_seq OWNED BY public.federation_remote_actors.key_lifetime;
 
 
 --
@@ -9730,6 +9794,20 @@ CREATE TRIGGER federation_received_assets_chain_check_trg BEFORE INSERT OR UPDAT
 
 CREATE TRIGGER federation_received_assets_update_check_trg BEFORE UPDATE ON public.federation_received_assets
     FOR EACH ROW EXECUTE FUNCTION public.federation_received_assets_update_check();
+
+
+--
+-- Name: federation_remote_actors federation_remote_actors_key_lifetime_insert_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_remote_actors_key_lifetime_insert_trg BEFORE INSERT ON public.federation_remote_actors FOR EACH ROW EXECUTE FUNCTION public.federation_remote_actors_key_lifetime_on_insert();
+
+
+--
+-- Name: federation_remote_actors federation_remote_actors_key_lifetime_update_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_remote_actors_key_lifetime_update_trg BEFORE UPDATE ON public.federation_remote_actors FOR EACH ROW WHEN (((old.peer_id IS DISTINCT FROM new.peer_id) OR (old.signing_public_key IS DISTINCT FROM new.signing_public_key) OR (old.key_lifetime IS DISTINCT FROM new.key_lifetime))) EXECUTE FUNCTION public.federation_remote_actors_key_lifetime_on_update();
 
 
 --
