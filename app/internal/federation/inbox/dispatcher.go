@@ -97,7 +97,8 @@ type SenderEncKeyFunc func(ctx context.Context, actorURI string) (pubBytes []byt
 
 // RecipientUserRefFunc returns the local user_ref for the recipient
 // actor URI in envelope.To. The dispatcher feeds that user_ref to
-// [DecryptForUser] so the receiver's retained-key set can be walked.
+// [DecryptForUser], which opens the envelope with that user's key at
+// the version the envelope names (#1581).
 // Phase 1.22.I-f; wired by boot to a function that parses the URI's
 // `/users/<username>` path segment + calls auth.FindUserByUsername.
 // Nil-safe: when unwired, encrypted envelopes get rejected with
@@ -166,7 +167,7 @@ type Dispatcher struct {
 	// reason=sender_key_missing / recipient_unresolvable / etc.
 	// Plaintext rows are unaffected.
 	//
-	// rawPool is reused for the receiver-key walk (DecryptForUser
+	// rawPool is reused for the receiver-key lookup (DecryptForUser
 	// needs a *pgxpool.Pool to construct the userkeys.Queries).
 	// Test fixtures that exercise the decrypt branch MUST call
 	// SetRawPool — there's no fallback. Plaintext-only tests
@@ -520,10 +521,10 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	}
 
 	// Phase 1.22.I-f stage 4: per-recipient decryption. When the
-	// envelope arrived encrypted, unwrap + open against the
-	// recipient's current key (or walk the retained-key set if
-	// the sender used an older recipient-key version during a
-	// rotation grace window). Restoration of env.Extra makes the
+	// envelope arrived encrypted, unwrap + open it with the
+	// recipient's key at the version the envelope names: the
+	// current key, or a retained key still inside its grace window
+	// after a rotation (#1581). Restoration of env.Extra makes the
 	// rest of the pipeline (verb dispatch, handler, MarkInbox*)
 	// indifferent to whether this envelope started encrypted.
 	var wasEncrypted bool
@@ -616,10 +617,10 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 //
 // # Why this method, not a sequence inlined in dispatchOne
 //
-// Encrypted-envelope handling has three distinct failure modes
-// (recipient unresolvable, sender key missing, no key opened) and
-// each maps to a different audit `reason` string + the same
-// reject row. Pulling the orchestration out keeps dispatchOne's
+// Encrypted-envelope handling has distinct failure modes
+// (recipient unresolvable, sender key missing, recipient key
+// version unavailable, no key opened) and each maps to a different
+// audit `reason` string + the same reject row. Pulling the orchestration out keeps dispatchOne's
 // control flow readable.
 //
 // # Why decryption happens AFTER the peer lookup
@@ -704,22 +705,37 @@ func (d *Dispatcher) tryDecryptInbound(
 		return 0, false
 	}
 
-	// 3. Walk the recipient's retained keys + try each one.
+	// 3. Open with exactly the recipient key version the envelope
+	// names (#1581): the recipient's current key, or a retained key
+	// still inside its grace window. No other version is tried.
 	result, err := DecryptForUser(ctx, d.rawPool, recipientRef,
+		block.RecipientKeyVersion,
 		senderPub, []byte(block.Nonce), []byte(block.Ciphertext))
 	if err != nil {
 		reason := "no_key_worked"
+		lastErr := "decrypt: " + err.Error()
 		switch {
 		case errors.Is(err, ErrNoReceiverKey):
 			reason = "no_keys_walked"
+		case errors.Is(err, ErrRecipientKeyVersionUnavailable):
+			reason = "recipient_key_version_unavailable"
 		case errors.Is(err, ErrSenderKeyMissing):
 			reason = "sender_key_missing"
 		case errors.Is(err, federation.ErrEncryptionDecryptFailed):
 			reason = "no_key_worked"
+		default:
+			// A key lookup failure: the row keeps the bounded text,
+			// the detail goes to the server log only.
+			lastErr = "decrypt: recipient key lookup failed"
+			if d.logger != nil {
+				d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.recipient_key_lookup",
+					slog.String("activity_id", env.ID),
+					slog.String("err", err.Error()),
+				)
+			}
 		}
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			reason, block.RecipientKeyVersion,
-			"decrypt: "+err.Error())
+			reason, block.RecipientKeyVersion, lastErr)
 		return 0, false
 	}
 

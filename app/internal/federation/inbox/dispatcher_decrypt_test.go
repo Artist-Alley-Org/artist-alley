@@ -15,9 +15,12 @@
 //     decrypted_with_key_version=<the recipient key that worked>.
 //   - The federation.inbox.decrypted audit row fires with the
 //     right metadata shape.
-//   - The retained-key fallback walks (sender used an older
-//     recipient key) and the audit's decrypted_with_key_version
-//     reflects which version unlocked the payload.
+//   - After a local rotation, an in-flight envelope naming the
+//     now-retained recipient key version and a new one naming the
+//     current version each open with exactly that version in one
+//     attempt (#1581); once the retained version's grace window has
+//     ended, the in-flight envelope is rejected without trying the
+//     current key, and later deliveries still apply.
 //   - Plaintext envelopes still flow through with
 //     was_encrypted=false + no decrypted audit row.
 //   - Corrupt ciphertext rejects with reject_reason=decrypt_failed
@@ -492,48 +495,157 @@ func TestDispatcher_EncryptedEnvelope_FiresDecryptedAuditEvent(t *testing.T) {
 	}
 }
 
-// EncryptedEnvelope_RetainedKeyFallback proves the I-h grace-
-// window walk works through the dispatcher. The recipient rotated
-// to v2 after the sender sealed against v1; the dispatcher tries
-// v2 first (current, doesn't open) then v1 (retained, opens).
-// Audit's decrypted_with_key_version captures the v1 hit.
-func TestDispatcher_EncryptedEnvelope_RetainedKeyFallback(t *testing.T) {
+// rotateRecipient rotates the fixture recipient's key with the
+// production primitive (the same call the self-service and admin
+// rotation endpoints make), so v1 becomes retained under the default
+// grace window and v2 becomes current.
+func (fx *decryptFx) rotateRecipient() {
+	fx.t.Helper()
+	res, err := userkeys.RotateForUser(context.Background(), fx.pool,
+		fx.recipientRef, fx.recipientRef, userkeys.DefaultRetentionDays, nil)
+	if err != nil {
+		fx.t.Fatalf("RotateForUser: %v", err)
+	}
+	if res.PreviousVersion != 1 || res.NewVersion != 2 {
+		fx.t.Fatalf("rotation: got v%d -> v%d, want v1 -> v2", res.PreviousVersion, res.NewVersion)
+	}
+}
+
+// sealedLike builds an encrypted Like sealed to the recipient's key
+// at recipientVersion, naming that version, as the reference sender
+// does (delivery.go sets recipient_key_version from the recipient key
+// it sealed to).
+func (fx *decryptFx) sealedLike(recipientVersion int32) (envelope []byte, activityID string) {
+	fx.t.Helper()
+	pub := fetchUserPubByVersion(fx.t, fx.pool, fx.recipientRef, recipientVersion)
+	pt := []byte(`{}`) // a Like carries no activity members (§7.5)
+	nonce, ct := fx.encryptPayload(pt, pub)
+	return fx.buildEnvelope(federation.ActivityLike, nil, &federation.EncryptionBlock{
+		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         fx.senderActor + "#encryption-key",
+		SenderKeyVersion:    1,
+		RecipientKeyID:      fx.recipientURI + "#encryption-key",
+		RecipientKeyVersion: recipientVersion,
+		Nonce:               federation.Base64Bytes(nonce),
+		Ciphertext:          federation.Base64Bytes(ct),
+	})
+}
+
+// decryptedAttempts reads the attempt_count of the
+// federation.inbox.decrypted audit row for one activity.
+func (fx *decryptFx) decryptedAttempts(activityID string) int {
+	fx.t.Helper()
+	var n int
+	if err := fx.pool.QueryRow(context.Background(), `
+		SELECT (metadata->>'attempt_count')::int FROM audit_events
+		WHERE event_type = $1 AND metadata->>'activity_id' = $2`,
+		audit.EventFederationInboxDecrypted, activityID,
+	).Scan(&n); err != nil {
+		fx.t.Fatalf("read decrypted audit for %s: %v", activityID, err)
+	}
+	return n
+}
+
+// RotatedRecipient_RetainedAndCurrentVersions proves exact version
+// selection through the dispatcher (#1581). After a local rotation an
+// envelope sealed to v1 while it was current (in flight) opens with
+// the retained v1, and a new envelope sealed to the current v2 opens
+// with v2; each in exactly one attempt.
+func TestDispatcher_RotatedRecipient_RetainedAndCurrentVersions(t *testing.T) {
 	fx := newDecryptFx(t)
 	ctx := context.Background()
 
-	// Rotate: v1 stops being current, v2 becomes current.
+	inFlight, inFlightID := fx.sealedLike(1) // sealed before the rotation
+	fx.rotateRecipient()
+	current, currentID := fx.sealedLike(2)
+
+	for _, tc := range []struct {
+		name       string
+		envelope   []byte
+		activityID string
+		want       int32
+	}{
+		{"in-flight, retained v1", inFlight, inFlightID, 1},
+		{"after rotation, current v2", current, currentID, 2},
+	} {
+		id, row := fx.insertInbox(tc.envelope, "", federation.ActivityLike)
+		if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeProcessed {
+			t.Fatalf("%s: DispatchRow got %v want OutcomeProcessed", tc.name, got)
+		}
+		st := fx.readRow(id)
+		if st.status != "processed" || !st.wasEncrypted {
+			t.Errorf("%s: status %q was_encrypted %v, want processed and true", tc.name, st.status, st.wasEncrypted)
+		}
+		if st.decryptedWithKeyVersion == nil || *st.decryptedWithKeyVersion != tc.want {
+			t.Errorf("%s: decrypted_with_key_version got %v want %d", tc.name, st.decryptedWithKeyVersion, tc.want)
+		}
+		if n := fx.decryptedAttempts(tc.activityID); n != 1 {
+			t.Errorf("%s: audit attempt_count got %d want 1", tc.name, n)
+		}
+	}
+}
+
+// RotatedRecipient_ExpiredRetainedVersion proves the existing grace
+// window is honoured at read time: once the retained v1's
+// retained_until has passed (as the configured window ending would
+// leave it, before the sweeper runs), an in-flight envelope sealed to
+// v1 is rejected as decrypt_failed with the internal reason
+// recipient_key_version_unavailable, without trying the current v2,
+// and a later envelope to v2 still applies normally.
+func TestDispatcher_RotatedRecipient_ExpiredRetainedVersion(t *testing.T) {
+	fx := newDecryptFx(t)
+	ctx := context.Background()
+
+	inFlight, inFlightID := fx.sealedLike(1)
+	fx.rotateRecipient()
 	if _, err := fx.pool.Exec(ctx,
-		`UPDATE federation_user_keys SET is_current = FALSE, retained_until = $1
-		   WHERE user_ref = $2 AND version = 1`,
-		time.Now().Add(7*24*time.Hour), fx.recipientRef,
+		`UPDATE federation_user_keys SET retained_until = NOW() - INTERVAL '1 minute'
+		   WHERE user_ref = $1 AND version = 1 AND is_current = FALSE`,
+		fx.recipientRef,
 	); err != nil {
-		t.Fatalf("rotate v1: %v", err)
+		t.Fatalf("end v1 grace window: %v", err)
 	}
-	// Seed v2 = current.
-	_, _ = seedUserKey(t, ctx, fx.pool, fx.recipientRef, 2, true, time.Time{})
 
-	// Sender sealed against v1's pub (the in-flight envelope).
-	v1Pub := fetchUserPubByVersion(t, fx.pool, fx.recipientRef, 1)
-	pt := []byte(`{}`) // a Like carries no activity members (§7.5)
-	nonce, ct := fx.encryptPayload(pt, v1Pub)
-	enc := &federation.EncryptionBlock{
-		Algorithm:           federation.EncryptionAlgNaClBoxV1,
-		SenderKeyVersion:    1,
-		RecipientKeyVersion: 1,
-		Nonce:               federation.Base64Bytes(nonce),
-		Ciphertext:          federation.Base64Bytes(ct),
+	id, row := fx.insertInbox(inFlight, "", federation.ActivityLike)
+	if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeRejected {
+		t.Fatalf("expired in-flight: DispatchRow got %v want OutcomeRejected", got)
 	}
-	envelope, _ := fx.buildEnvelope(federation.ActivityLike, nil, enc)
-	id, row := fx.insertInbox(envelope, "", federation.ActivityLike)
-
-	fx.dispatcher.DispatchRow(ctx, row)
-
 	st := fx.readRow(id)
-	if st.status != "processed" {
-		t.Errorf("status: got %q want processed", st.status)
+	if st.status != "rejected" || st.rejectReason == nil || *st.rejectReason != string(federation.InboxStatusDecryptFailed) {
+		t.Errorf("expired in-flight: status %q reject_reason %v, want rejected/%s", st.status, st.rejectReason, federation.InboxStatusDecryptFailed)
 	}
-	if st.decryptedWithKeyVersion == nil || *st.decryptedWithKeyVersion != 1 {
-		t.Errorf("decrypted_with_key_version: got %v want 1 (retained key)", st.decryptedWithKeyVersion)
+	if st.decryptedWithKeyVersion != nil {
+		t.Errorf("expired in-flight: decrypted_with_key_version got %v want nil", st.decryptedWithKeyVersion)
+	}
+	var reason string
+	var attempted int
+	if err := fx.pool.QueryRow(ctx, `
+		SELECT metadata->>'reason', (metadata->>'recipient_key_version_attempted')::int
+		FROM audit_events
+		WHERE event_type = $1 AND metadata->>'activity_id' = $2`,
+		audit.EventFederationInboxDecryptFailed, inFlightID,
+	).Scan(&reason, &attempted); err != nil {
+		t.Fatalf("read decrypt_failed audit: %v", err)
+	}
+	if reason != "recipient_key_version_unavailable" || attempted != 1 {
+		t.Errorf("audit: reason %q attempted v%d, want recipient_key_version_unavailable v1", reason, attempted)
+	}
+	if n := fx.auditCount(audit.EventFederationInboxDecrypted, "activity_id", inFlightID); n != 0 {
+		t.Errorf("expired in-flight: federation.inbox.decrypted rows got %d want 0", n)
+	}
+
+	// Later deliveries to the current key are unaffected.
+	next, nextID := fx.sealedLike(2)
+	id2, row2 := fx.insertInbox(next, "", federation.ActivityLike)
+	if got := fx.dispatcher.DispatchRow(ctx, row2); got != inbox.OutcomeProcessed {
+		t.Fatalf("current after expiry: DispatchRow got %v want OutcomeProcessed", got)
+	}
+	st2 := fx.readRow(id2)
+	if st2.status != "processed" || st2.decryptedWithKeyVersion == nil || *st2.decryptedWithKeyVersion != 2 {
+		t.Errorf("current after expiry: status %q version %v, want processed v2", st2.status, st2.decryptedWithKeyVersion)
+	}
+	if n := fx.decryptedAttempts(nextID); n != 1 {
+		t.Errorf("current after expiry: audit attempt_count got %d want 1", n)
 	}
 }
 

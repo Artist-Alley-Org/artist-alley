@@ -82,6 +82,24 @@ the soak is clean.
 > "Delivered" means the peer's inbox accepted it, not that the peer
 > applied it, and revoking a grant stops new access without recalling
 > what a peer already received. The accepted decision is unchanged.
+>
+> **Implementation note (2026-12-01, #1581):** the inbox now opens an
+> encrypted envelope with exactly the recipient key version the
+> envelope names (`recipient_key_version`), instead of trying the
+> current key first and then each retained key (Decision 4). That
+> version is used only if it is the recipient's current key or a
+> retained key whose `retained_until` is still in the future when the
+> envelope is decrypted; no other version is tried in its place, and an
+> envelope naming a version that is unknown or past its window is
+> rejected as `decrypt_failed`. An envelope sealed during a rotation
+> grace window still decrypts, as Decision 4 requires. This change
+> sets no window: it honours each retained key's own stored
+> `retained_until`. The 7-day default in Decision 4 and the runtime
+> default of the `federation.user_keys.retained_until_days` setting
+> (30 days) still differ, and are not reconciled here. Selecting the
+> sender's key by `sender_key_version`, keeping earlier sender keys and
+> checking the key-id fields remain open under #1581 (spec
+> *Implementation status* D8). The accepted decision is unchanged.
 
 The frontmatter `status: accepted` reflects the project's ADR
 convention (no `implemented` value is used anywhere else in
