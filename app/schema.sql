@@ -5079,6 +5079,55 @@ COMMENT ON TABLE public.federation_remote_comment_tombstones IS 'A federated Del
 
 
 --
+-- Name: federation_remote_encryption_key_lists; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_encryption_key_lists (
+    actor_uri text NOT NULL,
+    key_lifetime bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    last_list_token bigint NOT NULL,
+    last_list_received_at timestamp with time zone NOT NULL,
+    CONSTRAINT federation_remote_encryption_key_lists_last_list_token_check CHECK ((last_list_token >= 0))
+);
+
+
+--
+-- Name: TABLE federation_remote_encryption_key_lists; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_encryption_key_lists IS 'List state of one remote actor and lifetime: the ordering token of the last applied aa:encryptionPublicKeys list (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. last_list_received_at is local receipt metadata; order comes only from the token.';
+
+
+--
+-- Name: federation_remote_encryption_key_observations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_encryption_key_observations (
+    actor_uri text NOT NULL,
+    key_lifetime bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    version integer NOT NULL,
+    public_key bytea NOT NULL,
+    first_source text NOT NULL,
+    first_observed_at timestamp with time zone NOT NULL,
+    last_observed_at timestamp with time zone NOT NULL,
+    last_listed_at timestamp with time zone,
+    delisted_at timestamp with time zone,
+    CONSTRAINT federation_remote_encryption_key_observations_public_key_check CHECK ((octet_length(public_key) = 32)),
+    CONSTRAINT federation_remote_encryption_key_observations_source_check CHECK ((first_source = ANY (ARRAY['inline'::text, 'actor_document'::text]))),
+    CONSTRAINT federation_remote_encryption_key_observations_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: TABLE federation_remote_encryption_key_observations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_encryption_key_observations IS 'Observed versions of a remote actor''s encryption public key, one row per version within one lifetime of the actor''s pairing and signing pin (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. Timestamps are local receipt metadata, never a remote expiry.';
+
+
+--
 -- Name: federation_remote_likes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7027,6 +7076,22 @@ ALTER TABLE ONLY public.federation_remote_comment_pending_edits
 
 ALTER TABLE ONLY public.federation_remote_comment_tombstones
     ADD CONSTRAINT federation_remote_comment_tombstones_pkey PRIMARY KEY (peer_id, actor_uri, create_activity_uri);
+
+
+--
+-- Name: federation_remote_encryption_key_lists federation_remote_encryption_key_lists_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_lists
+    ADD CONSTRAINT federation_remote_encryption_key_lists_pkey PRIMARY KEY (actor_uri, key_lifetime);
+
+
+--
+-- Name: federation_remote_encryption_key_observations federation_remote_encryption_key_observations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_observations
+    ADD CONSTRAINT federation_remote_encryption_key_observations_pkey PRIMARY KEY (actor_uri, key_lifetime, version);
 
 
 --
@@ -10328,6 +10393,38 @@ ALTER TABLE ONLY public.federation_remote_comment_pending_edits
 
 ALTER TABLE ONLY public.federation_remote_comment_tombstones
     ADD CONSTRAINT federation_remote_comment_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_lists federation_remote_encryption_key_lists_actor_uri_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_lists
+    ADD CONSTRAINT federation_remote_encryption_key_lists_actor_uri_fkey FOREIGN KEY (actor_uri) REFERENCES public.federation_remote_actors(actor_uri) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_lists federation_remote_encryption_key_lists_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_lists
+    ADD CONSTRAINT federation_remote_encryption_key_lists_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_observations federation_remote_encryption_key_observations_actor_uri_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_observations
+    ADD CONSTRAINT federation_remote_encryption_key_observations_actor_uri_fkey FOREIGN KEY (actor_uri) REFERENCES public.federation_remote_actors(actor_uri) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_observations federation_remote_encryption_key_observations_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_observations
+    ADD CONSTRAINT federation_remote_encryption_key_observations_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
 
 
 --

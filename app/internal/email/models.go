@@ -902,6 +902,29 @@ type FederationRemoteCommentTombstone struct {
 	ReceivedAt        pgtype.Timestamptz
 }
 
+// List state of one remote actor and lifetime: the ordering token of the last applied aa:encryptionPublicKeys list (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. last_list_received_at is local receipt metadata; order comes only from the token.
+type FederationRemoteEncryptionKeyList struct {
+	ActorUri           string
+	KeyLifetime        int64
+	PeerID             pgtype.UUID
+	LastListToken      int64
+	LastListReceivedAt pgtype.Timestamptz
+}
+
+// Observed versions of a remote actor's encryption public key, one row per version within one lifetime of the actor's pairing and signing pin (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. Timestamps are local receipt metadata, never a remote expiry.
+type FederationRemoteEncryptionKeyObservation struct {
+	ActorUri        string
+	KeyLifetime     int64
+	PeerID          pgtype.UUID
+	Version         int32
+	PublicKey       []byte
+	FirstSource     string
+	FirstObservedAt pgtype.Timestamptz
+	LastObservedAt  pgtype.Timestamptz
+	LastListedAt    pgtype.Timestamptz
+	DelistedAt      pgtype.Timestamptz
+}
+
 // Inbound Like activities bound to (peer, signed actor, Like activity id) (#1572). The aggregate likes row for (target, peer, actor) exists while at least one record is live. An Undo of an unseen id stores a tombstone (binding tombstone, no target, undone); a later matching Like is recorded undone and creates no like and no notification. Retractions need no live share.
 type FederationRemoteLike struct {
 	PeerID      pgtype.UUID
