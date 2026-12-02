@@ -401,6 +401,60 @@ func (q *Queries) InsertUserKeyAsCurrent(ctx context.Context, arg InsertUserKeyA
 	return i, err
 }
 
+const listActorProfileEncryptionKeys = `-- name: ListActorProfileEncryptionKeys :many
+SELECT version, public_key, is_current
+FROM federation_user_keys
+WHERE user_ref = $1
+  AND algorithm = $2
+  AND (is_current = TRUE OR retained_until > NOW())
+ORDER BY is_current DESC, version DESC
+LIMIT $3::integer
+`
+
+type ListActorProfileEncryptionKeysParams struct {
+	UserRef    int64
+	Algorithm  string
+	MaxEntries int32
+}
+
+type ListActorProfileEncryptionKeysRow struct {
+	Version   int32
+	PublicKey []byte
+	IsCurrent bool
+}
+
+// #1581, ADR 0049 Decision 2: the public X25519 keys the actor
+// document publishes as aa:encryptionPublicKeys. Public columns only
+// (version, public bytes, whether it is current); never the wrapped
+// private key, timestamps or rotation metadata. Only keys of the
+// supported storage algorithm ($2, the caller passes Algorithm), and
+// only keys this instance still accepts: the current key, or a
+// retained key whose stored retained_until is still in the future,
+// checked at read time. The actual current key sorts first (by
+// is_current, not by version), then retained keys newest-first.
+// Bounded in SQL by max_entries, which the actor document passes as
+// its one entry limit (32: the current key plus at most 31 retained
+// versions); older eligible versions are left out.
+func (q *Queries) ListActorProfileEncryptionKeys(ctx context.Context, arg ListActorProfileEncryptionKeysParams) ([]ListActorProfileEncryptionKeysRow, error) {
+	rows, err := q.db.Query(ctx, listActorProfileEncryptionKeys, arg.UserRef, arg.Algorithm, arg.MaxEntries)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActorProfileEncryptionKeysRow
+	for rows.Next() {
+		var i ListActorProfileEncryptionKeysRow
+		if err := rows.Scan(&i.Version, &i.PublicKey, &i.IsCurrent); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPublicKeysByUser = `-- name: ListPublicKeysByUser :many
 SELECT user_ref, version, algorithm, public_key,
        is_current, created_at, retained_until
