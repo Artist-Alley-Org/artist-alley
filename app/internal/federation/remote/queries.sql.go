@@ -160,6 +160,32 @@ func (q *Queries) ListRemoteActorsByPeer(ctx context.Context, arg ListRemoteActo
 	return items, nil
 }
 
+const lockRemoteActorEncryptionKey = `-- name: LockRemoteActorEncryptionKey :one
+SELECT encryption_public_key,
+       encryption_public_key_version
+  FROM federation_remote_actors
+ WHERE actor_uri = $1
+   FOR UPDATE
+`
+
+type LockRemoteActorEncryptionKeyRow struct {
+	EncryptionPublicKey        []byte
+	EncryptionPublicKeyVersion *int32
+}
+
+// Handler.SetEncryptionKey's write decision (#1581). Reads the
+// stored key block from the actor row itself, never the LRU, and
+// locks the row until the caller's transaction ends, so concurrent
+// writers for one actor decide one after another against the latest
+// committed version. pgx.ErrNoRows means the actor row doesn't
+// exist; NULL columns mean the actor has no key yet.
+func (q *Queries) LockRemoteActorEncryptionKey(ctx context.Context, actorUri string) (LockRemoteActorEncryptionKeyRow, error) {
+	row := q.db.QueryRow(ctx, lockRemoteActorEncryptionKey, actorUri)
+	var i LockRemoteActorEncryptionKeyRow
+	err := row.Scan(&i.EncryptionPublicKey, &i.EncryptionPublicKeyVersion)
+	return i, err
+}
+
 const pinRemoteActorSigningKey = `-- name: PinRemoteActorSigningKey :one
 INSERT INTO federation_remote_actors (
     actor_uri, peer_id, signing_public_key, signing_key_id, signing_key_pinned_at
@@ -228,10 +254,12 @@ type SetRemoteActorEncryptionKeyParams struct {
 // row exists. Returns rowcount; 0 means the actor URI wasn't in
 // the table (caller surfaces as ErrNoActor).
 //
-// Callers that want change-detection for the audit event read
-// GetRemoteActorEncryptionKey first + compare the result. The
-// atomic CHECK constraint on the table (migration 00008) means
-// all three columns move together — we can't partial-write.
+// Handler.SetEncryptionKey runs this only inside the transaction
+// that holds LockRemoteActorEncryptionKey's row lock, after it has
+// decided from the locked row that the write keeps the version
+// monotonic (#1581). The atomic CHECK constraint on the table
+// (migration 00008) means all three columns move together — we
+// can't partial-write.
 func (q *Queries) SetRemoteActorEncryptionKey(ctx context.Context, arg SetRemoteActorEncryptionKeyParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setRemoteActorEncryptionKey, arg.ActorUri, arg.EncryptionPublicKey, arg.EncryptionPublicKeyVersion)
 	if err != nil {
