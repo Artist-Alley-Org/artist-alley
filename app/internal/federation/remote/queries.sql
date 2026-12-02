@@ -41,15 +41,30 @@ LIMIT $2;
 -- row exists. Returns rowcount; 0 means the actor URI wasn't in
 -- the table (caller surfaces as ErrNoActor).
 --
--- Callers that want change-detection for the audit event read
--- GetRemoteActorEncryptionKey first + compare the result. The
--- atomic CHECK constraint on the table (migration 00008) means
--- all three columns move together — we can't partial-write.
+-- Handler.SetEncryptionKey runs this only inside the transaction
+-- that holds LockRemoteActorEncryptionKey's row lock, after it has
+-- decided from the locked row that the write keeps the version
+-- monotonic (#1581). The atomic CHECK constraint on the table
+-- (migration 00008) means all three columns move together — we
+-- can't partial-write.
 UPDATE federation_remote_actors
    SET encryption_public_key            = $2,
        encryption_public_key_version    = $3,
        encryption_public_key_updated_at = NOW()
  WHERE actor_uri = $1;
+
+-- name: LockRemoteActorEncryptionKey :one
+-- Handler.SetEncryptionKey's write decision (#1581). Reads the
+-- stored key block from the actor row itself, never the LRU, and
+-- locks the row until the caller's transaction ends, so concurrent
+-- writers for one actor decide one after another against the latest
+-- committed version. pgx.ErrNoRows means the actor row doesn't
+-- exist; NULL columns mean the actor has no key yet.
+SELECT encryption_public_key,
+       encryption_public_key_version
+  FROM federation_remote_actors
+ WHERE actor_uri = $1
+   FOR UPDATE;
 
 -- name: GetRemoteActorEncryptionKey :one
 -- Reader path used by I-e outbox encryption + the I-c

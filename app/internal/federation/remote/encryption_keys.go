@@ -90,6 +90,12 @@ var (
 	// inbox dispatcher can log it as "malformed inbound key"
 	// rather than as a generic write failure.
 	ErrEncryptionKeyMalformed = errors.New("remote: encryption public key must be exactly 32 bytes")
+
+	// ErrEncryptionKeyVersionConflict: the inbound key carries the
+	// version already stored for this actor but different bytes.
+	// The stored pair is kept. The message is fixed and never
+	// includes key bytes, so callers can log it as is.
+	ErrEncryptionKeyVersionConflict = errors.New("remote: encryption public key differs from the stored key at the same version")
 )
 
 // Handler owns the read + write surface for remote-actor
@@ -191,22 +197,36 @@ func (h *Handler) GetEncryptionKey(ctx context.Context, actorURI string) (Remote
 // inbox dispatcher does the display-info upsert (which creates
 // the row) before this runs.
 //
+// The stored version only moves forward (#1581). Inline
+// advertisements can arrive out of order, so the write decision is
+// made from the actor row itself, read under a row lock in the same
+// transaction as the write, never from the LRU. Concurrent writers
+// for one actor therefore decide one after another, each against the
+// latest committed version.
+//
 // Returns:
 //
-//   - changed=true       when this was a real key change (different
-//     bytes OR different version OR first-time set).
+//   - changed=true       on a first-time set or a higher version.
+//     The row is written and prevVersion is the
+//     version it replaced (0 on a first-time set).
 //     Caller emits federation.remote_actor.key_updated.
 //   - changed=false      when the inbound (key, version) match the
-//     cached value exactly — refresh-only. The
-//     DB row's updated_at still moves forward
-//     per the column's docs.
-//   - ErrEncryptionKeyMalformed when len(key) != 32 at the in-process
-//     boundary, even before reaching the DB.
+//     stored pair exactly: refresh-only. The DB
+//     row's updated_at still moves forward per the
+//     column's docs.
+//   - changed=false      when the inbound version is lower than the
+//     stored one (a late delivery). Nothing is
+//     written; prevVersion is the stored version.
+//   - ErrEncryptionKeyVersionConflict when the inbound version equals
+//     the stored one but the bytes differ. Nothing
+//     is written; prevVersion is the stored version.
+//   - ErrEncryptionKeyMalformed when len(key) != 32 or version < 1 at
+//     the in-process boundary, before reaching the DB.
 //   - ErrNoActor         when no row matched actor_uri (UpsertRemoteActor
 //     wasn't called).
 //
-// On success the cache entry is Invalidated (broadcast across
-// peers) so the next read picks up the fresh value.
+// After a successful commit the cache entry is Invalidated (broadcast
+// across peers) so the next read picks up the fresh value.
 func (h *Handler) SetEncryptionKey(ctx context.Context, actorURI string, key []byte, version int32) (changed bool, prevVersion int32, err error) {
 	if len(key) != 32 {
 		return false, 0, ErrEncryptionKeyMalformed
@@ -215,29 +235,43 @@ func (h *Handler) SetEncryptionKey(ctx context.Context, actorURI string, key []b
 		return false, 0, ErrEncryptionKeyMalformed
 	}
 
-	// Read previous state for change detection. ErrNoActor +
-	// ErrNoEncryptionKey both mean "no prior key" — that's a
-	// first-time set, which is a change. Any other error bubbles.
-	var (
-		prevKey [32]byte
-		hadPrev bool
-	)
-	prev, prevErr := h.GetEncryptionKey(ctx, actorURI)
-	switch {
-	case prevErr == nil:
-		hadPrev = true
-		prevKey = prev.Key
-		prevVersion = prev.Version
-	case errors.Is(prevErr, ErrNoActor):
-		// Don't preflight a non-existent actor — the UPDATE will
-		// return 0 rowcount and we surface ErrNoActor. Keep going.
-	case errors.Is(prevErr, ErrNoEncryptionKey):
-		// First-time key set.
-	default:
-		return false, 0, prevErr
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, err
+	}
+	// No-op once the transaction has committed.
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := h.q.WithTx(tx)
+
+	stored, err := q.LockRemoteActorEncryptionKey(ctx, actorURI)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, ErrNoActor
+	}
+	if err != nil {
+		return false, 0, err
 	}
 
-	rowCount, err := h.q.SetRemoteActorEncryptionKey(ctx, SetRemoteActorEncryptionKeyParams{
+	// NULL key columns mean a first-time set, which is a change.
+	hadPrev := stored.EncryptionPublicKey != nil
+	if hadPrev {
+		// The atomic CHECK keeps the stored pair well formed; pin
+		// the shape at the boundary as GetEncryptionKey does.
+		if len(stored.EncryptionPublicKey) != 32 || stored.EncryptionPublicKeyVersion == nil {
+			return false, 0, ErrEncryptionKeyMalformed
+		}
+		prevVersion = *stored.EncryptionPublicKeyVersion
+		switch {
+		case version < prevVersion:
+			return false, prevVersion, nil
+		case version == prevVersion &&
+			// Constant-time on the 32-byte key bytes (no information
+			// leak via timing on which byte differed).
+			subtle.ConstantTimeCompare(stored.EncryptionPublicKey, key) != 1:
+			return false, prevVersion, ErrEncryptionKeyVersionConflict
+		}
+	}
+
+	rowCount, err := q.SetRemoteActorEncryptionKey(ctx, SetRemoteActorEncryptionKeyParams{
 		ActorUri:                   actorURI,
 		EncryptionPublicKey:        key,
 		EncryptionPublicKeyVersion: &version,
@@ -248,25 +282,21 @@ func (h *Handler) SetEncryptionKey(ctx context.Context, actorURI string, key []b
 	if rowCount == 0 {
 		return false, 0, ErrNoActor
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, 0, err
+	}
 
 	if h.encryptionKeys != nil {
 		// Invalidate broadcasts across peers; the next read on any
 		// node sees the fresh value. We don't pre-populate the cache
-		// with the new value here because (a) the read after a write
-		// is rare, and (b) seeding the cache pre-commit would race
-		// readers into stale snapshots if the caller's wrapping tx
-		// rolls back (we don't take a tx here today but defensive).
+		// with the new value here because the read after a write is
+		// rare, and invalidating only after the commit means no
+		// reader can cache a value that was rolled back.
 		_ = h.encryptionKeys.Invalidate(ctx, actorURI)
 	}
 
-	// Change detection — constant-time on the 32-byte key bytes
-	// (no information leak via timing on which byte differed).
-	if hadPrev {
-		sameKey := subtle.ConstantTimeCompare(prevKey[:], key) == 1
-		sameVersion := prevVersion == version
-		if sameKey && sameVersion {
-			return false, prevVersion, nil
-		}
+	if hadPrev && version == prevVersion {
+		return false, prevVersion, nil
 	}
 	return true, prevVersion, nil
 }

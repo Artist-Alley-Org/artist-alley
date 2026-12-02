@@ -5,7 +5,8 @@
 // surface (Phase 1.22.I-c). Exercises:
 //
 //   - GetEncryptionKey hit / cold-miss / no-actor / no-key paths
-//   - SetEncryptionKey persistence + change detection
+//   - SetEncryptionKey persistence + change detection, and the
+//     monotonic version under out-of-order and concurrent writes
 //   - Cache hit-on-second-read + invalidate-on-write
 //   - CountMissingEncryptionKey backed by the partial index
 //   - Migration 00001's atomic CHECK + 32-byte validation surfaced
@@ -17,13 +18,17 @@
 package remote_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -354,27 +359,233 @@ func TestSetEncryptionKey_ChangedFalseOnIdempotentRefresh(t *testing.T) {
 	if _, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
+	_, _, seededAt := storedEncryptionKey(t, ctx, pool, actorURI)
 	// Same (key, version) — refresh-only path. Audit caller MUST
 	// see changed=false so it doesn't spam the audit log.
-	changed, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1)
+	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, key, 1)
 	if err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 	if changed {
 		t.Errorf("same (key, version): changed should be false")
 	}
+	if prevVer != 1 {
+		t.Errorf("refresh: prevVer = %d, want 1", prevVer)
+	}
 
 	// But the DB row's updated_at moves forward — verify by
 	// reading directly (bypassing the cache).
-	var updatedAt pgtype.Timestamptz
-	if err := pool.QueryRow(ctx,
-		`SELECT encryption_public_key_updated_at FROM federation_remote_actors WHERE actor_uri = $1`,
-		actorURI).Scan(&updatedAt); err != nil {
-		t.Fatalf("updated_at read: %v", err)
+	gotKey, gotVer, refreshedAt := storedEncryptionKey(t, ctx, pool, actorURI)
+	if !bytes.Equal(gotKey, key) || gotVer != 1 {
+		t.Errorf("refresh changed the stored pair: version %d", gotVer)
 	}
-	if !updatedAt.Valid {
-		t.Errorf("updated_at should be non-null after refresh")
+	if !refreshedAt.After(seededAt) {
+		t.Errorf("updated_at should move forward on refresh: seeded %v, refreshed %v", seededAt, refreshedAt)
 	}
+}
+
+// storedEncryptionKey reads the actor row directly, bypassing the
+// Handler and its cache.
+func storedEncryptionKey(t *testing.T, ctx context.Context, pool *pgxpool.Pool, actorURI string) ([]byte, int32, time.Time) {
+	t.Helper()
+	var (
+		key       []byte
+		version   *int32
+		updatedAt pgtype.Timestamptz
+	)
+	if err := pool.QueryRow(ctx, `
+		SELECT encryption_public_key, encryption_public_key_version, encryption_public_key_updated_at
+		  FROM federation_remote_actors WHERE actor_uri = $1`,
+		actorURI).Scan(&key, &version, &updatedAt); err != nil {
+		t.Fatalf("stored key read: %v", err)
+	}
+	if version == nil || !updatedAt.Valid {
+		t.Fatalf("stored key block is empty")
+	}
+	return key, *version, updatedAt.Time
+}
+
+// assertCachedKey checks what the Handler serves, which is the cache
+// entry when one is warm.
+func assertCachedKey(t *testing.T, ctx context.Context, h *remote.Handler, actorURI string, wantKey []byte, wantVersion int32) {
+	t.Helper()
+	got, err := h.GetEncryptionKey(ctx, actorURI)
+	if err != nil {
+		t.Fatalf("GetEncryptionKey: %v", err)
+	}
+	if got.Version != wantVersion || !bytes.Equal(got.Key[:], wantKey) {
+		t.Errorf("served key: version %d, want %d (bytes equal: %v)", got.Version, wantVersion, bytes.Equal(got.Key[:], wantKey))
+	}
+}
+
+// TestSetEncryptionKey_OutOfOrderDeliveryKeepsNewestVersion walks an
+// ordinary sequence of inline advertisements for one actor: first
+// advertisement, a newer rotation, an identical refresh, then a late
+// delivery that still carries the older version (#1581). The older
+// one must leave the stored and served key at the newer version.
+func TestSetEncryptionKey_OutOfOrderDeliveryKeepsNewestVersion(t *testing.T) {
+	pool := openPool(t)
+	t.Cleanup(pool.Close)
+	ctx := context.Background()
+	h := newHandler(t, pool, true)
+
+	actorURI := fixturePeerAndActor(t, ctx, pool)
+	keyV1 := randBytes(t, 32)
+	keyV2 := randBytes(t, 32)
+
+	if changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV1, 1); err != nil || !changed || prevVer != 0 {
+		t.Fatalf("first advertisement: changed=%v prev=%d err=%v", changed, prevVer, err)
+	}
+	assertCachedKey(t, ctx, h, actorURI, keyV1, 1) // warms the cache
+
+	if changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV2, 2); err != nil || !changed || prevVer != 1 {
+		t.Fatalf("rotation: changed=%v prev=%d err=%v", changed, prevVer, err)
+	}
+	assertCachedKey(t, ctx, h, actorURI, keyV2, 2)
+
+	if changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV2, 2); err != nil || changed || prevVer != 2 {
+		t.Fatalf("identical refresh: changed=%v prev=%d err=%v", changed, prevVer, err)
+	}
+	_, _, beforeLate := storedEncryptionKey(t, ctx, pool, actorURI)
+
+	// The late delivery of the version-1 advertisement.
+	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV1, 1)
+	if err != nil {
+		t.Fatalf("older version: %v", err)
+	}
+	if changed {
+		t.Errorf("older version reported changed=true; the caller would emit a key-change event")
+	}
+	if prevVer != 2 {
+		t.Errorf("older version: prevVer = %d, want the stored 2", prevVer)
+	}
+
+	gotKey, gotVer, afterLate := storedEncryptionKey(t, ctx, pool, actorURI)
+	if gotVer != 2 || !bytes.Equal(gotKey, keyV2) {
+		t.Errorf("older version moved the stored key: version %d (v2 bytes kept: %v)", gotVer, bytes.Equal(gotKey, keyV2))
+	}
+	if !afterLate.Equal(beforeLate) {
+		t.Errorf("older version touched updated_at: %v -> %v", beforeLate, afterLate)
+	}
+	assertCachedKey(t, ctx, h, actorURI, keyV2, 2)
+}
+
+// TestSetEncryptionKey_SameVersionDifferentBytesKeepsStoredPair: an
+// advertisement that reuses the stored version with other bytes is
+// refused with a typed error whose message carries no key bytes.
+func TestSetEncryptionKey_SameVersionDifferentBytesKeepsStoredPair(t *testing.T) {
+	pool := openPool(t)
+	t.Cleanup(pool.Close)
+	ctx := context.Background()
+	h := newHandler(t, pool, true)
+
+	actorURI := fixturePeerAndActor(t, ctx, pool)
+	stored := randBytes(t, 32)
+	other := randBytes(t, 32)
+	if _, _, err := h.SetEncryptionKey(ctx, actorURI, stored, 3); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	assertCachedKey(t, ctx, h, actorURI, stored, 3)
+	_, _, before := storedEncryptionKey(t, ctx, pool, actorURI)
+
+	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, other, 3)
+	if !errors.Is(err, remote.ErrEncryptionKeyVersionConflict) {
+		t.Fatalf("err = %v, want ErrEncryptionKeyVersionConflict", err)
+	}
+	if changed || prevVer != 3 {
+		t.Errorf("conflict: changed=%v prev=%d, want false and 3", changed, prevVer)
+	}
+	msg := err.Error()
+	for _, k := range [][]byte{stored, other} {
+		if strings.Contains(msg, hex.EncodeToString(k)) || strings.Contains(msg, base64.StdEncoding.EncodeToString(k)) {
+			t.Errorf("error message discloses key bytes")
+		}
+	}
+
+	gotKey, gotVer, after := storedEncryptionKey(t, ctx, pool, actorURI)
+	if gotVer != 3 || !bytes.Equal(gotKey, stored) || !after.Equal(before) {
+		t.Errorf("conflict changed the stored row: version %d, bytes kept %v, updated_at %v -> %v",
+			gotVer, bytes.Equal(gotKey, stored), before, after)
+	}
+	assertCachedKey(t, ctx, h, actorURI, stored, 3)
+}
+
+// TestSetEncryptionKey_ConcurrentRotationsNeverMoveBackwards runs
+// ordinary rotations for one actor in parallel. Whatever order the
+// database serializes them in, the stored version ends at the highest,
+// and the writes that report a change form one chain: each names the
+// version it replaced, so no committed version is ever overwritten
+// by a lower one.
+func TestSetEncryptionKey_ConcurrentRotationsNeverMoveBackwards(t *testing.T) {
+	pool := openPool(t)
+	t.Cleanup(pool.Close)
+	ctx := context.Background()
+	h := newHandler(t, pool, true)
+
+	actorURI := fixturePeerAndActor(t, ctx, pool)
+	if _, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	const top = int32(9)
+	keys := map[int32][]byte{}
+	for v := int32(2); v <= top; v++ {
+		keys[v] = randBytes(t, 32)
+	}
+	type result struct {
+		version, prev int32
+		changed       bool
+		err           error
+	}
+	results := make(chan result, len(keys))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for v, k := range keys {
+		wg.Add(1)
+		go func(v int32, k []byte) {
+			defer wg.Done()
+			<-start
+			changed, prev, err := h.SetEncryptionKey(ctx, actorURI, k, v)
+			results <- result{version: v, prev: prev, changed: changed, err: err}
+		}(v, k)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	prevOf := map[int32]int32{}
+	for r := range results {
+		if r.err != nil {
+			t.Fatalf("version %d: %v", r.version, r.err)
+		}
+		if r.changed {
+			if r.prev >= r.version {
+				t.Errorf("version %d replaced %d", r.version, r.prev)
+			}
+			prevOf[r.version] = r.prev
+		} else if r.prev <= r.version {
+			t.Errorf("version %d skipped while the stored version was %d", r.version, r.prev)
+		}
+	}
+	// Walk the chain back from the top: every link must be a write
+	// that reported a change, ending at the seeded version 1.
+	seen := 0
+	for v := top; v != 1; seen++ {
+		p, ok := prevOf[v]
+		if !ok || seen > len(keys) {
+			t.Fatalf("changed writes do not form one chain from 1 to %d: %v", top, prevOf)
+		}
+		v = p
+	}
+	if seen != len(prevOf) {
+		t.Errorf("chain has %d links but %d writes reported a change: %v", seen, len(prevOf), prevOf)
+	}
+
+	gotKey, gotVer, _ := storedEncryptionKey(t, ctx, pool, actorURI)
+	if gotVer != top || !bytes.Equal(gotKey, keys[top]) {
+		t.Errorf("stored version %d, want %d (top bytes: %v)", gotVer, top, bytes.Equal(gotKey, keys[top]))
+	}
+	assertCachedKey(t, ctx, h, actorURI, keys[top], top)
 }
 
 // --- SetEncryptionKey validation + error paths --------------------
