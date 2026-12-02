@@ -28,6 +28,12 @@
 //   - Dispatcher missing senderEncKey OR recipientUserRef hook
 //     rejects with a distinct audit reason — the boot-config
 //     defence-in-depth invariant.
+//   - The single cached sender key opens only the sender version it
+//     is cached at (#1581): after the sender's newer version has been
+//     cached, an in-flight envelope declaring the older version is
+//     rejected as decrypt_failed with the internal reason
+//     sender_key_version_unavailable, distinct from a sender key
+//     lookup that finds nothing (sender_key_missing).
 //
 // Skips without AA_DB_PASSWORD.
 
@@ -59,20 +65,22 @@ import (
 // decryptFx is the per-test fixture set the dispatcher decrypt
 // suite needs: a recipient user with a current encryption key, a
 // peer, a sender pubkey (synthetic — we never look it up via
-// remote.Handler in these tests; the hook closes over senderPub
-// directly), and a dispatcher wired with all three hooks.
+// remote.Handler in these tests; the hook returns the fixture's
+// senderPub at senderVersion, the pair the remote-actor cache would
+// hold), and a dispatcher wired with all three hooks.
 type decryptFx struct {
-	t            *testing.T
-	pool         *pgxpool.Pool
-	logger       *slog.Logger
-	recipientRef int64
-	recipientURI string
-	senderActor  string
-	senderPub    []byte
-	senderPriv   []byte
-	peerID       uuid.UUID
-	dispatcher   *inbox.Dispatcher
-	auditRec     *audit.Recorder
+	t             *testing.T
+	pool          *pgxpool.Pool
+	logger        *slog.Logger
+	recipientRef  int64
+	recipientURI  string
+	senderActor   string
+	senderPub     []byte
+	senderPriv    []byte
+	senderVersion int32
+	peerID        uuid.UUID
+	dispatcher    *inbox.Dispatcher
+	auditRec      *audit.Recorder
 }
 
 func newDecryptFx(t *testing.T) *decryptFx {
@@ -99,7 +107,7 @@ func newDecryptFx(t *testing.T) *decryptFx {
 
 	// Synthetic sender — we don't go through remote.Handler in
 	// these tests; the hook just returns the pubkey we generated
-	// here. Production wires the hook to
+	// here, at version 1. Production wires the hook to
 	// remote.Handler.GetEncryptionKey; both paths run through
 	// the same downstream DecryptForUser walk.
 	initAtrestForDecryptTest(t)
@@ -141,12 +149,6 @@ func newDecryptFx(t *testing.T) *decryptFx {
 		logger,
 	)
 	disp.SetRawPool(pool)
-	disp.SetSenderEncKey(func(_ context.Context, actorURI string) ([]byte, int32, error) {
-		if actorURI != senderActor {
-			return nil, 0, errors.New("synthetic: unknown sender")
-		}
-		return senderPub, 1, nil
-	})
 	disp.SetRecipientUserRef(func(ctx context.Context, actorURI string) (int64, error) {
 		// Parse trailing /users/<username> segment — mirrors api.go's
 		// usernameFromActorURI helper.
@@ -168,19 +170,30 @@ func newDecryptFx(t *testing.T) *decryptFx {
 	})
 	disp.SetAudit(auditRec)
 
-	return &decryptFx{
-		t:            t,
-		pool:         pool,
-		logger:       logger,
-		recipientRef: recipientRef,
-		recipientURI: recipientURI,
-		senderActor:  senderActor,
-		senderPub:    senderPub,
-		senderPriv:   senderPriv,
-		peerID:       peerID,
-		dispatcher:   disp,
-		auditRec:     auditRec,
+	fx := &decryptFx{
+		t:             t,
+		pool:          pool,
+		logger:        logger,
+		recipientRef:  recipientRef,
+		recipientURI:  recipientURI,
+		senderActor:   senderActor,
+		senderPub:     senderPub,
+		senderPriv:    senderPriv,
+		senderVersion: 1,
+		peerID:        peerID,
+		dispatcher:    disp,
+		auditRec:      auditRec,
 	}
+	// The sender-key hook reads the fixture at call time, so a test
+	// that rotates the sender (rotateSender) changes what the "cache"
+	// returns, as a stored newer key would in production.
+	disp.SetSenderEncKey(func(_ context.Context, actorURI string) ([]byte, int32, error) {
+		if actorURI != fx.senderActor {
+			return nil, 0, errors.New("synthetic: unknown sender")
+		}
+		return fx.senderPub, fx.senderVersion, nil
+	})
+	return fx
 }
 
 func seedPeer(t *testing.T, ctx context.Context, pool *pgxpool.Pool, handshakeRef int64, baseURL string) uuid.UUID {
@@ -456,13 +469,16 @@ func TestDispatcher_EncryptedEnvelope_DispatchesAndMarksRow(t *testing.T) {
 // would group on.
 func TestDispatcher_EncryptedEnvelope_FiresDecryptedAuditEvent(t *testing.T) {
 	fx := newDecryptFx(t)
+	// The sender's key is cached at version 2, so the envelope names
+	// sender_key_version 2, a value distinct from the recipient's v1.
+	fx.senderVersion = 2
 
 	recipientPub := fetchUserCurrentPub(t, fx.pool, fx.recipientRef)
 	pt := []byte(`{"content":"audit me"}`)
 	nonce, ct := fx.encryptPayload(pt, recipientPub)
 	enc := &federation.EncryptionBlock{
 		Algorithm:           federation.EncryptionAlgNaClBoxV1,
-		SenderKeyVersion:    2, // synthetic — proves the sender_key_version metadata propagates
+		SenderKeyVersion:    2, // the cached sender version; proves the sender_key_version metadata propagates
 		RecipientKeyVersion: 1,
 		Nonce:               federation.Base64Bytes(nonce),
 		Ciphertext:          federation.Base64Bytes(ct),
@@ -477,9 +493,9 @@ func TestDispatcher_EncryptedEnvelope_FiresDecryptedAuditEvent(t *testing.T) {
 		t.Errorf("federation.inbox.decrypted count: before=%d after=%d want +1", beforeOK, afterOK)
 	}
 
-	// sender_key_version metadata = 2 (the synthetic value the
-	// envelope advertised), not 1 (the recipient's local key
-	// version). Pivot on the activity-type to find this run's row.
+	// sender_key_version metadata = 2 (the sender version the
+	// envelope declared and the cache holds), not 1 (the recipient's
+	// local key version). Pivot on the activity-type to find this run's row.
 	var senderVer int
 	if err := fx.pool.QueryRow(context.Background(), `
 		SELECT (metadata->>'sender_key_version')::int
@@ -646,6 +662,166 @@ func TestDispatcher_RotatedRecipient_ExpiredRetainedVersion(t *testing.T) {
 	}
 	if n := fx.decryptedAttempts(nextID); n != 1 {
 		t.Errorf("current after expiry: audit attempt_count got %d want 1", n)
+	}
+}
+
+// rotateSender gives the synthetic sender a newly generated key at the
+// next version and makes it what the sender-key hook returns, as the
+// remote-actor cache does once a newer sender key has been stored.
+// Envelopes sealed before the call keep the older key and version.
+func (fx *decryptFx) rotateSender() {
+	fx.t.Helper()
+	fx.senderPub, fx.senderPriv = mintSenderKeypair(fx.t)
+	fx.senderVersion++
+}
+
+// sealedFromSender builds an encrypted Like sealed with the sender's
+// current key to the recipient's current v1 key, declaring the sender
+// version it was sealed at, as delivery.go does.
+func (fx *decryptFx) sealedFromSender() (envelope []byte, activityID string) {
+	fx.t.Helper()
+	pub := fetchUserPubByVersion(fx.t, fx.pool, fx.recipientRef, 1)
+	nonce, ct := fx.encryptPayload([]byte(`{}`), pub)
+	return fx.buildEnvelope(federation.ActivityLike, nil, &federation.EncryptionBlock{
+		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         fx.senderActor + "#encryption-key",
+		SenderKeyVersion:    fx.senderVersion,
+		RecipientKeyID:      fx.recipientURI + "#encryption-key",
+		RecipientKeyVersion: 1,
+		Nonce:               federation.Base64Bytes(nonce),
+		Ciphertext:          federation.Base64Bytes(ct),
+	})
+}
+
+// decryptFailure is what one rejected encrypted delivery left behind:
+// the row's public status and stored error text, and its
+// federation.inbox.decrypt_failed audit row.
+type decryptFailure struct {
+	status, rejectReason, lastError string
+	decryptedWithKeyVersion         *int32
+	auditReason                     string
+	auditSenderVersion              int32
+	auditRecipientAttempted         int32
+	decryptedAudits                 int
+}
+
+func (fx *decryptFx) readDecryptFailure(id uuid.UUID, activityID string) decryptFailure {
+	fx.t.Helper()
+	ctx := context.Background()
+	var f decryptFailure
+	var reject *string
+	if err := fx.pool.QueryRow(ctx,
+		`SELECT status, reject_reason, last_error, decrypted_with_key_version
+		   FROM federation_inbox WHERE id = $1`, id,
+	).Scan(&f.status, &reject, &f.lastError, &f.decryptedWithKeyVersion); err != nil {
+		fx.t.Fatalf("read rejected row: %v", err)
+	}
+	if reject != nil {
+		f.rejectReason = *reject
+	}
+	if err := fx.pool.QueryRow(ctx, `
+		SELECT metadata->>'reason', (metadata->>'sender_key_version')::int,
+		       (metadata->>'recipient_key_version_attempted')::int
+		  FROM audit_events
+		 WHERE event_type = $1 AND metadata->>'activity_id' = $2`,
+		audit.EventFederationInboxDecryptFailed, activityID,
+	).Scan(&f.auditReason, &f.auditSenderVersion, &f.auditRecipientAttempted); err != nil {
+		fx.t.Fatalf("read decrypt_failed audit for %s: %v", activityID, err)
+	}
+	f.decryptedAudits = fx.auditCount(audit.EventFederationInboxDecrypted, "activity_id", activityID)
+	return f
+}
+
+// SenderKeyVersion_OnlyTheCachedVersionOpens proves the cached sender
+// key is used only for the exact sender version it is cached at
+// (#1581). An envelope sealed with the sender's v1 key is in flight
+// when the sender rotates and its v2 key is cached. A new envelope
+// declaring v2 opens with the cached key; the in-flight envelope
+// declaring v1 is rejected with the public decrypt_failed status and
+// the internal reason sender_key_version_unavailable, without trying
+// the cached v2 key and without any key or lookup detail in the row.
+// An envelope declaring a sender version newer than the cached one is
+// rejected the same way: nothing is fetched or retried here.
+func TestDispatcher_SenderKeyVersion_OnlyTheCachedVersionOpens(t *testing.T) {
+	fx := newDecryptFx(t)
+	ctx := context.Background()
+
+	inFlight, inFlightID := fx.sealedFromSender() // sender v1, sealed before the rotation
+	fx.rotateSender()                             // v2 is now the cached sender key
+	current, currentID := fx.sealedFromSender()
+
+	id, row := fx.insertInbox(current, "", federation.ActivityLike)
+	if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeProcessed {
+		t.Fatalf("matching v2: DispatchRow got %v want OutcomeProcessed", got)
+	}
+	if st := fx.readRow(id); st.status != "processed" || !st.wasEncrypted || st.decryptedWithKeyVersion == nil || *st.decryptedWithKeyVersion != 1 {
+		t.Errorf("matching v2: status %q was_encrypted %v recipient version %v, want processed, true, 1", st.status, st.wasEncrypted, st.decryptedWithKeyVersion)
+	}
+	if n := fx.decryptedAttempts(currentID); n != 1 {
+		t.Errorf("matching v2: audit attempt_count got %d want 1", n)
+	}
+
+	// The sender then rotates to v3 and seals with it, but this
+	// receiver has not learned v3: its cache still holds the v2 pair.
+	cachedPub, cachedPriv := fx.senderPub, fx.senderPriv
+	fx.rotateSender()
+	newer, newerID := fx.sealedFromSender()
+	fx.senderPub, fx.senderPriv, fx.senderVersion = cachedPub, cachedPriv, 2
+
+	for _, tc := range []struct {
+		name       string
+		envelope   []byte
+		activityID string
+		declared   int32
+	}{
+		{"in-flight older v1", inFlight, inFlightID, 1},
+		{"not yet cached newer v3", newer, newerID, 3},
+	} {
+		id, row := fx.insertInbox(tc.envelope, "", federation.ActivityLike)
+		if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeRejected {
+			t.Fatalf("%s: DispatchRow got %v want OutcomeRejected", tc.name, got)
+		}
+		f := fx.readDecryptFailure(id, tc.activityID)
+		if f.status != "rejected" || f.rejectReason != string(federation.InboxStatusDecryptFailed) {
+			t.Errorf("%s: status %q reject_reason %q, want rejected/%s", tc.name, f.status, f.rejectReason, federation.InboxStatusDecryptFailed)
+		}
+		if f.lastError != "sender key version unavailable" {
+			t.Errorf("%s: last_error %q, want the fixed text", tc.name, f.lastError)
+		}
+		if f.decryptedWithKeyVersion != nil {
+			t.Errorf("%s: decrypted_with_key_version got %v want nil", tc.name, f.decryptedWithKeyVersion)
+		}
+		if f.auditReason != "sender_key_version_unavailable" || f.auditSenderVersion != tc.declared || f.auditRecipientAttempted != 0 {
+			t.Errorf("%s: audit reason %q sender v%d recipient attempted v%d, want sender_key_version_unavailable v%d v0",
+				tc.name, f.auditReason, f.auditSenderVersion, f.auditRecipientAttempted, tc.declared)
+		}
+		if f.decryptedAudits != 0 {
+			t.Errorf("%s: federation.inbox.decrypted rows got %d want 0", tc.name, f.decryptedAudits)
+		}
+	}
+}
+
+// SenderKeyLookupMiss_StaysSenderKeyMissing proves a sender key lookup
+// that finds nothing keeps its own reason, sender_key_missing, and is
+// not reported as a version mismatch.
+func TestDispatcher_SenderKeyLookupMiss_StaysSenderKeyMissing(t *testing.T) {
+	fx := newDecryptFx(t)
+	ctx := context.Background()
+	fx.dispatcher.SetSenderEncKey(func(context.Context, string) ([]byte, int32, error) {
+		return nil, 0, errors.New("synthetic: no cached key")
+	})
+
+	envelope, activityID := fx.sealedFromSender()
+	id, row := fx.insertInbox(envelope, "", federation.ActivityLike)
+	if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeRejected {
+		t.Fatalf("DispatchRow got %v want OutcomeRejected", got)
+	}
+	f := fx.readDecryptFailure(id, activityID)
+	if f.status != "rejected" || f.rejectReason != string(federation.InboxStatusDecryptFailed) {
+		t.Errorf("status %q reject_reason %q, want rejected/%s", f.status, f.rejectReason, federation.InboxStatusDecryptFailed)
+	}
+	if f.auditReason != "sender_key_missing" || f.auditSenderVersion != 1 {
+		t.Errorf("audit reason %q sender v%d, want sender_key_missing v1", f.auditReason, f.auditSenderVersion)
 	}
 }
 

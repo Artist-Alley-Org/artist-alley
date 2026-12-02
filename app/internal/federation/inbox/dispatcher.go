@@ -92,7 +92,9 @@ type HandlerFn func(ctx context.Context, env *federation.Envelope, peerID uuid.U
 // nacl/box.Open. Phase 1.22.I-f; wired by boot to
 // federation/remote.Handler.GetEncryptionKey. Nil-safe: when
 // unwired, encrypted envelopes get rejected with reason
-// "sender_key_missing".
+// "sender_key_missing". The key is used only when its version
+// equals the envelope's sender_key_version; otherwise the envelope
+// is rejected with reason "sender_key_version_unavailable" (#1581).
 type SenderEncKeyFunc func(ctx context.Context, actorURI string) (pubBytes []byte, version int32, err error)
 
 // RecipientUserRefFunc returns the local user_ref for the recipient
@@ -618,8 +620,9 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 // # Why this method, not a sequence inlined in dispatchOne
 //
 // Encrypted-envelope handling has distinct failure modes
-// (recipient unresolvable, sender key missing, recipient key
-// version unavailable, no key opened) and each maps to a different
+// (recipient unresolvable, sender key missing, sender key version
+// unavailable, recipient key version unavailable, no key opened)
+// and each maps to a different
 // audit `reason` string + the same reject row. Pulling the orchestration out keeps dispatchOne's
 // control flow readable.
 //
@@ -693,7 +696,7 @@ func (d *Dispatcher) tryDecryptInbound(
 
 	// 2. Resolve the sender's encryption public key. Cache hit
 	// via the I-c remote-actor cache is the common case.
-	senderPub, _, err := d.senderEncKey(ctx, env.Actor)
+	senderPub, senderVersion, err := d.senderEncKey(ctx, env.Actor)
 	if err != nil || len(senderPub) == 0 {
 		reason := "sender_key_missing"
 		errStr := "sender key lookup failed"
@@ -702,6 +705,19 @@ func (d *Dispatcher) tryDecryptInbound(
 		}
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
 			reason, 0, errStr)
+		return 0, false
+	}
+	// The single cached sender key is eligible only for the exact
+	// sender_key_version the envelope declares (#1581). Any other
+	// declared version, older (in flight across a sender rotation) or
+	// newer (a rotation this receiver has not learned yet), is not
+	// available here: no other version is tried and nothing is
+	// fetched. The reason and row text are fixed, so neither the
+	// cached version nor any lookup detail is disclosed.
+	if senderVersion < 1 || senderVersion != block.SenderKeyVersion {
+		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
+			"sender_key_version_unavailable", 0,
+			"sender key version unavailable")
 		return 0, false
 	}
 
