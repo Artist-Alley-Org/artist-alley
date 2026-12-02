@@ -1,0 +1,770 @@
+---
+id: "0105"
+title: Remote federation key history
+status: proposed
+date: 2026-12-02
+area: security
+phases:
+  - "1.22"
+supersedes: []
+related:
+  - "0043"
+  - "0049"
+tags:
+  - federation
+  - cryptography
+  - key-rotation
+excerpt: >-
+  A receiver first keeps a bounded ledger of the encryption public keys it
+  has observed for each remote actor, each row tied to one lifetime of the
+  actor's pairing and signing pin and ordered by database-issued tokens,
+  starting from empty and inert tables, and does not use any earlier key to
+  decrypt until the acceptance, refresh and cleanup decisions listed here
+  are made.
+---
+
+# ADR 0105: Remote federation key history
+
+## Context
+
+ADR 0049 (Track B) gives every user an X25519 keypair, distributes the
+public key through the actor profile (Decision 2) and keeps a rotated
+local key for a grace window (Decision 4). Issue #1581 tracks the parts
+of rotation that do not work yet. Four slices have landed on `dev` since
+2026-12-01:
+
+1. **Recipient version selection.** The inbox opens an envelope only
+   with the local recipient key at exactly `recipient_key_version`, and
+   only while that version is current or retained
+   (`app/internal/federation/inbox/decrypt.go`, `DecryptForUser`).
+2. **Actor-profile publication.** The actor document at
+   `GET /users/{username}` carries the optional member
+   `aa:encryptionPublicKeys` (spec §8.3 amendment): the current key
+   first, then retained versions newest first. Each entry is exactly
+   `{type, publicKeyBase64, version}`, there are at most 32 entries and
+   there are no timestamps (`app/internal/http/actor_document.go`).
+3. **Monotonic current key.** `remote.Handler.SetEncryptionKey`
+   (`app/internal/federation/remote/encryption_keys.go`) decides each
+   write under a row lock on the actor row. A higher version replaces
+   the stored one; a lower version is a late delivery and is dropped;
+   the same version with different bytes is refused with
+   `ErrEncryptionKeyVersionConflict` and the first pair is kept.
+4. **Exact cached sender version.** `Dispatcher.tryDecryptInbound`
+   (`app/internal/federation/inbox/dispatcher.go`) uses the one cached
+   sender key only when the envelope's `sender_key_version` equals the
+   cached version. Any other version is rejected as `decrypt_failed`,
+   with the internal reason `sender_key_version_unavailable`.
+
+What remains is the sender side of rotation (spec *Implementation
+status* D8). A receiver holds exactly one public key per remote actor
+(`federation_remote_actors.encryption_public_key` and `_version`). That
+key is learned only from the inline `aa:encryptionPublicKey`
+advertisement, and in an encrypted envelope that advertisement is
+inside the ciphertext. So:
+
+- **In flight across a sender rotation.** Once version N+1 is cached,
+  an envelope sealed with N and still pending is rejected. Before
+  slice 4 it failed in the box open; it is now rejected by name.
+- **New sender version not yet learned.** An envelope sealed with N+1
+  is rejected while N is cached. The receiver has no way to learn N+1
+  from encrypted traffic alone.
+- **Recipient rotation seen from the sender.** The sender keeps sealing
+  to its cached recipient key until that key leaves the recipient's
+  retention window.
+
+The producer half of a fix already exists (slice 2), but no receiver
+reads it. Two distinct things are needed, and they carry different
+risks:
+
+- **Observation.** Recording which public keys this instance has seen
+  for an actor, from which authenticated source, and when it saw them.
+  This is bookkeeping. It cannot open a message, and it cannot change
+  the key used to seal one.
+- **Use.** Letting a recorded earlier key open an envelope, or letting
+  a recorded key become the key this instance seals to. This changes
+  what the inbox accepts and what the outbox sends. It needs an
+  acceptance rule that the extension cannot supply by itself: the list
+  carries no timestamps, so a receiver cannot learn when the sender
+  retired a version, only that the version was listed when it fetched
+  the list.
+
+The rev975 contract review set out the consumer path (storage first,
+then selection, then outbound refresh, then two-instance evidence). This
+record fixes the first part as a separate, reviewable decision and
+lists what must still be decided before any use.
+
+Facts that bound the design:
+
+- **Actor binding is by origin.** The inbox refuses an actor that is
+  not a `/users/{name}` actor of the authenticated peer before any key
+  lookup (`inbox.ActorBoundToPeer`, stage 10b of the inbox handler).
+  `federation_peers.instance_url` is unique, and
+  `federation_remote_actors.peer_id` is `ON DELETE CASCADE`, so
+  deleting a peer removes its actor rows. Re-pairing an origin after a
+  delete creates a new peer id.
+- **The actor row's peer can change without touching its encryption
+  key.**
+  - `UpsertRemoteActor` sets `peer_id` to the sending peer on every
+    display upsert.
+  - `PinRemoteActorSigningKey` claims a row that has no pinned signing
+    key for the pinning peer.
+  - Neither statement touches `encryption_public_key`,
+    `encryption_public_key_version` or
+    `encryption_public_key_updated_at`.
+
+  So the current mirror can hold a key that was written while the row
+  belonged to a different pairing. The mirror's
+  `encryption_public_key_updated_at` is the time of its last write or
+  same-key refresh (`SetRemoteActorEncryptionKey` sets it to `NOW()`),
+  not the time the key was first observed.
+- **A peer and pin can return to earlier values.** An actor row can
+  move to another peer and back, and an operator re-pins by clearing
+  the signing columns, after which the same key bytes may be pinned
+  again. Comparing the current `peer_id` and pin bytes cannot tell
+  those successive periods apart.
+- **Signing keys are pinned on first use and then fixed.**
+  `remote.SigningKeyResolver.SigningKey` returns a key already pinned
+  to this peer. Otherwise it fetches the actor document once per peer
+  and actor (singleflight) and pins its key. If another caller pinned
+  first, the pin it lost to is returned instead (`pin` re-reads the
+  winner). A key pinned to another peer makes the actor unknown. The
+  document is fetched only while nothing is pinned, through the
+  peer-bound path: this instance's signed request, a 3 second timeout,
+  no redirects and a 64 KiB body cap.
+- **Stage 10b runs before everything else that can reject an envelope.**
+  `Handler.verifyActorSignature` (stage 10b) obtains the effective key
+  from the resolver, inside the same request, and verifies the
+  envelope's Ed25519 signature. Member validation (stage 10a), storage,
+  and the queued decryption and dispatch all come later. Any of them
+  can still reject the activity. A transient key failure is a
+  retryable 503.
+- **There are no triggers on `federation_remote_actors` today**
+  (`app/schema.sql`), so any trigger added there would add work to
+  every display upsert and pin.
+- **Older peers.** Release v0.11.1 serves no actor document; its
+  envelopes are already refused by the #1526 per-actor signature check
+  until it upgrades (spec D1). A `dev` peer from before slice 2 serves
+  the document without the member.
+- **Local and remote retention are different questions.** ADR 0049
+  Decision 4 says 7 days. The runtime default of
+  `federation.user_keys.retained_until_days` is 30 days
+  (`userkeys.DefaultRetentionDays`). Both govern this instance's own
+  keys, and each stored `retained_until` is fixed when the key is
+  rotated. They say nothing about how long a peer keeps its keys.
+
+## Decision
+
+### Observation and use are separate
+
+The receiver keeps an **observation ledger** of remote encryption public
+keys. The ledger records facts: during this lifetime of an actor's
+pairing and signing pin, this version with these bytes was presented
+through this source, received in this order and at these local times.
+Recording a key never makes it usable.
+
+**Use** of a recorded key means opening an inbound envelope with a
+non-current sender version, or letting a recorded key become the
+current key that outbound sealing reads. Use is not enabled by this
+ADR. It needs the decisions under "Not decided here", recorded in a
+later accepted amendment to this ADR or in a new ADR.
+
+The current key stays where it is today:
+`federation_remote_actors.encryption_public_key` and `_version`, read
+by the outbox and the #1583 delivery forecast. This record changes
+neither the current key's monotonic rule nor its readers. Milestone 1
+also leaves the display upsert and signing pin statements untouched.
+
+### The ledger tables
+
+Two tables, both empty when created.
+
+`federation_remote_encryption_key_observations`, one row per observed
+version within one lifetime:
+
+| Column | Meaning |
+|---|---|
+| `actor_uri` | the remote actor |
+| `key_lifetime` | the actor's lifetime identifier the observation was captured under (see "The lifetime identifier") |
+| `peer_id` | the authenticated peer of that lifetime |
+| `version` | the advertised key version, at least 1 |
+| `public_key` | exactly 32 bytes |
+| `first_source` | `inline` or `actor_document`; there is no backfill source |
+| `first_observed_at` | local receipt time of the observation that inserted the row (metadata) |
+| `last_observed_at` | local receipt time of the latest applied observation with the same bytes (metadata) |
+| `last_listed_at` | local receipt time of the latest applied list containing this version; null if never listed (metadata) |
+| `delisted_at` | local receipt time of the applied list that first omitted it after it was listed; null otherwise (metadata) |
+
+The primary key is `(actor_uri, key_lifetime, version)`.
+
+`federation_remote_encryption_key_lists`, one row per actor and
+lifetime that has had a list applied: `actor_uri`, `key_lifetime`,
+`peer_id`, `last_list_token` (see "Ordering list observations") and
+`last_list_received_at` (metadata). The primary key is
+`(actor_uri, key_lifetime)`.
+
+Both tables have checks (`version >= 1`, 32-byte keys, the
+`first_source` values, non-negative tokens) and two foreign keys, both
+`ON DELETE CASCADE`: `peer_id` to `federation_peers(id)`, and
+`actor_uri` to `federation_remote_actors(actor_uri)`. These prove only
+that the peer and actor exist. The lifetime identifier, not the foreign
+keys, ties a row to one pairing.
+
+**Every timestamp is metadata.** It records when this instance received
+something, not when the peer created, rotated or will expire a key, and
+it does not order anything. No column holds a remote time, and the
+ledger never stores or derives an expiry for a remote key. If a later
+decision adds a freshness limit, that limit bounds how stale this
+instance's knowledge may be (for example, "rely on a listing only if it
+was received within F"). It does not state when the key stops being
+valid at the sender.
+
+### The lifetime identifier (required before any writer)
+
+A **lifetime** of an actor row is a maximal period in which its
+`peer_id` and its signing pin (`signing_public_key`, including the
+unpinned state) do not change. No observation may be written until the
+actor row carries a stable identifier for its current lifetime.
+Milestone 2 introduces it as follows:
+
+- **The column.** `federation_remote_actors.key_lifetime`, a `bigint`
+  that is not null. Its default is `nextval` of a dedicated,
+  non-cycling sequence, so every inserted actor row (including one
+  recreated after a delete) starts a new lifetime.
+- **Assignment on change.** A `BEFORE UPDATE OF peer_id,
+  signing_public_key` row trigger on `federation_remote_actors`, with
+  `WHEN` the old and new values are distinct, sets
+  `NEW.key_lifetime` to the next sequence value.
+  - It reads and writes no other table and cannot fail on ledger state.
+    The sequence call is its only work.
+  - A trigger is preferred over editing the two statements because it
+    also covers an operator who clears the signing columns by hand.
+  - Choosing this mechanism, or an explicit assignment in every
+    statement that changes the peer or pin, is part of the
+    milestone 2 review.
+- **Never reused.** Sequence values are never reused, so a row that
+  moves from peer A to B and back to A, or is unpinned and re-pinned
+  with the same bytes, has a different lifetime each time. Equal peer
+  ids and pin bytes never make an earlier lifetime current again.
+
+**When writers capture it.** The resolver reads `key_lifetime` in the
+same statement that reads or sets the pin:
+
+- `GetRemoteActorSigningKey` for an existing pin;
+- the `RETURNING` of `PinRemoteActorSigningKey` for a new pin;
+- the re-read after losing a concurrent pin.
+
+The pair (effective pin, lifetime) is what stage 10b verified under,
+and every observation carries that pair from capture to application.
+
+**When writers check it.** Every application:
+
+1. takes the actor row lock (`SELECT ... FOR UPDATE`) in its own
+   transaction;
+2. requires the locked row's `key_lifetime` to equal the captured one
+   (which implies the same peer and pin);
+3. otherwise drops the observation, logging it with a fixed reason.
+
+A pending observation captured in an earlier lifetime is therefore
+discarded even if the row has since returned to the same peer id and pin
+bytes.
+
+**How existing observations are invalidated.** Every reader joins on
+the actor row and requires `key_lifetime` equality. Rows of any earlier
+lifetime are invisible the moment the lifetime changes, without
+touching them. They are never updated, reattributed or moved. Physical
+removal is deferred and off the hot path:
+
+- a writer that holds an actor's lock may delete that actor's rows from
+  earlier lifetimes;
+- a bounded background sweep deletes the remaining ones in batches.
+
+The sweep's batch size and cadence are part of decision O3. Deleting a
+peer or an actor row still cascades through the foreign keys.
+
+**Lifecycle evidence required before writers ship (milestone 2
+tests):**
+
+- A to B to A peer changes, unpin and re-pin with the same bytes, and
+  peer delete and re-pair of the same origin each give a new lifetime.
+- An observation captured before each change is dropped at
+  application.
+- Rows of earlier lifetimes are invisible to readers and later removed
+  by the sweep.
+- A concurrent pin race yields one lifetime, and the losing caller
+  captures the winner's lifetime.
+- The display upsert and pin statements return the same results as
+  before, and the trigger never fires on an update that leaves both
+  values unchanged.
+
+### Authenticated sources and their boundaries
+
+Two sources may write observations, at two different boundaries.
+
+1. **Actor document list, at stage 10b.** `aa:encryptionPublicKeys`
+   from a document that the existing `SigningKeyResolver` fetched, in
+   the current request, to resolve the pin.
+   1. **Parse beside signing, never inside it.** The signing members
+      are decoded exactly as today. The list is decoded in a separate,
+      optional pass with one exported parser shared with the envelope
+      member.
+      - A missing, unsupported or malformed list produces no pending
+        observation, and never changes the signing result, its errors,
+        its retry behavior or the pin.
+      - A document without the member (a `dev` peer from before
+        slice 2) is the ordinary case.
+      - A valid list is non-empty, holds at most 32 entries, has no
+        duplicate versions, and has the highest version first.
+   2. **Match against the effective pin.** After pin resolution, the
+      list stays pending only if the document's `publicKey` equals the
+      key the resolver returns. That key may be a concurrent winner
+      that `pin` re-read rather than this fetch's key; on any mismatch
+      the list is dropped. The pending list captures the effective pin,
+      its lifetime, the receipt time and an ordering token (below).
+      Only the caller that fetched holds a pending list. Other callers
+      waiting on the same singleflight get the key alone.
+   3. **Apply after stage 10b verifies.** The pending list lives only in
+      the memory of the request that fetched it. It is applied right
+      after `verifyActorSignature` returns success for this envelope
+      under that same pin. Until that application commits, the list is
+      only pending. It is discarded, and nothing is stored, if stage 10b
+      does not succeed (a failed signature, or the retryable 503 when the
+      key cannot be resolved) or if the request is aborted for any
+      reason before the application commits (for example, a process
+      stop or a failed application transaction).
+   4. **Nothing after the commit undoes it.** Once the application has
+      committed, the profile observation stays, whatever happens to the
+      envelope afterwards. That includes a stage 10a rejection, a
+      storage failure answered with a 503, and a later decryption or
+      dispatch failure. The profile is evidence about the actor, not
+      about the activity:
+      - this instance fetched it itself from the peer's own origin over
+        the authenticated path;
+      - it matched the pinned key;
+      - stage 10b showed that the holder of that key signed traffic in
+        the same request.
+
+      None of that is changed by whether the activity is valid,
+      storable or decryptable. Holding the list for those later steps
+      would mean persisting it with the queued envelope for a
+      decryption that may never run (plaintext, unsupported or rejected
+      activities), with no gain in authenticity.
+   5. **Isolated.** The application's success or failure is logged and
+      never changes how the envelope is answered, validated, stored or
+      dispatched.
+2. **Inline advertisement, at dispatch.** `aa:encryptionPublicKey` read
+   from envelope data, in the same transaction as the current-key write
+   that `Upserter.Upsert` already performs today.
+   - It is recorded only from an envelope whose stage 10b signature
+     verified. For an encrypted envelope, the advertisement is
+     available, and recorded, only after successful decryption.
+   - Because dispatch runs after storage, milestone 2 carries the
+     (verifying pin, lifetime) pair captured at stage 10b to the
+     dispatch point, beside the stored envelope. If the locked actor
+     row's lifetime differs, the observation is dropped and the
+     current-key write proceeds exactly as today.
+   - An activity rejected before that point contributes no inline
+     observation.
+
+No other path writes observations, and the ledger has no admin write
+path. Nothing is recorded from a document that failed binding,
+validation, the pin match or the stage 10b check. No inline data is
+recorded from an envelope that failed its signature or, when encrypted,
+its decryption. Signing and envelope handling never depend on the list.
+A peer that sends a valid signing document with an absent or broken
+list is pinned and verified exactly as today.
+
+### Ordering list observations
+
+Receipt times can repeat or move backwards, even on one shared clock, so
+they do not order lists. Order comes from a **list token**:
+
+- **Allocation.** The token is the `nextval` of a dedicated,
+  non-cycling sequence created with `CACHE 1`, allocated once per
+  successfully received and parsed list. That is after the full
+  response body has been read and validated, and before the pending
+  list waits for stage 10b and its deferred application.
+- **The guarantee.** With `CACHE 1`, every session takes values from
+  the same counter, so tokens are unique and strictly increasing in
+  the order the database allocated them. For one actor and lifetime, a
+  list whose token was allocated later is never overwritten by one
+  allocated earlier, whatever order the applications commit in. Two
+  lists can never tie.
+- **What it does not guarantee.** A token is requested only after its
+  response has been fully read and parsed, but parsing, scheduling and
+  database round trips can make overlapping fetches allocate their
+  tokens in a different order from the one in which their requests were
+  sent, their responses finished arriving, or their parsing finished.
+  The only order is database allocation order. For one actor and
+  lifetime, the list with the later-allocated token wins over every
+  earlier-allocated token that was successfully applied, whatever order
+  the applications commit in. Both lists were authenticated snapshots
+  of the same actor's document, so this is acceptable.
+- **Harmless gaps.** A token whose pending list is dropped before its
+  application commits leaves a gap. Examples: a pin mismatch, a stage
+  10b failure including its retryable 503, an abort before
+  application, or a rolled-back application. Gaps never reorder
+  anything. A token whose application committed is not a gap, even if
+  the envelope fails later.
+
+Receipt times stay as metadata on the rows and on the list state.
+
+### List transitions
+
+A list carries its token K and receipt time T. It is applied under the
+actor row lock, after the lifetime check, in this order:
+
+1. **Stale.** If the list state for this actor and lifetime has
+   `last_list_token` at or above K, nothing changes. A late-committing
+   application of an earlier list never overwrites a newer one.
+2. **Conflicting.** If any entry's version is recorded for this actor
+   and lifetime with different bytes, nothing changes, and the
+   conflict is audited with a fixed reason and no key bytes.
+3. **Listed.** For each entry:
+   - **A new row** is inserted with `first_source = actor_document`,
+     `first_observed_at = T`, `last_observed_at = T`,
+     `last_listed_at = T` and `delisted_at = null`.
+   - **An existing row** (same bytes) gets `last_listed_at = T`,
+     `last_observed_at` set to the later of its current value and T, and
+     `delisted_at = null`. A version listed again after an omission is
+     therefore listed again.
+4. **Omitted.** A recorded row of this actor and lifetime that is not in
+   the list and has `last_listed_at` set gets `delisted_at = T`, unless
+   it is already set. A row that was never listed (inline only) is
+   unchanged.
+5. **Recorded.** The list state row is inserted or updated to
+   `last_list_token = K` and `last_list_received_at = T`.
+
+The following are never treated as an empty list:
+
+- an absent, unsupported or malformed member;
+- a failed or timed-out fetch;
+- a pin mismatch;
+- a stage 10b failure, including its retryable 503;
+- any abort before the application commits, which drops the pending
+  list;
+- a lifetime mismatch;
+- a stale or conflicting list;
+- a failed application.
+
+Each of these leaves every row and the list state exactly as they were.
+Conversely, an error after an application has committed, such as a
+503 from envelope storage, does not roll back that list's rows or list
+state.
+Because the receipt times are metadata, a re-list may record a
+`last_listed_at` earlier than a previous one if the clock moved back.
+Order is still decided only by the token.
+
+Omission is recorded only as omission. The list is capped at 32 and
+carries no times, so `delisted_at` does not establish that the sender
+expired the key. Presence in a list does not establish how long the key
+stays valid. Neither column makes a version eligible or ineligible for
+decryption; that is decision O1.
+
+### Write rules for observations (idempotent)
+
+- An inline observation of a new `(actor, lifetime, version)` inserts a
+  row with `first_source = inline`, `first_observed_at` and
+  `last_observed_at` set to its receipt time, and `last_listed_at` and
+  `delisted_at` null. A repeat with the same bytes moves only
+  `last_observed_at`, to the later of the two times. Inline
+  observations never change the list fields or the list state.
+- Replaying an advertisement or a document changes no key material.
+- The same version with different bytes never overwrites. The first
+  bytes are kept, and the conflict is audited with a fixed reason and
+  no key bytes, matching `ErrEncryptionKeyVersionConflict`.
+- A version lower than the current one is still recorded. Today the
+  current-key write drops it; the ledger keeps it, because a late
+  delivery is evidence that the actor used that version. It never moves
+  the current key backwards.
+- Recording an observation never changes `encryption_public_key` or its
+  version. Whether a document observation may advance the current key
+  is decision O4.
+
+### Lifecycle and cleanup
+
+- **Peer deleted.** Its actor rows cascade, and so do their ledger and
+  list-state rows.
+- **Actor row deleted.** Its rows go with it through the `actor_uri`
+  cascade. A recreated row starts a new lifetime.
+- **Actor moved to another peer, or its pin changed or cleared** (from
+  milestone 2). The lifetime changes, so earlier rows become invisible
+  at once. They are removed later by a writer holding that actor's lock
+  or by the bounded sweep, and are never moved.
+- **Growth for one actor.** This is bounded by the row cap and its prune
+  order (O3). The current version and the rows of the latest applied
+  list are never pruned.
+- **No expiry.** No row is deleted or marked expired because of an
+  inferred remote retention window. Pruning by local observation age is
+  part of O3.
+
+The sources also bound what one peer can make this instance store. One
+inline observation is added per verified and dispatched envelope, and
+one list of at most 32 entries per verified first contact. The per-actor
+binding limits which actors a peer can name, and the row cap (O3)
+completes the bound before any writer ships.
+
+### First milestone: inert schema, starting empty
+
+Milestone 1 adds only the two empty tables, with their primary keys,
+checks and the two `ON DELETE CASCADE` foreign keys each:
+
+- a goose migration (the next free number in
+  `app/internal/db/migrations/`, currently 00110) with a down migration
+  that drops both tables;
+- a matching `app/schema.sql` update;
+- **no trigger, no sequence, and no change to
+  `federation_remote_actors`.** The lifetime column, its sequence and
+  trigger, the list-token sequence and the sweep all belong to
+  milestone 2.
+- **no backfill.**
+  - The current mirror has no verifiable provenance. Its row's
+    `peer_id` may have changed since the key was written, and its
+    update time is a last write or refresh, not a first observation.
+  - Copying it would assert a pairing and a first observation that
+    cannot be shown.
+- no sqlc queries, Go readers or writers, API, OpenAPI, frontend, spec
+  wire change or capability.
+
+The only way milestone 1 touches existing statements is through its
+foreign keys. PostgreSQL runs a foreign key's referential action only
+when a referenced row is deleted or its referenced key (`federation_peers.id`,
+`federation_remote_actors.actor_uri`) changes, and skips it on updates
+that leave that key unchanged. Today's display upsert, pin and key
+writes never change `actor_uri`, so they do no extra work. A peer or
+actor deletion additionally checks two empty tables.
+
+After milestone 1, inbound decryption, outbound sealing, the delivery
+forecast, the display upsert, the signing pin and every audit event
+behave exactly as before. An installation that never runs a later
+milestone keeps exactly the single key per actor it has today.
+
+### Later milestones (observation only)
+
+- **Milestone 2, lifetime and inline observations.** The lifetime
+  column, sequence and trigger, with the lifecycle evidence above. The
+  list-token sequence and the stale-lifetime sweep. Then the monotonic
+  writer records each inline advertisement from a verified, and when
+  encrypted decrypted, envelope, under the write rules. This includes
+  the late lower versions that are dropped today. Selection is
+  unchanged.
+- **Milestone 3, document observations.** The optional list pass, the
+  effective-pin match, the token, and the application after stage 10b
+  described above, at first contact only. No new fetch trigger is
+  added; refresh is decision O2. Selection is unchanged.
+
+Each milestone ships with ordinary single-instance tests on synthetic
+fixtures. Use, refresh and key-id checks come only after the
+decisions below.
+
+### Compatibility
+
+- **v0.11.1 peers** serve no actor document, and their envelopes are
+  refused before dispatch until they upgrade. They add no observations,
+  and nothing about them changes.
+- **`dev` peers from before the publication slice** serve the document
+  without the member. They are pinned and verified as today and
+  contribute inline observations only.
+- **The wire is unchanged.** No new capability token, no re-pair and
+  no spec wire change. The spec D8 text changes only when a milestone
+  changes observable behavior.
+
+### Not decided here
+
+These are open. Each blocks the step named in the table below, and
+none is settled by this proposal:
+
+- **O1, acceptance of a non-current sender version.**
+  - Whether a ledger row may ever open an envelope.
+  - Which sources qualify. An inline observation proves the actor used
+    the version; it says nothing about the sender's retention.
+  - The value of the freshness limit for listings, and what
+    `delisted_at` means for acceptance.
+- **O2, refresh.**
+  - The trigger: an unknown sender version, a schedule, an outbound
+    delivery reading a stale recipient key, or some combination.
+  - The minimum interval per actor and lifetime.
+  - Whether a transient fetch failure is a retryable dispatch failure
+    rather than a terminal rejection.
+  - Which verified boundary a refresh fetch, made after the pin exists,
+    is applied at.
+- **O3, row cap and pruning.** The per-actor cap, the prune order beyond
+  the rows that are never pruned, whether rows are pruned by local
+  observation age, and the batch size and cadence of the
+  stale-lifetime sweep.
+- **O4, current key from a document.** Whether a document observation
+  of a higher version may advance the current key that outbound
+  sealing and the forecast read. Inline observations already advance
+  it through the monotonic rule.
+- **O5, key-id checks.** When to enforce
+  `sender_key_id == <actor>#encryption-key` and
+  `recipient_key_id == <recipient>#encryption-key`, and with which
+  internal reasons.
+- **O6, signing-key rotation.** How a document whose signing key
+  differs from the pin is handled. Until this is decided, such a
+  document contributes no observations.
+- **O7, local key retention.** The 7-day wording of ADR 0049
+  Decision 4 against the 30-day runtime default. This is a separate,
+  unresolved policy for this instance's own keys. This record does not
+  change it, and ADR 0049 stays as accepted.
+- **O8, operator surface.** What an operator sees (ledger counts,
+  conflicts, stale listings, dropped observations), and the interim
+  wording that tells a rotating user peers may not read their later
+  encrypted traffic.
+- **O9, current mirror attribution.** Whether readers of the existing
+  current mirror should also require that the key was written in the
+  row's current lifetime. Today the mirror keeps its key when the row
+  changes peer.
+
+### Decision table
+
+| Step | Proposed initially | Open owner choice | Evidence needed | Smallest next code slice |
+|---|---|---|---|---|
+| Ledger schema (milestone 1) | Yes: two empty tables, keys, checks, cascading foreign keys, down migration; no trigger, sequence, backfill or actor-table change | Table and column names | Migration up and down; both tables empty after up; trigger list and columns of `federation_remote_actors` unchanged; upsert, pin and key writes return the same results; peer and actor deletion cascade | One migration plus `schema.sql` |
+| Lifetime identifier (milestone 2, before any writer) | Yes | Trigger versus explicit assignment in each statement | A to B to A, re-pin with the same bytes, delete and re-pair, concurrent pin race; earlier-lifetime observations dropped and invisible; trigger silent on unchanged values | Column, sequence and `BEFORE UPDATE` trigger; `key_lifetime` read with every pin read |
+| Inline observations (milestone 2) | Yes, after the lifetime identifier and O3 | O3 cap value | Out-of-order, replay, conflict, concurrent writers, lifetime change between verification and dispatch; current key unchanged | Writer change inside `SetEncryptionKey`'s transaction, plus sqlc queries |
+| List token (milestone 2) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
+| Document observations (milestone 3) | Yes, after O3 and O6 | O3, O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
+| Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
+| Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
+| Key-id checks | No | O5 | Reference senders emit the expected ids; mismatch reasons audited | Two equality checks before key selection |
+| Mirror attribution | No | O9 | How often a row changes lifetime while holding a key; effect on outbound and forecast readers | A lifetime check on the mirror's readers, or none |
+| Operator surface | No | O8 | Owner approval of the interim rotation wording; which counts help an operator | Read-only ledger counts on the existing admin federation view |
+| Local retention default | Not in this ADR | O7 | Owner ruling on 7 versus 30 days | Dated note on ADR 0049 and, if changed, the constant and setting text |
+
+## Consequences
+
+### Positive
+
+- The first step is inert and reversible. Two empty tables with
+  cascading foreign keys and a down path add no trigger and no work to
+  today's upsert, pin and key writes. They can land and be reviewed
+  without settling any acceptance policy.
+- Observations are tied to one lifetime of the actor's pairing and pin.
+  A change, even back to the same peer and pin bytes, makes earlier
+  observations and pending ones unusable, and nothing is ever moved.
+- List state moves only in database-allocated token order, not clock
+  order, and every failure mode leaves it unchanged. A late or broken
+  fetch cannot erase a newer observation.
+- The two sources have stated, different boundaries. The profile list
+  is applied once its document is authenticated and the envelope's
+  signature verifies. Inline data waits for decryption.
+- Late lower versions and listed retained versions stop being thrown
+  away once the writers ship, so a later decision on use has real data
+  to act on.
+- Every time is described as what it is, a local receipt time. That
+  avoids implying a remote expiry or an order the clock cannot give.
+- The local 7-day versus 30-day question stays separate and visible.
+
+### Negative
+
+- Until O1 and O2 are decided, sender rotation still breaks encrypted
+  delivery: in-flight envelopes and not-yet-learned versions are still
+  rejected. The ledger alone fixes none of the failure modes above.
+- Starting empty means existing actors have no history until new
+  traffic arrives.
+- Milestone 2 adds a column and a `BEFORE UPDATE` trigger to
+  `federation_remote_actors`, a hot table. The trigger only takes a
+  sequence value when the peer or pin really changes, but it is still
+  one more moving part on the upsert and pin path, and adding the
+  column rewrites the table once.
+- A profile observation survives the later rejection of the envelope
+  that triggered it. This is deliberate (see "Authenticated sources and
+  their boundaries"), but it means the ledger can know a list from an
+  activity this instance never applied.
+- A `CACHE 1` sequence serializes token allocation across sessions.
+  That is one allocation per first-contact list, which is cheap at
+  expected volume.
+- Remote key bytes are held in two places (the current mirror and the
+  ledger). The mirror keeps its existing, weaker attribution until O9
+  is decided.
+- A pending list lives in memory only for the request, so a crash or
+  abort before its application commits loses it. The next fetch
+  observes it again.
+- Operator costs:
+  - storage of up to the O3 cap of rows per remote actor, each about
+    32 key bytes plus keys and timestamps;
+  - the stale-lifetime sweep;
+  - once refresh exists, outbound document fetches to paired peers,
+    bounded by singleflight and the O2 interval.
+- With a cap, a sender that rotates more often than the cap within its
+  own retention window can still leave very old in-flight envelopes
+  unopenable. That has to be documented, not promised away.
+
+## Alternatives considered
+
+- **Decrypt with any key ever observed.** Rejected. Without a retention
+  signal it would accept keys the sender has retired, possibly long
+  ago, and the extension gives no way to tell.
+- **Infer an expiry from the listing.** Rejected. The list has no
+  timestamps and is capped at 32, so absence is not expiry and presence
+  has no end time. Any stored expiry would be invented.
+- **Backfill from the current mirror.** Rejected. The mirror's peer can
+  have changed since the key was written, and its update time is a last
+  write, not a first observation. A separate table of explicitly
+  ineligible, unverified snapshot rows, with its own provenance and
+  timestamp contract, remains possible later if an owner wants one.
+- **Identify a pairing by peer id and pin bytes.** Rejected. Both can
+  return to earlier values, so a stale pending observation would
+  match again.
+- **An `AFTER UPDATE` cleanup trigger in milestone 1.** Rejected. It
+  would run inside every display upsert and pin even while the tables
+  are empty, and a failure in it would fail those statements.
+  Invisibility by lifetime plus a deferred sweep needs no work on that
+  path beyond assigning a new lifetime.
+- **A composite foreign key to the actor row's `(actor_uri, peer_id)`.**
+  Rejected. With `ON UPDATE CASCADE` it would move history to the new
+  peer. With `RESTRICT` it would make today's display upsert and pin
+  fail.
+- **Order lists by receipt time, even from one shared clock.**
+  Rejected. A wall clock can repeat or move backwards.
+- **Defer the profile observation until the envelope is decrypted and
+  dispatched.** Rejected. The list would have to be persisted with the
+  queued envelope for a step that may never run. That step would add
+  nothing to the authenticity of a document this instance fetched
+  itself and matched to the pin.
+- **Persist the list when the document is fetched.** Rejected. The
+  fetch happens before the envelope's signature is checked, and a
+  concurrent pin winner may hold a different key.
+- **Treat a missing or broken list as an empty list.** Rejected. It
+  would mark every listed version as omitted because of a transient or
+  legacy condition.
+- **Store history as columns on `federation_remote_actors`.** Rejected.
+  One row per actor cannot hold several versions.
+- **Carry the advertisement outside the ciphertext.** Rejected earlier
+  in the #1581 audit (rev962 D-1). It changes the §6.6 sealed-field
+  rule, and deployed receivers would ignore it.
+- **Ship observation and use together.** Rejected. It would bundle an
+  unresolved acceptance policy into a change that is otherwise
+  bookkeeping, and make the first step hard to review or revert.
+
+## Implementation
+
+Milestone 1 only, when authorized:
+
+- `app/internal/db/migrations/00110_federation_remote_encryption_key_observations.sql`,
+  containing:
+  - the two tables, their primary keys and checks;
+  - two `ON DELETE CASCADE` foreign keys per table, and nothing else;
+  - the down migration;
+- `app/schema.sql`, the matching tables and constraints;
+- a migration test in `app/internal/db`, beside the existing
+  `*_migration_test.go` files, asserting:
+  - both tables exist and are empty after up and are gone after down;
+  - `federation_remote_actors` has the same columns and the same
+    (zero) triggers as before;
+  - the display upsert, pin and key writes return the same rows;
+  - a peer deletion cascades through both tables.
+
+No change to `federation_remote_actors`, `app/internal/federation/remote`,
+`inbox`, `outbox`, `http`, the OpenAPI document, the frontend or the
+spec wire text. The lifetime identifier, the list token, the sweep,
+milestones 2 and 3 and every use step follow only after the decisions
+named in the decision table.
+
+## References
+
+- Issue #1581 (key rotation) and #1582 (release-gate matrix).
+- Spec `docs/spec/federation/v1.md`: *Implementation status* D1 and D8,
+  §6.6, and the §8.3 amendment for `aa:encryptionPublicKeys`.
+- PostgreSQL documentation: `CREATE SEQUENCE` (`CACHE`, non-cycling
+  sequences and gaps) and foreign key referential actions.

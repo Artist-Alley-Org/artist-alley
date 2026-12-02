@@ -902,6 +902,29 @@ type FederationRemoteCommentTombstone struct {
 	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
 }
 
+// List state of one remote actor and lifetime: the ordering token of the last applied aa:encryptionPublicKeys list (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. last_list_received_at is local receipt metadata; order comes only from the token.
+type FederationRemoteEncryptionKeyList struct {
+	ActorUri           string             `json:"actor_uri"`
+	KeyLifetime        int64              `json:"key_lifetime"`
+	PeerID             pgtype.UUID        `json:"peer_id"`
+	LastListToken      int64              `json:"last_list_token"`
+	LastListReceivedAt pgtype.Timestamptz `json:"last_list_received_at"`
+}
+
+// Observed versions of a remote actor's encryption public key, one row per version within one lifetime of the actor's pairing and signing pin (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. Timestamps are local receipt metadata, never a remote expiry.
+type FederationRemoteEncryptionKeyObservation struct {
+	ActorUri        string             `json:"actor_uri"`
+	KeyLifetime     int64              `json:"key_lifetime"`
+	PeerID          pgtype.UUID        `json:"peer_id"`
+	Version         int32              `json:"version"`
+	PublicKey       []byte             `json:"public_key"`
+	FirstSource     string             `json:"first_source"`
+	FirstObservedAt pgtype.Timestamptz `json:"first_observed_at"`
+	LastObservedAt  pgtype.Timestamptz `json:"last_observed_at"`
+	LastListedAt    pgtype.Timestamptz `json:"last_listed_at"`
+	DelistedAt      pgtype.Timestamptz `json:"delisted_at"`
+}
+
 // Inbound Like activities bound to (peer, signed actor, Like activity id) (#1572). The aggregate likes row for (target, peer, actor) exists while at least one record is live. An Undo of an unseen id stores a tombstone (binding tombstone, no target, undone); a later matching Like is recorded undone and creates no like and no notification. Retractions need no live share.
 type FederationRemoteLike struct {
 	PeerID      pgtype.UUID `json:"peer_id"`
