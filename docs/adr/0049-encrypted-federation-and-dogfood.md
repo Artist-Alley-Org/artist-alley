@@ -100,6 +100,26 @@ the soak is clean.
 > sender's key by `sender_key_version`, keeping earlier sender keys and
 > checking the key-id fields remain open under #1581 (spec
 > *Implementation status* D8). The accepted decision is unchanged.
+>
+> **Implementation note (2026-12-01, #1581, Decision 2):** the actor
+> document at `GET /users/{username}` now publishes the actor's public
+> X25519 keys in the optional member `aa:encryptionPublicKeys` (spec
+> §8.3): the current key first, then retained keys newest first, each
+> entry exactly `{type, publicKeyBase64, version}`, at most 32 entries.
+> Only the first entry may be used to seal a new message; later entries
+> only identify versions the actor used before. A retained key is
+> listed only while its stored `retained_until` is in the future when
+> the document is served, so this sets no window and changes no
+> setting; eligible older versions beyond 32 can be left out. The
+> member is left out when the actor has no current key of the
+> supported algorithm or the keys cannot be read; the signing members
+> and the signing-key rules (#1526) are unchanged either way. Decision 2
+> also says rotation is signalled by bumping a profile version; no such
+> version exists, and the document is computed on every request and
+> served `no-store`. Reading the member from peers, keeping a peer
+> actor's earlier keys and choosing between the 7-day default above and
+> the 30-day runtime default remain open under #1581. The accepted
+> decision is unchanged.
 
 The frontmatter `status: accepted` reflects the project's ADR
 convention (no `implemented` value is used anywhere else in

@@ -25,6 +25,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -653,6 +654,337 @@ func TestActorDocument_Access(t *testing.T) {
 	}
 	if resp, _ := get("/users/"+tp.aliceName, tp.bSigner); resp.StatusCode == http.StatusOK {
 		t.Errorf("disabled peer GET: %d; want refused", resp.StatusCode)
+	}
+}
+
+// The actor document's optional aa:encryptionPublicKeys member (#1581,
+// ADR 0049 Decision 2): public X25519 keys only, the actual current key
+// first, retained keys inside their stored window newest-first, at most
+// 32, and the signing document and its consumer unchanged throughout.
+func TestActorDocument_EncryptionPublicKeys(t *testing.T) {
+	tp := newTwoPeers(t, false)
+	_ = tp.alicePrivPEM() // alice has a signing key
+	m, _ := tp.uh.GetActorKeyMaterial(tp.ctx, tp.aliceRef)
+	q := userkeys.New(tp.pool)
+
+	type entry struct {
+		Type            string `json:"type"`
+		PublicKeyBase64 string `json:"publicKeyBase64"`
+		Version         int32  `json:"version"`
+	}
+	// fetch reads the document as paired peer B, with the normal signed
+	// flow, and checks every invariant that must hold whatever keys the
+	// actor has: the members, the signing key and the entry shape.
+	fetch := func(step string) (entries []entry, body []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, tp.srvA.URL+"/users/"+tp.aliceName, nil)
+		if err := tp.bSigner.Sign(req, []byte{}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ = io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" ||
+			resp.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("%s: %d %q %q", step, resp.StatusCode, resp.Header.Get("Cache-Control"), body)
+		}
+		if len(body) > remote.ActorDocumentMaxBytes {
+			t.Errorf("%s: document is %d bytes, over the consumer cap %d", step, len(body), remote.ActorDocumentMaxBytes)
+		}
+		// The consumer's view is unchanged: same struct, same values.
+		var doc remote.ActorDocument
+		if err := json.Unmarshal(body, &doc); err != nil {
+			t.Fatalf("%s: consumer decode: %v", step, err)
+		}
+		if doc.ID != tp.aliceURI || doc.Type != "Person" || doc.PreferredUsername != tp.aliceName ||
+			doc.PublicKey.ID != tp.aliceURI+"#main-key" || doc.PublicKey.Owner != tp.aliceURI ||
+			doc.PublicKey.PublicKeyPEM != string(m.SigningPublicKeyPEM) {
+			t.Errorf("%s: signing document changed: %+v", step, doc)
+		}
+		// Exactly the existing members plus, optionally, the new one.
+		var top map[string]json.RawMessage
+		_ = json.Unmarshal(body, &top)
+		for k := range top {
+			switch k {
+			case "id", "type", "preferredUsername", "publicKey", actorDocumentEncryptionKeysMember:
+			default:
+				t.Errorf("%s: unexpected member %q", step, k)
+			}
+		}
+		var pk map[string]json.RawMessage
+		_ = json.Unmarshal(top["publicKey"], &pk)
+		if len(pk) != 3 {
+			t.Errorf("%s: publicKey members %d, want id, owner, publicKeyPem", step, len(pk))
+		}
+		raw, ok := top[actorDocumentEncryptionKeysMember]
+		if !ok {
+			return nil, body
+		}
+		var objs []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &objs); err != nil || len(objs) == 0 {
+			t.Fatalf("%s: %s is not a non-empty array: %s", step, actorDocumentEncryptionKeysMember, raw)
+		}
+		for i, o := range objs {
+			if len(o) != 3 || o["type"] == nil || o["publicKeyBase64"] == nil || o["version"] == nil {
+				t.Errorf("%s: entry %d members %v, want exactly type, publicKeyBase64, version", step, i, o)
+			}
+		}
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			t.Fatalf("%s: entries: %v", step, err)
+		}
+		for i, e := range entries {
+			b, err := base64.StdEncoding.DecodeString(e.PublicKeyBase64)
+			if e.Type != federation.TypeX25519PublicKey || err != nil || len(b) != 32 || e.Version < 1 {
+				t.Errorf("%s: entry %d invalid: %+v", step, i, e)
+			}
+			if i > 0 && e.Version >= entries[i-1].Version {
+				t.Errorf("%s: entry %d version %d not below %d", step, i, e.Version, entries[i-1].Version)
+			}
+		}
+		return entries, body
+	}
+	pubOf := func(version int32) string {
+		t.Helper()
+		var pub []byte
+		if err := tp.pool.QueryRow(tp.ctx,
+			`SELECT public_key FROM federation_user_keys WHERE user_ref = $1 AND version = $2`,
+			tp.aliceRef, version).Scan(&pub); err != nil {
+			t.Fatal(err)
+		}
+		return base64.StdEncoding.EncodeToString(pub)
+	}
+	rotate := func() int32 {
+		t.Helper()
+		res, err := userkeys.RotateForUser(tp.ctx, tp.pool, tp.aliceRef, tp.aliceRef, userkeys.DefaultRetentionDays, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.NewVersion
+	}
+	versions := func(es []entry) []int32 {
+		out := make([]int32, len(es))
+		for i, e := range es {
+			out[i] = e.Version
+		}
+		return out
+	}
+
+	// No encryption key yet: the member is left out; signing-only document.
+	if es, _ := fetch("no encryption key"); es != nil {
+		t.Errorf("no encryption key: entries %v, want the member left out", es)
+	}
+
+	// Current key only.
+	if _, err := userkeys.EnsureCurrentForUser(tp.ctx, q, tp.aliceRef); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := fetch("current only"); len(es) != 1 || es[0].Version != 1 || es[0].PublicKeyBase64 != pubOf(1) {
+		t.Errorf("current only: %+v, want [v1 current]", es)
+	}
+
+	// After a rotation: the new current first, the in-window predecessor next.
+	v2 := rotate()
+	if es, _ := fetch("after rotation"); len(es) != 2 || es[0].Version != v2 || es[0].PublicKeyBase64 != pubOf(v2) ||
+		es[1].Version != 1 || es[1].PublicKeyBase64 != pubOf(1) {
+		t.Errorf("after rotation: %v, want [v%d current, v1 retained]", versions(es), v2)
+	}
+
+	// The predecessor's stored window ends: it is no longer published.
+	if _, err := tp.pool.Exec(tp.ctx,
+		`UPDATE federation_user_keys SET retained_until = NOW() - INTERVAL '1 minute'
+		   WHERE user_ref = $1 AND version = 1 AND is_current = FALSE`, tp.aliceRef); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := fetch("expired predecessor"); len(es) != 1 || es[0].Version != v2 {
+		t.Errorf("expired predecessor: %v, want [v%d]", versions(es), v2)
+	}
+
+	// Cap: 40 more rotations leave 41 eligible keys (v2..v42); only the
+	// current and the 31 newest retained are published.
+	var last int32
+	for i := 0; i < 40; i++ {
+		last = rotate()
+	}
+	es, body := fetch("cap")
+	if len(es) != actorDocumentMaxEncryptionKeys || es[0].Version != last || es[0].PublicKeyBase64 != pubOf(last) ||
+		es[len(es)-1].Version != last-actorDocumentMaxEncryptionKeys+1 {
+		t.Errorf("cap: %d entries %v, want %d from v%d down", len(es), versions(es), actorDocumentMaxEncryptionKeys, last)
+	}
+	// The consumer still resolves the signing key from the extended document.
+	key, err := tp.resolver.SigningKey(tp.ctx, inbox.PeerInfo{ID: tp.peerAonB, InstanceURL: tp.srvA.URL, Enabled: true, Connected: true}, tp.aliceURI)
+	if err != nil {
+		t.Fatalf("consumer SigningKey with %d-byte document: %v", len(body), err)
+	}
+	if want, _ := federation.PublicKeyFromPEM(m.SigningPublicKeyPEM); !key.Equal(want) {
+		t.Error("consumer pinned a different signing key")
+	}
+
+	// No supported current key (the current row's stored algorithm is
+	// not the supported one): the member is left out, and a retained key
+	// is never presented as current in its place.
+	if _, err := tp.pool.Exec(tp.ctx,
+		`UPDATE federation_user_keys SET algorithm = 'unsupported-test-alg'
+		   WHERE user_ref = $1 AND is_current = TRUE`, tp.aliceRef); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := fetch("unsupported current"); es != nil {
+		t.Errorf("unsupported current: entries %v, want the member left out", versions(es))
+	}
+
+	// Access paths are unchanged: unsigned is the SPA, never JSON keys.
+	resp, err := http.Get(tp.srvA.URL + "/users/" + tp.aliceName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ub, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(ub), "SPA") || strings.Contains(string(ub), actorDocumentEncryptionKeysMember) {
+		t.Errorf("unsigned GET: %q; want the SPA fallback", ub)
+	}
+}
+
+// The optional encryption-key lookup runs in its own bounded child
+// context, only after every existing check, and when it fails or runs
+// out of time the signing-only document is served at once, no-store,
+// with a fixed diagnostic (#1581). The lookup is replaced through the
+// handler's listEncryptionKeys seam; signing is the production path.
+func TestActorDocument_EncryptionKeysUnavailable(t *testing.T) {
+	tp := newTwoPeers(t, false)
+	_ = tp.alicePrivPEM()
+	m, _ := tp.uh.GetActorKeyMaterial(tp.ctx, tp.aliceRef)
+	// Alice has an eligible key, so only the failure can leave it out.
+	if _, err := userkeys.EnsureCurrentForUser(tp.ctx, userkeys.New(tp.pool), tp.aliceRef); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	var calls atomic.Int32
+	var mode atomic.Int32 // 0 fail at once, 1 wait for the deadline
+	var lastBudget atomic.Int64
+	var endedByDeadline atomic.Bool
+	h := &actorDocumentHandler{
+		pool:     tp.pool,
+		lookup:   inboxPeerLookupFor(tp.peers),
+		baseURL:  func(context.Context) string { return tp.srvA.URL },
+		logger:   slog.New(slog.NewTextHandler(&logs, nil)),
+		fallback: func() http.Handler { return http.HandlerFunc(spaMarker) },
+		listEncryptionKeys: func(ctx context.Context, arg userkeys.ListActorProfileEncryptionKeysParams) ([]userkeys.ListActorProfileEncryptionKeysRow, error) {
+			calls.Add(1)
+			// Fail-safe: never wait on a context that is not bounded as
+			// required; report it and return at once instead.
+			dl, ok := ctx.Deadline()
+			if !ok {
+				t.Error("optional lookup: no deadline on its context")
+				return nil, errors.New("synthetic: lookup context has no deadline")
+			}
+			budget := time.Until(dl)
+			lastBudget.Store(int64(budget))
+			if budget > actorDocumentEncryptionKeysTimeout {
+				t.Errorf("optional lookup: deadline %v away, over the %v bound", budget, actorDocumentEncryptionKeysTimeout)
+				return nil, errors.New("synthetic: lookup deadline exceeds the bound")
+			}
+			if arg.UserRef != tp.aliceRef || arg.Algorithm != userkeys.Algorithm || arg.MaxEntries != actorDocumentMaxEncryptionKeys {
+				t.Errorf("optional lookup args: %+v", arg)
+			}
+			if mode.Load() == 1 {
+				<-ctx.Done()
+				endedByDeadline.Store(errors.Is(ctx.Err(), context.DeadlineExceeded))
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("synthetic-unavailable-detail")
+		},
+	}
+	mux := chi.NewRouter()
+	mux.Get("/users/{username}", h.ServeHTTP)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	// A finite client timeout, so a handler that never answers fails
+	// this test instead of hanging the package run.
+	client := &http.Client{Timeout: 5 * time.Second}
+	get := func(name string, signed bool) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/users/"+name, nil)
+		if signed {
+			if err := tp.bSigner.Sign(req, []byte{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+	signingOnly := func(step string, resp *http.Response, body []byte) {
+		t.Helper()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" ||
+			resp.Header.Get("Content-Type") != "application/json" {
+			t.Fatalf("%s: %d %q %q", step, resp.StatusCode, resp.Header.Get("Cache-Control"), body)
+		}
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(body, &top); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if len(top) != 4 || top["id"] == nil || top["type"] == nil || top["preferredUsername"] == nil || top["publicKey"] == nil {
+			t.Errorf("%s: members %v, want exactly the signing document", step, top)
+		}
+		var doc remote.ActorDocument
+		_ = json.Unmarshal(body, &doc)
+		if doc.ID != tp.aliceURI || doc.PublicKey.ID != tp.aliceURI+"#main-key" || doc.PublicKey.Owner != tp.aliceURI ||
+			doc.PublicKey.PublicKeyPEM != string(m.SigningPublicKeyPEM) {
+			t.Errorf("%s: signing document changed: %+v", step, doc)
+		}
+	}
+
+	// The lookup fails: signing-only, a fixed diagnostic, no detail.
+	resp, body := get(tp.aliceName, true)
+	signingOnly("lookup error", resp, body)
+	if calls.Load() != 1 {
+		t.Errorf("lookup error: optional lookup calls %d, want 1", calls.Load())
+	}
+	if b := time.Duration(lastBudget.Load()); b <= 0 || b > actorDocumentEncryptionKeysTimeout {
+		t.Errorf("lookup error: optional lookup budget %v, want within (0, %v]", b, actorDocumentEncryptionKeysTimeout)
+	}
+	if !strings.Contains(logs.String(), "federation.actor_document.encryption_keys.unavailable") ||
+		strings.Contains(logs.String(), "synthetic-unavailable-detail") {
+		t.Errorf("lookup error: log %q; want the fixed message without the error detail", logs.String())
+	}
+
+	// The lookup does not finish: the bound ends it, signing-only at once.
+	mode.Store(1)
+	resp, body = get(tp.aliceName, true)
+	signingOnly("lookup timeout", resp, body)
+	if !endedByDeadline.Load() {
+		t.Error("lookup timeout: the optional lookup's context did not end with its deadline")
+	}
+
+	// An earlier request deadline still applies inside the bound.
+	parent, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if got := h.encryptionPublicKeys(parent, tp.aliceRef); got != nil {
+		t.Errorf("earlier deadline: entries %v, want none", got)
+	}
+	if b := time.Duration(lastBudget.Load()); b > 20*time.Millisecond {
+		t.Errorf("earlier deadline: optional lookup budget %v, want at most the request's 20ms", b)
+	}
+
+	// The lookup never starts before the existing checks pass.
+	before := calls.Load()
+	if resp, _ := get(tp.aliceName, false); resp.StatusCode != http.StatusOK { // unsigned: the SPA
+		t.Errorf("unsigned: %d", resp.StatusCode)
+	}
+	if resp, _ := get("nobody-"+uuid.NewString()[:6], true); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown actor: %d, want 404", resp.StatusCode)
+	}
+	if resp, _ := get("by-ref", true); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("reserved name: %d, want 404", resp.StatusCode)
+	}
+	if calls.Load() != before {
+		t.Errorf("optional lookup ran %d times before the existing checks passed", calls.Load()-before)
 	}
 }
 

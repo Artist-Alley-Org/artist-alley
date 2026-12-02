@@ -77,6 +77,27 @@ WHERE user_ref = $1
   AND (is_current = TRUE OR retained_until > NOW())
 ORDER BY version DESC;
 
+-- name: ListActorProfileEncryptionKeys :many
+-- #1581, ADR 0049 Decision 2: the public X25519 keys the actor
+-- document publishes as aa:encryptionPublicKeys. Public columns only
+-- (version, public bytes, whether it is current); never the wrapped
+-- private key, timestamps or rotation metadata. Only keys of the
+-- supported storage algorithm ($2, the caller passes Algorithm), and
+-- only keys this instance still accepts: the current key, or a
+-- retained key whose stored retained_until is still in the future,
+-- checked at read time. The actual current key sorts first (by
+-- is_current, not by version), then retained keys newest-first.
+-- Bounded in SQL by max_entries, which the actor document passes as
+-- its one entry limit (32: the current key plus at most 31 retained
+-- versions); older eligible versions are left out.
+SELECT version, public_key, is_current
+FROM federation_user_keys
+WHERE user_ref = sqlc.arg(user_ref)
+  AND algorithm = sqlc.arg(algorithm)
+  AND (is_current = TRUE OR retained_until > NOW())
+ORDER BY is_current DESC, version DESC
+LIMIT sqlc.arg(max_entries)::integer;
+
 -- name: CountUserKeys :one
 -- Total key versions for a user (current + retained, regardless of
 -- expiry). Test helper + future admin UI; not on any hot path.
