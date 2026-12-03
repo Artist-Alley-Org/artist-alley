@@ -284,27 +284,39 @@ milestones").
 **When writers check it.** Every application:
 
 1. takes the actor row lock (`SELECT ... FOR UPDATE`) in its own
-   transaction;
-2. requires the locked row's `key_lifetime` to equal the captured one
-   (which implies the same peer and pin);
-3. otherwise drops the observation, logging it with a fixed reason.
+   transaction, and reads `key_lifetime`, `signing_public_key` and
+   `peer_id` in that same locked read;
+2. requires the locked row's `key_lifetime` to equal the captured one,
+   its `signing_public_key` to equal the captured verified pin (the
+   32-byte Ed25519 key stage 10b verified under), and its `peer_id` to
+   equal the peer that delivered the envelope;
+3. otherwise drops the observation, logging it with a fixed reason, and
+   runs no ledger statement at all.
 
-A pending observation captured in an earlier lifetime is therefore
-discarded even if the row has since returned to the same peer id and pin
-bytes.
+Within one schema epoch the lifetime alone decides, because a change of
+peer or pin always gives a new lifetime. The pin and peer comparisons
+add detection only after an unsupported sequence reset, and only when
+they differ: a reused lifetime with the same pin and peer stays
+undetectable and unsupported. A pending observation captured in an
+earlier lifetime is therefore discarded even if the row has since
+returned to the same peer id and pin bytes.
 
 **How existing observations are invalidated.** Every reader joins on
 the actor row and requires `key_lifetime` equality. Rows of any earlier
 lifetime are invisible the moment the lifetime changes, without
 touching them. They are never updated, reattributed or moved. Physical
-removal is deferred and off the hot path:
+removal happens in two places, neither of them a trigger:
 
-- a writer that holds an actor's lock may delete that actor's rows from
-  earlier lifetimes;
-- a bounded background sweep deletes the remaining ones in batches.
+- **Atomic cleanup by every writer.** A writer that holds an actor's
+  lock deletes that actor's rows from earlier lifetimes in the same
+  transaction, before it inserts anything. So at every commit an actor
+  has rows of at most one lifetime.
+- **A bounded background sweep** deletes the rows of actors that no
+  writer has touched since their lifetime changed.
 
-The sweep's batch size and cadence are part of decision O3. Deleting a
-peer or an actor row still cascades through the foreign keys.
+The cap, the sweep's batch size and its cadence are set under "Row cap,
+pruning and cleanup (O3, milestone 3b)". Deleting a peer or an actor
+row still cascades through the foreign keys.
 
 **Lifecycle evidence.** Milestone 2 ships the lifetime's own proof:
 A to B to A, a clear and a re-pin with the same bytes, deletion and
@@ -388,8 +400,13 @@ Two sources may write observations, at two different boundaries.
    - Because dispatch runs after storage, milestone 3 carries the
      (verifying pin, lifetime) pair captured at stage 10b to the
      dispatch point, beside the stored envelope. If the locked actor
-     row's lifetime differs, the observation is dropped and the
-     current-key write proceeds exactly as today.
+     row's binding differs (see "When writers check it"), the
+     observation is dropped and the current-key write proceeds exactly
+     as today.
+   - An inbox row with no stored pair (NULL: stored before 00112, by an
+     older binary, or recorded as unsupported) contributes no
+     observation. It is dispatched exactly as today, and nothing is
+     backfilled for it.
    - An activity rejected before that point contributes no inline
      observation.
 
@@ -500,10 +517,11 @@ decryption; that is decision O1.
 - The same version with different bytes never overwrites. The first
   bytes are kept, and the conflict is audited with a fixed reason and
   no key bytes, matching `ErrEncryptionKeyVersionConflict`.
-- A version lower than the current one is still recorded. Today the
-  current-key write drops it; the ledger keeps it, because a late
-  delivery is evidence that the actor used that version. It never moves
-  the current key backwards.
+- A version lower than the current one is still recorded, unless the
+  row cap would prune it at once (see "Row cap, pruning and cleanup").
+  Today the current-key write drops it; the ledger keeps it, because a
+  late delivery is evidence that the actor used that version. It never
+  moves the current key backwards.
 - Recording an observation never changes `encryption_public_key` or its
   version. Whether a document observation may advance the current key
   is decision O4.
@@ -516,20 +534,226 @@ decryption; that is decision O1.
   cascade. A recreated row starts a new lifetime.
 - **Actor moved to another peer, or its pin changed or cleared** (from
   milestone 2). The lifetime changes, so earlier rows become invisible
-  at once. They are removed later by a writer holding that actor's lock
-  or by the bounded sweep, and are never moved.
-- **Growth for one actor.** This is bounded by the row cap and its prune
-  order (O3). The current version and the rows of the latest applied
-  list are never pruned.
+  at once. They are removed later by the next writer holding that
+  actor's lock (atomic cleanup) or by the bounded sweep, and are never
+  moved.
+- **Growth for one actor.** At most 64 rows per actor, counted across
+  every retained lifetime. Atomic cleanup keeps rows of at most one
+  lifetime at any commit, so the cap on the current lifetime is also
+  the bound for the actor. The protected rows are never pruned.
 - **No expiry.** No row is deleted or marked expired because of an
-  inferred remote retention window. Pruning by local observation age is
-  part of O3.
+  inferred remote retention window, and none is pruned by local
+  observation age. Retention is by count only.
 
 The sources also bound what one peer can make this instance store. One
 inline observation is added per verified and dispatched envelope, and
 one list of at most 32 entries per verified first contact. The per-actor
-binding limits which actors a peer can name, and the row cap (O3)
+binding limits which actors a peer can name, and the row cap of 64
 completes the bound before any writer ships.
+
+### Row cap, pruning and cleanup (O3, milestone 3b)
+
+This section proposes the answer to O3 for milestone 3b. It stays part
+of a proposed record until this ADR is accepted.
+
+**One history switch.** A single `system_config` key,
+`federation.remote_actors.key_history_enabled`, a JSON boolean, turns
+both the inline writer and the stale-lifetime sweep on or off.
+
+- **Only the JSON value `true` enables history.** An absent row, or any
+  other value (`false`, `null`, a string, a number, malformed JSON),
+  disables it. Disabled means no ledger statement runs.
+- **A failed read is not the same as off.** If the database cannot
+  answer the lookup, the writer handles it like any other recoverable
+  history error (see the failure rules below), and the sweep skips that
+  tick without deleting anything.
+- It is off at release. An operator turns it on only after staging
+  validation: ledger row counts per actor, stale rows removed per pass,
+  the ledger's total size, and a query plan for the sweep statement at
+  a representative size showing index probes rather than a full scan
+  of the ledger.
+- **The writer looks it up only for an envelope with a stored pair,**
+  inside its transaction. An envelope without a stored pair never looks
+  it up and is always processed exactly as today.
+- **The sweep reads it before each tick** (defined below).
+- Turning it off takes effect at the next writer transaction or sweep
+  tick, with no restart.
+- While it is off, every envelope is processed exactly as it is today,
+  and every existing read of the current key behaves as it does
+  today.
+
+**The cap and what counts.** At most 64 observations per actor,
+counted across every retained lifetime. Rows are counted, never aged:
+no row is pruned because of a receipt time.
+
+**Protected rows.** Two kinds of retained row are never pruned:
+
+- the current-lifetime row whose version equals the **effective
+  current version after this transaction's own current-key decision**.
+  That is the new
+  version when the current-key write advances, and the stored version
+  when it refreshes, drops a late version or refuses a conflict;
+- from milestone 4, the rows of the latest applied list:
+  `last_listed_at` set and `delisted_at` null. Until a list writer
+  exists, this set is empty.
+
+Protection is by version, and covers retained rows of the current
+lifetime only:
+
+- A retained current-lifetime row with the effective current version is
+  protected even when the current key itself was originally learned
+  elsewhere: in another lifetime, or from an envelope with no stored
+  pair.
+- If no current-lifetime row has that version, nothing is protected for
+  it. No row is synthesized, no write is blocked, and no evidence is
+  manufactured.
+
+At most 33 rows are protected (one current version and up to 32 listed
+versions, which may overlap), so at the cap at least 32 candidates
+remain.
+
+**Prune order (deterministic, no timestamps).** When an insert would
+exceed the cap, the candidates are the retained rows of the lifetime
+plus the incoming one, minus the protected rows. They are ranked:
+
+1. delisted rows;
+2. inline-only rows that were never listed;
+3. every other unprotected row;
+
+and within each group, lowest version first. If the **incoming**
+candidate ranks first, it is skipped and not recorded, so an evicted
+low version cannot flip back in on every delivery. Otherwise the
+first-ranked row is deleted and the incoming row inserted.
+
+**Evidence lives only on retained rows.** There are no tombstones and no
+deduplication history. A version that was pruned and later observed
+again is a new observation: new first-seen times, no listing history,
+and no comparison with the bytes it had before it was pruned.
+
+**Order of work in the writer's transaction.** The inline writer runs
+inside the transaction of the existing current-key write:
+
+1. lock and read the actor row (the binding columns with the key);
+2. make the current-key decision exactly as today, without writing it
+   yet;
+3. only for an envelope with a stored pair, open a savepoint. Inside it:
+   1. look up the switch;
+   2. only when it is `true` and the binding matches, delete the
+      actor's earlier-lifetime rows, then record or update the
+      observation and apply the cap and prune order;
+   3. release the savepoint;
+4. write the current key if step 2 decided to, and commit.
+
+The failure rules fall into three groups.
+
+**Before any commit attempt.**
+
+- **A failed switch lookup or a recoverable ledger statement error,**
+  for example:
+  - a constraint violation;
+  - a lock or statement timeout;
+  - being chosen as a deadlock victim.
+
+  Either is rolled back to the savepoint. Only after that rollback is
+  confirmed does the writer log a fixed reason and continue through the
+  normal current-key path, exactly as today.
+- **Cancellation, a lost connection, or a savepoint rollback that fails
+  or cannot be confirmed** ends the transaction. The writer returns the
+  error, writes no current key and attempts no commit. It also does not
+  invalidate the cache and audits nothing. Nothing from this
+  transaction is persisted.
+- **Genuine current-key errors** (from the locked read or the
+  current-key statement) are handled exactly as today.
+
+**At the commit.**
+
+- **Confirmed commit:** return values are as today. The cache is
+  invalidated only when the current-key statement ran, exactly as
+  today, and a ledger conflict (same version, different bytes) is
+  audited with a fixed reason and no key bytes.
+- **Confirmed rollback** (the server answers the commit with a
+  rollback): nothing from the transaction is persisted, and the error
+  is returned. There is no invalidation and no audit.
+- **Unconfirmed outcome** (the transport fails during the commit, so the
+  transaction may or may not have committed):
+  - The writer returns the commit error and suppresses the
+    success-dependent cache invalidation and ledger conflict audit.
+  - It cannot assert that the stored current key or the ledger stayed
+    unchanged.
+  - This is the same as today's handling of any current-key write whose
+    commit outcome is unknown.
+
+**In every case.**
+
+- The upserter logs a key-path error and returns, so the dispatch
+  outcome is unchanged, as today.
+- The lower-version and conflict branches commit only when a ledger
+  statement ran; otherwise they end before commit, as today.
+- The return values of the current-key write keep today's meaning in
+  every branch.
+
+**Stale-lifetime sweep.**
+
+- **A tick** is one bounded invocation: one at boot, then one every
+  hour. A tick runs at most 20 chunks, each of at most 250 actors in
+  one statement, so at most 5,000 actors per tick.
+- **A pass** is one complete walk across the actor keyspace in
+  `actor_uri` order. A pass can span many ticks.
+- **The switch is read before each tick.** Unless it is `true`, the tick
+  does nothing. If it cannot be read, that tick is skipped and nothing
+  is deleted.
+- **Each chunk is its own transaction.**
+  - It takes a transaction-scoped try advisory lock, so only one chunk
+    runs at a time across every process. The lock is released by
+    commit, rollback or disconnect.
+  - A busy lock stops the tick. The next tick resumes from the last
+    confirmed cursor.
+  - It sets a bounded statement timeout for that transaction only.
+- **One statement per chunk.** It deletes the observations of the
+  chunk's actors whose `key_lifetime` differs from the actor row's
+  lifetime as that statement sees it. A single statement reads from one
+  snapshot, so a row stale in that view stays stale, and a row written
+  later is invisible to the delete.
+- **Progress** is a deterministic keyset cursor over `actor_uri`, kept in
+  memory.
+  - It advances only after a confirmed commit.
+  - A timeout, error, busy lock or unknown commit outcome leaves it in
+    place, and a later tick retries the same chunk. Deletes are
+    idempotent.
+  - When a chunk reaches the end of the keyspace, the pass is complete
+    and the cursor wraps to the start for the next pass.
+  - A process restart begins a new pass with its boot tick.
+- In milestone 3b it covers observations only. Milestone 4 adds the list
+  state to the same statement.
+
+**Validated in the sweep slice.** The following are implementation
+details, not policy. The sweep slice must validate them with tests and
+plans before the switch is turned on anywhere:
+
+- the row lock mode the chunk takes on actor rows, including whether it
+  skips actors a writer is holding;
+- the lock order (actor table first, then the ledger, matching the
+  writer and the 00111 down);
+- how a pass detects the end of the keyspace and wraps around after
+  skipped rows;
+- the timeout value and the per-tick budget under contention.
+
+**Rollback (data-preserving).** Three separate controls:
+
+- **Stop:** either of these stops both the writer and the sweep:
+  - turn the switch off;
+  - roll back to a binary that predates both the writer and the sweep.
+
+  A binary that has the sweep but not the writer, with the switch on,
+  still runs the sweep and is not a full stop.
+- **Data:** keep every ledger row. Nothing reads the ledger before a use
+  decision, and rows of earlier lifetimes stay invisible.
+- **Migration:** milestone 3b adds none. The 00111 down still refuses
+  while any ledger row exists, and the 00110 table drop is reachable
+  only after that guard passes.
+
+Removing ledger rows is not part of rollback. It would need its own
+approved procedure.
 
 ### First milestone: inert schema, starting empty
 
@@ -597,8 +821,12 @@ milestone keeps exactly the single key per actor it has today.
 - **Milestone 3b, inline observations.** The stale-lifetime sweep, then
   the monotonic writer recording each inline advertisement from a
   verified, and when encrypted decrypted, envelope, under the write
-  rules, checked against the pair 3a stored. This includes the late
-  lower versions that are dropped today. Selection is unchanged.
+  rules, checked against the pair 3a stored (the lifetime and the
+  32-byte verified pin, with the delivering peer). This includes the
+  late lower versions that are dropped today, within the cap. Both stay
+  behind the default-off history switch, with the cap, pruning, cleanup
+  and rollback set under "Row cap, pruning and cleanup". Selection is
+  unchanged.
 - **Milestone 4, document observations.** The list-token sequence, the
   optional list pass, the effective-pin match, the token, and the
   application after stage 10b described above, at first contact only.
@@ -640,10 +868,13 @@ none is settled by this proposal:
     rather than a terminal rejection.
   - Which verified boundary a refresh fetch, made after the pin exists,
     is applied at.
-- **O3, row cap and pruning.** The per-actor cap, the prune order beyond
-  the rows that are never pruned, whether rows are pruned by local
-  observation age, and the batch size and cadence of the
-  stale-lifetime sweep.
+- **O3, row cap and pruning.** Proposed for milestone 3b under "Row cap,
+  pruning and cleanup": a cap of 64 across retained lifetimes with
+  atomic cleanup, count-only retention, the protected rows, the
+  deterministic prune order with an immediate skip, the boot and
+  hourly sweep, and the history switch. It is settled only when this
+  ADR is accepted. The sweep's actor lock mode and timeout tuning are
+  validated in the sweep slice.
 - **O4, current key from a document.** Whether a document observation
   of a higher version may advance the current key that outbound
   sealing and the forecast read. Inline observations already advance
@@ -675,7 +906,7 @@ none is settled by this proposal:
 | Ledger schema (milestone 1) | Yes: two empty tables, keys, checks, cascading foreign keys, down migration; no trigger, sequence, backfill or actor-table change | Table and column names | Migration up and down; both tables empty after up; trigger list and columns of `federation_remote_actors` unchanged; upsert, pin and key writes return the same results; peer and actor deletion cascade | One migration plus `schema.sql` |
 | Lifetime identifier (milestone 2, alone, before any writer) | Yes | Trigger-only assignment as staged in 00111; `bigint` versus `uuid` | A to B to A, re-pin with the same bytes, delete and recreate, explicit values ignored, per-upsert allocation, rollback gap, refused down with a ledger row; statement shapes unchanged | Column, sequence, insert and update triggers, guarded down (00111) |
 | Capture (milestone 3a, alone, before any writer) | Yes | None | Existing pin, new pin and concurrent winner return the row's lifetime; singleflight carries it; single and batch inserts store it; a duplicate keeps the first pair; unsupported and older-binary rows stay NULL; half-populated pairs refused; 00112 and 00113 up, down, lock wait and retry; signing and CAS results unchanged | Pin reads return `key_lifetime`; inbox insert stores the pair; 00112 (nullable pair, `NOT VALID` check) and 00113 (validation) |
-| Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 | O3 cap value | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch, earlier-lifetime rows invisible and swept; current key unchanged | `key_lifetime` read with every pin read and kept beside the stored envelope; writer change inside `SetEncryptionKey`'s transaction, plus sqlc queries |
+| Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 as proposed here | None beyond accepting O3 | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch; binding mismatch on lifetime, pin or peer writes nothing; NULL pair, switch off and an unreadable switch behave as today; cap of 64 with protected rows, prune order and skip; cleanup before insert; recoverable error and failed switch lookup recovered at the savepoint, failed savepoint rollback, cancellation, confirmed rollback and unconfirmed outcome at the commit; earlier-lifetime rows invisible and swept; sweep lock, timeout, tick budget, progress across ticks and wraparound; current key, return values and cache invalidation unchanged | In order: plumbing the stored pair to the writer with no behavior change; the sweep; the writer inside `SetEncryptionKey`'s transaction, plus sqlc queries and the conflict audit event |
 | List token (milestone 4) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
 | Document observations (milestone 4) | Yes, after O3 and O6 | O3, O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
 | Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
@@ -703,8 +934,15 @@ none is settled by this proposal:
   is applied once its document is authenticated and the envelope's
   signature verifies. Inline data waits for decryption.
 - Late lower versions and listed retained versions stop being thrown
-  away once the writers ship, so a later decision on use has real data
-  to act on.
+  away, within the cap, once the writers ship and the history switch is
+  on, so a later decision on use has real data to act on.
+- On the normal path, and after a history error that was recovered by a
+  confirmed savepoint rollback, the current-key write, its return
+  values, the dispatch outcome and cache invalidation are what they are
+  today. The history work is off by default, and turning it off stops it
+  with every row kept.
+- An unconfirmed commit is reported exactly as today, without claiming
+  what was persisted.
 - Every time is described as what it is, a local receipt time. That
   avoids implying a remote expiry or an order the clock cannot give.
 - The local 7-day versus 30-day question stays separate and visible.
@@ -737,14 +975,21 @@ none is settled by this proposal:
   abort before its application commits loses it. The next fetch
   observes it again.
 - Operator costs:
-  - storage of up to the O3 cap of rows per remote actor, each about
-    32 key bytes plus keys and timestamps;
-  - the stale-lifetime sweep;
+  - storage of up to 64 rows per remote actor, each about 32 key bytes
+    plus keys and timestamps (roughly 20 KiB per actor at the cap,
+    before page slack and dead tuples);
+  - the stale-lifetime sweep, one bounded tick per hour;
+  - turning the history switch on after staging validation; until then
+    no history is recorded;
   - once refresh exists, outbound document fetches to paired peers,
     bounded by singleflight and the O2 interval.
 - With a cap, a sender that rotates more often than the cap within its
   own retention window can still leave very old in-flight envelopes
   unopenable. That has to be documented, not promised away.
+- At the cap, a late low version that would be pruned at once is not
+  recorded, and a pruned version leaves no tombstone. If it is observed
+  again it is a new observation with no comparison to its earlier
+  bytes.
 
 ## Alternatives considered
 
@@ -834,6 +1079,31 @@ Milestone 3a (capture only), staged separately:
 
 No change to dispatch, decryption, the ledger tables, `outbox`, `http`,
 the OpenAPI document, the frontend or the spec wire text.
+
+Milestone 3b (inline observations), each slice staged and reviewed
+separately, in this order:
+
+1. **This record:** the O3 proposal under "Row cap, pruning and
+   cleanup".
+2. **Plumbing with no behavior change:**
+   - the inbox dispatch handlers pass the stored pair, the delivering
+     peer and the receipt time to the remote-actor upserter;
+   - `SetEncryptionKey` accepts it, and its locked read also returns
+     `key_lifetime`, `signing_public_key` and `peer_id`;
+   - the switch reader exists, but no ledger statement runs.
+3. **The stale-lifetime sweep** in `remote`, started with the other
+   federation sweepers, behind the switch. It validates the
+   implementation details listed under "Validated in the sweep slice".
+4. **The writer** inside `SetEncryptionKey`'s transaction: binding
+   check, savepoint, atomic cleanup, cap, protection, prune order and
+   skip, the commit and cache rules above, and a pool-bound audit event
+   for a ledger conflict.
+
+No migration, no new table, no change to decryption, selection,
+outbound sealing, refresh, the signing pin, the OpenAPI document, the
+frontend or the spec wire text. Document observations, selection,
+refresh and signing-key rotation stay with milestone 4 and decisions
+O1, O2, O4 and O6.
 
 ## References
 
