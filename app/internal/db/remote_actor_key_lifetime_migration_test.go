@@ -6,7 +6,9 @@
 // text of today's remote-actor statements from federation/remote/queries.sql
 // (display upsert, encryption key write and its lock, pin read, pin write;
 // before 00111 the pin write without the key_lifetime it has returned
-// since #1581's capture):
+// since #1581's capture, and the encryption key lock without the
+// key_lifetime, signing_public_key and peer_id it has returned since
+// #1581's writer plumbing):
 //
 //   - a fresh and a populated upgrade: every existing row gets its own
 //     positive lifetime and nothing else changes; the column has no default,
@@ -64,6 +66,15 @@ func remoteActorQueries(t *testing.T) map[string]string {
 		t.Fatalf("PinRemoteActorSigningKey no longer ends %q", withLifetime)
 	}
 	out[pinBefore00111] = strings.Replace(out["PinRemoteActorSigningKey"], withLifetime, "RETURNING peer_id, signing_public_key;", 1)
+	// The encryption key lock as a binary before #1581's writer plumbing
+	// issued it: today's text verbatim except the three binding columns,
+	// of which key_lifetime does not exist before 00111. Only for the
+	// encryption key write on a pre-00111 database.
+	const withBinding = "encryption_public_key_version,\n       key_lifetime,\n       signing_public_key,\n       peer_id\n"
+	if strings.Count(out["LockRemoteActorEncryptionKey"], withBinding) != 1 {
+		t.Fatalf("LockRemoteActorEncryptionKey no longer selects %q", withBinding)
+	}
+	out[lockBefore00111] = strings.Replace(out["LockRemoteActorEncryptionKey"], withBinding, "encryption_public_key_version\n", 1)
 	return out
 }
 
@@ -107,6 +118,10 @@ func sqlcQueries(t *testing.T, file string, required ...string) map[string]strin
 // remoteActorQueries map.
 const pinBefore00111 = "PinRemoteActorSigningKey before 00111"
 
+// lockBefore00111 names the pre-#1581-plumbing form of the encryption key
+// lock in the remoteActorQueries map.
+const lockBefore00111 = "LockRemoteActorEncryptionKey before 00111"
+
 type keyLifetimeFixture struct {
 	t     *testing.T
 	ctx   context.Context
@@ -117,10 +132,13 @@ type keyLifetimeFixture struct {
 	// pinQuery is the pin write's name in q: today's statement, or
 	// pinBefore00111 while the database is before 00111.
 	pinQuery string
+	// lockQuery is the encryption key lock's name in q: today's
+	// statement, or lockBefore00111 while the database is before 00111.
+	lockQuery string
 }
 
 func newKeyLifetimeFixture(t *testing.T, sqlDB *sql.DB) *keyLifetimeFixture {
-	f := &keyLifetimeFixture{t: t, ctx: t.Context(), db: sqlDB, q: remoteActorQueries(t), pinQuery: "PinRemoteActorSigningKey"}
+	f := &keyLifetimeFixture{t: t, ctx: t.Context(), db: sqlDB, q: remoteActorQueries(t), pinQuery: "PinRemoteActorSigningKey", lockQuery: "LockRemoteActorEncryptionKey"}
 	if err := sqlDB.QueryRowContext(f.ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'm111', 1) RETURNING ref`,
 		"m111-"+uuid.NewString()[:8]).Scan(&f.ref); err != nil {
 		t.Fatal(err)
@@ -152,6 +170,8 @@ func (f *keyLifetimeFixture) upsert(actor, peer string) {
 }
 
 // setKey runs today's encryption-key write (W2) under its own row lock.
+// Today's lock returns all five columns in their declared order;
+// lockBefore00111 returns the first two.
 func (f *keyLifetimeFixture) setKey(actor string, key []byte, version int32) {
 	f.t.Helper()
 	tx, err := f.db.BeginTx(f.ctx, nil)
@@ -161,8 +181,20 @@ func (f *keyLifetimeFixture) setKey(actor string, key []byte, version int32) {
 	defer func() { _ = tx.Rollback() }()
 	var k []byte
 	var v sql.NullInt32
-	if err := tx.QueryRowContext(f.ctx, f.q["LockRemoteActorEncryptionKey"], actor).Scan(&k, &v); err != nil {
-		f.t.Fatal(err)
+	if f.lockQuery == lockBefore00111 {
+		if err := tx.QueryRowContext(f.ctx, f.q[lockBefore00111], actor).Scan(&k, &v); err != nil {
+			f.t.Fatal(err)
+		}
+	} else {
+		var lifetime int64
+		var pin []byte
+		var peer sql.NullString
+		if err := tx.QueryRowContext(f.ctx, f.q[f.lockQuery], actor).Scan(&k, &v, &lifetime, &pin, &peer); err != nil {
+			f.t.Fatal(err)
+		}
+		if lifetime < 1 || !peer.Valid {
+			f.t.Fatalf("lock returned lifetime %d peer %v for an existing row", lifetime, peer)
+		}
 	}
 	if _, err := tx.ExecContext(f.ctx, f.q["SetRemoteActorEncryptionKey"], actor, key, version); err != nil {
 		f.t.Fatal(err)
@@ -170,6 +202,27 @@ func (f *keyLifetimeFixture) setKey(actor string, key []byte, version int32) {
 	if err := tx.Commit(); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// lockRead runs today's encryption key lock in its own transaction and
+// returns the binding columns it reads with the key: the row's lifetime,
+// pinned signing key and peer.
+func (f *keyLifetimeFixture) lockRead(actor string) (int64, []byte, string) {
+	f.t.Helper()
+	tx, err := f.db.BeginTx(f.ctx, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var k []byte
+	var v sql.NullInt32
+	var lifetime int64
+	var pin []byte
+	var peer string
+	if err := tx.QueryRowContext(f.ctx, f.q["LockRemoteActorEncryptionKey"], actor).Scan(&k, &v, &lifetime, &pin, &peer); err != nil {
+		f.t.Fatal(err)
+	}
+	return lifetime, pin, peer
 }
 
 // pin runs today's pin write (W3) and returns how many rows it returned.
@@ -290,12 +343,12 @@ func TestMigration00111_KeyLifetime_FreshAndPopulatedUpgrade(t *testing.T) {
 	f.upsert(actors[0], peerA)
 	f.upsert(actors[1], peerA)
 	f.upsert(actors[2], peerB)
+	f.lockQuery, f.pinQuery = lockBefore00111, pinBefore00111
 	f.setKey(actors[0], bytes.Repeat([]byte{1}, 32), 1)
-	f.pinQuery = pinBefore00111
 	if n := f.pin(actors[1], peerA, bytes.Repeat([]byte{2}, 32)); n != 1 {
 		t.Fatalf("pin before 00111: %d rows", n)
 	}
-	f.pinQuery = "PinRemoteActorSigningKey"
+	f.lockQuery, f.pinQuery = "LockRemoteActorEncryptionKey", "PinRemoteActorSigningKey"
 	before := f.actorRows()
 	if _, err := p.UpTo(ctx, keyLifetimeAtVersion); err != nil {
 		t.Fatalf("populated up to %d: %v", keyLifetimeAtVersion, err)
@@ -543,6 +596,11 @@ func TestMigration00111_KeyLifetime_DownUpAndGuard(t *testing.T) {
 	f.setKey(actor, bytes.Repeat([]byte{5}, 32), 1)
 	if n := f.pin(actor, peer, bytes.Repeat([]byte{6}, 32)); n != 1 {
 		t.Fatalf("pin returned %d rows", n)
+	}
+	// Today's lock reads the binding with the key: this row's lifetime,
+	// the pin just written and its peer.
+	if lt, pin, p := f.lockRead(actor); lt != f.lifetime(actor) || lt < 1 || !bytes.Equal(pin, bytes.Repeat([]byte{6}, 32)) || p != peer {
+		t.Fatalf("lock read lifetime %d pin %x peer %s, want %d %x %s", lt, pin, p, f.lifetime(actor), bytes.Repeat([]byte{6}, 32), peer)
 	}
 	rows := f.actorRows()
 	version := func() int64 {
