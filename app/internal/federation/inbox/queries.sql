@@ -1,7 +1,10 @@
 -- name: InsertInbox :one
 -- Persist a received envelope at pipeline stage 10. UNIQUE on
 -- activity_uri makes replays surface as a constraint violation
--- (caller maps to 200 OK + no-op).
+-- (caller maps to 200 OK + no-op), so a replay never replaces the
+-- stored row's capture. verified_key_lifetime and verified_signing_key
+-- are the actor key stage 10b verified the envelope against, from one
+-- actor row read (#1581, ADR 0105, proposed); nothing reads them yet.
 INSERT INTO federation_inbox (
     activity_uri,
     peer_id,
@@ -10,14 +13,17 @@ INSERT INTO federation_inbox (
     object_kind,
     object_id,
     envelope_json,
-    http_sig_key
+    http_sig_key,
+    verified_key_lifetime,
+    verified_signing_key
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING id, activity_uri, peer_id, actor_uri, activity_type,
           object_kind, object_id, envelope_json, http_sig_key,
           received_at, status, reject_reason, dispatch_attempts,
           last_attempt_at, last_error, processed_at,
-          correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version;
+          correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+          verified_key_lifetime, verified_signing_key;
 
 -- name: InsertInboxRejected :one
 -- #1569: persist an authenticated envelope whose activity type this
@@ -47,7 +53,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE id = $1;
 
@@ -56,7 +63,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE activity_uri = $1;
 
@@ -68,7 +76,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE status = 'pending'
 ORDER BY received_at
@@ -165,7 +174,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE peer_id = $1
 ORDER BY received_at DESC

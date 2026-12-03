@@ -55,26 +55,43 @@ type fixture struct {
 }
 
 // stubActorKeys is the test ActorKeyResolver: a fixed key per actor
-// URI, a call counter, and an optional forced error.
+// URI, a call counter, and an optional forced error. lifetime is the
+// actor-row lifetime returned with every key (#1581); zero means
+// stubKeyLifetime.
 type stubActorKeys struct {
-	mu    sync.Mutex
-	keys  map[string]ed25519.PublicKey
-	calls int
-	err   error
+	mu       sync.Mutex
+	keys     map[string]ed25519.PublicKey
+	lifetime int64
+	calls    int
+	err      error
 }
 
-func (s *stubActorKeys) SigningKey(_ context.Context, _ inbox.PeerInfo, actorURI string) (ed25519.PublicKey, error) {
+// stubKeyLifetime is the lifetime stubActorKeys returns by default.
+const stubKeyLifetime = 1
+
+func (s *stubActorKeys) SigningKey(_ context.Context, _ inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
 	if s.err != nil {
-		return nil, s.err
+		return inbox.VerifiedActorKey{}, s.err
 	}
 	k, ok := s.keys[actorURI]
 	if !ok {
-		return nil, inbox.ErrActorUnknown
+		return inbox.VerifiedActorKey{}, inbox.ErrActorUnknown
 	}
-	return k, nil
+	lt := s.lifetime
+	if lt == 0 {
+		lt = stubKeyLifetime
+	}
+	return inbox.VerifiedActorKey{PublicKey: k, Lifetime: lt}, nil
+}
+
+// setLifetime sets the lifetime returned with every key.
+func (s *stubActorKeys) setLifetime(lt int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lifetime = lt
 }
 
 func (s *stubActorKeys) callCount() int {

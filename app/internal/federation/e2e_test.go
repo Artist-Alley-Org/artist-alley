@@ -932,9 +932,9 @@ func e2eDiag(t *testing.T, pool *pgxpool.Pool, likeID uuid.UUID, likeURI, likerU
 // e2eActorKeys is a fixed ActorKeyResolver for the e2e test.
 type e2eActorKeys map[string]ed25519.PublicKey
 
-func (k e2eActorKeys) SigningKey(_ context.Context, _ inbox.PeerInfo, actorURI string) (ed25519.PublicKey, error) {
+func (k e2eActorKeys) SigningKey(_ context.Context, _ inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, error) {
 	if pub, ok := k[actorURI]; ok {
-		return pub, nil
+		return inbox.VerifiedActorKey{PublicKey: pub, Lifetime: 1}, nil
 	}
-	return nil, inbox.ErrActorUnknown
+	return inbox.VerifiedActorKey{}, inbox.ErrActorUnknown
 }
