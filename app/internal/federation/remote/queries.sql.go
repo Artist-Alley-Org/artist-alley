@@ -170,7 +170,10 @@ func (q *Queries) ListRemoteActorsByPeer(ctx context.Context, arg ListRemoteActo
 
 const lockRemoteActorEncryptionKey = `-- name: LockRemoteActorEncryptionKey :one
 SELECT encryption_public_key,
-       encryption_public_key_version
+       encryption_public_key_version,
+       key_lifetime,
+       signing_public_key,
+       peer_id
   FROM federation_remote_actors
  WHERE actor_uri = $1
    FOR UPDATE
@@ -179,6 +182,9 @@ SELECT encryption_public_key,
 type LockRemoteActorEncryptionKeyRow struct {
 	EncryptionPublicKey        []byte
 	EncryptionPublicKeyVersion *int32
+	KeyLifetime                int64
+	SigningPublicKey           []byte
+	PeerID                     pgtype.UUID
 }
 
 // Handler.SetEncryptionKey's write decision (#1581). Reads the
@@ -187,10 +193,21 @@ type LockRemoteActorEncryptionKeyRow struct {
 // writers for one actor decide one after another against the latest
 // committed version. pgx.ErrNoRows means the actor row doesn't
 // exist; NULL columns mean the actor has no key yet.
+//
+// The same locked read also returns the row's lifetime, pinned signing
+// key and peer (#1581, ADR 0105, proposed), so a later check against
+// an envelope's stored stage 10b capture sees exactly the row the
+// write decision is made from. Nothing compares them yet.
 func (q *Queries) LockRemoteActorEncryptionKey(ctx context.Context, actorUri string) (LockRemoteActorEncryptionKeyRow, error) {
 	row := q.db.QueryRow(ctx, lockRemoteActorEncryptionKey, actorUri)
 	var i LockRemoteActorEncryptionKeyRow
-	err := row.Scan(&i.EncryptionPublicKey, &i.EncryptionPublicKeyVersion)
+	err := row.Scan(
+		&i.EncryptionPublicKey,
+		&i.EncryptionPublicKeyVersion,
+		&i.KeyLifetime,
+		&i.SigningPublicKey,
+		&i.PeerID,
+	)
 	return i, err
 }
 

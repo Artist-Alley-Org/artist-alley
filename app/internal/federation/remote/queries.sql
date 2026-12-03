@@ -60,8 +60,16 @@ UPDATE federation_remote_actors
 -- writers for one actor decide one after another against the latest
 -- committed version. pgx.ErrNoRows means the actor row doesn't
 -- exist; NULL columns mean the actor has no key yet.
+--
+-- The same locked read also returns the row's lifetime, pinned signing
+-- key and peer (#1581, ADR 0105, proposed), so a later check against
+-- an envelope's stored stage 10b capture sees exactly the row the
+-- write decision is made from. Nothing compares them yet.
 SELECT encryption_public_key,
-       encryption_public_key_version
+       encryption_public_key_version,
+       key_lifetime,
+       signing_public_key,
+       peer_id
   FROM federation_remote_actors
  WHERE actor_uri = $1
    FOR UPDATE;

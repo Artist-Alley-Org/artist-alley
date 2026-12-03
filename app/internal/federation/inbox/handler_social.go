@@ -33,7 +33,9 @@
 package inbox
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -152,6 +154,48 @@ type RemoteCommentInput struct {
 type EncryptionKeyInline struct {
 	PublicKey []byte
 	Version   int32
+	// Verified is the actor key stage 10b verified the envelope
+	// under, as the inbox row stored it at receipt (#1581, ADR 0105,
+	// proposed). Nil when the row has no complete, valid stored pair.
+	// It is carried to the upserter beside the parsed key and nothing
+	// reads it yet.
+	Verified *VerifiedKeySnapshot
+}
+
+// VerifiedKeySnapshot is the stored stage 10b capture of one inbox
+// row (00112), copied as it was persisted: never derived from the
+// envelope, a later lookup or the current time.
+type VerifiedKeySnapshot struct {
+	// SigningKey is the pinned Ed25519 public key (32 octets) the
+	// envelope's signature verified under.
+	SigningKey []byte
+	// Lifetime is the federation_remote_actors.key_lifetime of the
+	// actor row that key was read from; at least 1.
+	Lifetime int64
+	// PeerID is the peer that delivered the envelope.
+	PeerID uuid.UUID
+	// ReceivedAt is the inbox row's receipt time.
+	ReceivedAt time.Time
+}
+
+// verifiedKeySnapshot copies the stored capture of row, or returns
+// nil when there is none to carry: both columns NULL (rows stored
+// before 00112, by an older binary, or recorded as unsupported), a
+// pair that is incomplete or out of shape, or a row whose peer or
+// receipt time is missing or is not the dispatching peer.
+func verifiedKeySnapshot(row FederationInbox, peerID uuid.UUID) *VerifiedKeySnapshot {
+	if row.VerifiedKeyLifetime == nil || *row.VerifiedKeyLifetime < 1 ||
+		len(row.VerifiedSigningKey) != ed25519.PublicKeySize ||
+		!row.PeerID.Valid || uuid.UUID(row.PeerID.Bytes) != peerID ||
+		!row.ReceivedAt.Valid {
+		return nil
+	}
+	return &VerifiedKeySnapshot{
+		SigningKey: bytes.Clone(row.VerifiedSigningKey),
+		Lifetime:   *row.VerifiedKeyLifetime,
+		PeerID:     peerID,
+		ReceivedAt: row.ReceivedAt.Time,
+	}
 }
 
 // RemoteActorUpserter is the contract for the remote-actor
@@ -221,7 +265,7 @@ func LikeHandler(d *Dispatcher) HandlerFn {
 		}
 		// Authorised and written: now refresh the remote-actor
 		// display cache (best-effort).
-		d.upsertActorBestEffort(ctx, env, peerID)
+		d.upsertActorBestEffort(ctx, env, peerID, row)
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }
@@ -256,7 +300,7 @@ func UndoHandler(d *Dispatcher) HandlerFn {
 		}); err != nil {
 			return OutcomeFailed, "", uuid.UUID{}, err
 		}
-		d.upsertActorBestEffort(ctx, env, peerID)
+		d.upsertActorBestEffort(ctx, env, peerID, row)
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }
@@ -298,7 +342,7 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 		}); err != nil {
 			return OutcomeFailed, "", uuid.UUID{}, err
 		}
-		d.upsertActorBestEffort(ctx, env, peerID)
+		d.upsertActorBestEffort(ctx, env, peerID, row)
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }
@@ -347,7 +391,7 @@ func UpdateHandler(d *Dispatcher) HandlerFn {
 		if outcome, reason, ok := writeRefusal(err); ok {
 			return outcome, reason, uuid.UUID{}, err
 		}
-		d.upsertActorBestEffort(ctx, env, peerID)
+		d.upsertActorBestEffort(ctx, env, peerID, row)
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }
@@ -418,7 +462,7 @@ func CommentHandler(d *Dispatcher) HandlerFn {
 		if outcome, reason, ok := writeRefusal(err); ok {
 			return outcome, reason, uuid.UUID{}, err
 		}
-		d.upsertActorBestEffort(ctx, env, peerID)
+		d.upsertActorBestEffort(ctx, env, peerID, row)
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }
@@ -432,7 +476,11 @@ func CommentHandler(d *Dispatcher) HandlerFn {
 // Phase 1.22.I-c — also parses the aa:encryptionPublicKey block
 // out of env.Extra (when present) so federation_remote_actors
 // gains the recipient key I-e/I-f need.
-func (d *Dispatcher) upsertActorBestEffort(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) {
+//
+// row is the persisted inbox row being dispatched. When a parsed
+// key goes to the upserter, it carries the row's stored stage 10b
+// capture (#1581); the capture never changes what is written.
+func (d *Dispatcher) upsertActorBestEffort(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) {
 	if d.actorCache == nil || env.Actor == "" {
 		return
 	}
@@ -440,6 +488,9 @@ func (d *Dispatcher) upsertActorBestEffort(ctx context.Context, env *federation.
 	// (#1580); a remote actor's name and icon come from its actor
 	// document (#1526).
 	encKey := extractEncryptionKey(env, d.logger)
+	if encKey != nil {
+		encKey.Verified = verifiedKeySnapshot(row, peerID)
+	}
 	if err := d.actorCache.Upsert(ctx, env.Actor, peerID, "", "", encKey); err != nil && d.logger != nil {
 		d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.actor_upsert.error",
 			slog.String("err", err.Error()),
