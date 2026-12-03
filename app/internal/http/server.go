@@ -1097,6 +1097,13 @@ func (s *Server) Run(ctx context.Context) error {
 		go s.api.userKeysSweeper.Run(runCtx)
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "userkeys.sweeper.start")
 	}
+	// #1581 stale-lifetime sweep of the remote key observation ledger.
+	// Boot tick, then hourly; inert unless the history switch is JSON
+	// true. Stops with runCtx.
+	if s.api != nil && s.api.keyHistorySweeper != nil {
+		go s.api.keyHistorySweeper.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "remote.key_history_sweep.start")
+	}
 	// Phase 1.17.C capability-expiry sweeper. Same lifecycle —
 	// starts here, runs until ctx cancels, log a start event so
 	// boot observability is consistent across both background

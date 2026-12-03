@@ -125,3 +125,44 @@ SET peer_id               = EXCLUDED.peer_id,
     updated_at            = NOW()
 WHERE federation_remote_actors.signing_public_key IS NULL
 RETURNING peer_id, signing_public_key, key_lifetime;
+
+-- --- #1581 stale-lifetime sweep (milestone 3b, ADR 0105 proposed) -------
+
+-- name: GetKeyHistorySwitch :one
+-- The shared history switch (federation.remote_actors.key_history_enabled).
+-- Only the JSON value true enables history; the caller decides that from
+-- the raw value. pgx.ErrNoRows means the switch is absent, which is off.
+SELECT value FROM system_config WHERE key = $1;
+
+-- name: SweepStaleKeyObservations :one
+-- One chunk of the stale-lifetime sweep, in one statement and so one
+-- snapshot: the next actors after the keyset cursor, in actor_uri order,
+-- and the observations of those actors whose key_lifetime differs from
+-- the actor row's lifetime as this statement sees it. Rows of the actor's
+-- current lifetime, rows written after the snapshot and the list state are
+-- never touched.
+--
+-- FOR KEY SHARE SKIP LOCKED skips an actor whose row a writer holds
+-- FOR UPDATE (that writer cleans the same actor in its own transaction;
+-- otherwise the next pass revisits it) and does not block the display
+-- upsert or pin, which never change actor_uri. LIMIT counts only the rows
+-- actually locked, so fewer than chunk_actors means the end of the
+-- keyspace was reached. The caller takes the actor table first (parent
+-- before ledger), matching the writer and the 00111 down.
+WITH chunk AS (
+    SELECT actor_uri, key_lifetime
+      FROM federation_remote_actors
+     WHERE actor_uri > sqlc.arg(after_actor)::text
+     ORDER BY actor_uri
+     LIMIT sqlc.arg(chunk_actors)::int
+       FOR KEY SHARE SKIP LOCKED
+), stale AS (
+    DELETE FROM federation_remote_encryption_key_observations o
+     USING chunk c
+     WHERE o.actor_uri = c.actor_uri
+       AND o.key_lifetime <> c.key_lifetime
+    RETURNING o.actor_uri
+)
+SELECT COALESCE((SELECT max(chunk.actor_uri) FROM chunk), '')::text AS last_actor,
+       (SELECT count(*) FROM chunk)::bigint AS actors,
+       (SELECT count(*) FROM stale)::bigint AS deleted;
