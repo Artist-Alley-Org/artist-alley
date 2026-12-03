@@ -663,6 +663,10 @@ type FederationInbox struct {
 	WasEncrypted bool
 	// Phase 1.22.I-f: which version of the receiver's X25519 key successfully decrypted the envelope. NULL when was_encrypted=false. Surfaces rotation health to operator analytics via the I-h admin federation page.
 	DecryptedWithKeyVersion *int32
+	// Lifetime (federation_remote_actors.key_lifetime) of the actor row whose pinned key verified this envelope at stage 10b (#1581, ADR 0105, proposed). NULL with verified_signing_key when nothing was captured.
+	VerifiedKeyLifetime *int64
+	// Pinned Ed25519 public key (32 octets) that verified this envelope at stage 10b, read with verified_key_lifetime from the same actor row (#1581, ADR 0105, proposed). NULL with verified_key_lifetime when nothing was captured.
+	VerifiedSigningKey []byte
 }
 
 // Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): 'asset' rows (send asset_id's current metadata to its peers, from peer_cursor on) and 'all' rows (add an 'asset' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.

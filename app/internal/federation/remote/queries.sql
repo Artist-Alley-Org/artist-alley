@@ -90,7 +90,9 @@ SELECT count(*) FROM federation_remote_actors
 -- name: GetRemoteActorSigningKey :one
 -- #1526: the pinned signing key of a remote actor, with the peer it
 -- is pinned to. signing_public_key is NULL until first pinned.
-SELECT peer_id, signing_public_key, signing_key_id
+-- key_lifetime comes from the same row read, so the key and the
+-- lifetime it was pinned under are one observation (#1581).
+SELECT peer_id, signing_public_key, signing_key_id, key_lifetime
 FROM federation_remote_actors
 WHERE actor_uri = $1;
 
@@ -102,6 +104,7 @@ WHERE actor_uri = $1;
 -- actor URI to that peer's origin, which is what owns the actor
 -- namespace (a row left by an older display upsert does not). No row
 -- comes back when the update was refused; the caller re-reads.
+-- RETURNING sees the key_lifetime the 00111 triggers set (#1581).
 INSERT INTO federation_remote_actors (
     actor_uri, peer_id, signing_public_key, signing_key_id, signing_key_pinned_at
 )
@@ -113,4 +116,4 @@ SET peer_id               = EXCLUDED.peer_id,
     signing_key_pinned_at = EXCLUDED.signing_key_pinned_at,
     updated_at            = NOW()
 WHERE federation_remote_actors.signing_public_key IS NULL
-RETURNING peer_id, signing_public_key;
+RETURNING peer_id, signing_public_key, key_lifetime;

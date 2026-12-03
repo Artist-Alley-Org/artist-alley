@@ -131,19 +131,29 @@ func TestSigningKey_FetchesSignedThenPins(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SigningKey: %v (peer saw signature error: %v)", err, fp.sigErr.Load())
 	}
-	if !got.Equal(key) {
+	if !got.PublicKey.Equal(key) {
 		t.Error("wrong key")
 	}
 	var pinned []byte
 	var keyID string
+	var lifetime int64
 	if err := pool.QueryRow(context.Background(),
-		`SELECT signing_public_key, signing_key_id FROM federation_remote_actors WHERE actor_uri = $1`, actor,
-	).Scan(&pinned, &keyID); err != nil || !ed25519.PublicKey(pinned).Equal(key) || keyID != actor+"#main-key" {
+		`SELECT signing_public_key, signing_key_id, key_lifetime FROM federation_remote_actors WHERE actor_uri = $1`, actor,
+	).Scan(&pinned, &keyID, &lifetime); err != nil || !ed25519.PublicKey(pinned).Equal(key) || keyID != actor+"#main-key" {
 		t.Errorf("pin row: key match=%v keyID=%q err=%v", ed25519.PublicKey(pinned).Equal(key), keyID, err)
 	}
-	// Second lookup is served from the pin.
-	if _, err := r.SigningKey(context.Background(), fp.peer, actor); err != nil {
+	// #1581: the new pin's lifetime is the RETURNING row's, which is the
+	// row's stored lifetime.
+	if got.Lifetime < 1 || got.Lifetime != lifetime {
+		t.Errorf("new pin lifetime %d, row has %d", got.Lifetime, lifetime)
+	}
+	// Second lookup is served from the pin, with the same pair.
+	again, err := r.SigningKey(context.Background(), fp.peer, actor)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !again.PublicKey.Equal(key) || again.Lifetime != lifetime {
+		t.Errorf("existing pin: key match=%v lifetime %d, want %d", again.PublicKey.Equal(key), again.Lifetime, lifetime)
 	}
 	if n := fp.fetches.Load(); n != 1 {
 		t.Errorf("fetches: %d want 1", n)
@@ -158,20 +168,22 @@ func TestSigningKey_PinNeverRotates(t *testing.T) {
 	second, _, _ := ed25519.GenerateKey(rand.Reader)
 	actor := fp.srv.URL + "/users/alice"
 	fp.setServe(serveKey(first))
-	if _, err := r.SigningKey(context.Background(), fp.peer, actor); err != nil {
+	pinnedPair, err := r.SigningKey(context.Background(), fp.peer, actor)
+	if err != nil {
 		t.Fatal(err)
 	}
 	fp.setServe(serveKey(second))
 	got, err := r.SigningKey(context.Background(), fp.peer, actor)
-	if err != nil || !got.Equal(first) {
-		t.Errorf("after the peer changed key: got first=%v err=%v; the pin must hold", got.Equal(first), err)
+	if err != nil || !got.PublicKey.Equal(first) || got.Lifetime != pinnedPair.Lifetime {
+		t.Errorf("after the peer changed key: got first=%v lifetime %d (pinned %d) err=%v; the pin must hold",
+			got.PublicKey.Equal(first), got.Lifetime, pinnedPair.Lifetime, err)
 	}
 	// A second resolver (another process) also sees the pin.
 	_, ourPriv, _ := ed25519.GenerateKey(rand.Reader)
 	r2 := remote.NewSigningKeyResolver(openPool(t), instanceSigner{keyID: "k", priv: ourPriv}, nil)
 	got, err = r2.SigningKey(context.Background(), fp.peer, actor)
-	if err != nil || !got.Equal(first) {
-		t.Errorf("fresh resolver: got first=%v err=%v", got.Equal(first), err)
+	if err != nil || !got.PublicKey.Equal(first) || got.Lifetime != pinnedPair.Lifetime {
+		t.Errorf("fresh resolver: got first=%v lifetime %d (pinned %d) err=%v", got.PublicKey.Equal(first), got.Lifetime, pinnedPair.Lifetime, err)
 	}
 	if n := fp.fetches.Load(); n != 1 {
 		t.Errorf("fetches: %d want 1", n)
@@ -179,7 +191,7 @@ func TestSigningKey_PinNeverRotates(t *testing.T) {
 }
 
 func TestSigningKey_ConcurrentFirstLookups_OneFetch(t *testing.T) {
-	fp, r, _ := newSigningFixture(t)
+	fp, r, pool := newSigningFixture(t)
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 	gate := make(chan struct{})
 	fp.setServe(func(w http.ResponseWriter, req *http.Request, actorURI string) {
@@ -189,14 +201,16 @@ func TestSigningKey_ConcurrentFirstLookups_OneFetch(t *testing.T) {
 	actor := fp.srv.URL + "/users/alice"
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
+	lifetimes := make(chan int64, 8)
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			got, err := r.SigningKey(context.Background(), fp.peer, actor)
-			if err == nil && !got.Equal(key) {
+			if err == nil && !got.PublicKey.Equal(key) {
 				err = errors.New("wrong key")
 			}
+			lifetimes <- got.Lifetime
 			errs <- err
 		}()
 	}
@@ -204,6 +218,7 @@ func TestSigningKey_ConcurrentFirstLookups_OneFetch(t *testing.T) {
 	close(gate)
 	wg.Wait()
 	close(errs)
+	close(lifetimes)
 	for err := range errs {
 		if err != nil {
 			t.Error(err)
@@ -211,6 +226,83 @@ func TestSigningKey_ConcurrentFirstLookups_OneFetch(t *testing.T) {
 	}
 	if n := fp.fetches.Load(); n != 1 {
 		t.Errorf("fetches: %d want 1 (coalesced)", n)
+	}
+	// #1581: every caller, the singleflight sharers included, got the
+	// pinned row's lifetime with the key.
+	want := rowLifetime(t, pool, actor)
+	for lt := range lifetimes {
+		if lt != want {
+			t.Errorf("lifetime %d, row has %d", lt, want)
+		}
+	}
+}
+
+// rowLifetime reads an actor row's key_lifetime.
+func rowLifetime(t *testing.T, pool *pgxpool.Pool, actor string) int64 {
+	t.Helper()
+	var lt int64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT key_lifetime FROM federation_remote_actors WHERE actor_uri = $1`, actor).Scan(&lt); err != nil {
+		t.Fatalf("lifetime: %v", err)
+	}
+	return lt
+}
+
+// #1581: a concurrent pin that wins between our read and our pin insert
+// is returned from the re-read, with the WINNER's key and the lifetime
+// of the winner's row, never our fetched key.
+func TestSigningKey_ConcurrentWinner_ReturnsWinnerPair(t *testing.T) {
+	fp, r, pool := newSigningFixture(t)
+	ours, _, _ := ed25519.GenerateKey(rand.Reader)
+	winner, _, _ := ed25519.GenerateKey(rand.Reader)
+	actor := fp.srv.URL + "/users/alice"
+	fp.setServe(func(w http.ResponseWriter, req *http.Request, actorURI string) {
+		// Another process pins first, while our fetch is in flight.
+		if _, err := pool.Exec(context.Background(), `
+			INSERT INTO federation_remote_actors (actor_uri, peer_id, signing_public_key, signing_key_id, signing_key_pinned_at)
+			VALUES ($1, $2, $3, $4, NOW())`, actorURI, fp.peer.ID, []byte(winner), actorURI+"#main-key"); err != nil {
+			t.Errorf("winner pin: %v", err)
+		}
+		serveKey(ours)(w, req, actorURI)
+	})
+	got, err := r.SigningKey(context.Background(), fp.peer, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.PublicKey.Equal(winner) || got.PublicKey.Equal(ours) {
+		t.Error("the concurrent winner's key must be returned")
+	}
+	if want := rowLifetime(t, pool, actor); got.Lifetime != want {
+		t.Errorf("lifetime %d, winner row has %d", got.Lifetime, want)
+	}
+}
+
+// #1581: the lifetime is the row's at the read. After the documented
+// manual clear and a re-pin of the same bytes, the row has a new
+// lifetime and the resolver returns it, from a fresh resolver too.
+func TestSigningKey_RePin_ReturnsNewLifetime(t *testing.T) {
+	fp, r, pool := newSigningFixture(t)
+	key, _, _ := ed25519.GenerateKey(rand.Reader)
+	fp.setServe(serveKey(key))
+	actor := fp.srv.URL + "/users/alice"
+	first, err := r.SigningKey(context.Background(), fp.peer, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE federation_remote_actors
+		SET signing_public_key = NULL, signing_key_id = NULL, signing_key_pinned_at = NULL WHERE actor_uri = $1`, actor); err != nil {
+		t.Fatal(err)
+	}
+	second, err := r.SigningKey(context.Background(), fp.peer, actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := rowLifetime(t, pool, actor)
+	if !second.PublicKey.Equal(key) || second.Lifetime != want || second.Lifetime == first.Lifetime {
+		t.Errorf("re-pin: key match=%v lifetime %d (row %d, first %d)", second.PublicKey.Equal(key), second.Lifetime, want, first.Lifetime)
+	}
+	if n := fp.fetches.Load(); n != 2 {
+		t.Errorf("fetches: %d want 2", n)
 	}
 }
 
@@ -321,7 +413,7 @@ func TestSigningKey_TransientFailures(t *testing.T) {
 			r.SetFetchTimeout(200 * time.Millisecond)
 			fp.setServe(c.serve)
 			key, err := r.SigningKey(context.Background(), fp.peer, fp.srv.URL+"/users/alice")
-			if err == nil || key != nil || errors.Is(err, inbox.ErrActorUnknown) {
+			if err == nil || key.PublicKey != nil || key.Lifetime != 0 || errors.Is(err, inbox.ErrActorUnknown) {
 				t.Errorf("key=%v err=%v; want a transient error", key, err)
 			}
 		})

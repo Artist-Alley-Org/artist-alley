@@ -818,7 +818,7 @@ func TestActorDocument_EncryptionPublicKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("consumer SigningKey with %d-byte document: %v", len(body), err)
 	}
-	if want, _ := federation.PublicKeyFromPEM(m.SigningPublicKeyPEM); !key.Equal(want) {
+	if want, _ := federation.PublicKeyFromPEM(m.SigningPublicKeyPEM); !key.PublicKey.Equal(want) {
 		t.Error("consumer pinned a different signing key")
 	}
 

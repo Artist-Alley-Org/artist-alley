@@ -24,6 +24,11 @@
 // (singleflight), and the pin insert never overwrites a pinned key,
 // so concurrent first deliveries all end up verifying against the one
 // key that was pinned.
+//
+// Lifetime (#1581): every key is returned with the key_lifetime of the
+// actor row it was read from, in the same statement, so the inbox can
+// store which pin an envelope verified under. No separate lifetime
+// lookup and no cache.
 
 package remote
 
@@ -111,10 +116,13 @@ func (r *SigningKeyResolver) SetFetchTimeout(d time.Duration) { r.client.Timeout
 // errTransient marks a failure that may clear on retry.
 var errTransient = errors.New("remote: actor document temporarily unavailable")
 
-// SigningKey implements inbox.ActorKeyResolver.
-func (r *SigningKeyResolver) SigningKey(ctx context.Context, peer inbox.PeerInfo, actorURI string) (ed25519.PublicKey, error) {
+// SigningKey implements inbox.ActorKeyResolver. The key and its
+// lifetime always come from one actor row: the existing pin, the
+// RETURNING row of a new pin, or the re-read of a concurrent winner
+// (#1581). The singleflight carries that pair unchanged.
+func (r *SigningKeyResolver) SigningKey(ctx context.Context, peer inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, error) {
 	if !inbox.ActorBoundToPeer(peer.InstanceURL, actorURI) {
-		return nil, fmt.Errorf("%w: %s is not an actor of peer %s", inbox.ErrActorUnknown, actorURI, peer.InstanceURL)
+		return inbox.VerifiedActorKey{}, fmt.Errorf("%w: %s is not an actor of peer %s", inbox.ErrActorUnknown, actorURI, peer.InstanceURL)
 	}
 	if key, ok, err := r.pinned(ctx, peer.ID, actorURI); err != nil || ok {
 		return key, err
@@ -130,37 +138,52 @@ func (r *SigningKeyResolver) SigningKey(ctx context.Context, peer inbox.PeerInfo
 		return r.pin(ctx, peer.ID, actorURI, key)
 	})
 	if err != nil {
-		return nil, err
+		return inbox.VerifiedActorKey{}, err
 	}
-	return v.(ed25519.PublicKey), nil
+	return v.(inbox.VerifiedActorKey), nil
 }
 
-// pinned returns the pinned key for actorURI. ok=false with a nil
-// error means nothing is pinned yet. A key pinned under a different
-// peer is unknown_actor.
-func (r *SigningKeyResolver) pinned(ctx context.Context, peerID uuid.UUID, actorURI string) (ed25519.PublicKey, bool, error) {
+// pinned returns the pinned key for actorURI with the lifetime of the
+// row it was read from. ok=false with a nil error means nothing is
+// pinned yet. A key pinned under a different peer is unknown_actor.
+func (r *SigningKeyResolver) pinned(ctx context.Context, peerID uuid.UUID, actorURI string) (inbox.VerifiedActorKey, bool, error) {
 	row, err := r.q.GetRemoteActorSigningKey(ctx, actorURI)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, nil
+		return inbox.VerifiedActorKey{}, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: read pinned key: %v", errTransient, err)
+		return inbox.VerifiedActorKey{}, false, fmt.Errorf("%w: read pinned key: %v", errTransient, err)
 	}
 	if row.SigningPublicKey == nil {
-		return nil, false, nil
+		return inbox.VerifiedActorKey{}, false, nil
 	}
 	if uuid.UUID(row.PeerID.Bytes) != peerID {
-		return nil, false, fmt.Errorf("%w: %s is pinned to another peer", inbox.ErrActorUnknown, actorURI)
+		return inbox.VerifiedActorKey{}, false, fmt.Errorf("%w: %s is pinned to another peer", inbox.ErrActorUnknown, actorURI)
 	}
-	if len(row.SigningPublicKey) != ed25519.PublicKeySize {
-		return nil, false, fmt.Errorf("%w: pinned key for %s has the wrong length", inbox.ErrActorUnknown, actorURI)
+	key, err := pinnedKey(actorURI, row.SigningPublicKey, row.KeyLifetime)
+	if err != nil {
+		return inbox.VerifiedActorKey{}, false, err
 	}
-	return ed25519.PublicKey(row.SigningPublicKey), true, nil
+	return key, true, nil
+}
+
+// pinnedKey checks a key and lifetime read together from one actor
+// row. The schema guarantees both (00111 checks key_lifetime >= 1),
+// so a failure here is a damaged row, answered like a damaged key.
+func pinnedKey(actorURI string, pub []byte, lifetime int64) (inbox.VerifiedActorKey, error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return inbox.VerifiedActorKey{}, fmt.Errorf("%w: pinned key for %s has the wrong length", inbox.ErrActorUnknown, actorURI)
+	}
+	if lifetime < 1 {
+		return inbox.VerifiedActorKey{}, fmt.Errorf("%w: pinned key for %s has no key lifetime", inbox.ErrActorUnknown, actorURI)
+	}
+	return inbox.VerifiedActorKey{PublicKey: ed25519.PublicKey(pub), Lifetime: lifetime}, nil
 }
 
 // pin stores key unless a key is already pinned, and returns the key
-// that is pinned afterwards (ours, or the one that won).
-func (r *SigningKeyResolver) pin(ctx context.Context, peerID uuid.UUID, actorURI string, key ed25519.PublicKey) (ed25519.PublicKey, error) {
+// that is pinned afterwards (ours, or the one that won) with the
+// lifetime of that same row.
+func (r *SigningKeyResolver) pin(ctx context.Context, peerID uuid.UUID, actorURI string, key ed25519.PublicKey) (inbox.VerifiedActorKey, error) {
 	keyID := actorURI + "#main-key"
 	row, err := r.q.PinRemoteActorSigningKey(ctx, PinRemoteActorSigningKeyParams{
 		ActorUri:         actorURI,
@@ -172,22 +195,26 @@ func (r *SigningKeyResolver) pin(ctx context.Context, peerID uuid.UUID, actorURI
 		// A key was pinned first; it wins.
 		won, ok, err := r.pinned(ctx, peerID, actorURI)
 		if err != nil {
-			return nil, err
+			return inbox.VerifiedActorKey{}, err
 		}
 		if !ok {
-			return nil, fmt.Errorf("%w: pin of %s refused and nothing pinned", errTransient, actorURI)
+			return inbox.VerifiedActorKey{}, fmt.Errorf("%w: pin of %s refused and nothing pinned", errTransient, actorURI)
 		}
 		return won, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: pin key: %v", errTransient, err)
+		return inbox.VerifiedActorKey{}, fmt.Errorf("%w: pin key: %v", errTransient, err)
+	}
+	pinned, err := pinnedKey(actorURI, row.SigningPublicKey, row.KeyLifetime)
+	if err != nil {
+		return inbox.VerifiedActorKey{}, err
 	}
 	if r.logger != nil {
 		r.logger.LogAttrs(ctx, slog.LevelInfo, "federation.remote_actor.signing_key_pinned",
 			slog.String("actor", actorURI), slog.String("peer_id", peerID.String()),
 			slog.String("fingerprint", federation.PublicKeyFingerprint(key)))
 	}
-	return ed25519.PublicKey(row.SigningPublicKey), nil
+	return pinned, nil
 }
 
 // fetch GETs and validates the actor document at actorURI.

@@ -4146,7 +4146,10 @@ CREATE TABLE public.federation_inbox (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     was_encrypted boolean DEFAULT false NOT NULL,
     decrypted_with_key_version integer,
-    CONSTRAINT federation_inbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'rejected'::text, 'failed'::text])))
+    verified_key_lifetime bigint,
+    verified_signing_key bytea,
+    CONSTRAINT federation_inbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'rejected'::text, 'failed'::text]))),
+    CONSTRAINT federation_inbox_verified_actor_key_check CHECK ((((verified_key_lifetime IS NULL) AND (verified_signing_key IS NULL)) OR ((verified_key_lifetime IS NOT NULL) AND (verified_signing_key IS NOT NULL) AND (verified_key_lifetime >= 1) AND (octet_length(verified_signing_key) = 32))))
 );
 
 
@@ -4169,6 +4172,20 @@ COMMENT ON COLUMN public.federation_inbox.was_encrypted IS 'Phase 1.22.I-f: TRUE
 --
 
 COMMENT ON COLUMN public.federation_inbox.decrypted_with_key_version IS 'Phase 1.22.I-f: which version of the receiver''s X25519 key successfully decrypted the envelope. NULL when was_encrypted=false. Surfaces rotation health to operator analytics via the I-h admin federation page.';
+
+
+--
+-- Name: COLUMN federation_inbox.verified_key_lifetime; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_inbox.verified_key_lifetime IS 'Lifetime (federation_remote_actors.key_lifetime) of the actor row whose pinned key verified this envelope at stage 10b (#1581, ADR 0105, proposed). NULL with verified_signing_key when nothing was captured.';
+
+
+--
+-- Name: COLUMN federation_inbox.verified_signing_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_inbox.verified_signing_key IS 'Pinned Ed25519 public key (32 octets) that verified this envelope at stage 10b, read with verified_key_lifetime from the same actor row (#1581, ADR 0105, proposed). NULL with verified_key_lifetime when nothing was captured.';
 
 
 --

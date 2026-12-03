@@ -87,7 +87,7 @@ func (q *Queries) GetRemoteActorEncryptionKey(ctx context.Context, actorUri stri
 }
 
 const getRemoteActorSigningKey = `-- name: GetRemoteActorSigningKey :one
-SELECT peer_id, signing_public_key, signing_key_id
+SELECT peer_id, signing_public_key, signing_key_id, key_lifetime
 FROM federation_remote_actors
 WHERE actor_uri = $1
 `
@@ -96,14 +96,22 @@ type GetRemoteActorSigningKeyRow struct {
 	PeerID           pgtype.UUID
 	SigningPublicKey []byte
 	SigningKeyID     *string
+	KeyLifetime      int64
 }
 
 // #1526: the pinned signing key of a remote actor, with the peer it
 // is pinned to. signing_public_key is NULL until first pinned.
+// key_lifetime comes from the same row read, so the key and the
+// lifetime it was pinned under are one observation (#1581).
 func (q *Queries) GetRemoteActorSigningKey(ctx context.Context, actorUri string) (GetRemoteActorSigningKeyRow, error) {
 	row := q.db.QueryRow(ctx, getRemoteActorSigningKey, actorUri)
 	var i GetRemoteActorSigningKeyRow
-	err := row.Scan(&i.PeerID, &i.SigningPublicKey, &i.SigningKeyID)
+	err := row.Scan(
+		&i.PeerID,
+		&i.SigningPublicKey,
+		&i.SigningKeyID,
+		&i.KeyLifetime,
+	)
 	return i, err
 }
 
@@ -198,7 +206,7 @@ SET peer_id               = EXCLUDED.peer_id,
     signing_key_pinned_at = EXCLUDED.signing_key_pinned_at,
     updated_at            = NOW()
 WHERE federation_remote_actors.signing_public_key IS NULL
-RETURNING peer_id, signing_public_key
+RETURNING peer_id, signing_public_key, key_lifetime
 `
 
 type PinRemoteActorSigningKeyParams struct {
@@ -211,6 +219,7 @@ type PinRemoteActorSigningKeyParams struct {
 type PinRemoteActorSigningKeyRow struct {
 	PeerID           pgtype.UUID
 	SigningPublicKey []byte
+	KeyLifetime      int64
 }
 
 // #1526: pin a fetched signing key, trust on first use. Inserts the
@@ -220,6 +229,7 @@ type PinRemoteActorSigningKeyRow struct {
 // actor URI to that peer's origin, which is what owns the actor
 // namespace (a row left by an older display upsert does not). No row
 // comes back when the update was refused; the caller re-reads.
+// RETURNING sees the key_lifetime the 00111 triggers set (#1581).
 func (q *Queries) PinRemoteActorSigningKey(ctx context.Context, arg PinRemoteActorSigningKeyParams) (PinRemoteActorSigningKeyRow, error) {
 	row := q.db.QueryRow(ctx, pinRemoteActorSigningKey,
 		arg.ActorUri,
@@ -228,7 +238,7 @@ func (q *Queries) PinRemoteActorSigningKey(ctx context.Context, arg PinRemoteAct
 		arg.SigningKeyID,
 	)
 	var i PinRemoteActorSigningKeyRow
-	err := row.Scan(&i.PeerID, &i.SigningPublicKey)
+	err := row.Scan(&i.PeerID, &i.SigningPublicKey, &i.KeyLifetime)
 	return i, err
 }
 

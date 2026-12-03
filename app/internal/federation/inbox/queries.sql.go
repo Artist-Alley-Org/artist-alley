@@ -51,7 +51,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE activity_uri = $1
 `
@@ -81,6 +82,8 @@ func (q *Queries) GetInboxByActivityURI(ctx context.Context, activityUri string)
 		&i.UpdatedAt,
 		&i.WasEncrypted,
 		&i.DecryptedWithKeyVersion,
+		&i.VerifiedKeyLifetime,
+		&i.VerifiedSigningKey,
 	)
 	return i, err
 }
@@ -90,7 +93,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE id = $1
 `
@@ -120,6 +124,8 @@ func (q *Queries) GetInboxByID(ctx context.Context, id pgtype.UUID) (FederationI
 		&i.UpdatedAt,
 		&i.WasEncrypted,
 		&i.DecryptedWithKeyVersion,
+		&i.VerifiedKeyLifetime,
+		&i.VerifiedSigningKey,
 	)
 	return i, err
 }
@@ -133,30 +139,38 @@ INSERT INTO federation_inbox (
     object_kind,
     object_id,
     envelope_json,
-    http_sig_key
+    http_sig_key,
+    verified_key_lifetime,
+    verified_signing_key
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING id, activity_uri, peer_id, actor_uri, activity_type,
           object_kind, object_id, envelope_json, http_sig_key,
           received_at, status, reject_reason, dispatch_attempts,
           last_attempt_at, last_error, processed_at,
-          correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+          correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+          verified_key_lifetime, verified_signing_key
 `
 
 type InsertInboxParams struct {
-	ActivityUri  string
-	PeerID       pgtype.UUID
-	ActorUri     string
-	ActivityType string
-	ObjectKind   *string
-	ObjectID     pgtype.UUID
-	EnvelopeJson []byte
-	HttpSigKey   string
+	ActivityUri         string
+	PeerID              pgtype.UUID
+	ActorUri            string
+	ActivityType        string
+	ObjectKind          *string
+	ObjectID            pgtype.UUID
+	EnvelopeJson        []byte
+	HttpSigKey          string
+	VerifiedKeyLifetime *int64
+	VerifiedSigningKey  []byte
 }
 
 // Persist a received envelope at pipeline stage 10. UNIQUE on
 // activity_uri makes replays surface as a constraint violation
-// (caller maps to 200 OK + no-op).
+// (caller maps to 200 OK + no-op), so a replay never replaces the
+// stored row's capture. verified_key_lifetime and verified_signing_key
+// are the actor key stage 10b verified the envelope against, from one
+// actor row read (#1581, ADR 0105, proposed); nothing reads them yet.
 func (q *Queries) InsertInbox(ctx context.Context, arg InsertInboxParams) (FederationInbox, error) {
 	row := q.db.QueryRow(ctx, insertInbox,
 		arg.ActivityUri,
@@ -167,6 +181,8 @@ func (q *Queries) InsertInbox(ctx context.Context, arg InsertInboxParams) (Feder
 		arg.ObjectID,
 		arg.EnvelopeJson,
 		arg.HttpSigKey,
+		arg.VerifiedKeyLifetime,
+		arg.VerifiedSigningKey,
 	)
 	var i FederationInbox
 	err := row.Scan(
@@ -191,6 +207,8 @@ func (q *Queries) InsertInbox(ctx context.Context, arg InsertInboxParams) (Feder
 		&i.UpdatedAt,
 		&i.WasEncrypted,
 		&i.DecryptedWithKeyVersion,
+		&i.VerifiedKeyLifetime,
+		&i.VerifiedSigningKey,
 	)
 	return i, err
 }
@@ -261,7 +279,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE peer_id = $1
 ORDER BY received_at DESC
@@ -307,6 +326,8 @@ func (q *Queries) ListInboxByPeer(ctx context.Context, arg ListInboxByPeerParams
 			&i.UpdatedAt,
 			&i.WasEncrypted,
 			&i.DecryptedWithKeyVersion,
+			&i.VerifiedKeyLifetime,
+			&i.VerifiedSigningKey,
 		); err != nil {
 			return nil, err
 		}
@@ -427,7 +448,8 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        object_kind, object_id, envelope_json, http_sig_key,
        received_at, status, reject_reason, dispatch_attempts,
        last_attempt_at, last_error, processed_at,
-       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version
+       correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+       verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE status = 'pending'
 ORDER BY received_at
@@ -468,6 +490,8 @@ func (q *Queries) ListPendingInbox(ctx context.Context, limit int32) ([]Federati
 			&i.UpdatedAt,
 			&i.WasEncrypted,
 			&i.DecryptedWithKeyVersion,
+			&i.VerifiedKeyLifetime,
+			&i.VerifiedSigningKey,
 		); err != nil {
 			return nil, err
 		}

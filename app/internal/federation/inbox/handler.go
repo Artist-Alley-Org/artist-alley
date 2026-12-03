@@ -368,8 +368,11 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 	// Stage 10b (#1526): the envelope must be signed by its actor,
 	// an actor of THIS peer. Before the unsupported-type record and
 	// the insert, so nothing unverified is ever stored. See
-	// actor_signature.go.
-	if err := h.verifyActorSignature(ctx, peer, env); err != nil {
+	// actor_signature.go. verified is the key the signature verified
+	// under, with its actor-row lifetime, stored by the insert below
+	// (#1581).
+	verified, err := h.verifyActorSignature(ctx, peer, env)
+	if err != nil {
 		var transient actorKeyTransientError
 		if errors.As(err, &transient) {
 			h.logErr(ctx, "inbox.actor_key.unavailable", err)
@@ -450,6 +453,9 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		ObjectID:     objectIDPtr,
 		EnvelopeJson: body,
 		HttpSigKey:   sigParams.KeyID,
+		// #1581: the key stage 10b verified under, with its lifetime.
+		VerifiedKeyLifetime: &verified.Lifetime,
+		VerifiedSigningKey:  verified.PublicKey,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {

@@ -30,6 +30,10 @@
 //  5. Verify. Ed25519 over the RFC 8785 canonical form of the
 //     envelope without its signature; failure is sig_invalid.
 //
+// The key that verified, with the lifetime of the actor row it was
+// read from, is returned to the caller and stored on the inbox row by
+// the ordinary insert (#1581, capture only; nothing reads it yet).
+//
 // There is no fallback: no resolver wired, a cache miss or a fetch
 // failure never lets an envelope through unverified.
 
@@ -48,14 +52,31 @@ import (
 	"github.com/mscrnt/artist-alley/app/internal/federation"
 )
 
+// VerifiedActorKey is an actor's pinned Ed25519 public key together
+// with the lifetime (federation_remote_actors.key_lifetime, 00111) of
+// the actor row it was read from (#1581, ADR 0105, proposed). Both
+// come from one row read, so they always describe the same pin; a
+// lifetime is never looked up on its own or later. Lifetime is at
+// least 1 and PublicKey is ed25519.PublicKeySize bytes.
+type VerifiedActorKey struct {
+	PublicKey ed25519.PublicKey
+	Lifetime  int64
+}
+
+// valid reports whether k has the shape every resolver promises.
+func (k VerifiedActorKey) valid() bool {
+	return len(k.PublicKey) == ed25519.PublicKeySize && k.Lifetime >= 1
+}
+
 // ActorKeyResolver returns the Ed25519 public key an actor's
-// envelopes must verify against. actorURI has already passed
-// ActorBoundToPeer for peer. Implementations return an error
-// wrapping ErrActorUnknown when the actor has no valid actor document
-// on that peer (or is pinned to a different peer), and any other
-// error for a failure that may clear on retry.
+// envelopes must verify against, with the lifetime of the actor row
+// it is pinned on. actorURI has already passed ActorBoundToPeer for
+// peer. Implementations return an error wrapping ErrActorUnknown when
+// the actor has no valid actor document on that peer (or is pinned to
+// a different peer), and any other error for a failure that may clear
+// on retry.
 type ActorKeyResolver interface {
-	SigningKey(ctx context.Context, peer PeerInfo, actorURI string) (ed25519.PublicKey, error)
+	SigningKey(ctx context.Context, peer PeerInfo, actorURI string) (VerifiedActorKey, error)
 }
 
 // ErrActorUnknown is the resolver's "this actor has no usable key on
@@ -129,42 +150,50 @@ func ActorBoundToPeer(instanceURL, actorURI string) bool {
 	return ok && ValidActorSegment(seg)
 }
 
-// verifyActorSignature runs stage 10b. It returns nil when the
-// envelope is signed by its actor, a rejection for a terminal
-// failure, or an actorKeyTransientError.
-func (h *Handler) verifyActorSignature(ctx context.Context, peer PeerInfo, env *federation.Envelope) error {
+// verifyActorSignature runs stage 10b. When the envelope is signed by
+// its actor it returns the exact key it verified under, with that
+// key's actor-row lifetime, for the caller to store with the envelope
+// (#1581). Otherwise it returns a rejection for a terminal failure, or
+// an actorKeyTransientError.
+func (h *Handler) verifyActorSignature(ctx context.Context, peer PeerInfo, env *federation.Envelope) (VerifiedActorKey, error) {
 	if !ActorBoundToPeer(peer.InstanceURL, env.Actor) {
-		return reject(federation.InboxStatusUnknownActor, http.StatusForbidden,
+		return VerifiedActorKey{}, reject(federation.InboxStatusUnknownActor, http.StatusForbidden,
 			"actor is not a /users/ actor of the sending peer")
 	}
 	if env.Signature.PublicKey != env.Actor+"#main-key" {
-		return reject(federation.InboxStatusUnknownKey, http.StatusUnauthorized,
+		return VerifiedActorKey{}, reject(federation.InboxStatusUnknownKey, http.StatusUnauthorized,
 			"signature.publicKey is not the actor's #main-key")
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(env.Signature.Value)
 	if err != nil || len(sig) != ed25519.SignatureSize {
-		return reject(federation.InboxStatusSigMalformed, http.StatusBadRequest,
+		return VerifiedActorKey{}, reject(federation.InboxStatusSigMalformed, http.StatusBadRequest,
 			"signature value is not 64 base64url-encoded bytes")
 	}
 	if h.actorKeys == nil {
-		return actorKeyTransientError{err: errors.New("no actor key resolver wired")}
+		return VerifiedActorKey{}, actorKeyTransientError{err: errors.New("no actor key resolver wired")}
 	}
-	pub, err := h.actorKeys.SigningKey(ctx, peer, env.Actor)
+	key, err := h.actorKeys.SigningKey(ctx, peer, env.Actor)
 	if err != nil {
 		if errors.Is(err, ErrActorUnknown) {
-			return reject(federation.InboxStatusUnknownActor, http.StatusUnprocessableEntity,
+			return VerifiedActorKey{}, reject(federation.InboxStatusUnknownActor, http.StatusUnprocessableEntity,
 				"actor document unavailable or invalid: "+err.Error())
 		}
-		return actorKeyTransientError{err: err}
+		return VerifiedActorKey{}, actorKeyTransientError{err: err}
+	}
+	if !key.valid() {
+		// A resolver broke its contract. Never verify against, or
+		// store, a key or lifetime of the wrong shape; nothing is
+		// stored and the sender retries.
+		return VerifiedActorKey{}, actorKeyTransientError{err: errors.New("actor key resolver returned an invalid key or lifetime")}
 	}
 	msg, err := env.CanonicalSigningBytes()
 	if err != nil {
-		return reject(federation.InboxStatusSigMalformed, http.StatusBadRequest,
+		return VerifiedActorKey{}, reject(federation.InboxStatusSigMalformed, http.StatusBadRequest,
 			fmt.Sprintf("envelope cannot be canonicalised: %v", err))
 	}
-	if err := federation.Verify(pub, msg, sig); err != nil {
-		return reject(federation.InboxStatusSigInvalid, http.StatusUnauthorized,
+	if err := federation.Verify(key.PublicKey, msg, sig); err != nil {
+		return VerifiedActorKey{}, reject(federation.InboxStatusSigInvalid, http.StatusUnauthorized,
 			"envelope signature does not verify under the actor's key")
 	}
-	return nil
+	return key, nil
 }

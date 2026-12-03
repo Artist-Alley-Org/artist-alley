@@ -228,8 +228,10 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	// transient failure, which the caller turns into the
 	// whole-batch 503: this envelope is not stored, and envelopes
 	// stored earlier in the batch are answered from their stored
-	// rows when the sender retries (#1569).
-	if err := h.verifyActorSignature(ctx, peer, env); err != nil {
+	// rows when the sender retries (#1569). verified is stored by the
+	// insert below, as in PostInbox (#1581).
+	verified, err := h.verifyActorSignature(ctx, peer, env)
+	if err != nil {
 		var transient actorKeyTransientError
 		if errors.As(err, &transient) {
 			return batchResult{}, fmt.Errorf("actor key for %s: %w", activityURI, err)
@@ -283,6 +285,9 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 		ObjectID:     objectIDPtr,
 		EnvelopeJson: []byte(raw),
 		HttpSigKey:   keyID,
+		// #1581: the key stage 10b verified under, with its lifetime.
+		VerifiedKeyLifetime: &verified.Lifetime,
+		VerifiedSigningKey:  verified.PublicKey,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {

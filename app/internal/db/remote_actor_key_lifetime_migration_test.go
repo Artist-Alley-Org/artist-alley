@@ -4,12 +4,16 @@
 // #1581 (ADR 0105, proposed): migration 00111 gives every remote actor row
 // a key lifetime. Pinned against real, fresh databases, using the exact
 // text of today's remote-actor statements from federation/remote/queries.sql
-// (display upsert, encryption key write and its lock, pin read, pin write):
+// (display upsert, encryption key write and its lock, pin read, pin write;
+// before 00111 the pin write without the key_lifetime it has returned
+// since #1581's capture):
 //
 //   - a fresh and a populated upgrade: every existing row gets its own
 //     positive lifetime and nothing else changes; the column has no default,
 //     is NOT NULL with a check, the sequence is owned by it and does not
 //     cycle, and both trigger functions are SECURITY INVOKER;
+//   - the pin read and the pin write's RETURNING give the row's stored
+//     lifetime with the key (#1581 capture);
 //   - a new lifetime on insert, on a peer change and on a pin change
 //     (including a clear and a re-pin with the same bytes), never on a
 //     same-peer upsert, an encryption-key write or another column; an
@@ -50,9 +54,27 @@ const (
 // verbatim from the remote package's sqlc source, keyed by query name.
 func remoteActorQueries(t *testing.T) map[string]string {
 	t.Helper()
-	b, err := os.ReadFile("../federation/remote/queries.sql")
+	out := sqlcQueries(t, "../federation/remote/queries.sql", "UpsertRemoteActor", "SetRemoteActorEncryptionKey",
+		"LockRemoteActorEncryptionKey", "GetRemoteActorSigningKey", "PinRemoteActorSigningKey")
+	// The pin write as a binary before #1581's capture issued it: today's
+	// text verbatim except the key_lifetime RETURNING column, which does
+	// not exist before 00111. Only for populating a pre-00111 database.
+	const withLifetime = "RETURNING peer_id, signing_public_key, key_lifetime;"
+	if strings.Count(out["PinRemoteActorSigningKey"], withLifetime) != 1 {
+		t.Fatalf("PinRemoteActorSigningKey no longer ends %q", withLifetime)
+	}
+	out[pinBefore00111] = strings.Replace(out["PinRemoteActorSigningKey"], withLifetime, "RETURNING peer_id, signing_public_key;", 1)
+	return out
+}
+
+// sqlcQueries returns the statements of an sqlc query file, verbatim and
+// without comment lines, keyed by query name. Every name in required must
+// be present.
+func sqlcQueries(t *testing.T, file string, required ...string) map[string]string {
+	t.Helper()
+	b, err := os.ReadFile(file)
 	if err != nil {
-		t.Fatalf("read remote queries: %v", err)
+		t.Fatalf("read %s: %v", file, err)
 	}
 	out := map[string]string{}
 	var name string
@@ -73,14 +95,17 @@ func remoteActorQueries(t *testing.T) map[string]string {
 		}
 	}
 	flush()
-	for _, n := range []string{"UpsertRemoteActor", "SetRemoteActorEncryptionKey", "LockRemoteActorEncryptionKey",
-		"GetRemoteActorSigningKey", "PinRemoteActorSigningKey"} {
+	for _, n := range required {
 		if out[n] == "" {
-			t.Fatalf("query %s not found in remote/queries.sql", n)
+			t.Fatalf("query %s not found in %s", n, file)
 		}
 	}
 	return out
 }
+
+// pinBefore00111 names the pre-#1581 form of the pin write in the
+// remoteActorQueries map.
+const pinBefore00111 = "PinRemoteActorSigningKey before 00111"
 
 type keyLifetimeFixture struct {
 	t     *testing.T
@@ -89,10 +114,13 @@ type keyLifetimeFixture struct {
 	q     map[string]string
 	ref   int64
 	peers []string
+	// pinQuery is the pin write's name in q: today's statement, or
+	// pinBefore00111 while the database is before 00111.
+	pinQuery string
 }
 
 func newKeyLifetimeFixture(t *testing.T, sqlDB *sql.DB) *keyLifetimeFixture {
-	f := &keyLifetimeFixture{t: t, ctx: t.Context(), db: sqlDB, q: remoteActorQueries(t)}
+	f := &keyLifetimeFixture{t: t, ctx: t.Context(), db: sqlDB, q: remoteActorQueries(t), pinQuery: "PinRemoteActorSigningKey"}
 	if err := sqlDB.QueryRowContext(f.ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'm111', 1) RETURNING ref`,
 		"m111-"+uuid.NewString()[:8]).Scan(&f.ref); err != nil {
 		t.Fatal(err)
@@ -145,19 +173,42 @@ func (f *keyLifetimeFixture) setKey(actor string, key []byte, version int32) {
 }
 
 // pin runs today's pin write (W3) and returns how many rows it returned.
+// A returned row must carry the key just written and, once the
+// statement returns it (#1581), the lifetime the 00111 triggers stored
+// on that row: what RETURNING hands the resolver is authoritative.
 func (f *keyLifetimeFixture) pin(actor, peer string, key []byte) int {
 	f.t.Helper()
-	rows, err := f.db.QueryContext(f.ctx, f.q["PinRemoteActorSigningKey"], actor, peer, key, actor+"#main-key")
+	rows, err := f.db.QueryContext(f.ctx, f.q[f.pinQuery], actor, peer, key, actor+"#main-key")
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	n := 0
+	var gotPeer string
+	var gotKey []byte
+	var gotLifetime int64
 	for rows.Next() {
 		n++
+		dest := []any{&gotPeer, &gotKey, &gotLifetime}[:len(cols)]
+		if err := rows.Scan(dest...); err != nil {
+			f.t.Fatal(err)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		f.t.Fatal(err)
+	}
+	rows.Close()
+	if n == 1 && (gotPeer != peer || !bytes.Equal(gotKey, key)) {
+		f.t.Fatalf("pin returned peer %s key %x, want %s %x", gotPeer, gotKey, peer, key)
+	}
+	if n == 1 && len(cols) == 3 {
+		if want := f.lifetime(actor); gotLifetime != want {
+			f.t.Fatalf("pin returned lifetime %d, the row has %d", gotLifetime, want)
+		}
 	}
 	return n
 }
@@ -240,9 +291,11 @@ func TestMigration00111_KeyLifetime_FreshAndPopulatedUpgrade(t *testing.T) {
 	f.upsert(actors[1], peerA)
 	f.upsert(actors[2], peerB)
 	f.setKey(actors[0], bytes.Repeat([]byte{1}, 32), 1)
+	f.pinQuery = pinBefore00111
 	if n := f.pin(actors[1], peerA, bytes.Repeat([]byte{2}, 32)); n != 1 {
 		t.Fatalf("pin before 00111: %d rows", n)
 	}
+	f.pinQuery = "PinRemoteActorSigningKey"
 	before := f.actorRows()
 	if _, err := p.UpTo(ctx, keyLifetimeAtVersion); err != nil {
 		t.Fatalf("populated up to %d: %v", keyLifetimeAtVersion, err)
@@ -359,8 +412,13 @@ func TestMigration00111_KeyLifetime_AssignmentAndAccounting(t *testing.T) {
 	var gotPeer string
 	var gotKey []byte
 	var gotKeyID sql.NullString
-	if err := sqlDB.QueryRowContext(ctx, f.q["GetRemoteActorSigningKey"], actor).Scan(&gotPeer, &gotKey, &gotKeyID); err != nil || gotPeer != peerA || !bytes.Equal(gotKey, key) {
+	var gotLifetime int64
+	if err := sqlDB.QueryRowContext(ctx, f.q["GetRemoteActorSigningKey"], actor).Scan(&gotPeer, &gotKey, &gotKeyID, &gotLifetime); err != nil || gotPeer != peerA || !bytes.Equal(gotKey, key) {
 		t.Fatalf("pin read: peer %s key %x err %v", gotPeer, gotKey, err)
+	}
+	// #1581: the pin read returns the pinned row's lifetime with the key.
+	if gotLifetime != ltPin {
+		t.Fatalf("pin read lifetime %d, want the pinned row's %d", gotLifetime, ltPin)
 	}
 
 	// The documented manual clear, then a re-pin with the same bytes.

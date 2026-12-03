@@ -398,18 +398,20 @@ func (h *Handler) authenticate(ctx context.Context, r *http.Request, body []byte
 	if !inbox.ActorBoundToPeer(p.InstanceURL, actorURI) {
 		return signer{}, errors.Join(errUnauthenticated, errors.New("actor is not on the peer's origin"))
 	}
-	pub, err := h.d.ActorKeys.SigningKey(ctx, p, actorURI)
+	key, err := h.d.ActorKeys.SigningKey(ctx, p, actorURI)
 	if err != nil {
 		if errors.Is(err, inbox.ErrActorUnknown) {
 			return signer{}, errors.Join(errUnauthenticated, err)
 		}
 		return signer{}, err
 	}
+	// Only the public key is used here; the lifetime that comes with it
+	// is stored by the inbox, never by CAS (#1581).
 	resolve := func(keyID string) (ed25519.PublicKey, error) {
 		if keyID != params.KeyID {
 			return nil, httpsig.ErrUnknownKey
 		}
-		return pub, nil
+		return key.PublicKey, nil
 	}
 	if _, err := httpsig.Verify(r, body, resolve, h.d.Clock()); err != nil {
 		return signer{}, errors.Join(errUnauthenticated, err)

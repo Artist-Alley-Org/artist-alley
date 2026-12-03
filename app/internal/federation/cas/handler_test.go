@@ -94,15 +94,15 @@ func (l dbPeerLookup) ByKeyID(ctx context.Context, keyID string) (inbox.PeerInfo
 // actorKeys stands in for the #1526 resolver: a fixed actor -> key map.
 type actorKeys map[string]ed25519.PublicKey
 
-func (a actorKeys) SigningKey(_ context.Context, p inbox.PeerInfo, actorURI string) (ed25519.PublicKey, error) {
+func (a actorKeys) SigningKey(_ context.Context, p inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, error) {
 	if !inbox.ActorBoundToPeer(p.InstanceURL, actorURI) {
-		return nil, inbox.ErrActorUnknown
+		return inbox.VerifiedActorKey{}, inbox.ErrActorUnknown
 	}
 	k, ok := a[actorURI]
 	if !ok {
-		return nil, inbox.ErrActorUnknown
+		return inbox.VerifiedActorKey{}, inbox.ErrActorUnknown
 	}
-	return k, nil
+	return inbox.VerifiedActorKey{PublicKey: k, Lifetime: 1}, nil
 }
 
 type testPeer struct {

@@ -278,6 +278,8 @@ same statement that reads or sets the pin:
 
 The pair (effective pin, lifetime) is what stage 10b verified under,
 and every observation carries that pair from capture to application.
+Milestone 3a stores it on the inbox row with the envelope (see "Later
+milestones").
 
 **When writers check it.** Every application:
 
@@ -570,12 +572,33 @@ milestone keeps exactly the single key per actor it has today.
   and two triggers (00111), with the lifecycle evidence above. No
   writer, reader, capture or list token. It is testable on its own and
   changes no observable behavior.
-- **Milestone 3, inline observations.** Capture of the lifetime with
-  every pin read, its persistence beside the stored envelope, the
-  stale-lifetime sweep, then the monotonic writer recording each inline
-  advertisement from a verified, and when encrypted decrypted,
-  envelope, under the write rules. This includes the late lower
-  versions that are dropped today. Selection is unchanged.
+- **Milestone 3a, capture only.** The resolver returns the pinned key
+  with the lifetime of the same row read (the three reads above), and
+  the ordinary single and batch inbox insert stores the pair stage 10b
+  verified under on the inbox row: `verified_key_lifetime` and
+  `verified_signing_key` (00112). No writer, reader, sweep, cache or
+  new lookup; nothing reads the pair yet.
+  - Both columns are nullable with no default and no backfill. NULL
+    means no observation: rows stored before 00112, rows written by an
+    older binary, and rows recorded as unsupported. A replay never
+    replaces a stored pair.
+  - One named check accepts only both NULL, or a lifetime of at least
+    1 with a 32-octet key; it is written so a half-populated row fails.
+    00112 adds it `NOT VALID` with the columns, which needs a brief
+    `ACCESS EXCLUSIVE` lock but no rewrite or scan. 00113 validates it
+    in its own migration under `SHARE UPDATE EXCLUSIVE`, which does not
+    block inbox writes. Each step waits at most five seconds for its
+    lock (`SET LOCAL lock_timeout`) and otherwise rolls back with
+    nothing applied, to be run again.
+  - Rollback: the binary first, then 00113's down (the check back to
+    `NOT VALID` with the identical predicate), then 00112's down, which
+    drops only the pair and the check. Every inbox row is kept; the
+    captured pairs are lost.
+- **Milestone 3b, inline observations.** The stale-lifetime sweep, then
+  the monotonic writer recording each inline advertisement from a
+  verified, and when encrypted decrypted, envelope, under the write
+  rules, checked against the pair 3a stored. This includes the late
+  lower versions that are dropped today. Selection is unchanged.
 - **Milestone 4, document observations.** The list-token sequence, the
   optional list pass, the effective-pin match, the token, and the
   application after stage 10b described above, at first contact only.
@@ -651,7 +674,8 @@ none is settled by this proposal:
 |---|---|---|---|---|
 | Ledger schema (milestone 1) | Yes: two empty tables, keys, checks, cascading foreign keys, down migration; no trigger, sequence, backfill or actor-table change | Table and column names | Migration up and down; both tables empty after up; trigger list and columns of `federation_remote_actors` unchanged; upsert, pin and key writes return the same results; peer and actor deletion cascade | One migration plus `schema.sql` |
 | Lifetime identifier (milestone 2, alone, before any writer) | Yes | Trigger-only assignment as staged in 00111; `bigint` versus `uuid` | A to B to A, re-pin with the same bytes, delete and recreate, explicit values ignored, per-upsert allocation, rollback gap, refused down with a ledger row; statement shapes unchanged | Column, sequence, insert and update triggers, guarded down (00111) |
-| Inline observations (milestone 3) | Yes, after the lifetime identifier and O3 | O3 cap value | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch, earlier-lifetime rows invisible and swept; current key unchanged | `key_lifetime` read with every pin read and kept beside the stored envelope; writer change inside `SetEncryptionKey`'s transaction, plus sqlc queries |
+| Capture (milestone 3a, alone, before any writer) | Yes | None | Existing pin, new pin and concurrent winner return the row's lifetime; singleflight carries it; single and batch inserts store it; a duplicate keeps the first pair; unsupported and older-binary rows stay NULL; half-populated pairs refused; 00112 and 00113 up, down, lock wait and retry; signing and CAS results unchanged | Pin reads return `key_lifetime`; inbox insert stores the pair; 00112 (nullable pair, `NOT VALID` check) and 00113 (validation) |
+| Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 | O3 cap value | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch, earlier-lifetime rows invisible and swept; current key unchanged | `key_lifetime` read with every pin read and kept beside the stored envelope; writer change inside `SetEncryptionKey`'s transaction, plus sqlc queries |
 | List token (milestone 4) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
 | Document observations (milestone 4) | Yes, after O3 and O6 | O3, O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
 | Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
@@ -792,6 +816,24 @@ No change to `federation_remote_actors`, `app/internal/federation/remote`,
 spec wire text. The lifetime identifier (milestone 2, 00111), the
 sweep, the list token, milestones 3 and 4 and every use step follow only
 after the decisions named in the decision table.
+
+Milestone 3a (capture only), staged separately:
+
+- 00112 and 00113 as described under "Later milestones", with
+  `app/schema.sql` and the regenerated sqlc models;
+- `remote`: `GetRemoteActorSigningKey` and the `RETURNING` of
+  `PinRemoteActorSigningKey` also return `key_lifetime`, and the
+  resolver returns key and lifetime together;
+- `inbox`: stage 10b returns the pair it verified under, and
+  `InsertInbox` stores it. The five full-row inbox queries return the
+  two columns so the shared row model stays one type; nothing reads
+  them, and the admin inbox list is unchanged. CAS uses only the key;
+- tests: the 00112 and 00113 migration test, the 00111 regression
+  extended to the returned lifetime, and resolver and inbox tests for
+  the cases in the decision table.
+
+No change to dispatch, decryption, the ledger tables, `outbox`, `http`,
+the OpenAPI document, the frontend or the spec wire text.
 
 ## References
 
