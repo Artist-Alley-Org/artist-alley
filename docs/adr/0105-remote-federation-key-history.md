@@ -1,8 +1,8 @@
 ---
 id: "0105"
 title: Remote federation key history
-status: proposed
-date: 2026-12-02
+status: accepted
+date: 2026-12-03
 area: security
 phases:
   - "1.22"
@@ -19,11 +19,25 @@ excerpt: >-
   has observed for each remote actor, each row tied to one lifetime of the
   actor's pairing and signing pin and ordered by database-issued tokens,
   starting from empty and inert tables, and does not use any earlier key to
-  decrypt until the acceptance, refresh and cleanup decisions listed here
-  are made.
+  decrypt until the acceptance and refresh decisions listed here are made.
 ---
 
 # ADR 0105: Remote federation key history
+
+> **Status note (2026-12-03):** proposed on 2026-12-02, accepted on
+> 2026-12-03 for the observation design in this record and for O3 ("Row
+> cap, pruning and cleanup") only. Observed ledger rows are excluded from
+> inbound decryption and from outbound current-key selection. Both keep
+> reading the existing current key
+> (`federation_remote_actors.encryption_public_key` and `_version`) under
+> its unchanged monotonic rule, so a key that is also in the ledger stays
+> usable only through that path. The inline writer and the stale-lifetime
+> sweep run only behind the shared history switch, which is off by
+> default; only the JSON value `true` turns it on. The staging validation,
+> disablement and rollback requirements under "Row cap, pruning and
+> cleanup" still apply. O1, O2 and O4 to O9 remain open and are not
+> decided by this acceptance. "Implementation" records the state of each
+> slice on 2026-12-03.
 
 ## Context
 
@@ -553,8 +567,8 @@ completes the bound before any writer ships.
 
 ### Row cap, pruning and cleanup (O3, milestone 3b)
 
-This section proposes the answer to O3 for milestone 3b. It stays part
-of a proposed record until this ADR is accepted.
+This section is the answer to O3 for milestone 3b, accepted on
+2026-12-03 (see the status note at the top).
 
 **One history switch.** A single `system_config` key,
 `federation.remote_actors.key_history_enabled`, a JSON boolean, turns
@@ -851,8 +865,9 @@ decisions below.
 
 ### Not decided here
 
-These are open. Each blocks the step named in the table below, and
-none is settled by this proposal:
+These are open, except O3, which was accepted on 2026-12-03 and stays
+listed so the numbering holds. Each open item blocks the step named in
+the table below, and none of them is settled by this record:
 
 - **O1, acceptance of a non-current sender version.**
   - Whether a ledger row may ever open an envelope.
@@ -868,13 +883,12 @@ none is settled by this proposal:
     rather than a terminal rejection.
   - Which verified boundary a refresh fetch, made after the pin exists,
     is applied at.
-- **O3, row cap and pruning.** Proposed for milestone 3b under "Row cap,
-  pruning and cleanup": a cap of 64 across retained lifetimes with
-  atomic cleanup, count-only retention, the protected rows, the
-  deterministic prune order with an immediate skip, the boot and
-  hourly sweep, and the history switch. It is settled only when this
-  ADR is accepted. The sweep's actor lock mode and timeout tuning are
-  validated in the sweep slice.
+- **O3, row cap and pruning.** Accepted on 2026-12-03 for milestone 3b
+  under "Row cap, pruning and cleanup": a cap of 64 across retained
+  lifetimes with atomic cleanup, count-only retention, the protected
+  rows, the deterministic prune order with an immediate skip, the boot
+  and hourly sweep, and the history switch, off by default. The sweep's
+  actor lock mode and timeout tuning are validated in the sweep slice.
 - **O4, current key from a document.** Whether a document observation
   of a higher version may advance the current key that outbound
   sealing and the forecast read. Inline observations already advance
@@ -906,9 +920,9 @@ none is settled by this proposal:
 | Ledger schema (milestone 1) | Yes: two empty tables, keys, checks, cascading foreign keys, down migration; no trigger, sequence, backfill or actor-table change | Table and column names | Migration up and down; both tables empty after up; trigger list and columns of `federation_remote_actors` unchanged; upsert, pin and key writes return the same results; peer and actor deletion cascade | One migration plus `schema.sql` |
 | Lifetime identifier (milestone 2, alone, before any writer) | Yes | Trigger-only assignment as staged in 00111; `bigint` versus `uuid` | A to B to A, re-pin with the same bytes, delete and recreate, explicit values ignored, per-upsert allocation, rollback gap, refused down with a ledger row; statement shapes unchanged | Column, sequence, insert and update triggers, guarded down (00111) |
 | Capture (milestone 3a, alone, before any writer) | Yes | None | Existing pin, new pin and concurrent winner return the row's lifetime; singleflight carries it; single and batch inserts store it; a duplicate keeps the first pair; unsupported and older-binary rows stay NULL; half-populated pairs refused; 00112 and 00113 up, down, lock wait and retry; signing and CAS results unchanged | Pin reads return `key_lifetime`; inbox insert stores the pair; 00112 (nullable pair, `NOT VALID` check) and 00113 (validation) |
-| Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 as proposed here | None beyond accepting O3 | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch; binding mismatch on lifetime, pin or peer writes nothing; NULL pair, switch off and an unreadable switch behave as today; cap of 64 with protected rows, prune order and skip; cleanup before insert; recoverable error and failed switch lookup recovered at the savepoint, failed savepoint rollback, cancellation, confirmed rollback and unconfirmed outcome at the commit; earlier-lifetime rows invisible and swept; sweep lock, timeout, tick budget, progress across ticks and wraparound; current key, return values and cache invalidation unchanged | In order: plumbing the stored pair to the writer with no behavior change; the sweep; the writer inside `SetEncryptionKey`'s transaction, plus sqlc queries and the conflict audit event |
+| Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 (accepted 2026-12-03) | None (O3 accepted) | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch; binding mismatch on lifetime, pin or peer writes nothing; NULL pair, switch off and an unreadable switch behave as today; cap of 64 with protected rows, prune order and skip; cleanup before insert; recoverable error and failed switch lookup recovered at the savepoint, failed savepoint rollback, cancellation, confirmed rollback and unconfirmed outcome at the commit; earlier-lifetime rows invisible and swept; sweep lock, timeout, tick budget, progress across ticks and wraparound; current key, return values and cache invalidation unchanged | In order: plumbing the stored pair to the writer with no behavior change; the sweep; the writer inside `SetEncryptionKey`'s transaction, plus sqlc queries and the conflict audit event |
 | List token (milestone 4) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
-| Document observations (milestone 4) | Yes, after O3 and O6 | O3, O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
+| Document observations (milestone 4) | Yes, after O3 (accepted) and O6 | O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
 | Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
 | Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
 | Key-id checks | No | O5 | Reference senders emit the expected ids; mismatch reasons audited | Two equality checks before key selection |
@@ -1083,8 +1097,8 @@ the OpenAPI document, the frontend or the spec wire text.
 Milestone 3b (inline observations), each slice staged and reviewed
 separately, in this order:
 
-1. **This record:** the O3 proposal under "Row cap, pruning and
-   cleanup".
+1. **This record:** the O3 decision under "Row cap, pruning and
+   cleanup", accepted on 2026-12-03.
 2. **Plumbing with no behavior change:**
    - the inbox dispatch handlers pass the stored pair, the delivering
      peer and the receipt time to the remote-actor upserter;
@@ -1098,6 +1112,19 @@ separately, in this order:
    check, savepoint, atomic cleanup, cap, protection, prune order and
    skip, the commit and cache rules above, and a pool-bound audit event
    for a ledger conflict.
+
+**Implementation snapshot, 2026-12-03.** Slices 2 and 3 are merged into
+`dev`: the plumbing in
+[PR #1690](https://github.com/Artist-Alley-Org/artist-alley/pull/1690)
+and the sweep in
+[PR #1691](https://github.com/Artist-Alley-Org/artist-alley/pull/1691),
+which runs one tick at boot and then hourly, at most 20 chunks of 250
+actors each. Slice 4, the writer, is
+[PR #1692](https://github.com/Artist-Alley-Org/artist-alley/pull/1692):
+a draft, not merged, and every applicable hosted CI check passed at head
+`dc33cc39`. It applies the cap of 64 observations per actor, count-only
+pruning, the protected rows, the deterministic skip and atomic cleanup
+of earlier-lifetime rows.
 
 No migration, no new table, no change to decryption, selection,
 outbound sealing, refresh, the signing pin, the OpenAPI document, the
