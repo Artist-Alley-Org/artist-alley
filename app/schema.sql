@@ -5160,6 +5160,25 @@ COMMENT ON TABLE public.federation_remote_comment_tombstones IS 'A federated Del
 
 
 --
+-- Name: federation_remote_encryption_key_list_token_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.federation_remote_encryption_key_list_token_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: SEQUENCE federation_remote_encryption_key_list_token_seq; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON SEQUENCE public.federation_remote_encryption_key_list_token_seq IS 'List token of an applied aa:encryptionPublicKeys list (#1581, ADR 0105): allocated explicitly with nextval, once per received and parsed list. Unique and strictly increasing in database allocation order across sessions (CACHE 1, NO CYCLE); order between lists comes only from this token. Gaps are harmless. Never reset while federation_remote_encryption_key_lists holds a row.';
+
+
+--
 -- Name: federation_remote_encryption_key_lists; Type: TABLE; Schema: public; Owner: -
 --
 
