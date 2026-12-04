@@ -38,6 +38,20 @@ excerpt: >-
 > cleanup" still apply. O1, O2 and O4 to O9 remain open and are not
 > decided by this acceptance. "Implementation" records the state of each
 > slice on 2026-12-03.
+>
+> **Status note (2026-12-04):** O6a, the first-contact part of O6, is
+> accepted on 2026-12-04 as an engineering decision (see O6 under "Not
+> decided here"). A list from an actor document that the existing
+> resolver fetched at first contact may become a pending observation
+> only when that document's signing key equals the effective pin, and
+> is discarded otherwise. The pin, the
+> signing result, the envelope's answer and its retry behavior stay as
+> they are, and nothing re-pins, refetches or rotates a signing key. This
+> records a decision only: no document observation is delivered, and the
+> list-token primitives still have no production caller. O6b (a signing
+> key that changes after the pin), O1, O2, O4, O5 and O7 to O9 stay open,
+> so selection, the protocol, the spec and every default are unchanged.
+> "Implementation" records the state of each slice on 2026-12-04.
 
 ## Context
 
@@ -368,19 +382,29 @@ Two sources may write observations, at two different boundaries.
         slice 2) is the ordinary case.
       - A valid list is non-empty, holds at most 32 entries, has no
         duplicate versions, and has the highest version first.
-   2. **Match against the effective pin.** After pin resolution, the
-      list stays pending only if the document's `publicKey` equals the
-      key the resolver returns. That key may be a concurrent winner
-      that `pin` re-read rather than this fetch's key; on any mismatch
-      the list is dropped. The pending list captures the effective pin,
-      its lifetime, the receipt time and an ordering token (below).
+   2. **Match against the effective pin (O6a, accepted 2026-12-04).**
+      After pin resolution, the list stays pending only if the
+      document's `publicKey` equals the key the resolver returns. That
+      key may be a concurrent winner that `pin` re-read rather than this
+      fetch's key; on any mismatch the list is dropped. A winner with
+      equal bytes keeps the list, under the winner's lifetime as read
+      with it. A mismatch changes nothing else: the resolver returns the
+      same pin and errors as today, the envelope gets the same answer
+      and retry behavior, and nothing re-pins, refetches or rotates a
+      signing key. The pending list captures the effective pin, its
+      lifetime, the receipt time and an ordering token (below).
       Only the caller that fetched holds a pending list. Other callers
       waiting on the same singleflight get the key alone.
    3. **Apply after stage 10b verifies.** The pending list lives only in
-      the memory of the request that fetched it. It is applied right
-      after `verifyActorSignature` returns success for this envelope
-      under that same pin. Until that application commits, the list is
-      only pending. It is discarded, and nothing is stored, if stage 10b
+      the memory of the inbox request that fetched it. It is applied
+      right after `verifyActorSignature` returns success for this
+      envelope under that same pin, and the application checks the
+      same pin, lifetime and peer (see "When writers check it") behind
+      the shared history switch (see "Row cap, pruning and cleanup").
+      Any other caller of the resolver, such as CAS, uses the key for
+      signing only: a list fetched for it is discarded and can never
+      authorize a list write. Until that application commits, the list
+      is only pending. It is discarded, and nothing is stored, if stage 10b
       does not succeed (a failed signature, or the retryable 503 when the
       key cannot be resolved) or if the request is aborted for any
       reason before the application commits (for example, a process
@@ -595,6 +619,11 @@ both the inline writer and the stale-lifetime sweep on or off.
 - While it is off, every envelope is processed exactly as it is today,
   and every existing read of the current key behaves as it does
   today.
+- **The same switch governs document observations** (milestone 4,
+  O6a, 2026-12-04). A pending list is applied only when the switch
+  reads `true` inside the application's transaction; otherwise, or if
+  the lookup fails, the list is discarded and no ledger statement runs.
+  No separate switch is added, and the default stays off.
 
 **The cap and what counts.** At most 64 observations per actor,
 counted across every retained lifetime. Rows are counted, never aged:
@@ -842,10 +871,10 @@ milestone keeps exactly the single key per actor it has today.
   and rollback set under "Row cap, pruning and cleanup". Selection is
   unchanged.
 - **Milestone 4, document observations.** The list-token sequence, the
-  optional list pass, the effective-pin match, the token, and the
-  application after stage 10b described above, at first contact only.
-  No new fetch trigger is added; refresh is decision O2. Selection is
-  unchanged.
+  optional list pass, the effective-pin match (O6a, accepted
+  2026-12-04), the token, and the application after stage 10b
+  described above, at first contact only. No new fetch trigger is
+  added; refresh is decision O2. Selection is unchanged.
 
 Each milestone ships with ordinary single-instance tests on synthetic
 fixtures. Use, refresh and key-id checks come only after the
@@ -865,9 +894,10 @@ decisions below.
 
 ### Not decided here
 
-These are open, except O3, which was accepted on 2026-12-03 and stays
-listed so the numbering holds. Each open item blocks the step named in
-the table below, and none of them is settled by this record:
+These are open, except O3, which was accepted on 2026-12-03, and O6a,
+the first-contact part of O6, accepted on 2026-12-04. Both stay listed
+so the numbering holds. Each open item blocks the step named in the
+table below, and none of them is settled by this record:
 
 - **O1, acceptance of a non-current sender version.**
   - Whether a ledger row may ever open an envelope.
@@ -898,8 +928,27 @@ the table below, and none of them is settled by this record:
   `recipient_key_id == <recipient>#encryption-key`, and with which
   internal reasons.
 - **O6, signing-key rotation.** How a document whose signing key
-  differs from the pin is handled. Until this is decided, such a
-  document contributes no observations.
+  differs from the pin is handled. It has two parts:
+  - **O6a, first contact.** Accepted on 2026-12-04 as an engineering
+    decision. The existing resolver fetches a document only while
+    nothing is pinned, so at first contact its signing key can differ
+    from the effective pin only when `pin` lost to a concurrent winner
+    with other bytes. Such
+    a document contributes no observations: its list is discarded. The
+    returned pin, the signing result and errors, the envelope's answer
+    and its retry behavior stay as they are, and nothing re-pins,
+    refetches or rotates a signing key. A winner with equal bytes keeps
+    the list under the winner's lifetime. The rules are under
+    "Authenticated sources and their boundaries".
+  - **O6b, after the pin.** Open. How a signing key that changes after
+    the pin is learned and handled, including any automatic or operator
+    rotation beyond clearing the signing columns by hand. No document is
+    fetched after the pin today, so this depends on refresh (O2).
+    Until it is decided, the resolver does not automatically replace an
+    existing pin. An operator can still clear the signing columns by
+    hand, as described in "Context", and the next contact then pins
+    again as a first contact, under a new lifetime. Post-pin rotation
+    and refresh remain open.
 - **O7, local key retention.** The 7-day wording of ADR 0049
   Decision 4 against the 30-day runtime default. This is a separate,
   unresolved policy for this instance's own keys. This record does not
@@ -922,7 +971,7 @@ the table below, and none of them is settled by this record:
 | Capture (milestone 3a, alone, before any writer) | Yes | None | Existing pin, new pin and concurrent winner return the row's lifetime; singleflight carries it; single and batch inserts store it; a duplicate keeps the first pair; unsupported and older-binary rows stay NULL; half-populated pairs refused; 00112 and 00113 up, down, lock wait and retry; signing and CAS results unchanged | Pin reads return `key_lifetime`; inbox insert stores the pair; 00112 (nullable pair, `NOT VALID` check) and 00113 (validation) |
 | Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 (accepted 2026-12-03) | None (O3 accepted) | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch; binding mismatch on lifetime, pin or peer writes nothing; NULL pair, switch off and an unreadable switch behave as today; cap of 64 with protected rows, prune order and skip; cleanup before insert; recoverable error and failed switch lookup recovered at the savepoint, failed savepoint rollback, cancellation, confirmed rollback and unconfirmed outcome at the commit; earlier-lifetime rows invisible and swept; sweep lock, timeout, tick budget, progress across ticks and wraparound; current key, return values and cache invalidation unchanged | In order: plumbing the stored pair to the writer with no behavior change; the sweep; the writer inside `SetEncryptionKey`'s transaction, plus sqlc queries and the conflict audit event |
 | List token (milestone 4) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
-| Document observations (milestone 4) | Yes, after O3 (accepted) and O6 | O6 | Valid, absent, malformed and oversized lists; concurrent pin winner with another key; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
+| Document observations (milestone 4) | Yes, after O3 (accepted) and O6a (accepted 2026-12-04) | None for first contact (O6a accepted); a signing key that changes after the pin is O6b | Valid, absent, malformed and oversized lists; concurrent pin winner with another key drops the list, and one with equal bytes keeps it under the winner's lifetime; a list fetched for another caller such as CAS is discarded; switch off or unreadable applies nothing; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
 | Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
 | Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
 | Key-id checks | No | O5 | Reference senders emit the expected ids; mismatch reasons audited | Two equality checks before key selection |
@@ -1131,6 +1180,30 @@ outbound sealing, refresh, the signing pin, the OpenAPI document, the
 frontend or the spec wire text. Document observations, selection,
 refresh and signing-key rotation stay with milestone 4 and decisions
 O1, O2, O4 and O6.
+
+**Implementation snapshot, 2026-12-04.** Three more slices are merged
+into `dev`. The writer and the sweep run only behind the history
+switch, which stays off:
+
+- the writer,
+  [PR #1692](https://github.com/Artist-Alley-Org/artist-alley/pull/1692),
+  merged as `a591424d`, as described above;
+- the list token,
+  [PR #1694](https://github.com/Artist-Alley-Org/artist-alley/pull/1694),
+  merged as `badc2c35`: migration 00114 adds the non-cycling `CACHE 1`
+  list-token sequence, with the token allocation and list-state
+  statements and no production caller;
+- the list cleanup,
+  [PR #1695](https://github.com/Artist-Alley-Org/artist-alley/pull/1695),
+  merged as `f961962a`: the sweep's chunk statement also deletes
+  earlier-lifetime list state, and the writer's atomic cleanup removes
+  it before any insert.
+
+O6a is accepted (see the status note at the top). Document observations
+are not delivered: no exported list parser, list writer, resolver
+capture or inbox application exists yet, and nothing calls the list
+statements. Selection, refresh and signing-key rotation after the pin
+stay with decisions O1, O2, O4 and O6b.
 
 ## References
 
