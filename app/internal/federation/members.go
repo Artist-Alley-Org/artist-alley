@@ -628,38 +628,171 @@ func originOf(raw string) string {
 
 // validateEncryptionPublicKey: exactly {type, publicKeyBase64,
 // version}, type aa:X25519PublicKey, a 32-byte key in standard base64
-// and a version from 1.
+// and a version from 1. The check is decodeEncryptionPublicKey, shared
+// with ParseEncryptionPublicKeys (#1581).
 func validateEncryptionPublicKey(raw json.RawMessage) error {
+	_, _, err := decodeEncryptionPublicKey(raw, PropEncryptionPublicKey)
+	return err
+}
+
+// PropEncryptionPublicKeys is the optional actor-document member that
+// lists an actor's public X25519 keys, current first (spec §8.3; #1581,
+// ADR 0105).
+const PropEncryptionPublicKeys = "aa:encryptionPublicKeys"
+
+// MaxEncryptionPublicKeys is the most entries an aa:encryptionPublicKeys
+// list holds (spec §8.3).
+const MaxEncryptionPublicKeys = 32
+
+// EncryptionPublicKeyEntry is one validated aa:X25519PublicKey entry:
+// the NaClBoxKeyLen public bytes and a version from 1.
+type EncryptionPublicKeyEntry struct {
+	PublicKey []byte
+	Version   int32
+}
+
+// ParseEncryptionPublicKeys decodes and validates the raw JSON of an
+// actor document's aa:encryptionPublicKeys member (spec §8.3). The list
+// holds 1 to MaxEncryptionPublicKeys entries; each entry is exactly the
+// envelope member aa:encryptionPublicKey, checked by the same code; no
+// object anywhere in it repeats a member name; and the versions are
+// unique and strictly decreasing, so the first entry is the current key.
+// The entries come back in the list's own order. It is pure: it reads
+// nothing else and records nothing.
+//
+// Any failure returns no entries and an error wrapping ErrInvalidMember.
+// The message is built only from fixed text, the member name, the entry
+// index, the entry count and versions. It never repeats a name, value or
+// parser message from the document, so it carries no key material and
+// its length does not depend on the input.
+func ParseEncryptionPublicKeys(raw json.RawMessage) ([]EncryptionPublicKeyEntry, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, listError("is absent")
+	}
+	if !json.Valid(raw) {
+		return nil, listError("is not valid JSON")
+	}
+	if CheckDuplicateMembers(raw) != nil {
+		// The JSON is valid, so the refusal is a repeated name. Its
+		// message quotes that name and is not passed on.
+		return nil, listError("repeats a member name in an object")
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil || items == nil {
+		return nil, listError("is not an array")
+	}
+	if len(items) == 0 {
+		return nil, listError("is empty")
+	}
+	if len(items) > MaxEncryptionPublicKeys {
+		return nil, listError(fmt.Sprintf("has %d entries, more than %d", len(items), MaxEncryptionPublicKeys))
+	}
+	out := make([]EncryptionPublicKeyEntry, 0, len(items))
+	seen := make(map[int32]bool, len(items))
+	for i, item := range items {
+		e, fault, err := decodeEncryptionPublicKey(item, PropEncryptionPublicKeys)
+		if err != nil {
+			return nil, listError(fmt.Sprintf("[%d]%s", i, fault.listText()))
+		}
+		if seen[e.Version] {
+			return nil, listError(fmt.Sprintf("[%d] repeats version %d", i, e.Version))
+		}
+		if i > 0 && e.Version > out[i-1].Version {
+			return nil, listError(fmt.Sprintf("[%d] has version %d after version %d; versions must decrease, current first",
+				i, e.Version, out[i-1].Version))
+		}
+		seen[e.Version] = true
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// listError is an aa:encryptionPublicKeys refusal: what follows the
+// member name, from fixed text and numbers only.
+func listError(what string) error {
+	sep := " "
+	if strings.HasPrefix(what, "[") {
+		sep = ""
+	}
+	return fmt.Errorf("%w: %s%s%s", ErrInvalidMember, PropEncryptionPublicKeys, sep, what)
+}
+
+// keyEntryFault names which check refused an aa:X25519PublicKey object,
+// so a list can report it in fixed words (see listText).
+type keyEntryFault int
+
+const (
+	keyEntryNotObject keyEntryFault = iota + 1
+	keyEntryUnknownMember
+	keyEntryTypeNotString
+	keyEntryTypeUnsupported
+	keyEntryKeyNotString
+	keyEntryKeyInvalid
+	keyEntryVersionInvalid
+)
+
+// listText is the fixed description of a fault, as it follows an entry
+// index in a list error.
+func (f keyEntryFault) listText() string {
+	switch f {
+	case keyEntryNotObject:
+		return " is not an object"
+	case keyEntryUnknownMember:
+		return " has a member other than type, publicKeyBase64 and version"
+	case keyEntryTypeNotString:
+		return ".type is missing or not a string"
+	case keyEntryTypeUnsupported:
+		return ".type is not " + TypeX25519PublicKey
+	case keyEntryKeyNotString:
+		return ".publicKeyBase64 is missing or not a string"
+	case keyEntryKeyInvalid:
+		return ".publicKeyBase64 is not a 32-byte key in standard base64"
+	case keyEntryVersionInvalid:
+		return ".version is not an integer from 1 to 2147483647"
+	}
+	return " is invalid"
+}
+
+// decodeEncryptionPublicKey decodes one aa:X25519PublicKey object:
+// exactly {type, publicKeyBase64, version}, type aa:X25519PublicKey, a
+// NaClBoxKeyLen-byte key in standard base64 and an int32 version from 1,
+// checked in that order. On a refusal it returns which check refused it
+// and the envelope member's error (ErrInvalidMember), named after name;
+// that error quotes an unknown member's name, so only the envelope path
+// returns it as is.
+func decodeEncryptionPublicKey(raw json.RawMessage, name string) (EncryptionPublicKeyEntry, keyEntryFault, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return fmt.Errorf("%w: %s is not an object", ErrInvalidMember, PropEncryptionPublicKey)
+		return EncryptionPublicKeyEntry{}, keyEntryNotObject, fmt.Errorf("%w: %s is not an object", ErrInvalidMember, name)
 	}
 	for _, k := range sortedNames(m) {
 		switch k {
 		case "type", "publicKeyBase64", "version":
 		default:
-			return fmt.Errorf("%w: %s has the unknown member %s", ErrInvalidMember, PropEncryptionPublicKey, quoteMember(k))
+			return EncryptionPublicKeyEntry{}, keyEntryUnknownMember,
+				fmt.Errorf("%w: %s has the unknown member %s", ErrInvalidMember, name, quoteMember(k))
 		}
 	}
-	typ, err := memberString(m["type"], PropEncryptionPublicKey+".type")
+	typ, err := memberString(m["type"], name+".type")
 	if err != nil {
-		return err
+		return EncryptionPublicKeyEntry{}, keyEntryTypeNotString, err
 	}
 	if typ != TypeX25519PublicKey {
-		return fmt.Errorf("%w: %s.type is not %s", ErrInvalidMember, PropEncryptionPublicKey, TypeX25519PublicKey)
+		return EncryptionPublicKeyEntry{}, keyEntryTypeUnsupported, fmt.Errorf("%w: %s.type is not %s", ErrInvalidMember, name, TypeX25519PublicKey)
 	}
-	key, err := memberString(m["publicKeyBase64"], PropEncryptionPublicKey+".publicKeyBase64")
+	key, err := memberString(m["publicKeyBase64"], name+".publicKeyBase64")
 	if err != nil {
-		return err
+		return EncryptionPublicKeyEntry{}, keyEntryKeyNotString, err
 	}
-	if b, err := base64.StdEncoding.DecodeString(key); err != nil || len(b) != 32 {
-		return fmt.Errorf("%w: %s.publicKeyBase64 is not a 32-byte key", ErrInvalidMember, PropEncryptionPublicKey)
+	pub, err := base64.StdEncoding.DecodeString(key)
+	if err != nil || len(pub) != NaClBoxKeyLen {
+		return EncryptionPublicKeyEntry{}, keyEntryKeyInvalid, fmt.Errorf("%w: %s.publicKeyBase64 is not a 32-byte key", ErrInvalidMember, name)
 	}
 	var version int32
 	if raw, ok := m["version"]; !ok || string(raw) == "null" || json.Unmarshal(raw, &version) != nil || version < 1 {
-		return fmt.Errorf("%w: %s.version must be an integer from 1", ErrInvalidMember, PropEncryptionPublicKey)
+		return EncryptionPublicKeyEntry{}, keyEntryVersionInvalid, fmt.Errorf("%w: %s.version must be an integer from 1", ErrInvalidMember, name)
 	}
-	return nil
+	return EncryptionPublicKeyEntry{PublicKey: pub, Version: version}, 0, nil
 }
 
 // memberString decodes a member that must be a JSON string (null is
