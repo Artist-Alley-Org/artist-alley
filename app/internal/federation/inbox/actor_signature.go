@@ -79,6 +79,38 @@ type ActorKeyResolver interface {
 	SigningKey(ctx context.Context, peer PeerInfo, actorURI string) (VerifiedActorKey, error)
 }
 
+// PendingKeyList is an optional first-contact aa:encryptionPublicKeys list
+// (#1581, ADR 0105 milestone 4, O6a): the list from the actor document the
+// resolver fetched to pin the key, held only by the request whose call ran
+// that fetch, and only when the document's signing key equals the
+// effective pin. It is request-local data, applied later and at most once
+// after that request's stage 10b verification succeeds; nothing in it is
+// shared with another caller.
+type PendingKeyList struct {
+	// ActorURI is the actor whose document carried the list.
+	ActorURI string
+	// Capture is the pin the document matched: SigningKey is the effective
+	// pin, Lifetime the lifetime read with it, PeerID the peer that served
+	// the document, and ReceivedAt the local receipt time of its body.
+	Capture VerifiedKeySnapshot
+	// Token is the list token allocated for this list.
+	Token int64
+	// Entries is the parsed list, current first, versions strictly
+	// decreasing (federation.ParseEncryptionPublicKeys).
+	Entries []federation.EncryptionPublicKeyEntry
+}
+
+// CapturingActorKeyResolver is the opt-in extension of ActorKeyResolver
+// for the stage 10b caller that will apply document lists (#1581).
+// SigningKeyWithList returns exactly what SigningKey returns; in addition,
+// only to the caller whose call executed the first-contact document fetch,
+// it returns a pending list when one was captured, and nil otherwise. A
+// pending list never changes the key, the lifetime or the error.
+type CapturingActorKeyResolver interface {
+	ActorKeyResolver
+	SigningKeyWithList(ctx context.Context, peer PeerInfo, actorURI string) (VerifiedActorKey, *PendingKeyList, error)
+}
+
 // ErrActorUnknown is the resolver's "this actor has no usable key on
 // that peer" answer. Maps to unknown_actor.
 var ErrActorUnknown = errors.New("inbox: actor has no valid actor document on the sending peer")

@@ -33,8 +33,10 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,6 +123,24 @@ var errTransient = errors.New("remote: actor document temporarily unavailable")
 // RETURNING row of a new pin, or the re-read of a concurrent winner
 // (#1581). The singleflight carries that pair unchanged.
 func (r *SigningKeyResolver) SigningKey(ctx context.Context, peer inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, error) {
+	return r.resolve(ctx, peer, actorURI, nil)
+}
+
+// fetchedDocument is what the first-contact fetch read: the signing key
+// decoded exactly as before, the whole body and its local receipt time.
+// It is handed only to the caller whose call ran the fetch.
+type fetchedDocument struct {
+	key        ed25519.PublicKey
+	body       []byte
+	receivedAt time.Time
+}
+
+// resolve is SigningKey. onFetch, when set, is called with the fetched
+// document, but only if this call's own singleflight function ran the
+// fetch: a caller that waits on another caller's flight, or that is
+// answered from an existing pin, never sees a document. The shared
+// flight result is the verified key and lifetime only.
+func (r *SigningKeyResolver) resolve(ctx context.Context, peer inbox.PeerInfo, actorURI string, onFetch func(fetchedDocument)) (inbox.VerifiedActorKey, error) {
 	if !inbox.ActorBoundToPeer(peer.InstanceURL, actorURI) {
 		return inbox.VerifiedActorKey{}, fmt.Errorf("%w: %s is not an actor of peer %s", inbox.ErrActorUnknown, actorURI, peer.InstanceURL)
 	}
@@ -131,9 +151,12 @@ func (r *SigningKeyResolver) SigningKey(ctx context.Context, peer inbox.PeerInfo
 		if key, ok, err := r.pinned(ctx, peer.ID, actorURI); err != nil || ok {
 			return key, err
 		}
-		key, err := r.fetch(ctx, actorURI)
+		key, body, at, err := r.fetch(ctx, actorURI)
 		if err != nil {
 			return nil, err
+		}
+		if onFetch != nil {
+			onFetch(fetchedDocument{key: key, body: body, receivedAt: at})
 		}
 		return r.pin(ctx, peer.ID, actorURI, key)
 	})
@@ -141,6 +164,97 @@ func (r *SigningKeyResolver) SigningKey(ctx context.Context, peer inbox.PeerInfo
 		return inbox.VerifiedActorKey{}, err
 	}
 	return v.(inbox.VerifiedActorKey), nil
+}
+
+// SigningKeyWithList implements inbox.CapturingActorKeyResolver (#1581,
+// ADR 0105 milestone 4, O6a). The key, lifetime and error are exactly
+// SigningKey's. In addition, when this call itself ran the first-contact
+// fetch, the document's optional aa:encryptionPublicKeys list is captured
+// if all of these hold, and otherwise silently dropped:
+//
+//   - the fetched signing key equals the effective pin returned (our own
+//     pin, or a concurrent winner with the same bytes, whose lifetime it
+//     then carries); a winner with another key keeps the list out;
+//   - the document repeats no member name anywhere, so no last-wins decode
+//     can pick between two lists, and the member parses
+//     (federation.ParseEncryptionPublicKeys); an absent member is no list;
+//   - the history switch reads the JSON value true;
+//   - one list token is allocated;
+//   - the caller's context is still live when the list is returned.
+//
+// A failed switch read, a failed allocation or a cancelled context only
+// drops the list. The context is checked before the switch read (no
+// optional database work starts for a cancelled request), after it (a
+// cancellation already seen allocates no token) and once more before a
+// validated list is returned, so a cancellation that lands while the token
+// query completes still drops the list; that token stays an unused value
+// of the sequence. Nothing here re-pins, refetches, rotates or writes the
+// ledger; the list is applied later, by the caller, after stage 10b.
+func (r *SigningKeyResolver) SigningKeyWithList(ctx context.Context, peer inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, *inbox.PendingKeyList, error) {
+	var doc *fetchedDocument
+	key, err := r.resolve(ctx, peer, actorURI, func(d fetchedDocument) { doc = &d })
+	if err != nil || doc == nil {
+		return key, nil, err
+	}
+	return key, r.captureList(ctx, peer, actorURI, key, *doc), nil
+}
+
+// captureList builds the pending list for a fetched document, or returns
+// nil (see SigningKeyWithList). Key bytes are copied, never shared with
+// the flight result.
+func (r *SigningKeyResolver) captureList(ctx context.Context, peer inbox.PeerInfo, actorURI string, pinned inbox.VerifiedActorKey, doc fetchedDocument) *inbox.PendingKeyList {
+	if len(doc.key) != len(pinned.PublicKey) || subtle.ConstantTimeCompare(doc.key, pinned.PublicKey) != 1 {
+		return nil
+	}
+	if federation.CheckDuplicateMembers(doc.body) != nil {
+		return nil
+	}
+	var members map[string]json.RawMessage
+	if json.Unmarshal(doc.body, &members) != nil {
+		return nil
+	}
+	raw, ok := members[federation.PropEncryptionPublicKeys]
+	if !ok {
+		return nil
+	}
+	entries, err := federation.ParseEncryptionPublicKeys(raw)
+	if err != nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	sw, err := r.q.GetKeyHistorySwitch(ctx, KeyHistorySwitchKey)
+	if err != nil || !historyEnabled(sw) || ctx.Err() != nil {
+		return nil
+	}
+	token, err := r.q.AllocateKeyListToken(ctx)
+	if err != nil {
+		return nil
+	}
+	p := &inbox.PendingKeyList{
+		ActorURI: actorURI,
+		Capture: inbox.VerifiedKeySnapshot{
+			SigningKey: bytes.Clone(pinned.PublicKey),
+			Lifetime:   pinned.Lifetime,
+			PeerID:     peer.ID,
+			ReceivedAt: doc.receivedAt,
+		},
+		Token:   token,
+		Entries: make([]federation.EncryptionPublicKeyEntry, len(entries)),
+	}
+	for i, e := range entries {
+		p.Entries[i] = federation.EncryptionPublicKeyEntry{PublicKey: bytes.Clone(e.PublicKey), Version: e.Version}
+	}
+	if !validKeyListApplication(KeyListApplication{ActorURI: p.ActorURI, Capture: p.Capture, Token: p.Token, Entries: p.Entries}) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		// Cancelled after the token query succeeded: the list is dropped
+		// and the token is an unused sequence value.
+		return nil
+	}
+	return p
 }
 
 // pinned returns the pinned key for actorURI with the lifetime of the
@@ -217,55 +331,61 @@ func (r *SigningKeyResolver) pin(ctx context.Context, peerID uuid.UUID, actorURI
 	return pinned, nil
 }
 
-// fetch GETs and validates the actor document at actorURI.
-func (r *SigningKeyResolver) fetch(ctx context.Context, actorURI string) (ed25519.PublicKey, error) {
+// fetch GETs and validates the actor document at actorURI. It also
+// returns the body it read and the local time that read completed, for
+// SigningKeyWithList; the signing decode, limits and errors are unchanged.
+func (r *SigningKeyResolver) fetch(ctx context.Context, actorURI string) (ed25519.PublicKey, []byte, time.Time, error) {
 	if r.signer == nil {
-		return nil, fmt.Errorf("%w: no request signer wired", errTransient)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: no request signer wired", errTransient)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, actorURI, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%w: build request: %v", inbox.ErrActorUnknown, err)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: build request: %v", inbox.ErrActorUnknown, err)
 	}
 	req.Header.Set("Accept", "application/json")
 	if err := r.signer.Sign(req, []byte{}); err != nil {
-		return nil, fmt.Errorf("%w: sign request: %v", errTransient, err)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: sign request: %v", errTransient, err)
 	}
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errTransient, err)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: %v", errTransient, err)
 	}
 	defer resp.Body.Close()
 	switch {
 	case resp.StatusCode == http.StatusOK:
 	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone:
-		return nil, fmt.Errorf("%w: actor document %s: HTTP %d", inbox.ErrActorUnknown, actorURI, resp.StatusCode)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s: HTTP %d", inbox.ErrActorUnknown, actorURI, resp.StatusCode)
 	case resp.StatusCode >= 300 && resp.StatusCode < 400:
-		return nil, fmt.Errorf("%w: actor document %s redirects (HTTP %d); redirects are not followed",
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s redirects (HTTP %d); redirects are not followed",
 			inbox.ErrActorUnknown, actorURI, resp.StatusCode)
 	default:
-		return nil, fmt.Errorf("%w: actor document %s: HTTP %d", errTransient, actorURI, resp.StatusCode)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s: HTTP %d", errTransient, actorURI, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, ActorDocumentMaxBytes+1))
+	receivedAt := time.Now()
 	if err != nil {
-		return nil, fmt.Errorf("%w: read actor document: %v", errTransient, err)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: read actor document: %v", errTransient, err)
 	}
 	if len(body) > ActorDocumentMaxBytes {
-		return nil, fmt.Errorf("%w: actor document %s exceeds %d bytes", inbox.ErrActorUnknown, actorURI, ActorDocumentMaxBytes)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s exceeds %d bytes", inbox.ErrActorUnknown, actorURI, ActorDocumentMaxBytes)
 	}
 	var doc ActorDocument
 	if err := json.Unmarshal(body, &doc); err != nil {
-		return nil, fmt.Errorf("%w: actor document %s is not JSON: %v", inbox.ErrActorUnknown, actorURI, err)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s is not JSON: %v", inbox.ErrActorUnknown, actorURI, err)
 	}
 	if doc.ID != actorURI || doc.PublicKey.ID != actorURI+"#main-key" || doc.PublicKey.Owner != actorURI {
-		return nil, fmt.Errorf("%w: actor document %s names id %q, key %q, owner %q",
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s names id %q, key %q, owner %q",
 			inbox.ErrActorUnknown, actorURI, doc.ID, doc.PublicKey.ID, doc.PublicKey.Owner)
 	}
 	key, err := federation.PublicKeyFromPEM([]byte(doc.PublicKey.PublicKeyPEM))
 	if err != nil {
-		return nil, fmt.Errorf("%w: actor document %s key: %v", inbox.ErrActorUnknown, actorURI, err)
+		return nil, nil, time.Time{}, fmt.Errorf("%w: actor document %s key: %v", inbox.ErrActorUnknown, actorURI, err)
 	}
-	return key, nil
+	return key, body, receivedAt, nil
 }
 
-// Compile-time check against the inbox contract.
-var _ inbox.ActorKeyResolver = (*SigningKeyResolver)(nil)
+// Compile-time checks against the inbox contracts.
+var (
+	_ inbox.ActorKeyResolver          = (*SigningKeyResolver)(nil)
+	_ inbox.CapturingActorKeyResolver = (*SigningKeyResolver)(nil)
+)
