@@ -9,8 +9,11 @@
 package federation_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -402,4 +405,308 @@ func mustMarshal(v any) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// inlineKeyLike is a Like whose inline aa:encryptionPublicKey member is
+// the given raw JSON (#1581 S1).
+func inlineKeyLike(member string) []byte {
+	return []byte(`{"@context":"https://artist-alley.org/protocol/v1","type":"Like",` +
+		`"id":"https://a.example/activities/1","actor":"https://a.example/users/alice",` +
+		`"published":"2026-11-17T10:00:00Z","object":"https://b.example/posts/1",` +
+		`"signature":{"type":"Ed25519","publicKey":"https://a.example/users/alice#main-key","value":"AAAAAAAAAAAA"},` +
+		`"aa:encryptionPublicKey":` + member + `}`)
+}
+
+// The strict envelope member keeps its accepted values, sentinel,
+// validation order and exact error text now that its entry check is
+// shared with ParseEncryptionPublicKeys (#1581 S1). The expected
+// strings are the pre-refactor messages.
+func TestValidateMembers_InlineEncryptionKeyUnchanged(t *testing.T) {
+	const k32 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	const k31 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+	const p = "federation: invalid envelope member: aa:encryptionPublicKey"
+	mc := memberCtx(nil, []string{"Like", "Create"})
+	for _, c := range []struct{ name, member, want string }{
+		{"valid", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":1}`, ""},
+		{"valid max int32", `{"version":2147483647,"publicKeyBase64":"` + k32 + `","type":"aa:X25519PublicKey"}`, ""},
+		{"null", `null`, p + " is not an object"},
+		{"array", `[]`, p + " is not an object"},
+		{"string", `"x"`, p + " is not an object"},
+		{"unknown member", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":1,"extra":1}`, p + ` has the unknown member "extra"`},
+		{"unknown member before bad type", `{"type":"aa:Other","zz":1}`, p + ` has the unknown member "zz"`},
+		{"missing type", `{"publicKeyBase64":"` + k32 + `","version":1}`, p + ".type must be a string"},
+		{"null type", `{"type":null,"publicKeyBase64":"` + k32 + `","version":1}`, p + ".type must be a string"},
+		{"wrong type", `{"type":"aa:Other","publicKeyBase64":"` + k32 + `","version":1}`, p + ".type is not aa:X25519PublicKey"},
+		{"bad type before bad key", `{"type":"aa:Other","publicKeyBase64":"!","version":0}`, p + ".type is not aa:X25519PublicKey"},
+		{"missing key", `{"type":"aa:X25519PublicKey","version":1}`, p + ".publicKeyBase64 must be a string"},
+		{"numeric key", `{"type":"aa:X25519PublicKey","publicKeyBase64":32,"version":1}`, p + ".publicKeyBase64 must be a string"},
+		{"bad base64", `{"type":"aa:X25519PublicKey","publicKeyBase64":"!!!!","version":1}`, p + ".publicKeyBase64 is not a 32-byte key"},
+		{"base64url", `{"type":"aa:X25519PublicKey","publicKeyBase64":"____________________________________________","version":1}`, p + ".publicKeyBase64 is not a 32-byte key"},
+		{"31 bytes", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k31 + `","version":1}`, p + ".publicKeyBase64 is not a 32-byte key"},
+		{"bad key before bad version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k31 + `","version":0}`, p + ".publicKeyBase64 is not a 32-byte key"},
+		{"missing version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `"}`, p + ".version must be an integer from 1"},
+		{"null version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":null}`, p + ".version must be an integer from 1"},
+		{"zero version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":0}`, p + ".version must be an integer from 1"},
+		{"negative version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":-1}`, p + ".version must be an integer from 1"},
+		{"fractional version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":1.5}`, p + ".version must be an integer from 1"},
+		{"string version", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":"1"}`, p + ".version must be an integer from 1"},
+		{"int32 overflow", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":2147483648}`, p + ".version must be an integer from 1"},
+		// Duplicate names stay refused by the structural parse, before
+		// the member check runs.
+		{"duplicate member", `{"type":"aa:X25519PublicKey","publicKeyBase64":"` + k32 + `","version":1,"version":2}`, `federation: invalid envelope member: duplicate member "version"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkMembers(inlineKeyLike(c.member), mc)
+			got := ""
+			if err != nil {
+				got = err.Error()
+				if !errors.Is(err, federation.ErrInvalidMember) {
+					t.Errorf("error %v does not wrap ErrInvalidMember", err)
+				}
+			}
+			if got != c.want {
+				t.Errorf("error %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// testKeyB64 is a synthetic 32-byte public key of one repeated byte, in
+// standard base64 (#1581 S1).
+func testKeyB64(b byte) string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, federation.NaClBoxKeyLen))
+}
+
+// keyEntry is one aa:encryptionPublicKeys entry with a synthetic key.
+func keyEntry(b byte, version int) string {
+	return fmt.Sprintf(`{"type":"aa:X25519PublicKey","publicKeyBase64":%q,"version":%d}`, testKeyB64(b), version)
+}
+
+// keyList joins entries into a JSON array.
+func keyList(entries ...string) string { return "[" + strings.Join(entries, ",") + "]" }
+
+// descendingList is a list of n entries, versions n down to 1, entry i
+// keyed by byte i+1.
+func descendingList(n int) string {
+	es := make([]string, n)
+	for i := range es {
+		es[i] = keyEntry(byte(i+1), n-i)
+	}
+	return keyList(es...)
+}
+
+func TestParseEncryptionPublicKeys_Valid(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		raw      string
+		versions []int32
+	}{
+		{"single current key", keyList(keyEntry(7, 1)), []int32{1}},
+		{"single high version", keyList(keyEntry(7, 2147483647)), []int32{2147483647}},
+		{"gaps between versions", keyList(keyEntry(1, 9), keyEntry(2, 4), keyEntry(3, 2)), []int32{9, 4, 2}},
+		{"maximum size", descendingList(federation.MaxEncryptionPublicKeys), nil},
+		{"members in any order and whitespace", "[ {\"version\":3,\"publicKeyBase64\":\"" + testKeyB64(1) + "\",\"type\":\"aa:X25519PublicKey\"} ,\n" + keyEntry(2, 1) + " ]", []int32{3, 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := federation.ParseEncryptionPublicKeys(json.RawMessage(c.raw))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			want := c.versions
+			if want == nil {
+				for v := federation.MaxEncryptionPublicKeys; v >= 1; v-- {
+					want = append(want, int32(v))
+				}
+			}
+			if len(got) != len(want) {
+				t.Fatalf("%d entries, want %d", len(got), len(want))
+			}
+			var items []map[string]any
+			if err := json.Unmarshal([]byte(c.raw), &items); err != nil {
+				t.Fatal(err)
+			}
+			for i, e := range got {
+				if e.Version != want[i] {
+					t.Errorf("entry %d: version %d, want %d", i, e.Version, want[i])
+				}
+				wantKey, _ := base64.StdEncoding.DecodeString(items[i]["publicKeyBase64"].(string))
+				if len(e.PublicKey) != federation.NaClBoxKeyLen || !bytes.Equal(e.PublicKey, wantKey) {
+					t.Errorf("entry %d: decoded key differs from the listed key", i)
+				}
+			}
+		})
+	}
+}
+
+func TestParseEncryptionPublicKeys_Rejects(t *testing.T) {
+	k := testKeyB64(9)
+	k31 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, federation.NaClBoxKeyLen-1))
+	k33 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, federation.NaClBoxKeyLen+1))
+	entry := func(fields string) string { return "[{" + fields + "}]" }
+	const L = "federation: invalid envelope member: aa:encryptionPublicKeys"
+	const (
+		notObject = "[0] is not an object"
+		typeStr   = "[0].type is missing or not a string"
+		keyStr    = "[0].publicKeyBase64 is missing or not a string"
+		keyBad    = "[0].publicKeyBase64 is not a 32-byte key in standard base64"
+		verBad    = "[0].version is not an integer from 1 to 2147483647"
+	)
+	for _, c := range []struct{ name, raw, want string }{
+		{"omitted", "", L + " is absent"},
+		{"whitespace only", " \n\t", L + " is absent"},
+		{"null", "null", L + " is not an array"},
+		{"object", `{"type":"aa:X25519PublicKey"}`, L + " is not an array"},
+		{"string", `"list"`, L + " is not an array"},
+		{"number", `1`, L + " is not an array"},
+		{"boolean", `true`, L + " is not an array"},
+		{"empty", `[]`, L + " is empty"},
+		{"oversized", descendingList(federation.MaxEncryptionPublicKeys + 1), L + " has 33 entries, more than 32"},
+		{"malformed JSON", `[` + keyEntry(1, 1), L + " is not valid JSON"},
+		{"trailing data", keyList(keyEntry(1, 1)) + ` []`, L + " is not valid JSON"},
+		{"null entry", `[null]`, L + notObject},
+		{"string entry", `["x"]`, L + notObject},
+		{"array entry", `[[]]`, L + notObject},
+		{"number entry", `[1]`, L + notObject},
+		{"bad later entry", keyList(keyEntry(1, 2), `{}`), L + "[1].type is missing or not a string"},
+		{"duplicate member", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":1,"version":1`), L + " repeats a member name in an object"},
+		{"unknown member", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":1,"id":"x"`), L + "[0] has a member other than type, publicKeyBase64 and version"},
+		{"missing type", entry(`"publicKeyBase64":"` + k + `","version":1`), L + typeStr},
+		{"null type", entry(`"type":null,"publicKeyBase64":"` + k + `","version":1`), L + typeStr},
+		{"unsupported type", entry(`"type":"aa:Ed25519PublicKey","publicKeyBase64":"` + k + `","version":1`), L + "[0].type is not aa:X25519PublicKey"},
+		{"missing key", entry(`"type":"aa:X25519PublicKey","version":1`), L + keyStr},
+		{"numeric key", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":1,"version":1`), L + keyStr},
+		{"invalid base64", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"not base64!","version":1`), L + keyBad},
+		{"base64url alphabet", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + strings.NewReplacer("+", "-", "/", "_").Replace(testKeyB64(0xfb)) + `","version":1`), L + keyBad},
+		{"unpadded", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + strings.TrimRight(k, "=") + `","version":1`), L + keyBad},
+		{"31-byte key", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k31 + `","version":1`), L + keyBad},
+		{"33-byte key", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k33 + `","version":1`), L + keyBad},
+		{"missing version", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `"`), L + verBad},
+		{"null version", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":null`), L + verBad},
+		{"zero version", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":0`), L + verBad},
+		{"negative version", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":-3`), L + verBad},
+		{"fractional version", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":2.5`), L + verBad},
+		{"string version", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":"2"`), L + verBad},
+		{"int32 overflow", entry(`"type":"aa:X25519PublicKey","publicKeyBase64":"` + k + `","version":2147483648`), L + verBad},
+		{"repeated version", keyList(keyEntry(1, 3), keyEntry(2, 3)), L + "[1] repeats version 3"},
+		{"repeated version, same key", keyList(keyEntry(1, 3), keyEntry(1, 3)), L + "[1] repeats version 3"},
+		{"repeated version, not adjacent", keyList(keyEntry(1, 5), keyEntry(2, 3), keyEntry(3, 5)), L + "[2] repeats version 5"},
+		{"ascending", keyList(keyEntry(1, 1), keyEntry(2, 2)), L + "[1] has version 2 after version 1; versions must decrease, current first"},
+		{"current not first", keyList(keyEntry(1, 3), keyEntry(2, 1), keyEntry(3, 2)), L + "[2] has version 2 after version 1; versions must decrease, current first"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := federation.ParseEncryptionPublicKeys(json.RawMessage(c.raw))
+			if err == nil {
+				t.Fatalf("accepted, want %q", c.want)
+			}
+			if got != nil {
+				t.Errorf("returned %d entries with the error, want none", len(got))
+			}
+			if !errors.Is(err, federation.ErrInvalidMember) {
+				t.Errorf("error %v does not wrap ErrInvalidMember", err)
+			}
+			if err.Error() != c.want {
+				t.Errorf("error %q, want %q", err.Error(), c.want)
+			}
+			for _, secret := range []string{k, k31, k33, testKeyB64(1), testKeyB64(2), testKeyB64(3), strings.TrimRight(k, "=")} {
+				if strings.Contains(err.Error(), secret) {
+					t.Errorf("error %q carries key material", err.Error())
+				}
+			}
+		})
+	}
+}
+
+// maxListErrorLen bounds every ParseEncryptionPublicKeys message: the
+// longest is the order message with two ten-digit versions.
+const maxListErrorLen = 160
+
+// List diagnostics never reflect the document: an unknown or repeated
+// member name, a key-like label, a name whose escaped form is longer
+// than the name, or malformed input with key-like text in it gives a
+// fixed message of bounded length (#1581 S1 C1).
+func TestParseEncryptionPublicKeys_DiagnosticsDoNotReflect(t *testing.T) {
+	label := testKeyB64(0xa5)                   // looks like a 32-byte key
+	longLabel := strings.Repeat(label, 20)      // far past quoteMember's cap
+	escapes := strings.Repeat("\u0001\"\\", 40) // each byte escapes to 2 to 6 characters
+	jl, _ := json.Marshal(label)
+	jll, _ := json.Marshal(longLabel)
+	je, _ := json.Marshal(escapes)
+	ok := `"type":"aa:X25519PublicKey","publicKeyBase64":"` + testKeyB64(3) + `","version":1`
+	const L = "federation: invalid envelope member: aa:encryptionPublicKeys"
+	const unknown = L + "[0] has a member other than type, publicKeyBase64 and version"
+	const dup = L + " repeats a member name in an object"
+	const invalid = L + " is not valid JSON"
+	for _, c := range []struct{ name, raw, want string }{
+		{"unknown key-like name", `[{` + ok + `,` + string(jl) + `:1}]`, unknown},
+		{"unknown long name", `[{` + ok + `,` + string(jll) + `:1}]`, unknown},
+		{"unknown escaping name", `[{` + ok + `,` + string(je) + `:1}]`, unknown},
+		{"unknown name with key-like value", `[{` + ok + `,"note":"` + label + `"}]`, unknown},
+		{"duplicate key-like name", `[{` + ok + `,` + string(jl) + `:1,` + string(jl) + `:2}]`, dup},
+		{"duplicate long name", `[{` + ok + `,` + string(jll) + `:1,` + string(jll) + `:2}]`, dup},
+		{"duplicate escaping name", `[{` + ok + `,` + string(je) + `:1,` + string(je) + `:2}]`, dup},
+		{"duplicate nested deeper", `[{` + ok + `,"x":{` + string(jl) + `:1,` + string(jl) + `:1}}]`, dup},
+		{"malformed after a key-like name", `[{` + string(jl) + `:` + label + `}]`, invalid},
+		{"malformed escaping text", `[{` + string(je) + ` ` + string(je) + `}]`, invalid},
+		{"truncated after a key", `[{"publicKeyBase64":"` + label, invalid},
+		{"key-like trailing data", keyList(keyEntry(1, 1)) + ` "` + label + `"`, invalid},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := federation.ParseEncryptionPublicKeys(json.RawMessage(c.raw))
+			if err == nil || got != nil {
+				t.Fatalf("got %d entries, err %v; want no entries and an error", len(got), err)
+			}
+			if !errors.Is(err, federation.ErrInvalidMember) {
+				t.Errorf("error %v does not wrap ErrInvalidMember", err)
+			}
+			msg := err.Error()
+			if msg != c.want {
+				t.Errorf("error %q, want %q", msg, c.want)
+			}
+			if len(msg) > maxListErrorLen {
+				t.Errorf("error is %d bytes, more than %d", len(msg), maxListErrorLen)
+			}
+			for _, s := range []string{label, label[:12], string(jl), escapes[:3], `\u0001`, `\x01`, `\"`, "note"} {
+				if strings.Contains(msg, s) {
+					t.Errorf("error %q reflects %q from the document", msg, s)
+				}
+			}
+		})
+	}
+	// The bound holds for the longest fixed message too.
+	_, err := federation.ParseEncryptionPublicKeys(json.RawMessage(keyList(keyEntry(1, 1), keyEntry(2, 2147483647))))
+	if err == nil || len(err.Error()) > maxListErrorLen {
+		t.Errorf("order error %v exceeds %d bytes", err, maxListErrorLen)
+	}
+}
+
+// One entry check serves both members: the envelope member and a list
+// entry accept and refuse the same objects. The envelope keeps its own
+// message; the list reports the same check in fixed words (#1581 S1).
+func TestParseEncryptionPublicKeys_SharesEnvelopeEntryCheck(t *testing.T) {
+	mc := memberCtx(nil, []string{"Like", "Create"})
+	const E = "federation: invalid envelope member: aa:encryptionPublicKey"
+	const L = "federation: invalid envelope member: aa:encryptionPublicKeys[0]"
+	for _, c := range []struct{ member, envWant, listWant string }{
+		{keyEntry(4, 1), "", ""},
+		{`{"type":"aa:X25519PublicKey","publicKeyBase64":"` + testKeyB64(4) + `","version":0}`, E + ".version must be an integer from 1", L + ".version is not an integer from 1 to 2147483647"},
+		{`{"type":"aa:Other","publicKeyBase64":"` + testKeyB64(4) + `","version":1}`, E + ".type is not aa:X25519PublicKey", L + ".type is not aa:X25519PublicKey"},
+		{`{"type":"aa:X25519PublicKey","publicKeyBase64":"AAAA","version":1}`, E + ".publicKeyBase64 is not a 32-byte key", L + ".publicKeyBase64 is not a 32-byte key in standard base64"},
+		{`{"type":"aa:X25519PublicKey","publicKeyBase64":"` + testKeyB64(4) + `","version":1,"x":1}`, E + ` has the unknown member "x"`, L + " has a member other than type, publicKeyBase64 and version"},
+		{`{"publicKeyBase64":"` + testKeyB64(4) + `","version":1}`, E + ".type must be a string", L + ".type is missing or not a string"},
+		{`{"type":"aa:X25519PublicKey","version":1}`, E + ".publicKeyBase64 must be a string", L + ".publicKeyBase64 is missing or not a string"},
+		{`"x"`, E + " is not an object", L + " is not an object"},
+	} {
+		envErr := checkMembers(inlineKeyLike(c.member), mc)
+		_, listErr := federation.ParseEncryptionPublicKeys(json.RawMessage("[" + c.member + "]"))
+		envGot, listGot := "", ""
+		if envErr != nil {
+			envGot = envErr.Error()
+		}
+		if listErr != nil {
+			listGot = listErr.Error()
+		}
+		if envGot != c.envWant || listGot != c.listWant {
+			t.Errorf("%s:\n envelope %q, want %q\n list     %q, want %q", c.member, envGot, c.envWant, listGot, c.listWant)
+		}
+	}
 }
