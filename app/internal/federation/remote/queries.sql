@@ -216,3 +216,51 @@ DELETE FROM federation_remote_encryption_key_observations
  WHERE actor_uri = $1
    AND key_lifetime = $2
    AND version = $3;
+
+-- --- #1581 list token (milestone 4 prerequisite, ADR 0105 accepted) ----
+-- The two statements below have no production caller yet. A list writer
+-- may reach federation_remote_encryption_key_lists only after the ADR's
+-- milestone 4 cleanup (the stale-lifetime sweep and every writer's atomic
+-- cleanup covering list state) has been reviewed and shipped.
+
+-- name: AllocateKeyListToken :one
+-- One list token, allocated explicitly: the next value of the CACHE 1
+-- list-token sequence (00114). Tokens are unique and strictly increasing in
+-- the order the database allocates them, across sessions. nextval is not
+-- undone by a rollback, so a token that is never applied is a harmless gap.
+-- A production caller allocates once per received and parsed
+-- aa:encryptionPublicKeys list, after its body has been read and validated
+-- and before the list waits for stage 10b, outside the transaction that
+-- applies it (ADR 0105, "Ordering list observations").
+SELECT nextval('public.federation_remote_encryption_key_list_token_seq'::regclass)::bigint AS token;
+
+-- name: ApplyKeyListState :execrows
+-- Records list token K for one actor and lifetime when K is newer than the
+-- stored token. 1 row: inserted (the first list of this lifetime) or
+-- advanced. 0 rows: stale (the stored token is at or above K) and no column
+-- changes. Order comes only from the token. last_list_received_at is the
+-- list's local receipt time, kept as metadata, and moves backwards when a
+-- later token was received earlier. peer_id is written on insert only:
+-- within one lifetime the peer cannot change.
+--
+-- A production caller must, in its own READ COMMITTED transaction (ADR 0105,
+-- "When writers check it" and "List transitions"):
+--   - take the actor row lock (LockRemoteActorEncryptionKey) first, which
+--     serialises every list and observation writer of the actor, and run no
+--     list statement unless the locked key_lifetime, signing_public_key and
+--     peer_id equal the authenticated capture the list was verified under;
+--   - apply the list's observation transitions in the same transaction, and
+--     only when this statement reports 1; a conflicting entry must leave the
+--     list state unchanged, so detect it before this statement or roll the
+--     transaction back;
+--   - never record a missing, malformed or failed list as an empty one.
+INSERT INTO federation_remote_encryption_key_lists AS l (
+    actor_uri, key_lifetime, peer_id, last_list_token, last_list_received_at
+) VALUES (
+    sqlc.arg(actor_uri), sqlc.arg(key_lifetime), sqlc.arg(peer_id),
+    sqlc.arg(list_token), sqlc.arg(received_at)
+)
+ON CONFLICT (actor_uri, key_lifetime) DO UPDATE
+   SET last_list_token = EXCLUDED.last_list_token,
+       last_list_received_at = EXCLUDED.last_list_received_at
+ WHERE l.last_list_token < EXCLUDED.last_list_token;
