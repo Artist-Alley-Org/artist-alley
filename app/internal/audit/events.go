@@ -228,6 +228,13 @@ const (
 	// would change the inbox dispatcher's correctness story.
 	EventFederationRemoteActorKeyUpdated = "federation.remote_actor.key_updated"
 
+	// #1581 (ADR 0105, proposed) inline key history: the same version
+	// of a remote actor's encryption key was observed with bytes that
+	// differ from the first bytes the ledger kept for that actor and
+	// lifetime. The first bytes are kept. Emitted only after the ledger
+	// transaction's commit is confirmed; carries no key bytes.
+	EventFederationRemoteActorKeyObservationConflict = "federation.remote_actor.key_observation_conflict"
+
 	// 1.22.I-d per-recipient capability-gate skip. Fired by the
 	// outbox resolver when an activity requires encryption AND
 	// the recipient peer hasn't negotiated the required capability
@@ -1087,6 +1094,27 @@ func (r *Recorder) FederationRemoteActorKeyUpdated(
 		"first_time":       previousVersion == 0,
 	}
 	r.write(ctx, EventFederationRemoteActorKeyUpdated, nil, nil, reqContext{}, meta)
+}
+
+// FederationRemoteActorKeyObservationConflict records a
+// federation.remote_actor.key_observation_conflict event (#1581, ADR 0105
+// proposed): the inline key history writer kept the first bytes of a
+// version and refused different bytes for it. Pool-bound like
+// FederationRemoteActorKeyUpdated, and fired by the caller only after the
+// ledger transaction's commit is confirmed. The metadata names the actor,
+// peer, version and a fixed reason, never key bytes.
+func (r *Recorder) FederationRemoteActorKeyObservationConflict(
+	ctx context.Context,
+	actorURI, peerID string,
+	version int32,
+) {
+	meta := map[string]any{
+		"actor_uri": actorURI,
+		"peer_id":   peerID,
+		"version":   version,
+		"reason":    "same_version_different_key",
+	}
+	r.write(ctx, EventFederationRemoteActorKeyObservationConflict, nil, nil, reqContext{}, meta)
 }
 
 // FederationUserKeyGenerated records a federation.user.key_generated

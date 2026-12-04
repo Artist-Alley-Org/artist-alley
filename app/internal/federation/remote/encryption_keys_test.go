@@ -276,7 +276,7 @@ func TestSetEncryptionKey_InvalidatesCacheSoNextReadIsFresh(t *testing.T) {
 
 	// Seed initial key + populate the cache.
 	keyA := randBytes(t, 32)
-	if changed, _, err := h.SetEncryptionKey(ctx, actorURI, keyA, 1); err != nil || !changed {
+	if changed, _, _, err := h.SetEncryptionKey(ctx, actorURI, keyA, 1, nil); err != nil || !changed {
 		t.Fatalf("seed Set: changed=%v err=%v", changed, err)
 	}
 	if _, err := h.GetEncryptionKey(ctx, actorURI); err != nil {
@@ -286,7 +286,7 @@ func TestSetEncryptionKey_InvalidatesCacheSoNextReadIsFresh(t *testing.T) {
 	// Write a different key — the cache must drop A so the next
 	// Get returns B.
 	keyB := randBytes(t, 32)
-	if changed, _, err := h.SetEncryptionKey(ctx, actorURI, keyB, 2); err != nil || !changed {
+	if changed, _, _, err := h.SetEncryptionKey(ctx, actorURI, keyB, 2, nil); err != nil || !changed {
 		t.Fatalf("rotate Set: changed=%v err=%v", changed, err)
 	}
 
@@ -314,7 +314,7 @@ func TestSetEncryptionKey_ChangedTrueOnFirstSet(t *testing.T) {
 	h := newHandler(t, pool, true)
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
-	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1)
+	changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1, nil)
 	if err != nil {
 		t.Fatalf("Set: %v", err)
 	}
@@ -333,10 +333,10 @@ func TestSetEncryptionKey_ChangedTrueOnVersionBump(t *testing.T) {
 	h := newHandler(t, pool, true)
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
-	if _, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1); err != nil {
+	if _, _, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1, nil); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 2)
+	changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 2, nil)
 	if err != nil {
 		t.Fatalf("rotate: %v", err)
 	}
@@ -356,13 +356,13 @@ func TestSetEncryptionKey_ChangedFalseOnIdempotentRefresh(t *testing.T) {
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
 	key := randBytes(t, 32)
-	if _, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1); err != nil {
+	if _, _, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1, nil); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	_, _, seededAt := storedEncryptionKey(t, ctx, pool, actorURI)
 	// Same (key, version) — refresh-only path. Audit caller MUST
 	// see changed=false so it doesn't spam the audit log.
-	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, key, 1)
+	changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1, nil)
 	if err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
@@ -433,23 +433,23 @@ func TestSetEncryptionKey_OutOfOrderDeliveryKeepsNewestVersion(t *testing.T) {
 	keyV1 := randBytes(t, 32)
 	keyV2 := randBytes(t, 32)
 
-	if changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV1, 1); err != nil || !changed || prevVer != 0 {
+	if changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, keyV1, 1, nil); err != nil || !changed || prevVer != 0 {
 		t.Fatalf("first advertisement: changed=%v prev=%d err=%v", changed, prevVer, err)
 	}
 	assertCachedKey(t, ctx, h, actorURI, keyV1, 1) // warms the cache
 
-	if changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV2, 2); err != nil || !changed || prevVer != 1 {
+	if changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, keyV2, 2, nil); err != nil || !changed || prevVer != 1 {
 		t.Fatalf("rotation: changed=%v prev=%d err=%v", changed, prevVer, err)
 	}
 	assertCachedKey(t, ctx, h, actorURI, keyV2, 2)
 
-	if changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV2, 2); err != nil || changed || prevVer != 2 {
+	if changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, keyV2, 2, nil); err != nil || changed || prevVer != 2 {
 		t.Fatalf("identical refresh: changed=%v prev=%d err=%v", changed, prevVer, err)
 	}
 	_, _, beforeLate := storedEncryptionKey(t, ctx, pool, actorURI)
 
 	// The late delivery of the version-1 advertisement.
-	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, keyV1, 1)
+	changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, keyV1, 1, nil)
 	if err != nil {
 		t.Fatalf("older version: %v", err)
 	}
@@ -482,13 +482,13 @@ func TestSetEncryptionKey_SameVersionDifferentBytesKeepsStoredPair(t *testing.T)
 	actorURI := fixturePeerAndActor(t, ctx, pool)
 	stored := randBytes(t, 32)
 	other := randBytes(t, 32)
-	if _, _, err := h.SetEncryptionKey(ctx, actorURI, stored, 3); err != nil {
+	if _, _, _, err := h.SetEncryptionKey(ctx, actorURI, stored, 3, nil); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	assertCachedKey(t, ctx, h, actorURI, stored, 3)
 	_, _, before := storedEncryptionKey(t, ctx, pool, actorURI)
 
-	changed, prevVer, err := h.SetEncryptionKey(ctx, actorURI, other, 3)
+	changed, prevVer, _, err := h.SetEncryptionKey(ctx, actorURI, other, 3, nil)
 	if !errors.Is(err, remote.ErrEncryptionKeyVersionConflict) {
 		t.Fatalf("err = %v, want ErrEncryptionKeyVersionConflict", err)
 	}
@@ -523,7 +523,7 @@ func TestSetEncryptionKey_ConcurrentRotationsNeverMoveBackwards(t *testing.T) {
 	h := newHandler(t, pool, true)
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
-	if _, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1); err != nil {
+	if _, _, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 1, nil); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 
@@ -545,7 +545,7 @@ func TestSetEncryptionKey_ConcurrentRotationsNeverMoveBackwards(t *testing.T) {
 		go func(v int32, k []byte) {
 			defer wg.Done()
 			<-start
-			changed, prev, err := h.SetEncryptionKey(ctx, actorURI, k, v)
+			changed, prev, _, err := h.SetEncryptionKey(ctx, actorURI, k, v, nil)
 			results <- result{version: v, prev: prev, changed: changed, err: err}
 		}(v, k)
 	}
@@ -595,8 +595,8 @@ func TestSetEncryptionKey_ErrNoActorWhenRowMissing(t *testing.T) {
 	t.Cleanup(pool.Close)
 	h := newHandler(t, pool, true)
 
-	_, _, err := h.SetEncryptionKey(context.Background(),
-		"https://never-seen.local/users/x", randBytes(t, 32), 1)
+	_, _, _, err := h.SetEncryptionKey(context.Background(),
+		"https://never-seen.local/users/x", randBytes(t, 32), 1, nil)
 	if !errors.Is(err, remote.ErrNoActor) {
 		t.Fatalf("err = %v, want ErrNoActor", err)
 	}
@@ -610,7 +610,7 @@ func TestSetEncryptionKey_ErrMalformedOnWrongLength(t *testing.T) {
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
 	for _, badLen := range []int{0, 1, 31, 33, 64} {
-		_, _, err := h.SetEncryptionKey(ctx, actorURI, make([]byte, badLen), 1)
+		_, _, _, err := h.SetEncryptionKey(ctx, actorURI, make([]byte, badLen), 1, nil)
 		if !errors.Is(err, remote.ErrEncryptionKeyMalformed) {
 			t.Errorf("len=%d: err = %v, want ErrEncryptionKeyMalformed", badLen, err)
 		}
@@ -624,7 +624,7 @@ func TestSetEncryptionKey_ErrMalformedOnVersionZero(t *testing.T) {
 	h := newHandler(t, pool, true)
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
-	_, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 0)
+	_, _, _, err := h.SetEncryptionKey(ctx, actorURI, randBytes(t, 32), 0, nil)
 	if !errors.Is(err, remote.ErrEncryptionKeyMalformed) {
 		t.Errorf("version=0: err = %v, want ErrEncryptionKeyMalformed", err)
 	}
@@ -656,7 +656,7 @@ func TestCountMissingEncryptionKey_ReturnsNonError(t *testing.T) {
 	// them correctly.
 	a := fixturePeerAndActor(t, ctx, pool)
 	b := fixturePeerAndActor(t, ctx, pool)
-	if _, _, err := h.SetEncryptionKey(ctx, a, randBytes(t, 32), 1); err != nil {
+	if _, _, _, err := h.SetEncryptionKey(ctx, a, randBytes(t, 32), 1, nil); err != nil {
 		t.Fatalf("set key on a: %v", err)
 	}
 
@@ -693,7 +693,7 @@ func TestHandler_WorksWithoutCache(t *testing.T) {
 
 	actorURI := fixturePeerAndActor(t, ctx, pool)
 	key := randBytes(t, 32)
-	if changed, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1); err != nil || !changed {
+	if changed, _, _, err := h.SetEncryptionKey(ctx, actorURI, key, 1, nil); err != nil || !changed {
 		t.Fatalf("Set: changed=%v err=%v", changed, err)
 	}
 	got, err := h.GetEncryptionKey(ctx, actorURI)

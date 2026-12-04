@@ -32,7 +32,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -515,26 +514,54 @@ func TestKeyHistorySweep_CompetingSweepersKeepCurrentRows(t *testing.T) {
 		mine = append(mine, pair{uri, lt})
 	}
 	f.setSwitch(`true`)
+	// Each worker sweeps until it has completed two passes, within one
+	// bounded wait. A tick that meets the advisory lock held by another
+	// worker reports Busy, possibly after committing some chunks; that is
+	// normal contention, so the worker waits briefly (cancellably) and
+	// tries again rather than spending a fixed attempt budget. A real error
+	// stops every worker; the deadline fails with each worker's counts.
+	const limit = 90 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), limit)
+	defer cancel()
+	start := time.Now()
 	var wg sync.WaitGroup
-	errs := make(chan error, 64)
+	errs := make(chan error, 3)
 	for w := range 3 {
 		s := newTestSweeper(pool, KeyHistorySweepConfig{ChunkActors: 3, MaxChunks: 2})
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			passes := 0
-			for i := 0; i < 400 && passes < 2; i++ {
-				r := s.SweepOnce(t.Context())
-				if r.Err != nil {
-					errs <- fmt.Errorf("worker %d: %w", w, r.Err)
-					return
-				}
+			var ticks, busy, chunks, passes int
+			for {
+				r := s.SweepOnce(ctx)
+				ticks++
+				chunks += r.Chunks
 				if r.PassComplete {
 					passes++
 				}
-			}
-			if passes < 2 {
-				errs <- fmt.Errorf("worker %d completed %d passes", w, passes)
+				if passes >= 2 {
+					return
+				}
+				if err := ctx.Err(); err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
+						errs <- fmt.Errorf("worker %d: %d of 2 passes within %s (ticks %d, busy %d, committed chunks %d)",
+							w, passes, limit, ticks, busy, chunks)
+					}
+					return // canceled: another worker already reported its error
+				}
+				if r.Err != nil {
+					errs <- fmt.Errorf("worker %d: tick %d after %s (passes %d, busy %d, committed chunks %d): %w",
+						w, ticks, time.Since(start).Round(time.Millisecond), passes, busy, chunks, r.Err)
+					cancel()
+					return
+				}
+				if r.Busy {
+					busy++
+					select {
+					case <-ctx.Done():
+					case <-time.After(10 * time.Millisecond):
+					}
+				}
 			}
 		}()
 	}
@@ -771,16 +798,22 @@ func TestKeyHistorySweep_CancelledChunkRollsBackWithoutProgress(t *testing.T) {
 func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 	pool := sweepPool(t)
 	f := newSweepFixture(t, pool)
-	// A representative population: 600 actors, three rows each, one stale.
-	batch := &pgx.Batch{}
-	for i := range 600 {
-		uri := fmt.Sprintf("%splan-%04d", f.prefix, i)
-		batch.Queue(`INSERT INTO federation_remote_actors (actor_uri, peer_id, display_name, avatar_url) VALUES ($1, $2, '', '')`, uri, f.peer)
-	}
-	if err := pool.SendBatch(t.Context(), batch).Close(); err != nil {
+	ctx := t.Context()
+	// A 250-actor chunk in a substantially larger population: 20,000
+	// actors, three observation rows each, one of them stale. With the
+	// chunk a small share of the actors (1.25%), reading it in keyset order
+	// through the primary key is clearly cheaper than a full scan and sort.
+	// A chunk that is most of a small table (250 of 600 before) is a near
+	// tie the planner may decide either way once a reused database holds
+	// dead rows, so that fixture tested the database's history, not the
+	// query. The fixture is generated set-based, in two statements.
+	const population, chunk = 20000, 250
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_remote_actors (actor_uri, peer_id, display_name, avatar_url)
+		SELECT $1 || 'plan-' || lpad(g::text, 6, '0'), $2, '', '' FROM generate_series(0, $3 - 1) AS g`,
+		f.prefix, f.peer, population); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(t.Context(), `INSERT INTO federation_remote_encryption_key_observations
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_remote_encryption_key_observations
 		(actor_uri, key_lifetime, peer_id, version, public_key, first_source, first_observed_at, last_observed_at)
 		SELECT a.actor_uri, l.lt, a.peer_id, l.v, decode(repeat('ab', 32), 'hex'), 'inline', now(), now()
 		  FROM federation_remote_actors a
@@ -788,15 +821,25 @@ func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 		 WHERE a.peer_id = $1`, f.peer); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(t.Context(), `ANALYZE federation_remote_actors, federation_remote_encryption_key_observations`); err != nil {
+	if _, err := pool.Exec(ctx, `ANALYZE federation_remote_actors, federation_remote_encryption_key_observations`); err != nil {
 		t.Fatal(err)
 	}
-	tx, err := pool.Begin(t.Context())
+	// Fixture sizes and the statistics the planner sees, for diagnosis.
+	var stats string
+	if err := pool.QueryRow(ctx, `SELECT format('fixture actors=%s observations=%s; actor table relpages=%s reltuples=%s dead=%s actor_uri correlation=%s',
+		(SELECT count(*) FROM federation_remote_actors WHERE peer_id = $1),
+		(SELECT count(*) FROM federation_remote_encryption_key_observations WHERE peer_id = $1),
+		c.relpages, c.reltuples::bigint, s.n_dead_tup,
+		(SELECT correlation FROM pg_stats WHERE tablename = 'federation_remote_actors' AND attname = 'actor_uri'))
+		FROM pg_class c JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE c.relname = 'federation_remote_actors'`, f.peer).Scan(&stats); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	rs, err := tx.Query(t.Context(), `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) `+sweepStaleKeyObservations, f.prefix, int32(250))
+	rs, err := tx.Query(ctx, `EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) `+sweepStaleKeyObservations, f.prefix, int32(chunk))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -809,16 +852,31 @@ func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 		plan = append(plan, line)
 	}
 	rs.Close()
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
 	text := strings.Join(plan, "\n")
-	t.Logf("sweep chunk plan (250 actors after %d inserted, rolled back):\n%s", 600, text)
+	t.Logf("sweep chunk plan (%d actors of %d, rolled back; %s):\n%s", chunk, population, stats, text)
 	if !strings.Contains(text, "federation_remote_actors_pkey") {
-		t.Fatalf("the actor keyset does not use federation_remote_actors_pkey:\n%s", text)
+		t.Fatalf("the actor keyset does not use federation_remote_actors_pkey (%s):\n%s", stats, text)
 	}
 	if strings.Contains(text, "Seq Scan on federation_remote_actors") {
-		t.Fatalf("sequential scan of the actor table:\n%s", text)
+		t.Fatalf("sequential scan of the actor table (%s):\n%s", stats, text)
 	}
 	if !strings.Contains(text, "federation_remote_encryption_key_observations_pkey") && !strings.Contains(text, "Seq Scan on federation_remote_encryption_key_observations") {
 		t.Fatalf("unexpected ledger access:\n%s", text)
+	}
+	// The analyzed chunk did its work at the intended scale: inside the
+	// same transaction, exactly the first 250 actors lost their stale row
+	// and every other row is still there.
+	var stale, total int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE o.key_lifetime <> a.key_lifetime), count(*)
+		FROM federation_remote_encryption_key_observations o JOIN federation_remote_actors a USING (actor_uri)
+		WHERE a.peer_id = $1`, f.peer).Scan(&stale, &total); err != nil {
+		t.Fatal(err)
+	}
+	if stale != population-chunk || total != 3*population-chunk {
+		t.Fatalf("after the analyzed chunk: %d stale of %d rows, want %d of %d:\n%s", stale, total, population-chunk, 3*population-chunk, text)
 	}
 }
 
