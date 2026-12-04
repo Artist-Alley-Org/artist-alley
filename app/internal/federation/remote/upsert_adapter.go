@@ -19,6 +19,7 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"github.com/google/uuid"
@@ -85,7 +86,8 @@ func (u *Upserter) Upsert(
 		return nil
 	}
 
-	changed, prevVersion, err := u.handler.SetEncryptionKey(ctx, actorURI, encKey.PublicKey, encKey.Version)
+	changed, prevVersion, ledger, err := u.handler.SetEncryptionKey(ctx, actorURI, encKey.PublicKey, encKey.Version, encKey.Verified)
+	u.reportLedger(ctx, actorURI, peerID, encKey.Version, ledger)
 	if err != nil {
 		// Most likely cause: ErrNoActor (the display upsert
 		// above should have created the row, so this is rare —
@@ -93,10 +95,22 @@ func (u *Upserter) Upsert(
 		// two queries). Log + swallow so the activity dispatch
 		// still succeeds.
 		if u.logger != nil {
-			u.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.remote_actor.encryption_key_set.error",
-				slog.String("actor", actorURI),
-				slog.String("err", err.Error()),
-			)
+			if reason, class := ledger.failure(); reason != "" {
+				// A key history savepoint or a commit carrying the
+				// ledger's work failed (#1581): fixed values only, never
+				// the error text, which can carry raw database or
+				// transport detail.
+				u.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.remote_actor.encryption_key_set.error",
+					slog.String("reason", reason),
+					slog.String("error_class", class),
+					slog.Bool("current_key_refused", errors.Is(err, ErrEncryptionKeyVersionConflict)),
+				)
+			} else {
+				u.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.remote_actor.encryption_key_set.error",
+					slog.String("actor", actorURI),
+					slog.String("err", err.Error()),
+				)
+			}
 		}
 		return nil
 	}
@@ -105,6 +119,35 @@ func (u *Upserter) Upsert(
 		u.recorder.FederationRemoteActorKeyUpdated(ctx, actorURI, peerID.String(), prevVersion, encKey.Version)
 	}
 	return nil
+}
+
+// reportLedger logs the inline writer's outcome (#1581) with fixed values
+// only (no actor, key bytes or raw error text), and audits a ledger
+// conflict once its commit is confirmed. Nothing is reported for an
+// envelope without a stored capture.
+func (u *Upserter) reportLedger(ctx context.Context, actorURI string, peerID uuid.UUID, version int32, ledger LedgerResult) {
+	if ledger.Outcome == LedgerNone {
+		return
+	}
+	if u.logger != nil {
+		level := slog.LevelDebug
+		switch {
+		case ledger.Outcome == LedgerRolledBack, ledger.Outcome == LedgerSavepointFailed, ledger.Outcome == LedgerRollbackFailed,
+			ledger.Outcome == LedgerConflict, ledger.Commit == CommitRolledBack, ledger.Commit == CommitUnknown:
+			level = slog.LevelWarn
+		}
+		u.logger.LogAttrs(ctx, level, "inbox.remote_actor.key_history",
+			slog.String("outcome", string(ledger.Outcome)),
+			slog.String("commit", string(ledger.Commit)),
+			slog.Int64("cleaned", ledger.Cleaned),
+			slog.Bool("pruned", ledger.Pruned),
+			slog.String("error_class", ledger.ErrorClass),
+			slog.String("commit_error_class", ledger.CommitErrorClass),
+		)
+	}
+	if ledger.Outcome == LedgerConflict && ledger.Commit == CommitConfirmed && u.recorder != nil {
+		u.recorder.FederationRemoteActorKeyObservationConflict(ctx, actorURI, peerID.String(), version)
+	}
 }
 
 // Compile-time check: a future drift in the inbox.RemoteActorUpserter

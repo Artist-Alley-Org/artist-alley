@@ -26,6 +26,55 @@ func (q *Queries) CountRemoteActorsMissingEncryptionKey(ctx context.Context) (in
 	return count, err
 }
 
+const deleteEarlierLifetimeKeyObservations = `-- name: DeleteEarlierLifetimeKeyObservations :execrows
+
+DELETE FROM federation_remote_encryption_key_observations
+ WHERE actor_uri = $1
+   AND key_lifetime <> $2
+`
+
+type DeleteEarlierLifetimeKeyObservationsParams struct {
+	ActorUri    string
+	KeyLifetime int64
+}
+
+// --- #1581 inline observation writer (milestone 3b, ADR 0105 proposed) ---
+// Every statement below runs inside SetEncryptionKey's transaction, in a
+// savepoint, while that transaction holds the actor row lock taken by
+// LockRemoteActorEncryptionKey. Every ledger writer serialises on that lock,
+// and the stale-lifetime sweep skips a locked actor.
+// Atomic cleanup before any insert: the actor's rows of every lifetime
+// other than the locked row's current one.
+func (q *Queries) DeleteEarlierLifetimeKeyObservations(ctx context.Context, arg DeleteEarlierLifetimeKeyObservationsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteEarlierLifetimeKeyObservations, arg.ActorUri, arg.KeyLifetime)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteKeyObservation = `-- name: DeleteKeyObservation :execrows
+DELETE FROM federation_remote_encryption_key_observations
+ WHERE actor_uri = $1
+   AND key_lifetime = $2
+   AND version = $3
+`
+
+type DeleteKeyObservationParams struct {
+	ActorUri    string
+	KeyLifetime int64
+	Version     int32
+}
+
+// The one row the cap prunes.
+func (q *Queries) DeleteKeyObservation(ctx context.Context, arg DeleteKeyObservationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteKeyObservation, arg.ActorUri, arg.KeyLifetime, arg.Version)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getKeyHistorySwitch = `-- name: GetKeyHistorySwitch :one
 
 SELECT value FROM system_config WHERE key = $1
@@ -129,6 +178,89 @@ func (q *Queries) GetRemoteActorSigningKey(ctx context.Context, actorUri string)
 		&i.KeyLifetime,
 	)
 	return i, err
+}
+
+const insertInlineKeyObservation = `-- name: InsertInlineKeyObservation :exec
+INSERT INTO federation_remote_encryption_key_observations (
+    actor_uri, key_lifetime, peer_id, version, public_key,
+    first_source, first_observed_at, last_observed_at
+) VALUES (
+    $1, $2, $3, $4, $5,
+    'inline', $6, $6
+)
+`
+
+type InsertInlineKeyObservationParams struct {
+	ActorUri    string
+	KeyLifetime int64
+	PeerID      pgtype.UUID
+	Version     int32
+	PublicKey   []byte
+	ObservedAt  pgtype.Timestamptz
+}
+
+// A first inline observation of (actor, lifetime, version): both observed
+// times are the envelope's receipt time; the list fields stay NULL.
+func (q *Queries) InsertInlineKeyObservation(ctx context.Context, arg InsertInlineKeyObservationParams) error {
+	_, err := q.db.Exec(ctx, insertInlineKeyObservation,
+		arg.ActorUri,
+		arg.KeyLifetime,
+		arg.PeerID,
+		arg.Version,
+		arg.PublicKey,
+		arg.ObservedAt,
+	)
+	return err
+}
+
+const listLifetimeKeyObservations = `-- name: ListLifetimeKeyObservations :many
+SELECT version, public_key, first_source, last_listed_at, delisted_at
+  FROM federation_remote_encryption_key_observations
+ WHERE actor_uri = $1
+   AND key_lifetime = $2
+ ORDER BY version
+`
+
+type ListLifetimeKeyObservationsParams struct {
+	ActorUri    string
+	KeyLifetime int64
+}
+
+type ListLifetimeKeyObservationsRow struct {
+	Version      int32
+	PublicKey    []byte
+	FirstSource  string
+	LastListedAt pgtype.Timestamptz
+	DelistedAt   pgtype.Timestamptz
+}
+
+// The retained rows of one actor and lifetime (at most the 64-row cap),
+// with the fields the prune order and protection need. Never key material
+// beyond the stored bytes compared for a same-version conflict.
+func (q *Queries) ListLifetimeKeyObservations(ctx context.Context, arg ListLifetimeKeyObservationsParams) ([]ListLifetimeKeyObservationsRow, error) {
+	rows, err := q.db.Query(ctx, listLifetimeKeyObservations, arg.ActorUri, arg.KeyLifetime)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListLifetimeKeyObservationsRow
+	for rows.Next() {
+		var i ListLifetimeKeyObservationsRow
+		if err := rows.Scan(
+			&i.Version,
+			&i.PublicKey,
+			&i.FirstSource,
+			&i.LastListedAt,
+			&i.DelistedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listRemoteActorsByPeer = `-- name: ListRemoteActorsByPeer :many
@@ -361,6 +493,36 @@ func (q *Queries) SweepStaleKeyObservations(ctx context.Context, arg SweepStaleK
 	var i SweepStaleKeyObservationsRow
 	err := row.Scan(&i.LastActor, &i.Actors, &i.Deleted)
 	return i, err
+}
+
+const touchKeyObservation = `-- name: TouchKeyObservation :execrows
+UPDATE federation_remote_encryption_key_observations
+   SET last_observed_at = $1
+ WHERE actor_uri = $2
+   AND key_lifetime = $3
+   AND version = $4
+   AND last_observed_at < $1
+`
+
+type TouchKeyObservationParams struct {
+	ObservedAt  pgtype.Timestamptz
+	ActorUri    string
+	KeyLifetime int64
+	Version     int32
+}
+
+// A repeat with the same bytes: last_observed_at moves only forward.
+func (q *Queries) TouchKeyObservation(ctx context.Context, arg TouchKeyObservationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, touchKeyObservation,
+		arg.ObservedAt,
+		arg.ActorUri,
+		arg.KeyLifetime,
+		arg.Version,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertRemoteActor = `-- name: UpsertRemoteActor :one

@@ -166,3 +166,53 @@ WITH chunk AS (
 SELECT COALESCE((SELECT max(chunk.actor_uri) FROM chunk), '')::text AS last_actor,
        (SELECT count(*) FROM chunk)::bigint AS actors,
        (SELECT count(*) FROM stale)::bigint AS deleted;
+
+-- --- #1581 inline observation writer (milestone 3b, ADR 0105 proposed) ---
+-- Every statement below runs inside SetEncryptionKey's transaction, in a
+-- savepoint, while that transaction holds the actor row lock taken by
+-- LockRemoteActorEncryptionKey. Every ledger writer serialises on that lock,
+-- and the stale-lifetime sweep skips a locked actor.
+
+-- name: DeleteEarlierLifetimeKeyObservations :execrows
+-- Atomic cleanup before any insert: the actor's rows of every lifetime
+-- other than the locked row's current one.
+DELETE FROM federation_remote_encryption_key_observations
+ WHERE actor_uri = $1
+   AND key_lifetime <> $2;
+
+-- name: ListLifetimeKeyObservations :many
+-- The retained rows of one actor and lifetime (at most the 64-row cap),
+-- with the fields the prune order and protection need. Never key material
+-- beyond the stored bytes compared for a same-version conflict.
+SELECT version, public_key, first_source, last_listed_at, delisted_at
+  FROM federation_remote_encryption_key_observations
+ WHERE actor_uri = $1
+   AND key_lifetime = $2
+ ORDER BY version;
+
+-- name: InsertInlineKeyObservation :exec
+-- A first inline observation of (actor, lifetime, version): both observed
+-- times are the envelope's receipt time; the list fields stay NULL.
+INSERT INTO federation_remote_encryption_key_observations (
+    actor_uri, key_lifetime, peer_id, version, public_key,
+    first_source, first_observed_at, last_observed_at
+) VALUES (
+    sqlc.arg(actor_uri), sqlc.arg(key_lifetime), sqlc.arg(peer_id), sqlc.arg(version), sqlc.arg(public_key),
+    'inline', sqlc.arg(observed_at), sqlc.arg(observed_at)
+);
+
+-- name: TouchKeyObservation :execrows
+-- A repeat with the same bytes: last_observed_at moves only forward.
+UPDATE federation_remote_encryption_key_observations
+   SET last_observed_at = sqlc.arg(observed_at)
+ WHERE actor_uri = sqlc.arg(actor_uri)
+   AND key_lifetime = sqlc.arg(key_lifetime)
+   AND version = sqlc.arg(version)
+   AND last_observed_at < sqlc.arg(observed_at);
+
+-- name: DeleteKeyObservation :execrows
+-- The one row the cap prunes.
+DELETE FROM federation_remote_encryption_key_observations
+ WHERE actor_uri = $1
+   AND key_lifetime = $2
+   AND version = $3;
