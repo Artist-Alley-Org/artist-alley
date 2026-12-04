@@ -211,6 +211,7 @@ type apiServer struct {
 	metadataWork      *assetsend.MetadataWorkRunner // #1577: processes queued metadata work under Server.Run
 	outboxAdmin       *outbox.AdminHandler
 	userKeysSweeper   *userkeys.Sweeper
+	keyHistorySweeper *remote.KeyHistorySweeper // #1581 stale-lifetime sweep (ADR 0105 proposed); inert unless the history switch is JSON true
 	userKeysAdmin     *userkeys.AdminHandler
 	capabilitySweeper *auth.CapabilitySweeper
 	// schemaImportSweeper erases expired schema-import previews (#1576).
@@ -1372,6 +1373,11 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// lands alongside the existing federation audit events.
 	remoteHandler := remote.NewHandler(pool, logger, cacheReg)
 	s.inboxDispatcher.SetRemoteActorUpserter(remote.NewUpserter(pool, remoteHandler, auditRec, logger))
+	// #1581 stale-lifetime sweep of the remote key observation ledger:
+	// a boot tick, then hourly, bounded per tick and per chunk. It reads
+	// the history switch each tick and does nothing unless the switch is
+	// JSON true. Goroutine starts in Server.Run.
+	s.keyHistorySweeper = remote.NewKeyHistorySweeper(pool, logger, remote.DefaultKeyHistorySweepConfig())
 	s.inboxDispatcher.SetRegistry(inbox.BuildRegistry(s.inboxDispatcher, logger))
 	// #1571: the inbound grant record. aa:Share / aa:Unshare from a peer
 	// that negotiated share-lifecycle-1 are applied to it; the #72

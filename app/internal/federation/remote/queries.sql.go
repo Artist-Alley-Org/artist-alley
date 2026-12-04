@@ -26,6 +26,22 @@ func (q *Queries) CountRemoteActorsMissingEncryptionKey(ctx context.Context) (in
 	return count, err
 }
 
+const getKeyHistorySwitch = `-- name: GetKeyHistorySwitch :one
+
+SELECT value FROM system_config WHERE key = $1
+`
+
+// --- #1581 stale-lifetime sweep (milestone 3b, ADR 0105 proposed) -------
+// The shared history switch (federation.remote_actors.key_history_enabled).
+// Only the JSON value true enables history; the caller decides that from
+// the raw value. pgx.ErrNoRows means the switch is absent, which is off.
+func (q *Queries) GetKeyHistorySwitch(ctx context.Context, key string) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getKeyHistorySwitch, key)
+	var value []byte
+	err := row.Scan(&value)
+	return value, err
+}
+
 const getRemoteActor = `-- name: GetRemoteActor :one
 SELECT actor_uri, peer_id, display_name, avatar_url,
        first_seen_at, last_seen_at, updated_at
@@ -293,6 +309,58 @@ func (q *Queries) SetRemoteActorEncryptionKey(ctx context.Context, arg SetRemote
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const sweepStaleKeyObservations = `-- name: SweepStaleKeyObservations :one
+WITH chunk AS (
+    SELECT actor_uri, key_lifetime
+      FROM federation_remote_actors
+     WHERE actor_uri > $1::text
+     ORDER BY actor_uri
+     LIMIT $2::int
+       FOR KEY SHARE SKIP LOCKED
+), stale AS (
+    DELETE FROM federation_remote_encryption_key_observations o
+     USING chunk c
+     WHERE o.actor_uri = c.actor_uri
+       AND o.key_lifetime <> c.key_lifetime
+    RETURNING o.actor_uri
+)
+SELECT COALESCE((SELECT max(chunk.actor_uri) FROM chunk), '')::text AS last_actor,
+       (SELECT count(*) FROM chunk)::bigint AS actors,
+       (SELECT count(*) FROM stale)::bigint AS deleted
+`
+
+type SweepStaleKeyObservationsParams struct {
+	AfterActor  string
+	ChunkActors int32
+}
+
+type SweepStaleKeyObservationsRow struct {
+	LastActor string
+	Actors    int64
+	Deleted   int64
+}
+
+// One chunk of the stale-lifetime sweep, in one statement and so one
+// snapshot: the next actors after the keyset cursor, in actor_uri order,
+// and the observations of those actors whose key_lifetime differs from
+// the actor row's lifetime as this statement sees it. Rows of the actor's
+// current lifetime, rows written after the snapshot and the list state are
+// never touched.
+//
+// FOR KEY SHARE SKIP LOCKED skips an actor whose row a writer holds
+// FOR UPDATE (that writer cleans the same actor in its own transaction;
+// otherwise the next pass revisits it) and does not block the display
+// upsert or pin, which never change actor_uri. LIMIT counts only the rows
+// actually locked, so fewer than chunk_actors means the end of the
+// keyspace was reached. The caller takes the actor table first (parent
+// before ledger), matching the writer and the 00111 down.
+func (q *Queries) SweepStaleKeyObservations(ctx context.Context, arg SweepStaleKeyObservationsParams) (SweepStaleKeyObservationsRow, error) {
+	row := q.db.QueryRow(ctx, sweepStaleKeyObservations, arg.AfterActor, arg.ChunkActors)
+	var i SweepStaleKeyObservationsRow
+	err := row.Scan(&i.LastActor, &i.Actors, &i.Deleted)
+	return i, err
 }
 
 const upsertRemoteActor = `-- name: UpsertRemoteActor :one
