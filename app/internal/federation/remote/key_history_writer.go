@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Kenneth Blossom
 
-// #1581 (ADR 0105, proposed), milestone 3b: the inline observation writer.
+// #1581 (ADR 0105, accepted), milestone 3b: the inline observation writer.
 //
 // It runs inside SetEncryptionKey's transaction, after the actor row is
 // locked and the current-key decision is made, and only for an envelope
@@ -11,7 +11,8 @@
 //  1. read the shared history switch; only the JSON value true goes on;
 //  2. require the locked row's lifetime, pinned signing key and peer to
 //     equal the capture; otherwise run no ledger statement;
-//  3. delete the actor's rows of every earlier lifetime (atomic cleanup);
+//  3. delete the actor's rows of every earlier lifetime (atomic cleanup),
+//     observations and list state alike (ADR 0105, milestone 4);
 //  4. record the observation: a repeat moves last_observed_at forward; the
 //     same version with different bytes is a conflict and changes nothing;
 //     a new version is inserted, under the 64-row cap.
@@ -24,7 +25,8 @@
 // never listed, then the rest, lowest version first within each group. If
 // the incoming row ranks first it is skipped; otherwise the first-ranked
 // row is deleted and the incoming row inserted. No timestamp orders
-// anything. List state is never touched.
+// anything. The current lifetime's list state is never touched; only list
+// state of earlier lifetimes is removed, by the cleanup in step 3.
 //
 // Failures: any ledger error, the switch read included, is rolled back to
 // the savepoint; only after that rollback is confirmed does the caller go
@@ -117,8 +119,12 @@ type LedgerResult struct {
 	// Ran reports that the switch was on and the binding matched, so the
 	// ledger statements ran and their savepoint was released.
 	Ran bool
-	// Cleaned counts rows of earlier lifetimes deleted for this actor.
+	// Cleaned counts observation rows of earlier lifetimes deleted for this
+	// actor.
 	Cleaned int64
+	// CleanedLists counts list-state rows of earlier lifetimes deleted for
+	// this actor; a count only.
+	CleanedLists int64
 	// Pruned reports that the cap deleted one retained row.
 	Pruned bool
 	// Commit is the transaction's commit state.
@@ -266,6 +272,11 @@ func ledgerWork(ctx context.Context, sp pgx.Tx, actorURI string, key []byte, ver
 	res := LedgerResult{Ran: true}
 	lifetime := locked.KeyLifetime
 	if res.Cleaned, err = q.DeleteEarlierLifetimeKeyObservations(ctx, DeleteEarlierLifetimeKeyObservationsParams{
+		ActorUri: actorURI, KeyLifetime: lifetime,
+	}); err != nil {
+		return LedgerResult{}, err
+	}
+	if res.CleanedLists, err = q.DeleteEarlierLifetimeKeyLists(ctx, DeleteEarlierLifetimeKeyListsParams{
 		ActorUri: actorURI, KeyLifetime: lifetime,
 	}); err != nil {
 		return LedgerResult{}, err
