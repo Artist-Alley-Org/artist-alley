@@ -105,6 +105,29 @@ func (q *Queries) CountRemoteActorsMissingEncryptionKey(ctx context.Context) (in
 	return count, err
 }
 
+const deleteEarlierLifetimeKeyLists = `-- name: DeleteEarlierLifetimeKeyLists :execrows
+DELETE FROM federation_remote_encryption_key_lists
+ WHERE actor_uri = $1
+   AND key_lifetime <> $2
+`
+
+type DeleteEarlierLifetimeKeyListsParams struct {
+	ActorUri    string
+	KeyLifetime int64
+}
+
+// The same atomic cleanup for list state (ADR 0105, milestone 4): the
+// actor's list-state rows of every lifetime other than the locked row's
+// current one, in the same savepoint as the observation cleanup. The
+// current lifetime's list state is never touched.
+func (q *Queries) DeleteEarlierLifetimeKeyLists(ctx context.Context, arg DeleteEarlierLifetimeKeyListsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteEarlierLifetimeKeyLists, arg.ActorUri, arg.KeyLifetime)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteEarlierLifetimeKeyObservations = `-- name: DeleteEarlierLifetimeKeyObservations :execrows
 
 DELETE FROM federation_remote_encryption_key_observations
@@ -536,10 +559,17 @@ WITH chunk AS (
      WHERE o.actor_uri = c.actor_uri
        AND o.key_lifetime <> c.key_lifetime
     RETURNING o.actor_uri
+), stale_lists AS (
+    DELETE FROM federation_remote_encryption_key_lists l
+     USING chunk c
+     WHERE l.actor_uri = c.actor_uri
+       AND l.key_lifetime <> c.key_lifetime
+    RETURNING l.actor_uri
 )
 SELECT COALESCE((SELECT max(chunk.actor_uri) FROM chunk), '')::text AS last_actor,
        (SELECT count(*) FROM chunk)::bigint AS actors,
-       (SELECT count(*) FROM stale)::bigint AS deleted
+       (SELECT count(*) FROM stale)::bigint AS deleted,
+       (SELECT count(*) FROM stale_lists)::bigint AS deleted_lists
 `
 
 type SweepStaleKeyObservationsParams struct {
@@ -548,17 +578,20 @@ type SweepStaleKeyObservationsParams struct {
 }
 
 type SweepStaleKeyObservationsRow struct {
-	LastActor string
-	Actors    int64
-	Deleted   int64
+	LastActor    string
+	Actors       int64
+	Deleted      int64
+	DeletedLists int64
 }
 
 // One chunk of the stale-lifetime sweep, in one statement and so one
 // snapshot: the next actors after the keyset cursor, in actor_uri order,
-// and the observations of those actors whose key_lifetime differs from
-// the actor row's lifetime as this statement sees it. Rows of the actor's
-// current lifetime, rows written after the snapshot and the list state are
-// never touched.
+// then the observations and the list state of those actors whose
+// key_lifetime differs from the actor row's lifetime as this statement
+// sees it (ADR 0105, milestone 4: list state is swept with the
+// observations). Rows of the actor's current lifetime in either table and
+// rows written after the snapshot are never touched. deleted counts
+// observations only; deleted_lists counts list-state rows.
 //
 // FOR KEY SHARE SKIP LOCKED skips an actor whose row a writer holds
 // FOR UPDATE (that writer cleans the same actor in its own transaction;
@@ -570,7 +603,12 @@ type SweepStaleKeyObservationsRow struct {
 func (q *Queries) SweepStaleKeyObservations(ctx context.Context, arg SweepStaleKeyObservationsParams) (SweepStaleKeyObservationsRow, error) {
 	row := q.db.QueryRow(ctx, sweepStaleKeyObservations, arg.AfterActor, arg.ChunkActors)
 	var i SweepStaleKeyObservationsRow
-	err := row.Scan(&i.LastActor, &i.Actors, &i.Deleted)
+	err := row.Scan(
+		&i.LastActor,
+		&i.Actors,
+		&i.Deleted,
+		&i.DeletedLists,
+	)
 	return i, err
 }
 

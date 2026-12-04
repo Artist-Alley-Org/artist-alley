@@ -138,6 +138,38 @@ func (f *sweepFixture) observe(uri string, lifetime int64, version int32) {
 	}
 }
 
+// list inserts one list-state row for (uri, lifetime).
+func (f *sweepFixture) list(uri string, lifetime int64) {
+	f.t.Helper()
+	if _, err := f.pool.Exec(f.t.Context(), `INSERT INTO federation_remote_encryption_key_lists
+		(actor_uri, key_lifetime, peer_id, last_list_token, last_list_received_at)
+		VALUES ($1, $2, $3, 1, now())`, uri, lifetime, f.peer); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// listLifetimes returns the lifetimes holding list state for uri.
+func (f *sweepFixture) listLifetimes(uri string) map[int64]bool {
+	f.t.Helper()
+	rs, err := f.pool.Query(f.t.Context(), `SELECT key_lifetime FROM federation_remote_encryption_key_lists WHERE actor_uri = $1`, uri)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer rs.Close()
+	out := map[int64]bool{}
+	for rs.Next() {
+		var lt int64
+		if err := rs.Scan(&lt); err != nil {
+			f.t.Fatal(err)
+		}
+		out[lt] = true
+	}
+	if err := rs.Err(); err != nil {
+		f.t.Fatal(err)
+	}
+	return out
+}
+
 // rows returns the (lifetime, version) pairs held for uri.
 func (f *sweepFixture) rows(uri string) map[[2]int64]bool {
 	f.t.Helper()
@@ -233,7 +265,7 @@ func assertFixedReasonLog(t *testing.T, logs string, err error, reason, detail s
 				continue
 			}
 			switch k {
-			case "time", "level", "msg", "reason", "sqlstate", "error_class", "chunks", "actors", "deleted", "pass_complete", "timeouts":
+			case "time", "level", "msg", "reason", "sqlstate", "error_class", "chunks", "actors", "deleted", "lists_deleted", "pass_complete", "timeouts":
 			default:
 				t.Fatalf("unexpected log attribute %q in %q", k, line)
 			}
@@ -269,6 +301,8 @@ func TestKeyHistorySweep_SwitchOnlyJSONTrue(t *testing.T) {
 	uri, lt := f.actor("switch")
 	f.observe(uri, staleLifetime(lt, 1), 1)
 	f.observe(uri, lt, 1)
+	f.list(uri, staleLifetime(lt, 1))
+	f.list(uri, lt)
 	s := newTestSweeper(pool, KeyHistorySweepConfig{})
 
 	f.clearSwitch()
@@ -284,6 +318,9 @@ func TestKeyHistorySweep_SwitchOnlyJSONTrue(t *testing.T) {
 	if got := f.rows(uri); len(got) != 2 {
 		t.Fatalf("rows touched while disabled: %v", got)
 	}
+	if got := f.listLifetimes(uri); len(got) != 2 {
+		t.Fatalf("list state touched while disabled: %v", got)
+	}
 	f.setSwitch(`true`)
 	r := drain(t, s, 50)
 	last := r[len(r)-1]
@@ -292,6 +329,9 @@ func TestKeyHistorySweep_SwitchOnlyJSONTrue(t *testing.T) {
 	}
 	if got := f.rows(uri); len(got) != 1 || !got[[2]int64{lt, 1}] {
 		t.Fatalf("after sweep: %v, want only the current-lifetime row", got)
+	}
+	if got := f.listLifetimes(uri); len(got) != 1 || !got[lt] {
+		t.Fatalf("list state after sweep: %v, want only the current lifetime", got)
 	}
 }
 
@@ -364,7 +404,7 @@ func TestKeyHistorySweep_LookupErrorSkipsTick(t *testing.T) {
 	}
 }
 
-func TestKeyHistorySweep_StaleRowsOnlyAndListStateKept(t *testing.T) {
+func TestKeyHistorySweep_StaleObservationsAndListStateOnly(t *testing.T) {
 	pool := sweepPool(t)
 	f := newSweepFixture(t, pool)
 	a, la := f.actor("a")
@@ -374,19 +414,25 @@ func TestKeyHistorySweep_StaleRowsOnlyAndListStateKept(t *testing.T) {
 	f.observe(a, staleLifetime(la, 1), 1)
 	f.observe(a, staleLifetime(la, 2), 3)
 	f.observe(b, lb, 7)
-	// List state of an earlier lifetime: the sweep never touches it.
-	if _, err := pool.Exec(t.Context(), `INSERT INTO federation_remote_encryption_key_lists (actor_uri, key_lifetime, peer_id, last_list_token, last_list_received_at)
-		VALUES ($1, $2, $3, 1, now())`, a, staleLifetime(la, 1), f.peer); err != nil {
-		t.Fatal(err)
-	}
+	// List state of two earlier lifetimes and of the current one: the sweep
+	// removes the earlier ones with the stale observations and keeps the
+	// current one (ADR 0105, milestone 4).
+	f.list(a, staleLifetime(la, 1))
+	f.list(a, staleLifetime(la, 2))
+	f.list(a, la)
+	f.list(b, lb)
 	f.setSwitch(`true`)
 	res := drain(t, newTestSweeper(pool, KeyHistorySweepConfig{}), 50)
-	var deleted int64
+	var deleted, listsDeleted int64
 	for _, r := range res {
 		deleted += r.Deleted
+		listsDeleted += r.ListsDeleted
 	}
 	if deleted < 2 {
 		t.Fatalf("deleted %d rows, want at least this test's 2 stale rows", deleted)
+	}
+	if listsDeleted < 2 {
+		t.Fatalf("deleted %d list-state rows, want at least this test's 2 stale ones", listsDeleted)
 	}
 	if got := f.rows(a); len(got) != 2 || !got[[2]int64{la, 1}] || !got[[2]int64{la, 2}] {
 		t.Fatalf("actor a rows: %v, want the two current-lifetime rows", got)
@@ -394,9 +440,11 @@ func TestKeyHistorySweep_StaleRowsOnlyAndListStateKept(t *testing.T) {
 	if got := f.rows(b); len(got) != 1 || !got[[2]int64{lb, 7}] {
 		t.Fatalf("actor b rows: %v", got)
 	}
-	var lists int
-	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM federation_remote_encryption_key_lists WHERE actor_uri = $1`, a).Scan(&lists); err != nil || lists != 1 {
-		t.Fatalf("list state rows = %d (%v), want 1", lists, err)
+	if got := f.listLifetimes(a); len(got) != 1 || !got[la] {
+		t.Fatalf("actor a list state: %v, want only the current lifetime", got)
+	}
+	if got := f.listLifetimes(b); len(got) != 1 || !got[lb] {
+		t.Fatalf("actor b list state: %v", got)
 	}
 }
 
@@ -586,6 +634,10 @@ func TestKeyHistorySweep_SkipsWriterLockedActorAndRevisitsNextPass(t *testing.T)
 	f.observe(held, staleLifetime(lh, 1), 1)
 	f.observe(free, lf, 1)
 	f.observe(free, staleLifetime(lf, 1), 1)
+	f.list(held, lh)
+	f.list(held, staleLifetime(lh, 1))
+	f.list(free, lf)
+	f.list(free, staleLifetime(lf, 1))
 	f.setSwitch(`true`)
 	s := newTestSweeper(pool, KeyHistorySweepConfig{})
 
@@ -610,8 +662,14 @@ func TestKeyHistorySweep_SkipsWriterLockedActorAndRevisitsNextPass(t *testing.T)
 	if got := f.rows(held); len(got) != 2 {
 		t.Fatalf("held actor rows during its writer's lock: %v, want both kept", got)
 	}
+	if got := f.listLifetimes(held); len(got) != 2 {
+		t.Fatalf("held actor list state during its writer's lock: %v, want both kept", got)
+	}
 	if got := f.rows(free); len(got) != 1 || !got[[2]int64{lf, 1}] {
 		t.Fatalf("free actor rows: %v", got)
+	}
+	if got := f.listLifetimes(free); len(got) != 1 || !got[lf] {
+		t.Fatalf("free actor list state: %v", got)
 	}
 	if err := writer.Rollback(t.Context()); err != nil {
 		t.Fatal(err)
@@ -619,6 +677,9 @@ func TestKeyHistorySweep_SkipsWriterLockedActorAndRevisitsNextPass(t *testing.T)
 	drain(t, s, 50)
 	if got := f.rows(held); len(got) != 1 || !got[[2]int64{lh, 1}] {
 		t.Fatalf("held actor rows on the next pass: %v, want only the current row", got)
+	}
+	if got := f.listLifetimes(held); len(got) != 1 || !got[lh] {
+		t.Fatalf("held actor list state on the next pass: %v, want only the current lifetime", got)
 	}
 }
 
@@ -800,7 +861,8 @@ func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 	f := newSweepFixture(t, pool)
 	ctx := t.Context()
 	// A 250-actor chunk in a substantially larger population: 20,000
-	// actors, three observation rows each, one of them stale. With the
+	// actors, three observation rows each, one of them stale, and two
+	// list-state rows each, one current and one stale. With the
 	// chunk a small share of the actors (1.25%), reading it in keyset order
 	// through the primary key is clearly cheaper than a full scan and sort.
 	// A chunk that is most of a small table (250 of 600 before) is a near
@@ -821,14 +883,23 @@ func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 		 WHERE a.peer_id = $1`, f.peer); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `ANALYZE federation_remote_actors, federation_remote_encryption_key_observations`); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_remote_encryption_key_lists
+		(actor_uri, key_lifetime, peer_id, last_list_token, last_list_received_at)
+		SELECT a.actor_uri, l.lt, a.peer_id, 1, now()
+		  FROM federation_remote_actors a
+		 CROSS JOIN LATERAL (VALUES (a.key_lifetime), (a.key_lifetime + 1000000000)) AS l(lt)
+		 WHERE a.peer_id = $1`, f.peer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE federation_remote_actors, federation_remote_encryption_key_observations, federation_remote_encryption_key_lists`); err != nil {
 		t.Fatal(err)
 	}
 	// Fixture sizes and the statistics the planner sees, for diagnosis.
 	var stats string
-	if err := pool.QueryRow(ctx, `SELECT format('fixture actors=%s observations=%s; actor table relpages=%s reltuples=%s dead=%s actor_uri correlation=%s',
+	if err := pool.QueryRow(ctx, `SELECT format('fixture actors=%s observations=%s lists=%s; actor table relpages=%s reltuples=%s dead=%s actor_uri correlation=%s',
 		(SELECT count(*) FROM federation_remote_actors WHERE peer_id = $1),
 		(SELECT count(*) FROM federation_remote_encryption_key_observations WHERE peer_id = $1),
+		(SELECT count(*) FROM federation_remote_encryption_key_lists WHERE peer_id = $1),
 		c.relpages, c.reltuples::bigint, s.n_dead_tup,
 		(SELECT correlation FROM pg_stats WHERE tablename = 'federation_remote_actors' AND attname = 'actor_uri'))
 		FROM pg_class c JOIN pg_stat_user_tables s ON s.relid = c.oid WHERE c.relname = 'federation_remote_actors'`, f.peer).Scan(&stats); err != nil {
@@ -866,6 +937,9 @@ func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 	if !strings.Contains(text, "federation_remote_encryption_key_observations_pkey") && !strings.Contains(text, "Seq Scan on federation_remote_encryption_key_observations") {
 		t.Fatalf("unexpected ledger access:\n%s", text)
 	}
+	if !strings.Contains(text, "federation_remote_encryption_key_lists_pkey") && !strings.Contains(text, "Seq Scan on federation_remote_encryption_key_lists") {
+		t.Fatalf("unexpected list-state access:\n%s", text)
+	}
 	// The analyzed chunk did its work at the intended scale: inside the
 	// same transaction, exactly the first 250 actors lost their stale row
 	// and every other row is still there.
@@ -877,6 +951,17 @@ func TestKeyHistorySweep_QueryPlanIsIndexed(t *testing.T) {
 	}
 	if stale != population-chunk || total != 3*population-chunk {
 		t.Fatalf("after the analyzed chunk: %d stale of %d rows, want %d of %d:\n%s", stale, total, population-chunk, 3*population-chunk, text)
+	}
+	// The same chunk's stale list state went in the same statement; every
+	// current list-state row is still there.
+	var staleLists, totalLists int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE l.key_lifetime <> a.key_lifetime), count(*)
+		FROM federation_remote_encryption_key_lists l JOIN federation_remote_actors a USING (actor_uri)
+		WHERE a.peer_id = $1`, f.peer).Scan(&staleLists, &totalLists); err != nil {
+		t.Fatal(err)
+	}
+	if staleLists != population-chunk || totalLists != 2*population-chunk {
+		t.Fatalf("after the analyzed chunk: %d stale of %d list-state rows, want %d of %d:\n%s", staleLists, totalLists, population-chunk, 2*population-chunk, text)
 	}
 }
 

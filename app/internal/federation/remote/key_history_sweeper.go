@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Kenneth Blossom
 
-// #1581 (ADR 0105, proposed), milestone 3b: the bounded stale-lifetime
-// sweep of the remote encryption key observation ledger.
+// #1581 (ADR 0105, accepted), milestones 3b and 4: the bounded
+// stale-lifetime sweep of the remote encryption key ledger, its observation
+// rows and its list state.
 //
-// An observation row names the actor lifetime it was recorded under.
-// When the actor row's lifetime changes (a peer move, a pin change or
-// clear), earlier rows become invisible to every reader at once; this
-// sweep removes them physically, off the hot path, for actors no writer
-// has touched since. It deletes nothing else: rows of the actor's current
-// lifetime, rows written after a statement's snapshot, and the list state
-// are left alone.
+// An observation row and a list-state row each name the actor lifetime they
+// were recorded under. When the actor row's lifetime changes (a peer move, a
+// pin change or clear), earlier rows become invisible to every reader at
+// once; this sweep removes them physically from both tables, off the hot
+// path, for actors no writer has touched since. Both deletions run in the
+// same statement over the same locked actor chunk, so they share one
+// snapshot and one commit. It deletes nothing else: rows of the actor's
+// current lifetime in either table and rows written after a statement's
+// snapshot are left alone.
 //
 // # Switch
 //
@@ -134,6 +137,9 @@ type KeyHistorySweepResult struct {
 	Actors int64
 	// Deleted is the number of stale observation rows deleted.
 	Deleted int64
+	// ListsDeleted is the number of stale list-state rows deleted; a count
+	// only.
+	ListsDeleted int64
 	// PassComplete reports that this tick reached the end of the keyspace.
 	PassComplete bool
 	// Busy reports that the tick stopped at a busy lock.
@@ -237,6 +243,7 @@ func (s *KeyHistorySweeper) SweepOnce(ctx context.Context) KeyHistorySweepResult
 		res.Chunks++
 		res.Actors += row.Actors
 		res.Deleted += row.Deleted
+		res.ListsDeleted += row.DeletedLists
 		if row.Actors < int64(s.chunk) {
 			// End of the keyspace: the pass is complete. The next tick
 			// starts a new pass; this one does not wrap.
@@ -261,11 +268,12 @@ func (s *KeyHistorySweeper) SweepOnce(ctx context.Context) KeyHistorySweepResult
 	default:
 		res.Outcome = KeyHistorySweepSwept
 	}
-	if s.logger != nil && (res.Deleted > 0 || res.Timeouts > 0) {
+	if s.logger != nil && (res.Deleted > 0 || res.ListsDeleted > 0 || res.Timeouts > 0) {
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "remote.key_history_sweep.tick",
 			slog.Int("chunks", res.Chunks),
 			slog.Int64("actors", res.Actors),
 			slog.Int64("deleted", res.Deleted),
+			slog.Int64("lists_deleted", res.ListsDeleted),
 			slog.Bool("pass_complete", res.PassComplete),
 			slog.Int("timeouts", res.Timeouts),
 		)

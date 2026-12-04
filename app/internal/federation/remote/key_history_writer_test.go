@@ -153,6 +153,10 @@ func TestKeyHistoryWriter_OffAndMissingCaptureBehaveAsBefore(t *testing.T) {
 	h := newWriterHandler(pool)
 	uri, obs := f.pinned("off")
 	ctx := t.Context()
+	// Earlier-lifetime rows in both tables: with the switch off or no
+	// capture, no cleanup runs and both stay.
+	f.observe(uri, staleLifetime(obs.Lifetime, 1), 1)
+	f.list(uri, staleLifetime(obs.Lifetime, 1))
 
 	f.clearSwitch()
 	k1 := writerKey(t)
@@ -175,6 +179,12 @@ func TestKeyHistoryWriter_OffAndMissingCaptureBehaveAsBefore(t *testing.T) {
 	if got := f.obsRows(uri, obs.Lifetime); len(got) != 0 {
 		t.Fatalf("ledger rows without an enabled switch or a capture: %d", len(got))
 	}
+	if got := f.rows(uri); len(got) != 1 || !got[[2]int64{staleLifetime(obs.Lifetime, 1), 1}] {
+		t.Fatalf("earlier-lifetime observation touched without an enabled switch or a capture: %v", got)
+	}
+	if got := f.listLifetimes(uri); len(got) != 1 || !got[staleLifetime(obs.Lifetime, 1)] {
+		t.Fatalf("earlier-lifetime list state touched without an enabled switch or a capture: %v", got)
+	}
 	if v, _ := f.mirror(uri); v != 4 {
 		t.Fatalf("mirror version %d, want 4", v)
 	}
@@ -186,6 +196,8 @@ func TestKeyHistoryWriter_BindingMismatchWritesNothing(t *testing.T) {
 	h := newWriterHandler(pool)
 	f.setSwitch(`true`)
 	uri, obs := f.pinned("binding")
+	f.observe(uri, staleLifetime(obs.Lifetime, 1), 1)
+	f.list(uri, staleLifetime(obs.Lifetime, 1))
 	other := newSweepFixture(t, pool)
 	cases := map[string]*inbox.VerifiedKeySnapshot{
 		"lifetime": {SigningKey: obs.SigningKey, Lifetime: obs.Lifetime + 1, PeerID: obs.PeerID, ReceivedAt: obs.ReceivedAt},
@@ -195,13 +207,19 @@ func TestKeyHistoryWriter_BindingMismatchWritesNothing(t *testing.T) {
 	v := int32(1)
 	for name, c := range cases {
 		changed, _, ledger, err := h.SetEncryptionKey(t.Context(), uri, writerKey(t), v, c)
-		if err != nil || !changed || ledger.Outcome != LedgerBindingMismatch || ledger.Ran {
+		if err != nil || !changed || ledger.Outcome != LedgerBindingMismatch || ledger.Ran || ledger.Cleaned != 0 || ledger.CleanedLists != 0 {
 			t.Fatalf("%s mismatch: changed=%v ledger=%+v err=%v", name, changed, ledger, err)
 		}
 		v++
 	}
 	if got := f.obsRows(uri, obs.Lifetime); len(got) != 0 {
 		t.Fatalf("rows written on a binding mismatch: %d", len(got))
+	}
+	if got := f.rows(uri); len(got) != 1 {
+		t.Fatalf("earlier-lifetime observation cleaned on a binding mismatch: %v", got)
+	}
+	if got := f.listLifetimes(uri); len(got) != 1 || !got[staleLifetime(obs.Lifetime, 1)] {
+		t.Fatalf("earlier-lifetime list state cleaned on a binding mismatch: %v", got)
 	}
 }
 
@@ -383,7 +401,7 @@ func TestKeyHistoryWriter_CapPrunesOneAndSkipsLowest(t *testing.T) {
 	}
 }
 
-func TestKeyHistoryWriter_CleanupBeforeInsertKeepsListState(t *testing.T) {
+func TestKeyHistoryWriter_CleanupBeforeInsertRemovesStaleListState(t *testing.T) {
 	pool := sweepPool(t)
 	f := newSweepFixture(t, pool)
 	h := newWriterHandler(pool)
@@ -392,20 +410,28 @@ func TestKeyHistoryWriter_CleanupBeforeInsertKeepsListState(t *testing.T) {
 	ctx := t.Context()
 	f.observe(uri, staleLifetime(obs.Lifetime, 1), 1)
 	f.observe(uri, staleLifetime(obs.Lifetime, 2), 2)
-	if _, err := pool.Exec(ctx, `INSERT INTO federation_remote_encryption_key_lists (actor_uri, key_lifetime, peer_id, last_list_token, last_list_received_at)
-		VALUES ($1, $2, $3, 1, now())`, uri, staleLifetime(obs.Lifetime, 1), f.peer); err != nil {
-		t.Fatal(err)
-	}
+	// List state of two earlier lifetimes and of the current one: the
+	// atomic cleanup removes the earlier ones with the earlier observations
+	// and keeps the current one (ADR 0105, milestone 4).
+	f.list(uri, staleLifetime(obs.Lifetime, 1))
+	f.list(uri, staleLifetime(obs.Lifetime, 2))
+	f.list(uri, obs.Lifetime)
 	_, _, l, err := h.SetEncryptionKey(ctx, uri, writerKey(t), 1, obs)
-	if err != nil || l.Outcome != LedgerInserted || l.Cleaned != 2 {
+	if err != nil || l.Outcome != LedgerInserted || l.Cleaned != 2 || l.CleanedLists != 2 || l.Commit != CommitConfirmed {
 		t.Fatalf("write after a lifetime change: %+v %v", l, err)
 	}
 	if got := f.rows(uri); len(got) != 1 || !got[[2]int64{obs.Lifetime, 1}] {
 		t.Fatalf("rows after cleanup: %v", got)
 	}
-	var lists int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM federation_remote_encryption_key_lists WHERE actor_uri = $1`, uri).Scan(&lists); err != nil || lists != 1 {
-		t.Fatalf("list state rows %d (%v), want 1", lists, err)
+	if got := f.listLifetimes(uri); len(got) != 1 || !got[obs.Lifetime] {
+		t.Fatalf("list state after cleanup: %v, want only the current lifetime", got)
+	}
+	// A repeat finds nothing left to clean in either table.
+	if _, _, l, err := h.SetEncryptionKey(ctx, uri, writerKey(t), 2, obs); err != nil || l.Outcome != LedgerInserted || l.Cleaned != 0 || l.CleanedLists != 0 {
+		t.Fatalf("second write: %+v %v", l, err)
+	}
+	if got := f.listLifetimes(uri); len(got) != 1 || !got[obs.Lifetime] {
+		t.Fatalf("current list state after a second write: %v", got)
 	}
 }
 
@@ -469,6 +495,10 @@ func TestKeyHistoryWriter_RecoverableLedgerErrorKeepsCurrentKeyPath(t *testing.T
 	if _, err := h.GetEncryptionKey(ctx, uri); err != nil {
 		t.Fatal(err)
 	}
+	// Earlier-lifetime rows in both tables: the cleanup deletes them before
+	// the insert fails, and the rollback to the savepoint restores both.
+	f.observe(uri, staleLifetime(obs.Lifetime, 1), 1)
+	f.list(uri, staleLifetime(obs.Lifetime, 1))
 	injectTrigger(t, pool, "r1033_ledger_error", "BEFORE INSERT", "NEW.version = 77", `RAISE EXCEPTION 'r1033 injected ledger error';`, false)
 	k := writerKey(t)
 	changed, prev, l, err := h.SetEncryptionKey(ctx, uri, k, 77, obs)
@@ -483,6 +513,12 @@ func TestKeyHistoryWriter_RecoverableLedgerErrorKeepsCurrentKeyPath(t *testing.T
 	}
 	if rows := f.obsRows(uri, obs.Lifetime); len(rows) != 0 {
 		t.Fatalf("ledger rows after a rolled-back savepoint: %d", len(rows))
+	}
+	if got := f.rows(uri); len(got) != 1 || !got[[2]int64{staleLifetime(obs.Lifetime, 1), 1}] {
+		t.Fatalf("earlier-lifetime observation not restored by the savepoint rollback: %v", got)
+	}
+	if got := f.listLifetimes(uri); len(got) != 1 || !got[staleLifetime(obs.Lifetime, 1)] {
+		t.Fatalf("earlier-lifetime list state not restored by the savepoint rollback: %v", got)
 	}
 }
 
