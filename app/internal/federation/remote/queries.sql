@@ -282,3 +282,48 @@ ON CONFLICT (actor_uri, key_lifetime) DO UPDATE
    SET last_list_token = EXCLUDED.last_list_token,
        last_list_received_at = EXCLUDED.last_list_received_at
  WHERE l.last_list_token < EXCLUDED.last_list_token;
+
+-- --- #1581 document list writer (milestone 4 S2, ADR 0105 accepted) ----
+-- Every statement below runs inside ApplyKeyList's own READ COMMITTED
+-- transaction, after LockRemoteActorEncryptionKey has locked the actor row,
+-- the history switch has read JSON true, the binding has matched and
+-- ApplyKeyListState has reported 1. Nothing calls them in production yet.
+
+-- name: RelistKeyObservation :execrows
+-- A listed version this lifetime already holds with the same bytes: listed
+-- again at the list's receipt time, which is metadata and may move
+-- backwards; last_observed_at moves only forward; a delisting is cleared.
+-- The first-seen fields never change. public_key guards the row: a row
+-- with other bytes is a conflict, which the caller detects first.
+UPDATE federation_remote_encryption_key_observations
+   SET last_listed_at = sqlc.arg(received_at),
+       last_observed_at = GREATEST(last_observed_at, sqlc.arg(received_at)),
+       delisted_at = NULL
+ WHERE actor_uri = sqlc.arg(actor_uri)
+   AND key_lifetime = sqlc.arg(key_lifetime)
+   AND version = sqlc.arg(version)
+   AND public_key = sqlc.arg(public_key);
+
+-- name: DelistOmittedKeyObservations :execrows
+-- The omission step: a row of this lifetime that a list named before
+-- (last_listed_at set) and this list leaves out is marked delisted at the
+-- list's receipt time, once. A row never listed (inline only) is left
+-- alone, and so is a row already delisted.
+UPDATE federation_remote_encryption_key_observations
+   SET delisted_at = sqlc.arg(received_at)
+ WHERE actor_uri = sqlc.arg(actor_uri)
+   AND key_lifetime = sqlc.arg(key_lifetime)
+   AND last_listed_at IS NOT NULL
+   AND delisted_at IS NULL
+   AND version <> ALL (sqlc.arg(listed_versions)::int[]);
+
+-- name: InsertDocumentKeyObservation :exec
+-- A listed version this lifetime does not hold: a new actor_document row
+-- whose observed and listed times are all the list's receipt time.
+INSERT INTO federation_remote_encryption_key_observations (
+    actor_uri, key_lifetime, peer_id, version, public_key,
+    first_source, first_observed_at, last_observed_at, last_listed_at
+) VALUES (
+    sqlc.arg(actor_uri), sqlc.arg(key_lifetime), sqlc.arg(peer_id), sqlc.arg(version), sqlc.arg(public_key),
+    'actor_document', sqlc.arg(received_at), sqlc.arg(received_at), sqlc.arg(received_at)
+);

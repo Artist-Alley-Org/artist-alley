@@ -177,6 +177,40 @@ func (q *Queries) DeleteKeyObservation(ctx context.Context, arg DeleteKeyObserva
 	return result.RowsAffected(), nil
 }
 
+const delistOmittedKeyObservations = `-- name: DelistOmittedKeyObservations :execrows
+UPDATE federation_remote_encryption_key_observations
+   SET delisted_at = $1
+ WHERE actor_uri = $2
+   AND key_lifetime = $3
+   AND last_listed_at IS NOT NULL
+   AND delisted_at IS NULL
+   AND version <> ALL ($4::int[])
+`
+
+type DelistOmittedKeyObservationsParams struct {
+	ReceivedAt     pgtype.Timestamptz
+	ActorUri       string
+	KeyLifetime    int64
+	ListedVersions []int32
+}
+
+// The omission step: a row of this lifetime that a list named before
+// (last_listed_at set) and this list leaves out is marked delisted at the
+// list's receipt time, once. A row never listed (inline only) is left
+// alone, and so is a row already delisted.
+func (q *Queries) DelistOmittedKeyObservations(ctx context.Context, arg DelistOmittedKeyObservationsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, delistOmittedKeyObservations,
+		arg.ReceivedAt,
+		arg.ActorUri,
+		arg.KeyLifetime,
+		arg.ListedVersions,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getKeyHistorySwitch = `-- name: GetKeyHistorySwitch :one
 
 SELECT value FROM system_config WHERE key = $1
@@ -280,6 +314,39 @@ func (q *Queries) GetRemoteActorSigningKey(ctx context.Context, actorUri string)
 		&i.KeyLifetime,
 	)
 	return i, err
+}
+
+const insertDocumentKeyObservation = `-- name: InsertDocumentKeyObservation :exec
+INSERT INTO federation_remote_encryption_key_observations (
+    actor_uri, key_lifetime, peer_id, version, public_key,
+    first_source, first_observed_at, last_observed_at, last_listed_at
+) VALUES (
+    $1, $2, $3, $4, $5,
+    'actor_document', $6, $6, $6
+)
+`
+
+type InsertDocumentKeyObservationParams struct {
+	ActorUri    string
+	KeyLifetime int64
+	PeerID      pgtype.UUID
+	Version     int32
+	PublicKey   []byte
+	ReceivedAt  pgtype.Timestamptz
+}
+
+// A listed version this lifetime does not hold: a new actor_document row
+// whose observed and listed times are all the list's receipt time.
+func (q *Queries) InsertDocumentKeyObservation(ctx context.Context, arg InsertDocumentKeyObservationParams) error {
+	_, err := q.db.Exec(ctx, insertDocumentKeyObservation,
+		arg.ActorUri,
+		arg.KeyLifetime,
+		arg.PeerID,
+		arg.Version,
+		arg.PublicKey,
+		arg.ReceivedAt,
+	)
+	return err
 }
 
 const insertInlineKeyObservation = `-- name: InsertInlineKeyObservation :exec
@@ -507,6 +574,50 @@ func (q *Queries) PinRemoteActorSigningKey(ctx context.Context, arg PinRemoteAct
 	var i PinRemoteActorSigningKeyRow
 	err := row.Scan(&i.PeerID, &i.SigningPublicKey, &i.KeyLifetime)
 	return i, err
+}
+
+const relistKeyObservation = `-- name: RelistKeyObservation :execrows
+
+UPDATE federation_remote_encryption_key_observations
+   SET last_listed_at = $1,
+       last_observed_at = GREATEST(last_observed_at, $1),
+       delisted_at = NULL
+ WHERE actor_uri = $2
+   AND key_lifetime = $3
+   AND version = $4
+   AND public_key = $5
+`
+
+type RelistKeyObservationParams struct {
+	ReceivedAt  pgtype.Timestamptz
+	ActorUri    string
+	KeyLifetime int64
+	Version     int32
+	PublicKey   []byte
+}
+
+// --- #1581 document list writer (milestone 4 S2, ADR 0105 accepted) ----
+// Every statement below runs inside ApplyKeyList's own READ COMMITTED
+// transaction, after LockRemoteActorEncryptionKey has locked the actor row,
+// the history switch has read JSON true, the binding has matched and
+// ApplyKeyListState has reported 1. Nothing calls them in production yet.
+// A listed version this lifetime already holds with the same bytes: listed
+// again at the list's receipt time, which is metadata and may move
+// backwards; last_observed_at moves only forward; a delisting is cleared.
+// The first-seen fields never change. public_key guards the row: a row
+// with other bytes is a conflict, which the caller detects first.
+func (q *Queries) RelistKeyObservation(ctx context.Context, arg RelistKeyObservationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, relistKeyObservation,
+		arg.ReceivedAt,
+		arg.ActorUri,
+		arg.KeyLifetime,
+		arg.Version,
+		arg.PublicKey,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setRemoteActorEncryptionKey = `-- name: SetRemoteActorEncryptionKey :execrows
