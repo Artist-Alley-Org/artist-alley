@@ -136,6 +136,10 @@ type KeyListResult struct {
 	// CommitErrorClass is a SQLSTATE or a fixed class for a failed commit
 	// ("" otherwise).
 	CommitErrorClass string
+	// ConflictVersion is the first listed version held with other bytes
+	// when Outcome is KeyListConflict (0 otherwise), for the caller's
+	// fixed-reason audit.
+	ConflictVersion int32
 }
 
 // validKeyListApplication checks the shape the parser and the capture
@@ -252,7 +256,7 @@ func applyKeyList(ctx context.Context, q *Queries, l KeyListApplication) (KeyLis
 		if k, ok := held[e.Version]; ok && subtle.ConstantTimeCompare(k, e.PublicKey) != 1 {
 			// Same version, other bytes: the first bytes are kept and the
 			// token, cleanup and every transition are rolled back.
-			return KeyListResult{Outcome: KeyListConflict}, nil
+			return KeyListResult{Outcome: KeyListConflict, ConflictVersion: e.Version}, nil
 		}
 	}
 

@@ -1098,11 +1098,14 @@ func (r *Recorder) FederationRemoteActorKeyUpdated(
 
 // FederationRemoteActorKeyObservationConflict records a
 // federation.remote_actor.key_observation_conflict event (#1581, ADR 0105
-// proposed): the inline key history writer kept the first bytes of a
-// version and refused different bytes for it. Pool-bound like
-// FederationRemoteActorKeyUpdated, and fired by the caller only after the
-// ledger transaction's commit is confirmed. The metadata names the actor,
-// peer, version and a fixed reason, never key bytes.
+// proposed): the ledger kept the first bytes of a version and refused
+// different bytes for it. Pool-bound like FederationRemoteActorKeyUpdated.
+// The inline key history writer's caller fires it only after the ledger
+// transaction's commit is confirmed. A first-contact document list that
+// names such a version is rolled back whole, with nothing applied; the
+// inbox fires this once the list writer has reported that rollback, with
+// the conflicting version. The metadata names the actor, peer, version and
+// a fixed reason, never key bytes.
 func (r *Recorder) FederationRemoteActorKeyObservationConflict(
 	ctx context.Context,
 	actorURI, peerID string,

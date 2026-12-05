@@ -229,8 +229,9 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	// whole-batch 503: this envelope is not stored, and envelopes
 	// stored earlier in the batch are answered from their stored
 	// rows when the sender retries (#1569). verified is stored by the
-	// insert below, as in PostInbox (#1581).
-	verified, err := h.verifyActorSignature(ctx, peer, env)
+	// insert below, as in PostInbox (#1581); pending is the key list
+	// this envelope's resolution captured, if any.
+	verified, pending, err := h.verifyActorSignature(ctx, peer, env)
 	if err != nil {
 		var transient actorKeyTransientError
 		if errors.As(err, &transient) {
@@ -240,6 +241,9 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
 		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
 	}
+	// #1581: as in PostInbox, this envelope's own pending list, applied
+	// once, before stage 10a and the insert. Siblings never see it.
+	h.applyPendingKeyList(ctx, peer, env.Actor, verified, pending)
 
 	// Unsupported activity type (#1569): same gate, same stored row
 	// and same answer as PostInbox stage 10a.
