@@ -2563,54 +2563,28 @@ func inboxDispatchPeerLookup(reg *peer.Registry) func(ctx context.Context, peerI
 	}
 }
 
-// recipientUserRefFor returns the inbox-dispatcher hook that
-// resolves a recipient actor URI (envelope.To[0]) to the local
-// user_ref the receiver-key walk needs. Phase 1.22.I-f.
-//
-// Actor URIs follow `<base>/users/<username>` per the federation
-// spec §8.4. The resolver picks the last non-empty path segment
-// + queries auth.users by name; same-host check is the upstream
-// inbox-side stage 8 (already validated).
+// recipientUserRefFor returns the inbox-dispatcher hook that resolves
+// the local recipient of an encrypted envelope to the user_ref the
+// receiver-key walk needs (Phase 1.22.I-f; ADR 0105 O5b, #1581). The
+// dispatcher has already matched the envelope's recipient_key_id
+// literally against this instance's canonical key id and passes the
+// username it names; this looks up the one account whose stored
+// username equals it exactly, with no case folding, so a name that
+// differs only by case is a different account (or none).
 //
 // Direct SQL because the inbox package doesn't import auth (would
-// pull in HTTP middleware deps the dispatcher doesn't need) +
-// the query is single-column, single-row, no joins. Cache hit
-// path lives in *users.Handler.UserPublic for the social hot
-// path; the dispatcher is off the hot path so an uncached lookup
-// per encrypted envelope is acceptable.
+// pull in HTTP middleware deps the dispatcher doesn't need) + the
+// query is single-column, single-row, no joins; "user".username is
+// unique on its exact value. The dispatcher is off the hot path so an
+// uncached lookup per encrypted envelope is acceptable.
 func recipientUserRefFor(pool *pgxpool.Pool) inbox.RecipientUserRefFunc {
-	return func(ctx context.Context, actorURI string) (int64, error) {
-		username := usernameFromActorURI(actorURI)
-		if username == "" {
-			return 0, errors.New("api: actor URI has no username segment")
-		}
+	return func(ctx context.Context, username string) (int64, error) {
 		var ref int64
-		err := pool.QueryRow(ctx,
-			`SELECT ref FROM "user" WHERE LOWER(username) = LOWER($1) LIMIT 1`,
-			username,
-		).Scan(&ref)
-		if err != nil {
+		if err := pool.QueryRow(ctx, `SELECT ref FROM "user" WHERE username = $1`, username).Scan(&ref); err != nil {
 			return 0, err
 		}
 		return ref, nil
 	}
-}
-
-// usernameFromActorURI parses the last `/users/<username>` segment
-// out of an actor URI. Returns "" when the URI doesn't carry the
-// expected shape so the caller can surface a typed error.
-func usernameFromActorURI(uri string) string {
-	const marker = "/users/"
-	idx := strings.LastIndex(uri, marker)
-	if idx < 0 {
-		return ""
-	}
-	tail := uri[idx+len(marker):]
-	// Strip trailing slash + any query/fragment defensively.
-	if i := strings.IndexAny(tail, "/?#"); i >= 0 {
-		tail = tail[:i]
-	}
-	return tail
 }
 
 // postTargetLookupFor returns the "who owns this post?" closure

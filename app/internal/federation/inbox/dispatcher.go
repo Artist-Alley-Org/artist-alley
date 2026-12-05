@@ -47,6 +47,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -97,15 +98,16 @@ type HandlerFn func(ctx context.Context, env *federation.Envelope, peerID uuid.U
 // is rejected with reason "sender_key_version_unavailable" (#1581).
 type SenderEncKeyFunc func(ctx context.Context, actorURI string) (pubBytes []byte, version int32, err error)
 
-// RecipientUserRefFunc returns the local user_ref for the recipient
-// actor URI in envelope.To. The dispatcher feeds that user_ref to
-// [DecryptForUser], which opens the envelope with that user's key at
-// the version the envelope names (#1581).
-// Phase 1.22.I-f; wired by boot to a function that parses the URI's
-// `/users/<username>` path segment + calls auth.FindUserByUsername.
+// RecipientUserRefFunc returns the user_ref of the one local account
+// whose stored username equals username exactly (no case folding), or
+// an error when there is none. The dispatcher passes the username that
+// the envelope's canonical recipient_key_id names (ADR 0105 O5b,
+// #1581) and feeds the user_ref to [DecryptForUser], which opens the
+// envelope with that user's key at the version the envelope names.
+// Phase 1.22.I-f; wired by boot to an exact lookup on "user".username.
 // Nil-safe: when unwired, encrypted envelopes get rejected with
 // reason "recipient_unresolvable".
-type RecipientUserRefFunc func(ctx context.Context, actorURI string) (int64, error)
+type RecipientUserRefFunc func(ctx context.Context, username string) (int64, error)
 
 // DispatcherConfig controls the worker's cadence + batch.
 type DispatcherConfig struct {
@@ -258,8 +260,8 @@ func (d *Dispatcher) SetRawPool(p *pgxpool.Pool) { d.rawPool = p }
 // "sender_key_missing"). Phase 1.22.I-f.
 func (d *Dispatcher) SetSenderEncKey(f SenderEncKeyFunc) { d.senderEncKey = f }
 
-// SetRecipientUserRef wires the recipient-actor-URI → local
-// user_ref resolver. Call once at boot. Idempotent; passing nil
+// SetRecipientUserRef wires the exact username → local user_ref
+// resolver for the recipient key selection. Call once at boot. Idempotent; passing nil
 // disables decryption (encrypted envelopes get rejected with
 // reason "recipient_unresolvable"). Phase 1.22.I-f.
 func (d *Dispatcher) SetRecipientUserRef(f RecipientUserRefFunc) { d.recipientUserRef = f }
@@ -611,10 +613,37 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	}
 }
 
-// senderEncryptionKeyIDSuffix is the fragment the reference sender
-// appends to the envelope actor to name its encryption key
-// (outbox delivery: sender_key_id = env.Actor + "#encryption-key").
-const senderEncryptionKeyIDSuffix = "#encryption-key"
+// encryptionKeyIDSuffix is the fragment the reference sender appends to
+// an actor URI to name that actor's encryption key (outbox delivery:
+// sender_key_id = env.Actor + "#encryption-key", recipient_key_id =
+// the target user's actor URI + "#encryption-key").
+const encryptionKeyIDSuffix = "#encryption-key"
+
+// localActorPath is the path an actor document is served at below this
+// instance's base URL: <base>/users/<username> (http/actor_document.go).
+const localActorPath = "/users/"
+
+// localRecipientUsername returns the username a recipient key id names
+// when, and only when, the id is literally this instance's canonical
+// encryption key id for that username (ADR 0105 O5b, #1581): base (the
+// configured base URL with its trailing slashes trimmed, as the actor
+// document is generated), then "/users/", then the username, then
+// "#encryption-key". The username must be a valid actor segment, the
+// same check the actor document applies, so it holds no slash, query,
+// fragment or percent-escape. Nothing in the id is normalized: case,
+// port, path and every other byte must already be exactly right.
+func localRecipientUsername(base, keyID string) (string, bool) {
+	prefix := base + localActorPath
+	if base == "" || len(keyID) <= len(prefix)+len(encryptionKeyIDSuffix) ||
+		!strings.HasPrefix(keyID, prefix) || !strings.HasSuffix(keyID, encryptionKeyIDSuffix) {
+		return "", false
+	}
+	username := keyID[len(prefix) : len(keyID)-len(encryptionKeyIDSuffix)]
+	if !ValidActorSegment(username) {
+		return "", false
+	}
+	return username, true
+}
 
 // tryDecryptInbound runs the stage-4 decrypt branch. On success,
 // repopulates env.Extra with the decrypted JSON object + returns
@@ -625,7 +654,8 @@ const senderEncryptionKeyIDSuffix = "#encryption-key"
 // # Why this method, not a sequence inlined in dispatchOne
 //
 // Encrypted-envelope handling has distinct failure modes
-// (recipient unresolvable, sender key id mismatch, sender key missing,
+// (recipient key id mismatch, recipient unresolvable, sender key id
+// mismatch, sender key missing,
 // sender key version unavailable, recipient key version unavailable,
 // no key opened)
 // and each maps to a different
@@ -680,23 +710,47 @@ func (d *Dispatcher) tryDecryptInbound(
 		return 0, false
 	}
 
-	// 1. Resolve the recipient's local user_ref. The outbox seals
-	// against ONE recipient per emission (see delivery.go's
-	// per-peer loop) so envelope.To has exactly one entry by the
-	// time the inbox sees it; fall back to env.Actor's host's
-	// users-tree only if needed.
-	recipientURI := firstRecipientURI(env)
-	if recipientURI == "" {
+	// The local base URL is part of the preflight: without it there is
+	// no canonical recipient key id to compare with.
+	base := ""
+	if d.localBaseURL != nil {
+		base = strings.TrimRight(d.localBaseURL(ctx), "/")
+	}
+	if base == "" {
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
 			"recipient_unresolvable", 0,
-			"envelope.to is empty")
+			"local base URL unavailable")
 		return 0, false
 	}
-	recipientRef, err := d.recipientUserRef(ctx, recipientURI)
+
+	// 1. Select the local recipient key (ADR 0105 O5b, #1581). The
+	// sealed block's recipient_key_id nominates one candidate local key
+	// and is accepted only when it is literally this instance's
+	// canonical encryption key id for a username (localRecipientUsername):
+	// no normalization, and no fallback to the envelope's to or cc
+	// addressing, which is never read for this. A missing, empty or
+	// other value is refused before any identity or key lookup. A
+	// well-formed id is resolved by one exact username lookup; an
+	// account that does not exist is refused before any encryption-key
+	// lookup. Selecting the key, and opening with it below, conveys no
+	// authorization: the handler's peer, actor, object and grant checks
+	// decide what the activity may do, exactly as for a plaintext
+	// envelope. The same rule applies to every encrypted row that
+	// reaches this step, queued before or after this change. Reasons and
+	// row text are fixed and carry no submitted identifier; the stored
+	// envelope is left as it is.
+	username, ok := localRecipientUsername(base, block.RecipientKeyID)
+	if !ok {
+		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
+			"recipient_key_id_mismatch", 0,
+			"recipient key id mismatch")
+		return 0, false
+	}
+	recipientRef, err := d.recipientUserRef(ctx, username)
 	if err != nil {
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
 			"recipient_unresolvable", 0,
-			"recipient resolver: "+err.Error())
+			"local recipient not resolved")
 		return 0, false
 	}
 
@@ -711,7 +765,7 @@ func (d *Dispatcher) tryDecryptInbound(
 	// match grants no trust and does not mark the row verified. The
 	// reason and row text are fixed and carry no key id; the stored
 	// envelope is left as it is.
-	if block.SenderKeyID != env.Actor+senderEncryptionKeyIDSuffix {
+	if block.SenderKeyID != env.Actor+encryptionKeyIDSuffix {
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
 			"sender_key_id_mismatch", 0,
 			"sender key id mismatch")
@@ -912,25 +966,6 @@ func (d *Dispatcher) markRejectedEncryptionRequired(
 			slog.String("sender_actor", env.Actor),
 		)
 	}
-}
-
-// firstRecipientURI returns env.To[0] when populated, falling
-// back to the first CC entry when To is empty. The outbox sealer
-// targets a single recipient per emission so this always picks
-// the right user; the CC fallback covers a defensive case where
-// a peer rewrites To→CC mid-delivery.
-func firstRecipientURI(env *federation.Envelope) string {
-	for _, u := range env.To {
-		if u != "" {
-			return u
-		}
-	}
-	for _, u := range env.CC {
-		if u != "" {
-			return u
-		}
-	}
-	return ""
 }
 
 func (d *Dispatcher) markFailed(ctx context.Context, row FederationInbox, msg string) {

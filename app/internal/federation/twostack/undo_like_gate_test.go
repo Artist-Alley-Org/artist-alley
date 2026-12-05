@@ -279,6 +279,35 @@ func TestTwoStack_UndoLike(t *testing.T) {
 		}
 	})
 
+	t.Run("an Undo built the production way, with an empty to, opens on A by its recipient key id", func(t *testing.T) {
+		post, uri := g.postOnA()
+		g.shareOnA(post, uri, "view", "", nil)
+		like := g.like(g.bob, post, uri, owner)
+		onA(t, like, "processed")
+		// The production unlike path (social/handler.go) names the post by
+		// id only, so this Undo has no to or cc. B still seals it to the
+		// Like's target user, and A selects that local key by the
+		// envelope's recipient_key_id (ADR 0105 O5b, #1581), never by to.
+		undo := g.record(emit.UndoLike(g.actorCtx(g.bob), like, emit.PostRef{ID: post.String()}), false)
+		onA(t, undo, "processed")
+		g.wantOnA(t, post, g.bob.uri, 0, 0, 1)
+		if got := g.recordOnA(g.bob.uri, like); got != "received/undone" {
+			t.Fatalf("A's record after the Undo: %q", got)
+		}
+		if got := g.outboxOnB(undo); got != "sent|"+g.adminURIOnA+"|unresolved|encrypted=true" {
+			t.Fatalf("B's delivery row of the Undo: %q", got)
+		}
+		var to, recipientKeyID string
+		var wasEncrypted bool
+		if err := g.a.pool.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'to', ''), COALESCE(envelope_json->'encryption'->>'recipient_key_id', ''), was_encrypted
+			FROM federation_inbox WHERE activity_uri = $1`, undo).Scan(&to, &recipientKeyID, &wasEncrypted); err != nil {
+			t.Fatal(err)
+		}
+		if to != "" || recipientKeyID != g.adminURIOnA+"#encryption-key" || !wasEncrypted {
+			t.Fatalf("A received to %q, recipient_key_id %q, encrypted %v; want no to, the canonical id, encrypted", to, recipientKeyID, wasEncrypted)
+		}
+	})
+
 	t.Run("every arrival order of Like1, Undo1, Like2 ends liked once", func(t *testing.T) {
 		type step int
 		const (
