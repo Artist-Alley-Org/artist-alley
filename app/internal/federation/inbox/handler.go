@@ -38,6 +38,10 @@
 //      will flip this to decrypt-and-continue)
 //  10. Structural-validate envelope `signature` field
 //      (§5.5 addition C — full crypto verify lands in 1.22.I)
+//  10b. Actor signature (#1526, actor_signature.go). With a list
+//      applier set, the first-contact key list captured for this
+//      envelope is applied right after it, once, before 10a (#1581);
+//      its outcome never changes the answer or what is stored.
 //  10a. Unsupported activity type (#1569): a §7 type this release
 //      does not apply (see Applies) is recorded with
 //      status='rejected', reject_reason='unsupported_activity' and
@@ -154,6 +158,11 @@ type Handler struct {
 	// actorKeys resolves actor signing keys for stage 10b (#1526).
 	// Set with SetActorKeyResolver; nil answers every envelope 503.
 	actorKeys ActorKeyResolver
+	// keyLists applies first-contact key lists after stage 10b, and
+	// keyListConflict audits a conflicting one (#1581). Set with
+	// SetKeyListApplier; nil keeps stage 10b signing-only.
+	keyLists        KeyListApplier
+	keyListConflict KeyListConflictAudit
 }
 
 // HandlerDeps bundles the constructor inputs. Required for the
@@ -370,8 +379,9 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 	// the insert, so nothing unverified is ever stored. See
 	// actor_signature.go. verified is the key the signature verified
 	// under, with its actor-row lifetime, stored by the insert below
-	// (#1581).
-	verified, err := h.verifyActorSignature(ctx, peer, env)
+	// (#1581). pending is the first-contact key list this request
+	// captured, if any.
+	verified, pending, err := h.verifyActorSignature(ctx, peer, env)
 	if err != nil {
 		var transient actorKeyTransientError
 		if errors.As(err, &transient) {
@@ -385,6 +395,9 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		writeRejection(w, r, h.logger, rej)
 		return
 	}
+	// #1581: this request's pending list, applied once, before stage 10a
+	// and any storage. Nothing below depends on its outcome.
+	h.applyPendingKeyList(ctx, peer, env.Actor, verified, pending)
 
 	// Stage 10a (#1569, #1580): the envelope's members against its
 	// activity's v1 schema and the peer's negotiated profiles

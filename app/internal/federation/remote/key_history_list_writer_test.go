@@ -392,6 +392,9 @@ func TestKeyListWriter_ConflictRollsBackEverything(t *testing.T) {
 	if err != nil || res.Outcome != KeyListConflict || res.Commit != CommitNotAttempted || res.Inserted != 0 || res.Cleaned != 0 {
 		t.Fatalf("conflict: %+v, %v", res, err)
 	}
+	if res.ConflictVersion != 2 {
+		t.Fatalf("conflict version %d, want 2 (the listed version held with other bytes)", res.ConflictVersion)
+	}
 	if s, _ := f.listState(uri, lt); !s.same(before) {
 		t.Fatalf("list state advanced by a conflicting list: %+v -> %+v", before, s)
 	}

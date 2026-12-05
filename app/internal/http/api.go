@@ -1612,6 +1612,11 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	}
 	actorKeys := remote.NewSigningKeyResolver(pool, signer, logger)
 	s.inboxHandler.SetActorKeyResolver(actorKeys)
+	// #1581 (ADR 0105 milestone 4, S4): a first-contact key list the
+	// resolver captures for an inbox request is applied by the remote list
+	// writer right after stage 10b. Inert while the history switch is off
+	// (no list is captured). CAS keeps calling SigningKey.
+	s.inboxHandler.SetKeyListApplier(inboxKeyListApplierFor(remoteHandler), inboxKeyListConflictAuditFor(auditRec))
 	// #72 origin: serves originals only under the #1573 decision, with
 	// the same peer lookup and actor-key pinning as the inbox.
 	s.casHandler = cas.NewHandler(cas.Deps{
@@ -2629,6 +2634,34 @@ func postTargetLookupFor(pool *pgxpool.Pool) social.PostTargetLookup {
 		}
 		return ref, true, nil
 	}
+}
+
+// inboxKeyListApplierFor adapts the remote list writer to the inbox's
+// optional key list application (#1581), so inbox does not import remote.
+// Only fixed outcomes, commit states, classes and the conflicting version
+// cross back.
+func inboxKeyListApplierFor(h *remote.Handler) inbox.KeyListApplier {
+	return func(ctx context.Context, p inbox.PendingKeyList) (inbox.KeyListApplyResult, error) {
+		res, err := h.ApplyKeyList(ctx, remote.KeyListApplication{
+			ActorURI: p.ActorURI, Capture: p.Capture, Token: p.Token, Entries: p.Entries,
+		})
+		return inbox.KeyListApplyResult{
+			Outcome:          string(res.Outcome),
+			Commit:           string(res.Commit),
+			ErrorClass:       res.ErrorClass,
+			CommitErrorClass: res.CommitErrorClass,
+			ConflictVersion:  res.ConflictVersion,
+		}, err
+	}
+}
+
+// inboxKeyListConflictAuditFor audits a conflicting first-contact list
+// (#1581) through the shared recorder; nil without one.
+func inboxKeyListConflictAuditFor(rec *audit.Recorder) inbox.KeyListConflictAudit {
+	if rec == nil {
+		return nil
+	}
+	return rec.FederationRemoteActorKeyObservationConflict
 }
 
 // inboxRejectAuditFor wraps audit.Recorder.ActivityRejected to
