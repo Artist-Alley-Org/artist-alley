@@ -67,7 +67,7 @@ excerpt: >-
 > selection, stays open. See O5 under "Not decided here" and
 > "Implementation". O1, O2, O4, O6b and O7 to O9 stay open.
 >
-> **Status note (2026-12-04, last): O5a on `dev`, O5b decided.** O5a,
+> **Status note (2026-12-04): O5a on `dev`, O5b decided.** O5a,
 > the sender key-id check, is implemented on `dev` by PR #1702 (merge
 > `b1a3f221`), so the previous note's "separate, future implementation"
 > describes the state before it. It is not in a release: the latest
@@ -80,6 +80,21 @@ excerpt: >-
 > switch (off by default) and the exclusion of observed rows from
 > decryption and outbound selection are unchanged. O1, O2, O4, O6b and
 > O7 to O9 stay open.
+>
+> **Status note (2026-12-05): O5b on `dev`.** O5b, recipient key-id
+> selection, is implemented on `dev` by PR #1704 (merge `7770288d`), so
+> the previous note's "separate, future implementation" and "Until O5b
+> ships" describe the state before it. It is not in a release: the
+> latest release, v0.11.1, checks neither key id and still chooses the
+> recipient from `to` and `cc`. On `dev` the receiver selects the local
+> recipient key only by a `recipient_key_id` that literally equals a
+> local account's canonical key id, with no `to` or `cc` fallback, and
+> the selection conveys no authorization (see O5 under "Not decided
+> here" and "Implementation"). The wire, the history switch (off by
+> default) and the exclusion of observed rows from decryption and
+> outbound selection are unchanged. #1581 stays open for historical
+> sender key selection, rotation evidence and operator guidance, and O1,
+> O2, O4, O6b and O7 to O9 stay open.
 
 ## Context
 
@@ -1012,12 +1027,15 @@ table below, and none of them is settled by this record:
       example already shows. The spec's implementation status (D8)
       records the check as implemented on `dev` and not yet released.
   - **O5b, recipient key id and recipient selection.** Accepted on
-    2026-12-04 as an engineering decision, for a separate, future
-    implementation slice. Until it ships, the receiver keeps today's
-    behavior: it chooses the local recipient from the first nonempty
-    `to` entry, else the first nonempty `cc` entry, by the text after
-    the last `/users/`, and does not check `recipient_key_id`. The
-    decision:
+    2026-12-04 as an engineering decision, and implemented on `dev` by
+    PR #1704 (merge `7770288d`); not yet in a release. Before it, the
+    receiver chose the local recipient from the first nonempty `to`
+    entry, else the first nonempty `cc` entry, by the text after the
+    last `/users/`, and did not check `recipient_key_id`. The latest
+    release, v0.11.1, still selects the recipient from the first
+    nonempty `to` entry, otherwise the first nonempty `cc` entry, and
+    does not check `recipient_key_id`. The decision, as implemented on
+    `dev`:
     - At encrypted dispatch, `encryption.recipient_key_id` identifies
       one candidate local key. It is accepted only when it equals, as a
       literal string, the canonical key id of an existing local account:
@@ -1030,6 +1048,9 @@ table below, and none of them is settled by this record:
       percent-encoding or path) and there is no fallback to `to` or
       `cc`. A port is accepted exactly when it is part of the configured
       base, written the same way.
+    - The username part must also pass the segment check the actor
+      document applies, so it holds no slash, query, fragment or
+      percent-escape.
     - A well-formed id is resolved to an account by an exact username
       lookup. Only that account's key is used, under the existing exact
       recipient-version rule: `recipient_key_version` is opened exactly,
@@ -1068,30 +1089,33 @@ table below, and none of them is settled by this record:
       well-formed id naming no account needs only the exact identity
       lookup. For either refusal there is no encryption-key lookup, no
       attempted recipient version (recorded as 0) and no decryption. New
-      diagnostic text is fixed and carries no submitted identifier, key
-      material or plaintext, and the stored `envelope_json` is kept.
+      diagnostic text is fixed (`recipient key id mismatch`,
+      `local recipient not resolved` or `local base URL unavailable`)
+      and carries no submitted identifier, key material or plaintext,
+      and the stored `envelope_json` is kept.
       First receipt and duplicate deliveries are answered by the
       existing logic, because the check runs at dispatch.
-    - Compatibility boundary, once O5b is implemented (it is not
-      enforced today): the reference sender seals only Like, Undo of a
-      Like, comment Create, Update and Delete, and `aa:Share` and
-      `aa:Unshare` to a named user, and names the recipient with the
-      canonical id (its outbox target user followed by
-      `#encryption-key`). The future rule will also apply to the sealed
-      shapes the receiver already supports or conditionally tolerates
-      beyond those: the `aa:RevokeShare` alias of `aa:Unshare`, and an
-      archival asset Delete or Update, which are accepted only when the
-      existing profiles, the member validation after decryption and the
-      downstream handler accept them. Once the rule ships, an older
+    - Compatibility boundary, as enforced on `dev` (not in v0.11.1):
+      the reference sender seals only Like, Undo of a Like, comment
+      Create, Update and Delete, and `aa:Share` and `aa:Unshare` to a
+      named user, and names the recipient with the canonical id (its
+      outbox target user followed by `#encryption-key`). The rule also
+      applies to the sealed shapes the receiver already supports or
+      conditionally tolerates beyond those: the `aa:RevokeShare` alias
+      of `aa:Unshare`, and an archival asset Delete or Update, which are
+      accepted only when the existing profiles, the member validation
+      after decryption and the downstream handler accept them. An older
       queued message or an alternate sender whose id is noncanonical, or
-      built from a former base URL, will be refused at dispatch, and a
-      revocation that cannot then be decrypted will not apply. This
+      built from a former base URL, is refused at dispatch, and a
+      revocation that cannot then be decrypted does not apply. This
       record makes no claim about every older peer, cross-version
       behavior or rollout readiness.
-    - The implementation's acceptance gate needs positive tests of
-      encrypted shares and retractions (`aa:Share`, `aa:Unshare` and its
-      alias, and an Undo of a Like with an empty `to`) beside the
-      refusal cases. The rest of #1581 stays open.
+    - The implementation's acceptance gate required positive tests of
+      encrypted shares and retractions beside the refusal cases. PR
+      #1704 adds them: `aa:Share`, `aa:Unshare` and its alias under the
+      unchanged grant rules, and a two-instance Undo of a Like with an
+      empty `to`. The rest of #1581 stays open: historical sender key
+      selection (O1), rotation evidence and operator guidance.
 - **O6, signing-key rotation.** How a document whose signing key
   differs from the pin is handled. It has two parts:
   - **O6a, first contact.** Accepted on 2026-12-04 as an engineering
@@ -1140,7 +1164,7 @@ table below, and none of them is settled by this record:
 | Historical sender decryption | No | O1 (O5 accepted) | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
 | Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
 | Sender key-id check (O5a) | Yes, accepted 2026-12-04 | None (O5a accepted) | The reference sender emits the canonical id; a mismatched or missing id is `decrypt_failed` with `sender_key_id_mismatch` and no key lookup; versions, other reasons and the inbox answer unchanged | One exact equality before the sender key lookup at dispatch; implemented on `dev` (PR #1702) |
-| Recipient key-id check and selection (O5b) | Yes, accepted 2026-12-04 | None (O5b accepted) | Positive opens for each reference-sealed shape and for encrypted shares and retractions; refusals (`recipient_key_id_mismatch`, `recipient_unresolvable`) with no key lookup, fixed diagnostics and the envelope kept; O5a, version reasons and grant rules unchanged | Select the recipient by an exact canonical `recipient_key_id` before O5a at dispatch, replacing the `to`/`cc` choice |
+| Recipient key-id check and selection (O5b) | Yes, accepted 2026-12-04 | None (O5b accepted) | Positive opens for each reference-sealed shape and for encrypted shares and retractions; refusals (`recipient_key_id_mismatch`, `recipient_unresolvable`) with no key lookup, fixed diagnostics and the envelope kept; O5a, version reasons and grant rules unchanged | Select the recipient by an exact canonical `recipient_key_id` before O5a at dispatch, replacing the `to`/`cc` choice; implemented on `dev` (PR #1704) |
 | Mirror attribution | No | O9 | How often a row changes lifetime while holding a key; effect on outbound and forecast readers | A lifetime check on the mirror's readers, or none |
 | Operator surface | No | O8 | Owner approval of the interim rotation wording; which counts help an operator | Read-only ledger counts on the existing admin federation view |
 | Local retention default | Not in this ADR | O7 | Owner ruling on 7 versus 30 days | Dated note on ADR 0049 and, if changed, the constant and setting text |
@@ -1430,6 +1454,40 @@ key id. O5b is decided (see O5) and not implemented: the recipient is
 still chosen from the first nonempty `to` entry, else the first nonempty
 `cc` entry. Selection of earlier sender keys, refresh, signing-key
 rotation after the pin and retention stay with O1, O2, O4, O6b and O7.
+
+**Implementation snapshot, 2026-12-05, after PR #1704.** O5b is
+implemented on `dev`, so the previous paragraph's "decided (see O5) and
+not implemented" describes the state before it:
+
+- O5b, recipient key-id selection,
+  [PR #1704](https://github.com/Artist-Alley-Org/artist-alley/pull/1704),
+  merged as `7770288d`: at dispatch, after the preflight (which now
+  includes an available configured base URL) and before O5a,
+  `encryption.recipient_key_id` must literally equal the configured base
+  URL with its trailing slashes trimmed, then `/users/`, then a username
+  that passes the actor-document segment check, then `#encryption-key`.
+  That account is found by an exact username lookup, and only its key is
+  opened, under the existing exact `recipient_key_version` rule. The
+  envelope's `to` and `cc` are no longer read to choose the recipient.
+  A missing, empty or noncanonical id is rejected as `decrypt_failed`
+  with the internal reason `recipient_key_id_mismatch`; a failed exact
+  identity lookup (including no matching account), or an unavailable
+  base URL, with `recipient_unresolvable`. For either refusal the
+  `federation.inbox.decrypt_failed` audit records attempted recipient
+  version 0, and no encryption-key lookup or decryption takes place.
+  Both use fixed diagnostics, and the rejected row keeps its original
+  `envelope_json`. It applies to every encrypted row that reaches
+  decryption, queued before or after the change, with or without a
+  recorded verified pair. Selecting the key grants no authority: the
+  existing peer, actor, object and grant checks decide the outcome, as
+  for a plaintext envelope.
+
+It is on `dev` only; the latest release, v0.11.1, checks neither key id
+and still chooses the recipient from `to` and `cc`. The wire is
+unchanged. Selection of earlier sender keys, refresh, signing-key
+rotation after the pin and retention stay with O1, O2, O4, O6b and O7,
+and #1581 stays open for historical sender key selection, rotation
+evidence and operator guidance.
 
 ## References
 
