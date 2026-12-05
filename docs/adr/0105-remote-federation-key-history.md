@@ -52,6 +52,20 @@ excerpt: >-
 > key that changes after the pin), O1, O2, O4, O5 and O7 to O9 stay open,
 > so selection, the protocol, the spec and every default are unchanged.
 > "Implementation" records the state of each slice on 2026-12-04.
+>
+> **Status note (2026-12-04, later): S1 to S4 merged, O5 split.** The
+> four document-observation slices of milestone 4 are merged into `dev`
+> (merge `72f1d6f5`, PR #1700), so the previous note's "no document
+> observation is delivered" and "no production caller" describe the
+> state before them. The merged code is not an enabled or released
+> feature: it runs only behind the history switch, which stays off by
+> default (only the JSON value `true` turns it on), it is on `dev` only,
+> and observed rows are still excluded from decryption and from
+> outbound current-key selection. O5 is split. O5a, the sender key-id
+> check, is accepted as an engineering decision for a separate, future
+> implementation; O5b, recipient key-id validation and recipient
+> selection, stays open. See O5 under "Not decided here" and
+> "Implementation". O1, O2, O4, O6b and O7 to O9 stay open.
 
 ## Context
 
@@ -894,9 +908,10 @@ decisions below.
 
 ### Not decided here
 
-These are open, except O3, which was accepted on 2026-12-03, and O6a,
-the first-contact part of O6, accepted on 2026-12-04. Both stay listed
-so the numbering holds. Each open item blocks the step named in the
+These are open, except O3, which was accepted on 2026-12-03, O6a, the
+first-contact part of O6, accepted on 2026-12-04, and O5a, the sender
+part of O5, accepted later on 2026-12-04. All three stay listed so the
+numbering holds. Each open item blocks the step named in the
 table below, and none of them is settled by this record:
 
 - **O1, acceptance of a non-current sender version.**
@@ -926,7 +941,70 @@ table below, and none of them is settled by this record:
 - **O5, key-id checks.** When to enforce
   `sender_key_id == <actor>#encryption-key` and
   `recipient_key_id == <recipient>#encryption-key`, and with which
-  internal reasons.
+  internal reasons. It has two parts:
+  - **O5a, sender key id.** Accepted on 2026-12-04 as an engineering
+    decision, for a separate implementation slice that does not exist
+    yet:
+    - At dispatch, in the decryption step and before any sender key
+      lookup, the receiver compares the envelope's
+      `encryption.sender_key_id` with the canonical sender encryption
+      key id of the envelope's `actor`: that actor URI followed by
+      `#encryption-key`. On the current inbox path, stage 10b verifies
+      that actor before the envelope is stored: an actor of the
+      delivering peer whose `#main-key` signature covers the whole
+      envelope, `encryption` block included.
+    - The comparison is exact. There is no normalization of case,
+      trailing slash, port or percent-encoding, and no fallback to
+      another id, actor or key.
+    - Stage 10b stays the trust boundary for newly accepted envelopes.
+      This is a consistency check between two values of the stored
+      envelope. It authenticates nothing and grants no authority to an
+      envelope stage 10b did not verify.
+    - This record does not claim that every stored or dispatched row
+      passed stage 10b. Rows stored before stage 10b existed (#1526,
+      2026-11-17) did not pass it, and rows stored before the verified
+      pair was recorded (milestone 3a, 00112) have no
+      `verified_key_lifetime` or `verified_signing_key` even when they
+      did. How such older queued rows are handled is left to the
+      reviewed implementation.
+    - A mismatch or a missing (empty) id takes the existing
+      `decrypt_failed` outcome: the row is marked rejected with that
+      reason, and the `federation.inbox.decrypt_failed` audit records
+      the fixed internal reason `sender_key_id_mismatch`. No sender
+      key is looked up and nothing is decrypted.
+    - The audit metadata and the recorded rejection diagnostics (the
+      row's `last_error` and the dispatcher's warning log line) use
+      fixed text and exclude raw key identifiers, key material and
+      plaintext. The rejected row keeps its original `envelope_json`,
+      as every rejected inbox row does, so the submitted key ids stay
+      in the stored envelope. Retention and storage behavior are
+      unchanged.
+    - Unchanged: the version lookup (`sender_key_version` must equal
+      the cached sender key's version; `recipient_key_version` is
+      opened exactly), every other reason, and the inbox HTTP answer,
+      because the check runs at dispatch, after the envelope was
+      accepted and stored.
+    - The deployed reference sender already emits this canonical
+      form: since v0.1.0 the outbox builds `sender_key_id` as the
+      envelope `actor` followed by `#encryption-key`, the same actor
+      its envelope signature uses. Reference traffic passes unchanged.
+    - Compatibility, once enforced: a sender that omits the id, uses
+      another fragment, names another actor, or writes the actor URI
+      differently from its `actor` member (case, trailing slash, port,
+      percent-encoding) has its encrypted envelopes refused as
+      `decrypt_failed`. Plaintext envelopes are not affected. Such a
+      sender must emit exactly the canonical form, which the §6.6
+      example already shows. The spec's implementation status records
+      the check when it ships.
+  - **O5b, recipient key id and recipient selection.** Open. Whether
+    and how `recipient_key_id` is validated, and from what the local
+    recipient of an encrypted envelope is chosen. Today the receiver
+    chooses it from the envelope's first `to` (or `cc`) address and
+    does not check `recipient_key_id`. A decision waits on verifying,
+    for each delivery type, the signed addressing against the sealed
+    recipient, this instance's origin and the local user's identity,
+    where share and access enforcement applies, and compatibility.
+    This record does not choose a local user from the incoming id.
 - **O6, signing-key rotation.** How a document whose signing key
   differs from the pin is handled. It has two parts:
   - **O6a, first contact.** Accepted on 2026-12-04 as an engineering
@@ -974,7 +1052,8 @@ table below, and none of them is settled by this record:
 | Document observations (milestone 4) | Yes, after O3 (accepted) and O6a (accepted 2026-12-04) | None for first contact (O6a accepted); a signing key that changes after the pin is O6b | Valid, absent, malformed and oversized lists; concurrent pin winner with another key drops the list, and one with equal bytes keeps it under the winner's lifetime; a list fetched for another caller such as CAS is discarded; switch off or unreadable applies nothing; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
 | Historical sender decryption | No | O1, O5 | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
 | Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
-| Key-id checks | No | O5 | Reference senders emit the expected ids; mismatch reasons audited | Two equality checks before key selection |
+| Sender key-id check (O5a) | Yes, accepted 2026-12-04 | None (O5a accepted) | The reference sender emits the canonical id; a mismatched or missing id is `decrypt_failed` with `sender_key_id_mismatch` and no key lookup; versions, other reasons and the inbox answer unchanged | One exact equality before the sender key lookup at dispatch |
+| Recipient key-id check and selection (O5b) | No | O5b | Signed addressing against the sealed recipient for each delivery type; local origin and user identity; share and access enforcement; compatibility | Undecided |
 | Mirror attribution | No | O9 | How often a row changes lifetime while holding a key; effect on outbound and forecast readers | A lifetime check on the mirror's readers, or none |
 | Operator surface | No | O8 | Owner approval of the interim rotation wording; which counts help an operator | Read-only ledger counts on the existing admin federation view |
 | Local retention default | Not in this ADR | O7 | Owner ruling on 7 versus 30 days | Dated note on ADR 0049 and, if changed, the constant and setting text |
@@ -1204,6 +1283,47 @@ are not delivered: no exported list parser, list writer, resolver
 capture or inbox application exists yet, and nothing calls the list
 statements. Selection, refresh and signing-key rotation after the pin
 stay with decisions O1, O2, O4 and O6b.
+
+**Implementation snapshot, 2026-12-04, after PR #1700.** The four
+document-observation slices of milestone 4 are merged into `dev`, so the
+previous paragraph describes the state before them:
+
+- S1, the parser,
+  [PR #1697](https://github.com/Artist-Alley-Org/artist-alley/pull/1697),
+  merged as `f9696b88`: `federation.ParseEncryptionPublicKeys`, which
+  shares its per-entry check with the inline `aa:encryptionPublicKey`
+  member, whose behavior is unchanged;
+- S2, the list writer,
+  [PR #1698](https://github.com/Artist-Alley-Org/artist-alley/pull/1698),
+  merged as `18ab6b3f`: `remote.Handler.ApplyKeyList`, which applies one
+  list in its own transaction under the actor row lock, with the switch,
+  lifetime, pin and peer binding and token checks, atomic cleanup of
+  earlier lifetimes, a rollback of everything on a conflicting version,
+  the list transitions and the cap of 64;
+- S3, the resolver capture,
+  [PR #1699](https://github.com/Artist-Alley-Org/artist-alley/pull/1699),
+  merged as `5e9fa978`: the list in the document fetched at first
+  contact is kept only by the resolver call that ran the fetch, only
+  when the document's signing key equals the effective pin, and only
+  when the switch reads `true` before a list token is allocated;
+- S4, the inbox application,
+  [PR #1700](https://github.com/Artist-Alley-Org/artist-alley/pull/1700),
+  merged as `72f1d6f5`: the singleton and batch inbox apply that
+  request's pending list once, right after stage 10b verified the
+  envelope and before stage 10a or any storage, only when its actor,
+  peer, lifetime and pin equal the binding the envelope verified under.
+  The write and its conflict audit share one 5-second deadline derived
+  from the request. The outcome never changes the envelope's answer or
+  what is stored, and a conflict is audited once with the actor, peer
+  and conflicting version. CAS keeps using the signing key only.
+
+The merged code is not an enabled or released feature. With the history
+switch off, its default, the resolver reads the switch, allocates no
+token and drops the list, so nothing is applied. The code is on `dev`
+only. Observed rows are still excluded from decryption and from outbound
+current-key selection. O5a (the sender key-id check) is decided but not
+implemented. Selection, refresh, signing-key rotation after the pin,
+recipient key ids and retention stay with O1, O2, O4, O5b, O6b and O7.
 
 ## References
 
