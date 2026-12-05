@@ -40,6 +40,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/mscrnt/artist-alley/app/internal/audit"
@@ -1119,4 +1120,46 @@ func TestActorSignatures_NegotiatedCapability_ProductionInbox(t *testing.T) {
 	refuse("tampered, token removed", t2, t2URI, http.StatusUnauthorized, federation.InboxStatusSigInvalid)
 	p2URI, p2 := tp.likeEnvelope(tp.aliceURI, nil)
 	refuse("placeholder, token removed", p2, p2URI, http.StatusBadRequest, federation.InboxStatusSigMalformed)
+}
+
+// TestRecipientUserRefFor_ExactCaseSensitiveUsername exercises the
+// production recipient resolver the inbox dispatcher is wired with (ADR
+// 0105 O5b, #1581) against the database: two local accounts whose names
+// differ only by case each resolve to their own ref, and a third
+// spelling with no account resolves to no row, never to either account.
+func TestRecipientUserRefFor_ExactCaseSensitiveUsername(t *testing.T) {
+	pool := openPoolForSensitivity(t)
+	t.Cleanup(pool.Close)
+	ctx := context.Background()
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	upper, lower, variant := "O5b-Case-"+suffix, "o5b-case-"+suffix, "O5B-CASE-"+suffix
+
+	refs := map[string]int64{}
+	for _, name := range []string{upper, lower} {
+		var ref int64
+		if err := pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'O5b case', 1) RETURNING ref`,
+			name).Scan(&ref); err != nil {
+			t.Fatalf("seed %q: %v", name, err)
+		}
+		refs[name] = ref
+		t.Cleanup(func() {
+			c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = pool.Exec(c, `DELETE FROM "user" WHERE ref = $1`, ref)
+		})
+	}
+	if refs[upper] == refs[lower] {
+		t.Fatalf("setup: both spellings seeded the same ref %d", refs[upper])
+	}
+
+	resolve := recipientUserRefFor(pool)
+	for _, name := range []string{upper, lower} {
+		got, err := resolve(ctx, name)
+		if err != nil || got != refs[name] {
+			t.Errorf("%q resolved to %d (%v), want its own ref %d", name, got, err, refs[name])
+		}
+	}
+	if got, err := resolve(ctx, variant); !errors.Is(err, pgx.ErrNoRows) {
+		t.Errorf("%q (no account) resolved to %d (%v), want no row", variant, got, err)
+	}
 }

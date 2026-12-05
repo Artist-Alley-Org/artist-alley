@@ -10,7 +10,6 @@ package inbox_test
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,12 +44,8 @@ func memberDispatcher(t *testing.T, fx *decryptFx, applied *atomic.Int32) *inbox
 		}
 		return fx.senderPub, 1, nil
 	})
-	d.SetRecipientUserRef(func(ctx context.Context, actorURI string) (int64, error) {
-		uname := actorURI[strings.LastIndex(actorURI, "/users/")+len("/users/"):]
-		var ref int64
-		err := fx.pool.QueryRow(ctx, `SELECT ref FROM "user" WHERE username = $1`, uname).Scan(&ref)
-		return ref, err
-	})
+	d.SetRecipientUserRef(exactUserRef(fx.pool, new(int)))
+	d.SetLocalBaseURL(func(context.Context) string { return decryptLocalBase })
 	d.SetAudit(fx.auditRec)
 	return d
 }

@@ -379,12 +379,7 @@ func (fx *decryptFx) metaSealedDispatcher(u inbox.AssetFlagUpdater) *inbox.Dispa
 		}
 		return fx.senderPub, 1, nil
 	})
-	d.SetRecipientUserRef(func(ctx context.Context, actorURI string) (int64, error) {
-		username := actorURI[strings.LastIndex(actorURI, "/users/")+len("/users/"):]
-		var ref int64
-		err := fx.pool.QueryRow(ctx, `SELECT ref FROM "user" WHERE username = $1`, username).Scan(&ref)
-		return ref, err
-	})
+	d.SetRecipientUserRef(exactUserRef(fx.pool, new(int)))
 	return d
 }
 

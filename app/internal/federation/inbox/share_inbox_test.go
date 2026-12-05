@@ -6,14 +6,17 @@ package inbox_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/mscrnt/artist-alley/app/internal/audit"
 	"github.com/mscrnt/artist-alley/app/internal/federation"
 	"github.com/mscrnt/artist-alley/app/internal/federation/inboundgrants"
 	"github.com/mscrnt/artist-alley/app/internal/federation/inbox"
@@ -422,5 +425,174 @@ func TestDispatch_ShareAccessTransfer_FromTheStoredIntersection(t *testing.T) {
 	}
 	if err := allows(asset4, inboundgrants.ClassAccess); err == nil {
 		t.Fatal("the revoked access grant still authorises")
+	}
+}
+
+// --- sealed (encrypted) shares, ADR 0105 O5b (#1581) ------------------------
+
+// shareSealedDispatcher is the production dispatcher with the decrypt
+// fixture's keys and recipient resolver, for a peer with
+// share-lifecycle-1, applying shares to store on a receiver whose base
+// URL is decryptLocalBase.
+func (fx *decryptFx) shareSealedDispatcher(store *inboundgrants.Store) *inbox.Dispatcher {
+	d := inbox.NewDispatcher(inbox.DispatcherConfig{Interval: time.Hour, BatchSize: 100, MaxAttempts: 5}, inbox.New(fx.pool),
+		func(_ context.Context, id uuid.UUID) (inbox.PeerInfo, error) {
+			return inbox.PeerInfo{ID: id, InstanceURL: "https://studio-b.example", Enabled: true, Connected: true,
+				Capabilities: []string{federation.ProfileShareLifecycle1}}, nil
+		}, nil, fx.logger)
+	d.SetRegistry(inbox.BuildRegistry(d, fx.logger))
+	d.SetInboundGrants(store)
+	d.SetLocalBaseURL(func(context.Context) string { return decryptLocalBase })
+	d.SetRawPool(fx.pool)
+	d.SetSenderEncKey(func(_ context.Context, actorURI string) ([]byte, int32, error) {
+		if actorURI != fx.senderActor {
+			return nil, 0, errors.New("synthetic: unknown sender")
+		}
+		return fx.senderPub, fx.senderVersion, nil
+	})
+	d.SetRecipientUserRef(exactUserRef(fx.pool, fx.identityLookups))
+	d.SetAudit(fx.auditRec)
+	return d
+}
+
+// sealedShare stores an encrypted share activity of typ from the fixture
+// sender about object, whose members are sealed to the fixture
+// recipient's v1 key under the canonical recipient key id, with no to
+// or cc. It returns the stored row and the activity id.
+func (fx *decryptFx) sealedShare(typ federation.ActivityType, object string, members map[string]any) (uuid.UUID, inbox.FederationInbox, string) {
+	fx.t.Helper()
+	plaintext, err := json.Marshal(members)
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	nonce, ct := fx.encryptPayload(plaintext, fetchUserPubByVersion(fx.t, fx.pool, fx.recipientRef, 1))
+	activityID := "https://studio-b.example/activities/" + uuid.NewString()
+	env := &federation.Envelope{
+		Context: federation.ContextV1, Type: typ, ID: activityID, Actor: fx.senderActor, Object: object,
+		Published: time.Now().UTC(),
+		Signature: &federation.Signature{Type: federation.SignatureAlgEd25519, PublicKey: fx.senderActor + "#main-key", Value: "AAAAAAAAAAAA"},
+		Encryption: &federation.EncryptionBlock{
+			Algorithm: federation.EncryptionAlgNaClBoxV1, SenderKeyID: fx.senderActor + "#encryption-key", SenderKeyVersion: fx.senderVersion,
+			RecipientKeyID: fx.recipientURI + "#encryption-key", RecipientKeyVersion: 1,
+			Nonce: federation.Base64Bytes(nonce), Ciphertext: federation.Base64Bytes(ct),
+		},
+	}
+	b, err := env.Marshal()
+	if err != nil {
+		fx.t.Fatal(err)
+	}
+	id, row := fx.insertInbox(b, activityID, typ)
+	return id, row, activityID
+}
+
+// grantState is the stored grant for grantActivity: "state|target user",
+// or "" when there is none.
+func (fx *decryptFx) grantState(grantActivity string) string {
+	fx.t.Helper()
+	var state string
+	var target *string
+	err := fx.pool.QueryRow(context.Background(), `SELECT state, target_user_uri FROM federation_inbound_grants
+		WHERE peer_id = $1 AND grant_activity_uri = $2`, fx.peerID, grantActivity).Scan(&state, &target)
+	if err != nil {
+		return ""
+	}
+	if target == nil {
+		return state + "|"
+	}
+	return state + "|" + *target
+}
+
+// Encrypted aa:Share, aa:Unshare and the aa:RevokeShare alias open by
+// the canonical recipient key id (no to or cc), and the existing grant
+// rules then decide everything: the grantee is the share's target_user,
+// whichever local key opened it, and a revocation ends the grant its
+// aa:revokes names, also when its tuple differs (the mismatch recorded).
+func TestDispatch_SealedShareUnshareAndAlias_GrantRulesUnchanged(t *testing.T) {
+	fx := newDecryptFx(t)
+	ctx := context.Background()
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = fx.pool.Exec(c, `DELETE FROM federation_inbound_grants WHERE peer_id = $1`, fx.peerID)
+		_, _ = fx.pool.Exec(c, `DELETE FROM federation_inbound_tombstones WHERE peer_id = $1`, fx.peerID)
+	})
+	store := inboundgrants.New(fx.pool, func(context.Context) string { return decryptLocalBase }, fx.auditRec, fx.logger)
+	d := fx.shareSealedDispatcher(store)
+	_, otherURI := fx.recipientIdentity("o5b-grantee-" + randHex4())
+	dispatch := func(typ federation.ActivityType, object string, members map[string]any) string {
+		t.Helper()
+		id, row, activity := fx.sealedShare(typ, object, members)
+		if out := d.DispatchRow(ctx, row); out != inbox.OutcomeProcessed {
+			t.Fatalf("dispatch sealed %s: %v (%s)", typ, out, fx.readRow(id).status)
+		}
+		if st := fx.readRow(id); !st.wasEncrypted || st.decryptedWithKeyVersion == nil || *st.decryptedWithKeyVersion != 1 {
+			t.Fatalf("sealed %s: was_encrypted %v recipient version %v", typ, st.wasEncrypted, st.decryptedWithKeyVersion)
+		}
+		return activity
+	}
+	members := func(target string) map[string]any {
+		return map[string]any{"object_kind": "asset", "target_peer": decryptLocalBase, "scope": "view", "target_user": target}
+	}
+
+	// A user-targeted grant to the account the envelope was sealed to.
+	a1 := "https://studio-b.example/assets/" + uuid.NewString()
+	g1 := dispatch(federation.ActivityAAShare, a1, members(fx.recipientURI))
+	if got := fx.grantState(g1); got != "live|"+fx.recipientURI {
+		t.Fatalf("grant 1: %q", got)
+	}
+	// Sealed to the fixture recipient, granting another local account: the
+	// grantee is target_user; the key that opened it plays no part.
+	a2 := "https://studio-b.example/assets/" + uuid.NewString()
+	g2 := dispatch(federation.ActivityAAShare, a2, members(otherURI))
+	if got := fx.grantState(g2); got != "live|"+otherURI {
+		t.Fatalf("grant 2: %q", got)
+	}
+
+	// aa:Unshare ends the grant aa:revokes names.
+	dispatch(federation.ActivityAAUnshare, a1, map[string]any{"object_kind": "asset", "target_peer": decryptLocalBase,
+		"target_user": fx.recipientURI, "aa:revokes": g1})
+	if got := fx.grantState(g1); got != "ended|"+fx.recipientURI {
+		t.Fatalf("grant 1 after its aa:Unshare: %q", got)
+	}
+	// The aa:RevokeShare alias ends grant 2 although its members name the
+	// other tuple (the safe direction): the existing rule, unchanged.
+	r2 := dispatch(federation.ActivityAARevokeShare, a2, map[string]any{"object_kind": "asset", "target_peer": decryptLocalBase,
+		"target_user": fx.recipientURI, "aa:revokes": g2})
+	if got := fx.grantState(g2); got != "ended|"+otherURI {
+		t.Fatalf("grant 2 after the aa:RevokeShare alias: %q", got)
+	}
+	var mismatch bool
+	if err := fx.pool.QueryRow(ctx, `SELECT (metadata->>'tuple_mismatch')::boolean FROM audit_events
+		WHERE event_type = $1 AND metadata->>'peer_id' = $2 AND metadata->>'by_activity_uri' = $3`,
+		audit.EventFederationInboundGrantEnded, fx.peerID.String(), r2).Scan(&mismatch); err != nil || !mismatch {
+		t.Fatalf("the alias's tuple mismatch is not recorded (%v, %v)", mismatch, err)
+	}
+
+	// A sealed revocation that cannot be opened (noncanonical recipient id)
+	// is refused at dispatch and does not apply.
+	a3 := "https://studio-b.example/assets/" + uuid.NewString()
+	g3 := dispatch(federation.ActivityAAShare, a3, members(fx.recipientURI))
+	plaintext, _ := json.Marshal(map[string]any{"object_kind": "asset", "target_peer": decryptLocalBase, "target_user": fx.recipientURI, "aa:revokes": g3})
+	nonce, ct := fx.encryptPayload(plaintext, fetchUserPubByVersion(t, fx.pool, fx.recipientRef, 1))
+	u3 := "https://studio-b.example/activities/" + uuid.NewString()
+	env := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityAAUnshare, ID: u3, Actor: fx.senderActor, Object: a3,
+		Published: time.Now().UTC(), To: []string{fx.recipientURI},
+		Signature: &federation.Signature{Type: federation.SignatureAlgEd25519, PublicKey: fx.senderActor + "#main-key", Value: "AAAAAAAAAAAA"},
+		Encryption: &federation.EncryptionBlock{Algorithm: federation.EncryptionAlgNaClBoxV1, SenderKeyID: fx.senderActor + "#encryption-key",
+			SenderKeyVersion: fx.senderVersion, RecipientKeyID: strings.ToUpper(fx.recipientURI) + "#encryption-key", RecipientKeyVersion: 1,
+			Nonce: federation.Base64Bytes(nonce), Ciphertext: federation.Base64Bytes(ct)}}
+	b, err := env.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, row := fx.insertInbox(b, u3, federation.ActivityAAUnshare)
+	if out := d.DispatchRow(ctx, row); out != inbox.OutcomeRejected {
+		t.Fatalf("noncanonical sealed revocation: %v", out)
+	}
+	if f := fx.readDecryptFailure(id, u3); f.auditReason != "recipient_key_id_mismatch" {
+		t.Fatalf("noncanonical sealed revocation: reason %q", f.auditReason)
+	}
+	if got := fx.grantState(g3); got != "live|"+fx.recipientURI {
+		t.Fatalf("grant 3 after an unopened revocation: %q, want still live", got)
 	}
 }
