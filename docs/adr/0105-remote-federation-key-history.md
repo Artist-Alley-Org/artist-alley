@@ -95,6 +95,23 @@ excerpt: >-
 > outbound selection are unchanged. #1581 stays open for historical
 > sender key selection, rotation evidence and operator guidance, and O1,
 > O2, O4, O6b and O7 to O9 stay open.
+>
+> **Status note (2026-12-05, later): O1 for v0.12.0, current version
+> only.** An engineering decision for the v0.12.0 release keeps sender
+> decryption confined to the one cached current encryption key of the
+> envelope's `actor`, at exactly the declared `sender_key_version`,
+> after the existing O5b and O5a key-id checks and, for newly received
+> rows, stage 10b admission. Any other declared version, older or not
+> yet learned, is unavailable: the row is rejected at dispatch with the
+> existing stored `decrypt_failed` outcome and the fixed internal reason
+> `sender_key_version_unavailable`, and the receipt and replay answers
+> are unchanged. A row stored around a sender rotation can therefore
+> fail at dispatch once the cached key has changed. Observed ledger rows
+> stay excluded from inbound decryption and outbound selection, and the
+> history switch stays off by default. The decision defers historical
+> use for this release; it does not resolve the rotation acceptance
+> #1581 tracks. O1 itself stays open (see O1 under "Not decided here"),
+> as do O2, O4, O6b and O7 to O9.
 
 ## Context
 
@@ -940,8 +957,10 @@ decisions below.
 These are open, except O3, which was accepted on 2026-12-03, O6a, the
 first-contact part of O6, accepted on 2026-12-04, and O5a and O5b, the
 two parts of O5, accepted later on 2026-12-04. All four stay listed so
-the numbering holds. Each open item blocks the step named in the
-table below, and none of them is settled by this record:
+the numbering holds. O1 stays open; for v0.12.0 it carries a dated
+release decision that defers historical use (recorded under O1). Each
+open item blocks the step named in the table below, and none of them is
+settled by this record:
 
 - **O1, acceptance of a non-current sender version.**
   - Whether a ledger row may ever open an envelope.
@@ -949,6 +968,31 @@ table below, and none of them is settled by this record:
     the version; it says nothing about the sender's retention.
   - The value of the freshness limit for listings, and what
     `delisted_at` means for acceptance.
+  - **v0.12.0 engineering decision (2026-12-05): current version only,
+    historical use deferred.**
+    - Sender decryption uses only the cached current key of the
+      envelope's `actor`, at exactly the declared `sender_key_version`,
+      after the O5b and O5a checks and, for newly received rows, stage
+      10b admission. Any other declared version, older or not yet
+      learned, is rejected at dispatch as `decrypt_failed` with the
+      fixed internal reason `sender_key_version_unavailable`.
+    - The receipt and replay answers do not change. A row stored around
+      a sender rotation can be rejected at dispatch when the cached key
+      has changed in between.
+    - No ledger row opens an envelope or becomes the key outbound
+      sealing reads, and the history switch stays off by default.
+    - Recipient grace is a separate rule and is unchanged: the receiver
+      opens with its own key at exactly `recipient_key_version`, current
+      or retained within that key's window (ADR 0049 Decision 4). It
+      says nothing about which sender versions are eligible.
+    - This is a release decision, not an answer to the questions above,
+      which stay open. #1581 stays open for historical sender selection,
+      rotation evidence and operator guidance.
+    - Reconsidering O1 needs at least durable, verified evidence that is
+      uninterrupted over the actor's lifetime, bounded expiry with
+      omission and conflict handling, and evidence about rotation
+      availability. This record chooses no schema, window, mechanism or
+      rollout for that.
 - **O2, refresh.**
   - The trigger: an unknown sender version, a schedule, an outbound
     delivery reading a stale recipient key, or some combination.
@@ -1161,7 +1205,7 @@ table below, and none of them is settled by this record:
 | Inline observations (milestone 3b) | Yes, after the lifetime identifier, milestone 3a and O3 (accepted 2026-12-03) | None (O3 accepted) | Out-of-order, replay, conflict, concurrent writers, concurrent pin race, lifetime change between verification and dispatch; binding mismatch on lifetime, pin or peer writes nothing; NULL pair, switch off and an unreadable switch behave as today; cap of 64 with protected rows, prune order and skip; cleanup before insert; recoverable error and failed switch lookup recovered at the savepoint, failed savepoint rollback, cancellation, confirmed rollback and unconfirmed outcome at the commit; earlier-lifetime rows invisible and swept; sweep lock, timeout, tick budget, progress across ticks and wraparound; current key, return values and cache invalidation unchanged | In order: plumbing the stored pair to the writer with no behavior change; the sweep; the writer inside `SetEncryptionKey`'s transaction, plus sqlc queries and the conflict audit event |
 | List token (milestone 4) | Yes | None beyond naming | Tokens unique and increasing in database allocation order across sessions; a later allocation wins over earlier applied tokens regardless of commit order; stale application dropped; gaps harmless | One `CACHE 1` sequence and the list-state writes |
 | Document observations (milestone 4) | Yes, after O3 (accepted) and O6a (accepted 2026-12-04) | None for first contact (O6a accepted); a signing key that changes after the pin is O6b | Valid, absent, malformed and oversized lists; concurrent pin winner with another key drops the list, and one with equal bytes keeps it under the winner's lifetime; a list fetched for another caller such as CAS is discarded; switch off or unreadable applies nothing; stage 10b failure or an abort before application drops the list; after the commit, a later envelope rejection or a storage 503 keeps it; stale, conflicting, omitted and re-listed transitions; signing results unchanged | Optional list pass and pending observation in `remote`, applied after stage 10b |
-| Historical sender decryption | No | O1 (O5 accepted) | Rotation in flight across two instances; retained, delisted and stale listings; no plaintext fallback | Selection by `sender_key_version` in `tryDecryptInbound` |
+| Historical sender decryption | No; for v0.12.0, current version only (decided 2026-12-05), historical use deferred | O1 (open; deferred for v0.12.0) | Durable, verified evidence uninterrupted over the actor's lifetime; bounded expiry with omission and conflict handling; rotation-availability evidence; rotation in flight across two instances; no plaintext fallback | None for v0.12.0 |
 | Refresh | No | O2, O4 | Fetch counts under a burst; retry versus reject behavior; peer delete and re-pair | Singleflight refresh in `remote` with a minimum interval |
 | Sender key-id check (O5a) | Yes, accepted 2026-12-04 | None (O5a accepted) | The reference sender emits the canonical id; a mismatched or missing id is `decrypt_failed` with `sender_key_id_mismatch` and no key lookup; versions, other reasons and the inbox answer unchanged | One exact equality before the sender key lookup at dispatch; implemented on `dev` (PR #1702) |
 | Recipient key-id check and selection (O5b) | Yes, accepted 2026-12-04 | None (O5b accepted) | Positive opens for each reference-sealed shape and for encrypted shares and retractions; refusals (`recipient_key_id_mismatch`, `recipient_unresolvable`) with no key lookup, fixed diagnostics and the envelope kept; O5a, version reasons and grant rules unchanged | Select the recipient by an exact canonical `recipient_key_id` before O5a at dispatch, replacing the `to`/`cc` choice; implemented on `dev` (PR #1704) |
