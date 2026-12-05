@@ -34,6 +34,13 @@
 //     rejected as decrypt_failed with the internal reason
 //     sender_key_version_unavailable, distinct from a sender key
 //     lookup that finds nothing (sender_key_missing).
+//   - The sealed block's sender_key_id must be exactly the envelope
+//     actor followed by "#encryption-key" (ADR 0105 O5a, #1581). A
+//     missing, empty or other value is rejected as decrypt_failed
+//     with the internal reason sender_key_id_mismatch before the
+//     sender key is looked up, with fixed diagnostics; recipient
+//     resolution keeps its precedence, and a canonical id opens a
+//     row that has no stored verified key pair, as before.
 //
 // Skips without AA_DB_PASSWORD.
 
@@ -42,11 +49,12 @@ package inbox_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -72,6 +80,7 @@ type decryptFx struct {
 	t             *testing.T
 	pool          *pgxpool.Pool
 	logger        *slog.Logger
+	logs          *lockedBuffer
 	recipientRef  int64
 	recipientURI  string
 	senderActor   string
@@ -87,7 +96,10 @@ func newDecryptFx(t *testing.T) *decryptFx {
 	t.Helper()
 	pool := openPool(t)
 	t.Cleanup(pool.Close)
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	// The dispatcher's log lines are kept so a test can check what its
+	// diagnostics contain.
+	logs := &lockedBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
 	ctx := context.Background()
 
 	recipientRef := fixtureUser(t, ctx, pool)
@@ -174,6 +186,7 @@ func newDecryptFx(t *testing.T) *decryptFx {
 		t:             t,
 		pool:          pool,
 		logger:        logger,
+		logs:          logs,
 		recipientRef:  recipientRef,
 		recipientURI:  recipientURI,
 		senderActor:   senderActor,
@@ -478,6 +491,7 @@ func TestDispatcher_EncryptedEnvelope_FiresDecryptedAuditEvent(t *testing.T) {
 	nonce, ct := fx.encryptPayload(pt, recipientPub)
 	enc := &federation.EncryptionBlock{
 		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         fx.senderActor + "#encryption-key",
 		SenderKeyVersion:    2, // the cached sender version; proves the sender_key_version metadata propagates
 		RecipientKeyVersion: 1,
 		Nonce:               federation.Base64Bytes(nonce),
@@ -801,6 +815,227 @@ func TestDispatcher_SenderKeyVersion_OnlyTheCachedVersionOpens(t *testing.T) {
 	}
 }
 
+// countSenderLookups wraps the fixture's sender-key hook with a call
+// counter.
+func (fx *decryptFx) countSenderLookups() *int {
+	n := new(int)
+	fx.dispatcher.SetSenderEncKey(func(_ context.Context, actorURI string) ([]byte, int32, error) {
+		*n++
+		if actorURI != fx.senderActor {
+			return nil, 0, errors.New("synthetic: unknown sender")
+		}
+		return fx.senderPub, fx.senderVersion, nil
+	})
+	return n
+}
+
+// withoutEnvelopeMember removes member (inside object, when object is
+// not "") from an envelope's JSON, as a sender that never wrote it.
+func withoutEnvelopeMember(t *testing.T, envelope []byte, object, member string) []byte {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(envelope, &top); err != nil {
+		t.Fatal(err)
+	}
+	if object == "" {
+		delete(top, member)
+	} else {
+		var inner map[string]json.RawMessage
+		if err := json.Unmarshal(top[object], &inner); err != nil {
+			t.Fatal(err)
+		}
+		delete(inner, member)
+		b, err := json.Marshal(inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		top[object] = b
+	}
+	out, err := json.Marshal(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// sealedWithSenderKeyID builds an encrypted Like sealed with the
+// sender's current key to the recipient's v1 key, carrying plaintext,
+// whose block names senderKeyID. With drop the member is left out of
+// the stored JSON entirely. It returns the nonce and ciphertext too.
+func (fx *decryptFx) sealedWithSenderKeyID(senderKeyID string, drop bool, plaintext string) (envelope []byte, activityID string, nonce, ciphertext []byte) {
+	fx.t.Helper()
+	pub := fetchUserPubByVersion(fx.t, fx.pool, fx.recipientRef, 1)
+	nonce, ciphertext = fx.encryptPayload([]byte(plaintext), pub)
+	envelope, activityID = fx.buildEnvelope(federation.ActivityLike, nil, &federation.EncryptionBlock{
+		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         senderKeyID,
+		SenderKeyVersion:    fx.senderVersion,
+		RecipientKeyID:      fx.recipientURI + "#encryption-key",
+		RecipientKeyVersion: 1,
+		Nonce:               federation.Base64Bytes(nonce),
+		Ciphertext:          federation.Base64Bytes(ciphertext),
+	})
+	if drop {
+		envelope = withoutEnvelopeMember(fx.t, envelope, "encryption", "sender_key_id")
+	}
+	return envelope, activityID, nonce, ciphertext
+}
+
+// SenderKeyID_CanonicalOpensRowWithoutVerifiedPair proves the canonical
+// sender key id (the envelope actor followed by "#encryption-key", as
+// the reference sender writes it) passes the O5a check unchanged on a
+// row stored without a verified key pair, the legacy shape: the sender
+// key is looked up once and the row is processed encrypted, exactly as
+// before the check existed.
+func TestDispatcher_SenderKeyID_CanonicalOpensRowWithoutVerifiedPair(t *testing.T) {
+	fx := newDecryptFx(t)
+	ctx := context.Background()
+	lookups := fx.countSenderLookups()
+
+	envelope, activityID := fx.sealedFromSender()
+	id, row := fx.insertInbox(envelope, "", federation.ActivityLike)
+	if row.VerifiedKeyLifetime != nil || row.VerifiedSigningKey != nil {
+		t.Fatalf("setup: the row has a verified pair (%v, %d bytes); want the legacy shape", row.VerifiedKeyLifetime, len(row.VerifiedSigningKey))
+	}
+	if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeProcessed {
+		t.Fatalf("DispatchRow got %v want OutcomeProcessed", got)
+	}
+	if st := fx.readRow(id); st.status != "processed" || !st.wasEncrypted || st.decryptedWithKeyVersion == nil || *st.decryptedWithKeyVersion != 1 {
+		t.Errorf("status %q was_encrypted %v recipient version %v, want processed, true, 1", st.status, st.wasEncrypted, st.decryptedWithKeyVersion)
+	}
+	if *lookups != 1 {
+		t.Errorf("sender key lookups %d, want 1", *lookups)
+	}
+	if n := fx.decryptedAttempts(activityID); n != 1 {
+		t.Errorf("decrypted audit attempt_count %d, want 1", n)
+	}
+	if n := fx.auditCount(audit.EventFederationInboxDecryptFailed, "activity_id", activityID); n != 0 {
+		t.Errorf("decrypt_failed audits %d, want 0", n)
+	}
+}
+
+// SenderKeyID_MismatchRejectedBeforeKeyLookup proves O5a's refusal
+// (ADR 0105, #1581): a sender_key_id that is missing, empty or anything
+// but the envelope actor followed by "#encryption-key", compared
+// literally, is rejected as decrypt_failed with the internal reason
+// sender_key_id_mismatch, before any sender key lookup or decryption.
+// The row text and the audit are fixed (recipient version attempted 0),
+// no decrypted audit is written, and no diagnostic carries the
+// submitted id, the sender key, the nonce, the ciphertext or the
+// plaintext. The stored envelope keeps what the sender sent.
+func TestDispatcher_SenderKeyID_MismatchRejectedBeforeKeyLookup(t *testing.T) {
+	ctx := context.Background()
+	actorPath := func(fx *decryptFx) string { return fx.senderActor[len("https://studio-b.example"):] }
+
+	for _, tc := range []struct {
+		name string
+		id   func(fx *decryptFx) string
+		drop bool
+	}{
+		{"missing", func(*decryptFx) string { return "" }, true},
+		{"empty", func(*decryptFx) string { return "" }, false},
+		{"main-key fragment", func(fx *decryptFx) string { return fx.senderActor + "#main-key" }, false},
+		{"no fragment", func(fx *decryptFx) string { return fx.senderActor }, false},
+		{"another actor of the peer", func(*decryptFx) string { return "https://studio-b.example/users/carol#encryption-key" }, false},
+		{"the same path on another origin", func(fx *decryptFx) string { return "https://studio-c.example" + actorPath(fx) + "#encryption-key" }, false},
+		{"upper-case host", func(fx *decryptFx) string { return "https://STUDIO-B.example" + actorPath(fx) + "#encryption-key" }, false},
+		{"trailing slash", func(fx *decryptFx) string { return fx.senderActor + "/#encryption-key" }, false},
+		{"the recipient's id", func(fx *decryptFx) string { return fx.recipientURI + "#encryption-key" }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Each case gets its own fixture so the fixture helpers
+			// fail this subtest, not the parent, and every case runs.
+			fx := newDecryptFx(t)
+			lookups := fx.countSenderLookups()
+			submitted := tc.id(fx)
+			before := *lookups
+			marker := "plain-" + randHex4() + randHex4()
+			envelope, activityID, nonce, ct := fx.sealedWithSenderKeyID(submitted, tc.drop, `{"aa:probe":"`+marker+`"}`)
+			id, row := fx.insertInbox(envelope, "", federation.ActivityLike)
+			if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeRejected {
+				t.Fatalf("DispatchRow got %v want OutcomeRejected", got)
+			}
+			if n := *lookups - before; n != 0 {
+				t.Errorf("sender key lookups %d, want 0", n)
+			}
+			f := fx.readDecryptFailure(id, activityID)
+			if f.status != "rejected" || f.rejectReason != string(federation.InboxStatusDecryptFailed) {
+				t.Errorf("status %q reject_reason %q, want rejected/%s", f.status, f.rejectReason, federation.InboxStatusDecryptFailed)
+			}
+			if f.lastError != "sender key id mismatch" {
+				t.Errorf("last_error %q, want the fixed text", f.lastError)
+			}
+			if f.decryptedWithKeyVersion != nil || f.decryptedAudits != 0 {
+				t.Errorf("decrypted_with_key_version %v, decrypted audits %d; want nil, 0", f.decryptedWithKeyVersion, f.decryptedAudits)
+			}
+			if f.auditReason != "sender_key_id_mismatch" || f.auditSenderVersion != fx.senderVersion || f.auditRecipientAttempted != 0 {
+				t.Errorf("audit reason %q sender v%d recipient attempted v%d, want sender_key_id_mismatch v%d v0",
+					f.auditReason, f.auditSenderVersion, f.auditRecipientAttempted, fx.senderVersion)
+			}
+			var meta, stored string
+			if err := fx.pool.QueryRow(ctx, `SELECT metadata::text FROM audit_events WHERE event_type = $1 AND metadata->>'activity_id' = $2`,
+				audit.EventFederationInboxDecryptFailed, activityID).Scan(&meta); err != nil {
+				t.Fatal(err)
+			}
+			var logLines []string
+			for _, l := range strings.Split(fx.logs.String(), "\n") {
+				if strings.Contains(l, activityID) {
+					logLines = append(logLines, l)
+				}
+			}
+			if len(logLines) == 0 {
+				t.Fatal("no dispatcher log line for the rejection")
+			}
+			diagnostics := f.lastError + "\n" + meta + "\n" + strings.Join(logLines, "\n")
+			leaks := []string{marker, base64.StdEncoding.EncodeToString(nonce), base64.StdEncoding.EncodeToString(ct),
+				base64.StdEncoding.EncodeToString(fx.senderPub), hex.EncodeToString(fx.senderPub), "#encryption-key", "#main-key", "studio-c.example", "STUDIO-B"}
+			if submitted != "" {
+				leaks = append(leaks, submitted)
+			}
+			for _, leak := range leaks {
+				if strings.Contains(diagnostics, leak) {
+					t.Errorf("diagnostics carry %q: %s", leak, diagnostics)
+				}
+			}
+			// The stored envelope is left as the sender sent it.
+			if err := fx.pool.QueryRow(ctx, `SELECT COALESCE(envelope_json->'encryption'->>'sender_key_id', '<absent>') FROM federation_inbox WHERE id = $1`, id).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			want := submitted
+			if tc.drop {
+				want = "<absent>"
+			}
+			if stored != want {
+				t.Errorf("stored sender_key_id %q, want %q (unchanged)", stored, want)
+			}
+		})
+	}
+}
+
+// SenderKeyID_RecipientResolutionKeepsPrecedence proves the O5a check
+// runs after recipient resolution: an envelope with no recipient and a
+// mismatched sender key id keeps the earlier reason,
+// recipient_unresolvable, and no sender key is looked up.
+func TestDispatcher_SenderKeyID_RecipientResolutionKeepsPrecedence(t *testing.T) {
+	fx := newDecryptFx(t)
+	ctx := context.Background()
+	lookups := fx.countSenderLookups()
+
+	envelope, activityID, _, _ := fx.sealedWithSenderKeyID("https://studio-b.example/users/carol#encryption-key", false, `{}`)
+	envelope = withoutEnvelopeMember(t, envelope, "", "to")
+	id, row := fx.insertInbox(envelope, "", federation.ActivityLike)
+	if got := fx.dispatcher.DispatchRow(ctx, row); got != inbox.OutcomeRejected {
+		t.Fatalf("DispatchRow got %v want OutcomeRejected", got)
+	}
+	f := fx.readDecryptFailure(id, activityID)
+	if f.auditReason != "recipient_unresolvable" || f.lastError != "envelope.to is empty" {
+		t.Errorf("audit reason %q last_error %q, want recipient_unresolvable / envelope.to is empty", f.auditReason, f.lastError)
+	}
+	if *lookups != 0 {
+		t.Errorf("sender key lookups %d, want 0", *lookups)
+	}
+}
+
 // SenderKeyLookupMiss_StaysSenderKeyMissing proves a sender key lookup
 // that finds nothing keeps its own reason, sender_key_missing, and is
 // not reported as a version mismatch.
@@ -869,6 +1104,7 @@ func TestDispatcher_CorruptCiphertext_RejectsWithDecryptFailed(t *testing.T) {
 	ct[0] ^= 0xff
 	enc := &federation.EncryptionBlock{
 		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         fx.senderActor + "#encryption-key",
 		SenderKeyVersion:    1,
 		RecipientKeyVersion: 1,
 		Nonce:               federation.Base64Bytes(nonce),
@@ -931,6 +1167,7 @@ func TestDispatcher_MissingSenderKeyHook_RejectsWithSenderKeyMissing(t *testing.
 	nonce, ct := fx.encryptPayload(pt, recipientPub)
 	enc := &federation.EncryptionBlock{
 		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         fx.senderActor + "#encryption-key",
 		SenderKeyVersion:    1,
 		RecipientKeyVersion: 1,
 		Nonce:               federation.Base64Bytes(nonce),
@@ -977,6 +1214,7 @@ func TestDispatcher_MissingRecipientResolver_RejectsWithRecipientUnresolvable(t 
 	nonce, ct := fx.encryptPayload(pt, recipientPub)
 	enc := &federation.EncryptionBlock{
 		Algorithm:           federation.EncryptionAlgNaClBoxV1,
+		SenderKeyID:         fx.senderActor + "#encryption-key",
 		SenderKeyVersion:    1,
 		RecipientKeyVersion: 1,
 		Nonce:               federation.Base64Bytes(nonce),

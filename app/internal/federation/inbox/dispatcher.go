@@ -611,6 +611,11 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	}
 }
 
+// senderEncryptionKeyIDSuffix is the fragment the reference sender
+// appends to the envelope actor to name its encryption key
+// (outbox delivery: sender_key_id = env.Actor + "#encryption-key").
+const senderEncryptionKeyIDSuffix = "#encryption-key"
+
 // tryDecryptInbound runs the stage-4 decrypt branch. On success,
 // repopulates env.Extra with the decrypted JSON object + returns
 // (decryptedWithKeyVersion, true). On failure, marks the row
@@ -620,8 +625,9 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 // # Why this method, not a sequence inlined in dispatchOne
 //
 // Encrypted-envelope handling has distinct failure modes
-// (recipient unresolvable, sender key missing, sender key version
-// unavailable, recipient key version unavailable, no key opened)
+// (recipient unresolvable, sender key id mismatch, sender key missing,
+// sender key version unavailable, recipient key version unavailable,
+// no key opened)
 // and each maps to a different
 // audit `reason` string + the same reject row. Pulling the orchestration out keeps dispatchOne's
 // control flow readable.
@@ -691,6 +697,24 @@ func (d *Dispatcher) tryDecryptInbound(
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
 			"recipient_unresolvable", 0,
 			"recipient resolver: "+err.Error())
+		return 0, false
+	}
+
+	// The sealed block must name the envelope actor's own encryption
+	// key id, exactly (ADR 0105 O5a, #1581): the actor URI followed by
+	// "#encryption-key", compared as literal strings with no
+	// normalization or fallback. An empty or other value is refused
+	// before the sender key is looked up, so nothing is fetched or
+	// decrypted for it. This is a consistency check on the stored
+	// envelope only: it applies to every encrypted row that reaches
+	// this step, with or without a stored verified key pair, and a
+	// match grants no trust and does not mark the row verified. The
+	// reason and row text are fixed and carry no key id; the stored
+	// envelope is left as it is.
+	if block.SenderKeyID != env.Actor+senderEncryptionKeyIDSuffix {
+		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
+			"sender_key_id_mismatch", 0,
+			"sender key id mismatch")
 		return 0, false
 	}
 
