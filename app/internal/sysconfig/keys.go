@@ -29,6 +29,14 @@ const (
 	KeySite   = "site"
 	KeySMTP   = "smtp"
 	KeyDigest = "digest"
+
+	// KeyUpdateCheck holds the admin's consent to the release update
+	// check (#1518, ADR 0107). Absent means off; see updatecheck.go.
+	KeyUpdateCheck = "update_check"
+	// KeyUpdateCheckState holds the check's own state (the claimed UTC
+	// attempt day and the last valid answer), kept apart from the
+	// consent so neither write can overwrite the other.
+	KeyUpdateCheckState = "update_check.state"
 )
 
 // Digest holds the email-digest coordinator timing knobs (Phase
