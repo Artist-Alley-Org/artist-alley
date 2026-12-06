@@ -231,6 +231,25 @@ FOR UPDATE OF w SKIP LOCKED;
 DELETE FROM federation_dispatch_work
  WHERE activity_id = ANY (sqlc.arg('activity_ids')::uuid[]);
 
+-- name: RecordShareDispatchUnsupported :execrows
+-- #1583 (migration 00115): the dispatcher did not queue an aa:Share because
+-- the exact peer it was addressed to had not negotiated share-lifecycle-1.
+-- Written in the transaction that acknowledges the activity's dispatch work,
+-- so the record and the acknowledgement commit or roll back together.
+-- Recorded only when the activity is the granted activity of the share it
+-- names, with that same peer and (null-safe) recipient: never for another
+-- grant's activity, a replaced grant, an aa:Unshare, or a peer or recipient
+-- the share does not name. A retry or a concurrent dispatcher is a no-op on
+-- the primary key. Zero rows is not an error.
+INSERT INTO federation_share_dispatch_unsupported (activity_id, peer_id, target_user_url, reason)
+SELECT s.granted_activity_id, s.peer_id, s.target_user_url, 'profile_not_negotiated'
+  FROM federation_shares s
+ WHERE s.id = sqlc.arg('share_id')::uuid
+   AND s.granted_activity_id = sqlc.arg('activity_id')::uuid
+   AND s.peer_id = sqlc.arg('peer_id')::uuid
+   AND s.target_user_url IS NOT DISTINCT FROM sqlc.narg('target_user_url')::text
+ON CONFLICT (activity_id) DO NOTHING;
+
 -- name: MarkOutboxEncrypted :exec
 -- Phase 1.22.I-e — flips the row's was_encrypted observability
 -- column to TRUE. Called by the delivery worker after the

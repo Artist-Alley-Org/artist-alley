@@ -1316,6 +1316,8 @@
         "delivery_failed_hint": "Sending stopped. The outbox page has the details.",
         "delivery_cancelled": "Cancelled",
         "delivery_cancelled_hint": "The peer was disconnected before it was sent.",
+        "delivery_unsupported": "Unsupported by the peer",
+        "delivery_unsupported_hint": "When this grant was routed, the connection with this peer didn't include support for shares, so it wasn't sent. It won't be resent on its own.",
         "delivery_unknown": "Unknown",
         "delivery_unknown_hint": "This instance has no record of how it was handled.",
         "delivery_hidden": "Shown to administrators only.",

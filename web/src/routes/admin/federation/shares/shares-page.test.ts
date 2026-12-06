@@ -9,6 +9,9 @@
 //   - each share shows the delivery state the list reported, as text, with
 //     what it means; delivered says whether it went encrypted and never
 //     that the peer applied it; an unknown value reads as unknown;
+//   - unsupported (the recorded outcome of routing a grant to a peer
+//     without share support) reads as not sent and not resent, in en, es
+//     and fr;
 //   - a share listed without `delivery` (a federation.read caller) says it
 //     is shown to administrators only, never a guessed state;
 //   - the grant form explains the encrypted-only rule for a restricted or
@@ -127,6 +130,7 @@ const ALL = [
   share('a8', { state: 'unknown' }),
   share('a9', { state: 'something-new' }),
   share('b1', undefined),
+  share('b2', { state: 'unsupported' }),
 ];
 
 async function loadByObject(): Promise<HTMLElement[]> {
@@ -181,9 +185,15 @@ describe('admin shares page delivery (#1583)', () => {
     expect(by(8)).not.toContain('something-new');
     // Listed without delivery (federation.read): no state is guessed.
     expect(by(9)).toContain('Shown to administrators only.');
-    expect(within(cells[9]).queryByText(/Delivered|Queued|Unknown|Not sent/)).toBeNull();
+    expect(within(cells[9]).queryByText(/Delivered|Queued|Unknown|Not sent|Unsupported/)).toBeNull();
+    // Recorded unsupported outcome: its own label and meaning, never the
+    // encryption refusal's, and never a promise of a later send.
+    expect(by(10)).toContain('Unsupported by the peer');
+    expect(by(10)).toContain("didn't include support for shares, so it wasn't sent");
+    expect(by(10)).toContain("won't be resent on its own");
+    expect(by(10)).not.toContain('encrypted');
     expect(cells.map((c) => c.querySelector('[data-delivery-state]')?.getAttribute('data-delivery-state') ?? null)).toEqual([
-      'pending', 'queued', 'delivered', 'delivered', 'refused', 'failed', 'cancelled', 'unknown', 'unknown', null,
+      'pending', 'queued', 'delivered', 'delivered', 'refused', 'failed', 'cancelled', 'unknown', 'unknown', null, 'unsupported',
     ]);
     const note = screen.getByTestId('share-delivery-note').textContent ?? '';
     expect(note).toContain("whether the peer's server accepted it");
@@ -193,8 +203,8 @@ describe('admin shares page delivery (#1583)', () => {
 
   it('renders the same states in Spanish and French', async () => {
     for (const [loc, want] of [
-      ['es', ['Pendiente de envío', 'Entregado, cifrado', 'No enviado', 'Solo visible para administradores.', 'El contenido restringido y embargado solo se envía cifrado.']],
-      ['fr', ['En attente d\'envoi', 'Livré, chiffré', 'Non envoyé', 'Visible par les administrateurs uniquement.', 'Le contenu restreint et sous embargo n\'est envoyé que chiffré.']],
+      ['es', ['Pendiente de envío', 'Entregado, cifrado', 'No enviado', 'Solo visible para administradores.', 'El contenido restringido y embargado solo se envía cifrado.', 'No compatible con el par', 'no incluía compatibilidad con permisos compartidos']],
+      ['fr', ['En attente d\'envoi', 'Livré, chiffré', 'Non envoyé', 'Visible par les administrateurs uniquement.', 'Le contenu restreint et sous embargo n\'est envoyé que chiffré.', 'Non pris en charge par le pair', "n'incluait pas la prise en charge des partages"]],
     ] as const) {
       state.locale = loc;
       const { unmount } = render(SharesPage);
