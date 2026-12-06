@@ -146,6 +146,15 @@ const (
 	// save.
 	EventAdminMatureContentUpdated = "admin.system.mature_content_updated"
 
+	// #1518 / ADR 0107 — the opt-in release update check. Consent gets
+	// its own event because it decides whether this install sends a
+	// daily request to a project server at all; "who turned that on, and
+	// when" must be answerable without diffing an unrelated save. The
+	// dismissal records which release an admin chose to stop being told
+	// about. Both carry only the consent flag or the version.
+	EventAdminUpdateCheckUpdated   = "admin.system.update_check_updated"
+	EventAdminUpdateCheckDismissed = "admin.system.update_check_dismissed"
+
 	// #40 — the scheduled-action engine (ADR 0020). Each execution
 	// writes one of these, tx-bound with the domain change, so the
 	// audit log IS the "trail" ADR 0020's action shape refers to and
@@ -653,6 +662,14 @@ func (r *Recorder) ImpersonationStarted(ctx context.Context, req *http.Request, 
 func (r *Recorder) ImpersonationEnded(ctx context.Context, req *http.Request, targetUserRef, adminUserRef int64, sessionID string) {
 	r.write(ctx, EventAdminImpersonationEnded, &targetUserRef, &adminUserRef, ctxFromRequest(req), map[string]any{
 		"session_id": sessionID,
+	})
+}
+
+// UpdateCheckDismissed records an admin dismissing the release update
+// notice for one version (#1518). The version is the only metadata.
+func (r *Recorder) UpdateCheckDismissed(ctx context.Context, req *http.Request, actorUserRef int64, version string) {
+	r.write(ctx, EventAdminUpdateCheckDismissed, nil, &actorUserRef, ctxFromRequest(req), map[string]any{
+		"version": version,
 	})
 }
 
