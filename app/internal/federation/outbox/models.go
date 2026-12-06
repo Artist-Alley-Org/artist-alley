@@ -967,6 +967,15 @@ type FederationShare struct {
 	AllowAccessCopies bool
 }
 
+// Observed terminal dispatch outcome of a grant's aa:Share (#1583): the dispatcher did not queue it because the exact addressed peer had not negotiated share-lifecycle-1. One row per aa:Share activity, with the peer and recipient (NULL = the peer as a whole) it was addressed to, written in the transaction that acknowledges the activity's dispatch work. Lives as long as the activity and the peer. No row means no such observation (grants dispatched before 00115 included), never inferred from current peer state.
+type FederationShareDispatchUnsupported struct {
+	ActivityID    pgtype.UUID
+	PeerID        pgtype.UUID
+	TargetUserUrl *string
+	Reason        string
+	ObservedAt    pgtype.Timestamptz
+}
+
 // The receiver's durable ledger of transfer and fixity events (#1574): snapshots with no foreign key, immutable, deleted only past the retention period (aa.federation_event_retention, default 365 days, at least 30).
 type FederationTransferEvent struct {
 	ID                pgtype.UUID

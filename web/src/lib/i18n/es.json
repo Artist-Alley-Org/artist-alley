@@ -279,6 +279,8 @@
         "delivery_failed_hint": "El envío se detuvo. La página de la bandeja de salida tiene los detalles.",
         "delivery_cancelled": "Cancelado",
         "delivery_cancelled_hint": "El par se desconectó antes del envío.",
+        "delivery_unsupported": "No compatible con el par",
+        "delivery_unsupported_hint": "Cuando se procesó este permiso, la conexión con este par no incluía compatibilidad con permisos compartidos, así que no se envió. No se reenviará por sí solo.",
         "delivery_unknown": "Desconocido",
         "delivery_unknown_hint": "Esta instancia no tiene registro de cómo se gestionó.",
         "delivery_hidden": "Solo visible para administradores.",

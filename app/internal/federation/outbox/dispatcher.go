@@ -22,7 +22,11 @@
 //   2. For each claimed activity:
 //      - Resolve recipients via outbox.Resolver.
 //      - If Skipped: emit federation.emission.skipped audit
-//        (pool-bound, outside the transaction); continue.
+//        (pool-bound, outside the transaction); continue. An
+//        aa:Share skipped because its share's peer lacks
+//        share-lifecycle-1 is also recorded in
+//        federation_share_dispatch_unsupported, inside the
+//        transaction (#1583, migration 00115).
 //      - If Recipients: INSERT one federation_outbox row per
 //        recipient via ON CONFLICT DO NOTHING (refinement 4).
 //   3. Acknowledge (delete) every claimed work row, move the progress
@@ -396,6 +400,31 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 
 		if result.Skipped != "" {
 			skipped++
+			// #1583: an aa:Share its share's exact peer cannot take
+			// (no share-lifecycle-1) is recorded durably, in this
+			// transaction, with the acknowledgement below: the admin share
+			// list reports it as unsupported. Only the grant activity
+			// itself, for that share's peer and recipient (the query
+			// checks the binding); an aa:Unshare or any other skip stays
+			// audit-only. A failure rolls the batch back like an outbox
+			// insert does.
+			if result.Skipped == SkippedProfileNotNegotiated && result.Unsupported != nil &&
+				federation.ActivityType(row.ActivityType) == federation.ActivityAAShare {
+				var target *string
+				if result.Unsupported.TargetUserURL != "" {
+					u := result.Unsupported.TargetUserURL
+					target = &u
+				}
+				if _, err := qtx.RecordShareDispatchUnsupported(ctx, RecordShareDispatchUnsupportedParams{
+					ShareID:       pgtype.UUID{Bytes: shareID, Valid: true},
+					ActivityID:    row.ID,
+					PeerID:        pgtype.UUID{Bytes: result.Unsupported.PeerID, Valid: true},
+					TargetUserUrl: target,
+				}); err != nil {
+					d.logErr(ctx, "outbox.dispatcher.unsupported_record.error", err)
+					return 0, 0, 0
+				}
+			}
 			if d.auditSkipped != nil {
 				objectIDStr := ""
 				if row.ObjectLocalID != nil {

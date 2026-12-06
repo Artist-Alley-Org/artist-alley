@@ -252,6 +252,8 @@
         "delivery_failed_hint": "L'envoi s'est arrêté. La page de la boîte d'envoi donne les détails.",
         "delivery_cancelled": "Annulé",
         "delivery_cancelled_hint": "Le pair a été déconnecté avant l'envoi.",
+        "delivery_unsupported": "Non pris en charge par le pair",
+        "delivery_unsupported_hint": "Lorsque ce partage a été traité, la connexion avec ce pair n'incluait pas la prise en charge des partages, il n'a donc pas été envoyé. Il ne sera pas renvoyé de lui-même.",
         "delivery_unknown": "Inconnu",
         "delivery_unknown_hint": "Cette instance n'a aucune trace de la façon dont il a été traité.",
         "delivery_hidden": "Visible par les administrateurs uniquement.",

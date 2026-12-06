@@ -15,6 +15,7 @@ related:
   - "0043"
   - "0044"
   - "0045"
+  - "0106"
 tags:
   - federation
   - architecture
@@ -82,6 +83,18 @@ the soak is clean.
 > "Delivered" means the peer's inbox accepted it, not that the peer
 > applied it, and revoking a grant stops new access without recalling
 > what a peer already received. The accepted decision is unchanged.
+>
+> **Implementation note (2026-12-06, #1583):** when dispatch does not
+> queue a grant's aa:Share because the share's own peer had not
+> negotiated share-lifecycle-1, that decision is now recorded for that
+> activity, peer and recipient in the transaction that completes the
+> activity's dispatch, and the admin share list reports the grant as
+> `unsupported` (ADR 0106). It is the recorded outcome of that send, not
+> the peer's current state, which the readiness check still reports
+> separately. An outbox row or pending dispatch work takes precedence;
+> other skips, and grants routed before this change, stay `unknown`.
+> Nothing is resent, and no wire format or negotiation changes. The
+> accepted decision is unchanged.
 >
 > **Implementation note (2026-12-01, #1581):** the inbox now opens an
 > encrypted envelope with exactly the recipient key version the

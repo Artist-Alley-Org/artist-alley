@@ -124,6 +124,11 @@ type Result struct {
 	// refused. The dispatcher emits federation.emission.skipped
 	// audit with this reason instead of inserting outbox rows.
 	Skipped SkippedReason
+	// Unsupported is set only with [SkippedProfileNotNegotiated] on a
+	// share activity: the exact peer and recipient (TargetUserURL "" =
+	// the peer as a whole) the activity was addressed to and not queued
+	// for. The dispatcher records it for an aa:Share (#1583).
+	Unsupported *Recipient
 }
 
 // SkippedReason mirrors spec §12.3.
@@ -501,7 +506,8 @@ func (r *Resolver) shareRecipient(ctx context.Context, in Input) (Result, error)
 		if r.emissionSkippedForPeer != nil {
 			r.emissionSkippedForPeer(ctx, id, SkippedProfileNotNegotiated, in.Verb)
 		}
-		return Result{Skipped: SkippedProfileNotNegotiated}, nil
+		return Result{Skipped: SkippedProfileNotNegotiated,
+			Unsupported: &Recipient{PeerID: id, TargetUserURL: targetURL}}, nil
 	}
 	recipients := r.applyCapabilityGate(ctx, in, []Recipient{{
 		PeerID: id, TargetUserURL: targetURL, Scope: scope, EncryptionTier: encryption,

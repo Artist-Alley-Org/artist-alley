@@ -34,6 +34,9 @@
   // its own peer and recipient. It is shown as reported, never guessed:
   // a share without it (a federation.read caller) says so. A new grant's
   // 201 is the local record only; the list reload shows its delivery.
+  // `unsupported` is the recorded outcome of routing it to a peer without
+  // share support, not the peer's current state, which the readiness
+  // check below reports separately.
   //
   // #1583: "Check delivery readiness" asks the grant context, with the
   // chosen peer and recipient, for `delivery_forecast`: a snapshot of
@@ -76,7 +79,15 @@
     delivery?: ShareDelivery | null;
   }
 
-  type DeliveryState = 'pending' | 'queued' | 'delivered' | 'refused' | 'failed' | 'cancelled' | 'unknown';
+  type DeliveryState =
+    | 'pending'
+    | 'queued'
+    | 'delivered'
+    | 'refused'
+    | 'failed'
+    | 'cancelled'
+    | 'unsupported'
+    | 'unknown';
 
   interface ShareDelivery {
     state: DeliveryState;
@@ -442,6 +453,7 @@
     'refused',
     'failed',
     'cancelled',
+    'unsupported',
     'unknown',
   ];
 

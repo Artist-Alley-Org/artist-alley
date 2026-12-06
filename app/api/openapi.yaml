@@ -23650,7 +23650,7 @@ components:
       properties:
         state:
           type: string
-          enum: [pending, queued, delivered, refused, failed, cancelled, unknown]
+          enum: [pending, queued, delivered, refused, failed, cancelled, unsupported, unknown]
           x-enum-varnames:
             - FederationShareDeliveryStatePending
             - FederationShareDeliveryStateQueued
@@ -23658,6 +23658,7 @@ components:
             - FederationShareDeliveryStateRefused
             - FederationShareDeliveryStateFailed
             - FederationShareDeliveryStateCancelled
+            - FederationShareDeliveryStateUnsupported
             - FederationShareDeliveryStateUnknown
           description: |
             `pending`: recorded, not yet routed for sending.
@@ -23670,9 +23671,15 @@ components:
             `failed`: sending stopped (rejected by the peer, retries used
             up, or it could not be sent).
             `cancelled`: the peer was defederated before delivery.
+            `unsupported`: not sent, because when this instance routed it
+            the share's peer had not negotiated share-lifecycle-1, the
+            profile that lets a peer process grants. Recorded for this
+            grant, peer and recipient when it was routed; not read from
+            the peer's current state. Not retried automatically.
             `unknown`: this instance has no record of how it was handled,
-            for example when dispatch decided not to queue it (that
-            decision is not kept as a delivery record).
+            for example when dispatch decided not to queue it for another
+            reason (that decision is not kept as a delivery record), or
+            when it was routed before unsupported outcomes were recorded.
         encrypted:
           type: boolean
           description: Present only when `state` is `delivered`; whether it was sent encrypted.

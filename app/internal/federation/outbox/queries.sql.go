@@ -671,6 +671,46 @@ func (q *Queries) MarkOutboxSent(ctx context.Context, arg MarkOutboxSentParams) 
 	return result.RowsAffected(), nil
 }
 
+const recordShareDispatchUnsupported = `-- name: RecordShareDispatchUnsupported :execrows
+INSERT INTO federation_share_dispatch_unsupported (activity_id, peer_id, target_user_url, reason)
+SELECT s.granted_activity_id, s.peer_id, s.target_user_url, 'profile_not_negotiated'
+  FROM federation_shares s
+ WHERE s.id = $1::uuid
+   AND s.granted_activity_id = $2::uuid
+   AND s.peer_id = $3::uuid
+   AND s.target_user_url IS NOT DISTINCT FROM $4::text
+ON CONFLICT (activity_id) DO NOTHING
+`
+
+type RecordShareDispatchUnsupportedParams struct {
+	ShareID       pgtype.UUID
+	ActivityID    pgtype.UUID
+	PeerID        pgtype.UUID
+	TargetUserUrl *string
+}
+
+// #1583 (migration 00115): the dispatcher did not queue an aa:Share because
+// the exact peer it was addressed to had not negotiated share-lifecycle-1.
+// Written in the transaction that acknowledges the activity's dispatch work,
+// so the record and the acknowledgement commit or roll back together.
+// Recorded only when the activity is the granted activity of the share it
+// names, with that same peer and (null-safe) recipient: never for another
+// grant's activity, a replaced grant, an aa:Unshare, or a peer or recipient
+// the share does not name. A retry or a concurrent dispatcher is a no-op on
+// the primary key. Zero rows is not an error.
+func (q *Queries) RecordShareDispatchUnsupported(ctx context.Context, arg RecordShareDispatchUnsupportedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordShareDispatchUnsupported,
+		arg.ShareID,
+		arg.ActivityID,
+		arg.PeerID,
+		arg.TargetUserUrl,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const requeueFailedOutbox = `-- name: RequeueFailedOutbox :execrows
 UPDATE federation_outbox
    SET status          = 'queued',

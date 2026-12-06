@@ -5266,6 +5266,28 @@ COMMENT ON COLUMN public.federation_remote_likes.binding IS 'received: recorded 
 
 
 --
+-- Name: federation_share_dispatch_unsupported; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_share_dispatch_unsupported (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    target_user_url text,
+    reason text NOT NULL,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_share_dispatch_unsupported_reason_check CHECK ((reason = 'profile_not_negotiated'::text)),
+    CONSTRAINT federation_share_dispatch_unsupported_target_check CHECK (((target_user_url IS NULL) OR (target_user_url <> ''::text)))
+);
+
+
+--
+-- Name: TABLE federation_share_dispatch_unsupported; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_share_dispatch_unsupported IS 'Observed terminal dispatch outcome of a grant''s aa:Share (#1583): the dispatcher did not queue it because the exact addressed peer had not negotiated share-lifecycle-1. One row per aa:Share activity, with the peer and recipient (NULL = the peer as a whole) it was addressed to, written in the transaction that acknowledges the activity''s dispatch work. Lives as long as the activity and the peer. No row means no such observation (grants dispatched before 00115 included), never inferred from current peer state.';
+
+
+--
 -- Name: federation_shares; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -7203,6 +7225,14 @@ ALTER TABLE ONLY public.federation_remote_likes
 
 
 --
+-- Name: federation_share_dispatch_unsupported federation_share_dispatch_unsupported_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_dispatch_unsupported
+    ADD CONSTRAINT federation_share_dispatch_unsupported_pkey PRIMARY KEY (activity_id);
+
+
+--
 -- Name: federation_shares federation_shares_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8449,6 +8479,13 @@ CREATE INDEX federation_remote_actors_missing_encryption_key_idx ON public.feder
 --
 
 CREATE INDEX federation_remote_likes_live_idx ON public.federation_remote_likes USING btree (target_kind, target_id, peer_id, actor_uri) WHERE ((undone_at IS NULL) AND (target_id IS NOT NULL));
+
+
+--
+-- Name: federation_share_dispatch_unsupported_peer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_dispatch_unsupported_peer_idx ON public.federation_share_dispatch_unsupported USING btree (peer_id);
 
 
 --
@@ -10547,6 +10584,22 @@ ALTER TABLE ONLY public.federation_remote_encryption_key_observations
 
 ALTER TABLE ONLY public.federation_remote_likes
     ADD CONSTRAINT federation_remote_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_dispatch_unsupported federation_share_dispatch_unsupported_activity_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_dispatch_unsupported
+    ADD CONSTRAINT federation_share_dispatch_unsupported_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_dispatch_unsupported federation_share_dispatch_unsupported_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_dispatch_unsupported
+    ADD CONSTRAINT federation_share_dispatch_unsupported_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
 
 
 --
