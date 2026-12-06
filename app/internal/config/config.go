@@ -137,6 +137,16 @@ type Config struct {
 	// row. Default 365; at least 30, which the database also enforces.
 	FederationEventRetentionDays int
 
+	// UpdateCheckLocked mirrors AA_UPDATE_CHECK (#1518, ADR 0107). True
+	// means the operator has locked the release update check off: it is
+	// never constructed and sends nothing, whatever the admin setting
+	// stored in system_config says. The variable can only lock the check
+	// off. Unset, empty or an "on" value leaves the decision to the
+	// admin's stored consent, which is itself off until an admin turns it
+	// on. An unrecognised value locks the check off rather than failing
+	// boot: a mistyped kill switch must still be a kill switch.
+	UpdateCheckLocked bool
+
 	// Setup-wizard prefills. Pre-populating these via env makes it
 	// possible to script a deployment (Helm chart, Terraform, CI
 	// install test) without anyone typing into the browser form. None
@@ -195,6 +205,8 @@ func Load() (Config, error) {
 
 		FederationEventRetentionDays: envInt("AA_FEDERATION_EVENT_RETENTION_DAYS", 365),
 
+		UpdateCheckLocked: updateCheckLocked(os.LookupEnv("AA_UPDATE_CHECK")),
+
 		StorageBackend:        envStr("AA_STORAGE_BACKEND", "fs"),
 		StorageFSRoot:         envStr("AA_STORAGE_FS_ROOT", "/var/lib/artist-alley/storage"),
 		StorageS3Endpoint:     envStr("AA_STORAGE_S3_ENDPOINT", ""),
@@ -229,6 +241,24 @@ func Load() (Config, error) {
 		return c, fmt.Errorf("config: AA_FEDERATION_EVENT_RETENTION_DAYS=%d is below the 30-day minimum", c.FederationEventRetentionDays)
 	}
 	return c, nil
+}
+
+// updateCheckLocked interprets AA_UPDATE_CHECK. Only an explicit off
+// value or an unrecognised one locks the update check off; unset, empty
+// and on values return false, which defers to the stored admin consent
+// and never grants it. Unlike envBool it does not panic on a bad value,
+// because the safe reading of a mistyped kill switch is "off".
+func updateCheckLocked(v string, ok bool) bool {
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "1", "true", "yes", "y", "on":
+		return false
+	default:
+		// "0", "false", "no", "n", "off" and anything unrecognised.
+		return true
+	}
 }
 
 func envStr(key, def string) string {
