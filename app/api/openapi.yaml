@@ -12250,6 +12250,110 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /admin/system/update-check:
+    get:
+      operationId: getUpdateCheck
+      summary: Read the release update check setting and notice (#1518)
+      description: |
+        Reports the admin's stored consent to the opt-in release update
+        check (ADR 0107), whether `AA_UPDATE_CHECK` locks it off, the
+        running build version, and the update notice when one applies.
+
+        A notice is returned only when checking is enabled and unlocked,
+        the running build is a release, and the last validated answer
+        names a newer release the admins have not dismissed. Missing or
+        malformed stored data yields no notice. Requires
+        `system.config.read` (or `system.admin`). Update state is never
+        part of `GET /build-info` or any anonymous response.
+      tags: [system]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Current update check status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UpdateCheckStatus" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    put:
+      operationId: updateUpdateCheck
+      summary: Turn the release update check on or off
+      description: |
+        Stores the admin's consent. Requires `system.config.write` (or
+        `system.admin`). `enabled` must be an explicit `true` or `false`;
+        a missing or null value, or a missing body, is refused with 400.
+        Turning the check on while `AA_UPDATE_CHECK` locks it off is
+        refused with 409 and stored consent is left unchanged; turning it
+        off is always accepted. Success returns 204 with no body: the
+        status and any notice are read with `GET`, which needs
+        `system.config.read`. Recorded as an
+        `admin.system.update_check_updated` audit event.
+      tags: [system]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateCheckConsent" }
+      responses:
+        "204":
+          description: Consent stored
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The update check is locked off by `AA_UPDATE_CHECK`; consent was not changed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/system/update-check/dismiss:
+    post:
+      operationId: dismissUpdateCheck
+      summary: Dismiss the update notice for one release version
+      description: |
+        Hides the notice for exactly the named release. Requires
+        `system.config.write` (or `system.admin`). The version must be a
+        release newer than the running build and must still be the
+        latest release the last validated answer named; otherwise the
+        request is refused with 409 and nothing is stored, so a stale
+        dismissal can never hide a newer release. Success returns 204 with
+        no body: the status and any notice are read with `GET`, which needs
+        `system.config.read`. Recorded as an
+        `admin.system.update_check_dismissed` audit event.
+      tags: [system]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdateCheckDismissal" }
+      responses:
+        "204":
+          description: Notice dismissed for that release
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The version is not the current applicable release notice; nothing was dismissed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /admin/system/browse-views:
     get:
       operationId: getBrowseViews
@@ -14908,6 +15012,12 @@ components:
         smtp:
           nullable: true
           allOf: [ { $ref: "#/components/schemas/SMTPConfig" } ]
+        update_check:
+          type: boolean
+          description: |
+            Opt in to the release update check (#1518, ADR 0107). Omitted
+            or false leaves it off. True while `AA_UPDATE_CHECK` locks the
+            check off is refused with 400 before anything is written.
     InitialAdminRequest:
       type: object
       required: [username, password, email]
@@ -15124,6 +15234,72 @@ components:
           type: string
           format: date-time
           readOnly: true
+    UpdateCheckConsent:
+      type: object
+      required: [enabled]
+      description: |
+        The admin's consent to the opt-in release update check (#1518,
+        ADR 0107). `enabled` must be present and must be `true` or
+        `false`; a missing or null value is refused with 400.
+      properties:
+        enabled:
+          type: boolean
+          example: false
+          # A pointer in Go only, so the server can tell a missing or null
+          # value from an explicit false. The JSON contract stays a required,
+          # non-nullable boolean.
+          x-go-type: "*bool"
+    UpdateCheckDismissal:
+      type: object
+      required: [version]
+      properties:
+        version:
+          type: string
+          description: The release to dismiss, as `vMAJOR.MINOR.PATCH`.
+          example: v0.13.0
+    UpdateCheckNotice:
+      type: object
+      required: [latest_version, release_notes_url]
+      properties:
+        latest_version:
+          type: string
+          example: v0.13.0
+        release_notes_url:
+          type: string
+          description: A validated https link to the release notes.
+          example: https://github.com/Artist-Alley-Org/artist-alley/releases/tag/v0.13.0
+    UpdateCheckStatus:
+      type: object
+      required: [enabled, locked, effective, current_version, release_build]
+      properties:
+        enabled:
+          type: boolean
+          description: |
+            The stored admin consent. False when consent was never given
+            or the stored value is missing or malformed.
+        locked:
+          type: boolean
+          description: True when `AA_UPDATE_CHECK` locks the check off, whatever the stored consent says.
+        lock_reason:
+          type: string
+          nullable: true
+          enum: [environment]
+          description: |
+            Why the check is locked. `environment` means the
+            `AA_UPDATE_CHECK` environment variable. Null when unlocked.
+        effective:
+          type: boolean
+          description: True when the check is on, meaning enabled and not locked.
+        current_version:
+          type: string
+          description: The running build's version.
+          example: v0.12.0
+        release_build:
+          type: boolean
+          description: True when the running build is a stable release that may check.
+        notice:
+          nullable: true
+          allOf: [ { $ref: "#/components/schemas/UpdateCheckNotice" } ]
     PublicModeConfig:
       type: object
       required: [enabled]
