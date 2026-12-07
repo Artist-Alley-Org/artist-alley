@@ -168,15 +168,33 @@ WHERE id = $1
   AND claimed_by = sqlc.arg('claimed_by')::TEXT;
 
 -- name: RequeueStuckJobs :execrows
--- Watchdog. Returns any job whose lease has expired to the pending
--- pool so another worker can pick it up. The attempts counter has
--- already been incremented at claim time, so retries are capped.
+-- Watchdog. Releases every running job whose lease has expired (its
+-- worker died, restarted or stopped heartbeating). The attempts counter
+-- was already incremented at claim time, so:
+--   - a job with attempts left goes back to the pending pool, where
+--     another worker can claim it;
+--   - a job whose lease expired on its final attempt is failed, with
+--     finished_at and a reason saying so (#1639). Returning it to
+--     pending would leave a row no claim can ever take (ClaimNextJob
+--     requires attempts < max_attempts) that still holds its in-flight
+--     idempotency key, so every later enqueue of the same key would be
+--     absorbed by it. As failed, it releases the key and the admin
+--     requeue (AdminRequeueJob) can retry it.
+-- Either way the claim and lease are cleared, so a late completion,
+-- failure or heartbeat from the old worker (keyed on status = 'running'
+-- and its claimed_by) matches nothing. Attempts and the idempotency key
+-- are kept. Pending, unexpired and finished rows are not touched.
 UPDATE jobs SET
-    status           = 'pending',
+    status           = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+    finished_at      = CASE WHEN attempts >= max_attempts THEN NOW() ELSE finished_at END,
     claimed_by       = NULL,
     claimed_at       = NULL,
     lease_expires_at = NULL,
-    last_error       = COALESCE(last_error, '') || ' [lease expired]'
+    last_error       = COALESCE(last_error, '') ||
+        CASE WHEN attempts >= max_attempts
+             THEN ' [lease expired on the final attempt; no attempts left, failed by the lease watchdog]'
+             ELSE ' [lease expired]'
+        END
 WHERE status = 'running'
   AND lease_expires_at IS NOT NULL
   AND lease_expires_at < NOW();
