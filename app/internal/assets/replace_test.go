@@ -633,19 +633,26 @@ func TestReplace_ExtensionIsRequiredNormalizedAndKeepsItsClass(t *testing.T) {
 // Jobs for the old bytes (#1596 rev533)
 // ---------------------------------------------------------------------------
 
-// uploadPNG stores a real, decodable w x h PNG as owner.
+// uploadPNG stores a real, decodable, opaque w x h PNG as owner. A 16-byte
+// random nonce is spread across the RGB samples (each sample takes the next
+// nonce byte in turn), so two uploads, even by one owner at one size, do
+// not repeat bytes in practice: a single random byte gave only 256 images
+// per size, and a repeat was stored as the owner's existing asset.
 func (rr *reconcileRig) uploadPNG(owner int64, w, h int) string {
 	rr.t.Helper()
 	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	seed := make([]byte, 1)
-	if _, err := crand.Read(seed); err != nil {
+	nonce := make([]byte, 16)
+	if _, err := crand.Read(nonce); err != nil {
 		rr.t.Fatal(err)
 	}
+	k := 0
 	for i := range img.Pix {
-		img.Pix[i] = byte(i*7) + seed[0]
 		if i%4 == 3 {
 			img.Pix[i] = 0xff
+			continue
 		}
+		img.Pix[i] = byte(i*7) + nonce[k%len(nonce)]
+		k++
 	}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
