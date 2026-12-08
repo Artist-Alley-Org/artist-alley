@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io"
 	"log/slog"
 	"net/http"
@@ -33,6 +34,50 @@ type serverConfig struct {
 	skipDNS      bool
 	bearerToken  string
 	logger       *slog.Logger
+}
+
+// routes is the server's route table, shared by main and the tests.
+func (s *serverConfig) routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handleGetRoot)
+	mux.HandleFunc("GET /v1/operator", s.handleGetOperator)
+	mux.HandleFunc("GET /v1/listing", s.handleGetListing)
+	mux.HandleFunc("POST /v1/challenge", s.handlePostChallenge)
+	mux.HandleFunc("POST /v1/register", s.handlePostRegister)
+	mux.HandleFunc("DELETE /v1/listings/", s.handleDeleteListing)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	return mux
+}
+
+// --- GET / ----------------------------------------------------------------
+
+// rootPage is the directory's public page (#1520): how many servers have
+// listed themselves, from the same store as /v1/listing. Only the total
+// is shown; the entries are on the signed listing.
+var rootPage = template.Must(template.New("root").Parse(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>{{.Name}}</title></head>
+<body>
+<h1>{{.Name}}</h1>
+<p>{{.Count}} Artist Alley {{if eq .Count 1}}server has{{else}}servers have{{end}} chosen to list {{if eq .Count 1}}itself{{else}}themselves{{end}} in this directory.</p>
+<p>Each listed server's administrator opted in and proved control of the server's domain. Servers that have not listed themselves are not counted, so this is a minimum, not a count of every Artist Alley server.</p>
+<p>The <a href="/v1/listing">signed listing</a> is public.</p>
+</body>
+</html>
+`))
+
+func (s *serverConfig) handleGetRoot(w http.ResponseWriter, _ *http.Request) {
+	name := s.store.GetOperator().Name
+	if name == "" {
+		name = "Artist Alley directory"
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = rootPage.Execute(w, struct {
+		Name  string
+		Count int
+	}{name, s.store.CountListings()})
 }
 
 // --- GET /v1/operator ----------------------------------------------------

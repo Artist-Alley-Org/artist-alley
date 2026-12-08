@@ -12,12 +12,15 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,13 +61,7 @@ func newServerForTest(t *testing.T) (*httptest.Server, *serverConfig) {
 		bearerToken:  "test-bearer-token",
 		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/operator", cfg.handleGetOperator)
-	mux.HandleFunc("GET /v1/listing", cfg.handleGetListing)
-	mux.HandleFunc("POST /v1/challenge", cfg.handlePostChallenge)
-	mux.HandleFunc("POST /v1/register", cfg.handlePostRegister)
-	mux.HandleFunc("DELETE /v1/listings/", cfg.handleDeleteListing)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(cfg.routes())
 	t.Cleanup(srv.Close)
 	return srv, cfg
 }
@@ -307,4 +304,157 @@ func TestStore_Roundtrip(t *testing.T) {
 	if err := json.Unmarshal(raw, &any); err != nil {
 		t.Errorf("on-disk file invalid JSON: %v", err)
 	}
+}
+
+// rootCount fetches GET / and returns the page body, checking the status
+// and the HTML content type.
+func rootCount(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: status %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("GET /: Content-Type %q", ct)
+	}
+	return string(body)
+}
+
+// seedListings adds n listings straight through the store.
+func seedListings(t *testing.T, st *store.Store, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if err := st.UpsertListing(store.Listing{
+			InstanceURL: fmt.Sprintf("https://server-%d.example", i),
+			DisplayName: fmt.Sprintf("Server %d", i),
+			VerifiedAt:  time.Now().UTC(),
+			VerifiedVia: "dns-txt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func wantCount(t *testing.T, body string, n int) {
+	t.Helper()
+	want := fmt.Sprintf("<p>%d Artist Alley servers have chosen", n)
+	if n == 1 {
+		want = "<p>1 Artist Alley server has chosen to list itself"
+	}
+	if !strings.Contains(body, want) {
+		t.Fatalf("page does not show %d listed servers:\n%s", n, body)
+	}
+}
+
+// #1520: the public root page shows how many servers are listed, and
+// nothing else changes.
+func TestRoot_ZeroListings(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	body := rootCount(t, srv)
+	wantCount(t, body, 0)
+	if !strings.Contains(body, "<title>Test Directory</title>") || !strings.Contains(body, `href="/v1/listing"`) {
+		t.Fatalf("page: %s", body)
+	}
+}
+
+func TestRoot_CountsMoreThanTheListingReadCap(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, 501)
+	wantCount(t, rootCount(t, srv), 501)
+	// /v1/listing still caps a page at 500 entries.
+	resp, err := http.Get(srv.URL + "/v1/listing?limit=1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var lr listingResponse
+	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
+		t.Fatal(err)
+	}
+	if len(lr.Entries) != 500 {
+		t.Fatalf("listing page: %d entries, want the 500 cap", len(lr.Entries))
+	}
+}
+
+func TestRoot_UpdatingAListingDoesNotCountItTwice(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, 1)
+	wantCount(t, rootCount(t, srv), 1)
+	if err := cfg.store.UpsertListing(store.Listing{
+		InstanceURL: "https://server-0.example", DisplayName: "Renamed", VerifiedAt: time.Now().UTC(), VerifiedVia: "dns-txt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantCount(t, rootCount(t, srv), 1)
+}
+
+func TestRoot_DeleteAndReopenShowTheSavedCount(t *testing.T) {
+	_, base := newServerForTest(t)
+	path := filepath.Join(t.TempDir(), "store.json")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := *base
+	cfg.store = st
+	srv := httptest.NewServer(cfg.routes())
+	t.Cleanup(srv.Close)
+	seedListings(t, cfg.store, 3)
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/listings/"+url.PathEscape("https://server-1.example"), nil)
+	req.Header.Set("Authorization", "Bearer test-bearer-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete: status %d", resp.StatusCode)
+	}
+	wantCount(t, rootCount(t, srv), 2)
+
+	// A server opened on the same file shows the saved count.
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := cfg
+	cfg2.store = reopened
+	srv2 := httptest.NewServer(cfg2.routes())
+	t.Cleanup(srv2.Close)
+	wantCount(t, rootCount(t, srv2), 2)
+}
+
+func TestRoot_OtherPathsAreUnchanged(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, 2)
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/unknown", http.StatusNotFound},
+		{http.MethodGet, "/index.html", http.StatusNotFound},
+		{http.MethodGet, "/v1/", http.StatusNotFound},
+		{http.MethodGet, "/v1/unknown", http.StatusNotFound},
+		{http.MethodPost, "/", http.StatusMethodNotAllowed},
+		{http.MethodHead, "/", http.StatusOK},
+		{http.MethodGet, "/healthz", http.StatusOK},
+		{http.MethodGet, "/v1/operator", http.StatusOK},
+		{http.MethodDelete, "/v1/listings/" + url.PathEscape("https://server-0.example"), http.StatusUnauthorized},
+	} {
+		req, _ := http.NewRequest(tc.method, srv.URL+tc.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s %s: status %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+	}
+	wantCount(t, rootCount(t, srv), 2)
 }
