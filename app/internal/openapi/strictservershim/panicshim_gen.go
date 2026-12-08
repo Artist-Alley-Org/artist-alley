@@ -715,6 +715,21 @@ func (*PanicShim) SendSMTPTestEmail(context.Context, openapi.SendSMTPTestEmailRe
 	panic("PanicShim: SendSMTPTestEmail called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// GetUpdateCheck panics by default; test shims override.
+func (*PanicShim) GetUpdateCheck(context.Context, openapi.GetUpdateCheckRequestObject) (openapi.GetUpdateCheckResponseObject, error) {
+	panic("PanicShim: GetUpdateCheck called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// UpdateUpdateCheck panics by default; test shims override.
+func (*PanicShim) UpdateUpdateCheck(context.Context, openapi.UpdateUpdateCheckRequestObject) (openapi.UpdateUpdateCheckResponseObject, error) {
+	panic("PanicShim: UpdateUpdateCheck called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// DismissUpdateCheck panics by default; test shims override.
+func (*PanicShim) DismissUpdateCheck(context.Context, openapi.DismissUpdateCheckRequestObject) (openapi.DismissUpdateCheckResponseObject, error) {
+	panic("PanicShim: DismissUpdateCheck called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // GetAdminUserGates panics by default; test shims override.
 func (*PanicShim) GetAdminUserGates(context.Context, openapi.GetAdminUserGatesRequestObject) (openapi.GetAdminUserGatesResponseObject, error) {
 	panic("PanicShim: GetAdminUserGates called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

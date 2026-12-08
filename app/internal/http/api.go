@@ -346,6 +346,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		userprefs:        userprefs.NewHandler(pool, logger, cacheReg),
 		aiAdmin:          newAIAdminHandler(pool, cacheReg),
 	}
+	// #1518: the admin update-check endpoints need the environment lock
+	// and the release rules (update_check.go).
+	wireUpdateCheck(s.sysconfigH, cfg)
 	// Phase 1.14.A-bridge — assemble the AI bridge aggregator from
 	// the assets.Handler (real reader + tag writer) + stubs for the
 	// not-yet-shipped writers. Future AI job handlers + admin reconcile

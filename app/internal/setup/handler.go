@@ -248,6 +248,16 @@ func (h *Handler) CompleteSetup(
 		}
 	}
 
+	// #1518 / ADR 0107: the release update check is an opt-in, off unless
+	// the request says true. Omitted or false writes nothing, which keeps
+	// the absent-means-off default and older clients' requests unchanged.
+	// AA_UPDATE_CHECK locks it off and wins: asking for it while locked is
+	// a validation error here, before anything is written.
+	updateCheck := req.Body.UpdateCheck != nil && *req.Body.UpdateCheck
+	if updateCheck && h.Cfg.UpdateCheckLocked {
+		return badInput("update_check cannot be enabled: AA_UPDATE_CHECK locks the update check off"), nil
+	}
+
 	// --- transactional writes ---
 	hash, err := auth.HashPassword(adminIn.Password, h.ScrambleKey)
 	if err != nil {
@@ -337,9 +347,22 @@ func (h *Handler) CompleteSetup(
 	}, smtp); err != nil {
 		return nil, fmt.Errorf("setup: write system config: %w", err)
 	}
+	if updateCheck {
+		if err := h.SysConfig.SetUpdateCheckConsentTx(ctx, tx, sysconfig.UpdateCheckConsent{Enabled: true}); err != nil {
+			return nil, fmt.Errorf("setup: write update check consent: %w", err)
+		}
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("setup: commit: %w", err)
+	}
+	if updateCheck && h.Recorder != nil {
+		// The first admin is the actor; the consent was absent before.
+		h.Recorder.RecordChange(ctx, auth.RequestFromContext(ctx),
+			audit.EventAdminUpdateCheckUpdated,
+			nil, &userRow.Ref,
+			&sysconfig.UpdateCheckConsent{Enabled: false}, &sysconfig.UpdateCheckConsent{Enabled: true},
+			map[string]any{"source": "setup"})
 	}
 
 	h.Logger.LogAttrs(ctx, slog.LevelInfo, "setup.complete",
@@ -347,6 +370,7 @@ func (h *Handler) CompleteSetup(
 		slog.String("username", username),
 		slog.String("site_name", siteName),
 		slog.Bool("smtp_configured", smtp.Host != ""),
+		slog.Bool("update_check", updateCheck),
 	)
 
 	// `unavailable`, and it is the honest answer rather than a

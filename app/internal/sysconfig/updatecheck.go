@@ -5,9 +5,12 @@ package sysconfig
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Release update check storage (#1518, ADR 0107).
@@ -61,6 +64,10 @@ type UpdateCheckState struct {
 	ReleaseNotesURL string `json:"release_notes_url,omitempty"`
 	// CheckedAt is when the last valid answer was recorded (RFC 3339).
 	CheckedAt string `json:"checked_at,omitempty"`
+	// DismissedVersion is the one release an admin dismissed the notice
+	// for. It is only ever written by DismissUpdateCheckVersion, bound to
+	// the LatestVersion stored at that moment.
+	DismissedVersion string `json:"dismissed_version,omitempty"`
 }
 
 // UpdateCheckEnabled reports whether the admin has turned the update
@@ -81,6 +88,47 @@ func (s *Store) UpdateCheckEnabled(ctx context.Context) (bool, error) {
 // an explicit opt-out row rather than deleting it; both read as off.
 func (s *Store) SetUpdateCheckConsent(ctx context.Context, v UpdateCheckConsent) error {
 	return s.setKey(ctx, KeyUpdateCheck, v)
+}
+
+// SetUpdateCheckConsentTx writes the admin's consent inside the caller's
+// transaction. First-run setup uses it so an opt-in lands only when the
+// whole setup commits.
+func (s *Store) SetUpdateCheckConsentTx(ctx context.Context, tx pgx.Tx, v UpdateCheckConsent) error {
+	payload, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("sysconfig: marshal %q: %w", KeyUpdateCheck, err)
+	}
+	if err := New(tx).UpsertSystemConfig(ctx, UpsertSystemConfigParams{Key: KeyUpdateCheck, Value: payload}); err != nil {
+		return fmt.Errorf("sysconfig: upsert %q: %w", KeyUpdateCheck, err)
+	}
+	return nil
+}
+
+// DismissUpdateCheckVersion records an admin's dismissal of the notice
+// for version, and reports whether it was recorded.
+//
+// The write is one UPDATE that merges only dismissed_version and only
+// while version is still the stored latest_version. So a dismissal that
+// arrives after a newer answer has been recorded changes nothing and
+// can never hide the newer release, and the claimed day, the latest
+// answer and every other field are left as they were. The caller
+// validates that version is a release newer than the running build.
+func (s *Store) DismissUpdateCheckVersion(ctx context.Context, version string) (bool, error) {
+	if version == "" {
+		return false, nil
+	}
+	tag, err := s.Pool.Exec(ctx, `
+UPDATE system_config
+SET value = value || jsonb_build_object('dismissed_version', $2::text),
+    updated_at = NOW()
+WHERE key = $1
+  AND jsonb_typeof(value) = 'object'
+  AND value ->> 'latest_version' = $2::text`,
+		KeyUpdateCheckState, version)
+	if err != nil {
+		return false, fmt.Errorf("sysconfig: dismiss update check version: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // GetUpdateCheckState returns the stored state, or the zero value when

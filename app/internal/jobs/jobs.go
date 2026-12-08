@@ -248,8 +248,9 @@ type Service struct {
 	Registry *Registry
 
 	// LeaseSeconds is how long a claimed row stays leased before the
-	// watchdog can requeue it. Workers must heartbeat faster than
-	// this. 5 minutes covers most raster jobs comfortably.
+	// watchdog releases it (back to pending, or failed when it was the
+	// final attempt; see RequeueStuck). Workers must heartbeat faster
+	// than this. 5 minutes covers most raster jobs comfortably.
 	LeaseSeconds int
 
 	// DoneRetention controls how long completed `done` rows stay
@@ -488,8 +489,11 @@ func (s *Service) Fail(ctx context.Context, jobID uuid.UUID, workerID string, er
 	return nil
 }
 
-// RequeueStuck runs the watchdog query. Safe to call repeatedly.
-// Returns the number of rows put back in the queue.
+// RequeueStuck runs the watchdog query (RequeueStuckJobs). Safe to call
+// repeatedly. A running job whose lease expired goes back to pending
+// when it has attempts left, and is failed (with a lease-exhaustion
+// reason) when its final attempt was the one that expired. Returns the
+// number of expired leases released, both kinds together.
 func (s *Service) RequeueStuck(ctx context.Context) (int64, error) {
 	n, err := New(s.Pool).RequeueStuckJobs(ctx)
 	if err != nil {

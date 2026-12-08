@@ -301,3 +301,125 @@ func stateJSON(t *testing.T, pool *pgxpool.Pool) string {
 	}
 	return v
 }
+
+// seedUpdateCheckAnswer claims day and records a validated answer through
+// the same store calls the checker uses.
+func seedUpdateCheckAnswer(t *testing.T, store *sysconfig.Store, day time.Time, latest, notes string) {
+	t.Helper()
+	ctx := t.Context()
+	if won, err := store.ClaimUpdateCheckDay(ctx, day); err != nil || !won {
+		t.Fatalf("claim %s = %v, %v", day.Format(time.DateOnly), won, err)
+	}
+	if err := store.RecordUpdateCheckResult(ctx, day, latest, notes, day); err != nil {
+		t.Fatalf("record %s: %v", latest, err)
+	}
+}
+
+// TestDismissUpdateCheckVersion_BindsToLatestAndMergesOnlyTheDismissal:
+// a dismissal is recorded only for the stored latest release, and it
+// leaves the claimed day, the answer and unrelated fields untouched.
+func TestDismissUpdateCheckVersion_BindsToLatestAndMergesOnlyTheDismissal(t *testing.T) {
+	pool, store := withUpdateCheckStore(t)
+	ctx := t.Context()
+	if ok, err := store.DismissUpdateCheckVersion(ctx, "v0.13.0"); err != nil || ok {
+		t.Fatalf("dismiss with no state = %v, %v; want false", ok, err)
+	}
+	if err := store.SetUpdateCheckConsent(ctx, sysconfig.UpdateCheckConsent{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedUpdateCheckAnswer(t, store, ucDay1, "v0.13.0", "https://artist-alley.org/releases/v0.13.0")
+	if _, err := pool.Exec(ctx, `UPDATE system_config SET value = value || '{"unrelated":"kept"}'::jsonb WHERE key = $1`,
+		sysconfig.KeyUpdateCheckState); err != nil {
+		t.Fatal(err)
+	}
+	before := stateJSON(t, pool)
+
+	for _, v := range []string{"v0.12.0", "v0.14.0", ""} {
+		if ok, err := store.DismissUpdateCheckVersion(ctx, v); err != nil || ok {
+			t.Fatalf("dismiss %q (not the stored latest) = %v, %v; want false", v, ok, err)
+		}
+	}
+	if after := stateJSON(t, pool); after != before {
+		t.Fatalf("a refused dismissal changed state:\nbefore %s\nafter  %s", before, after)
+	}
+
+	if ok, err := store.DismissUpdateCheckVersion(ctx, "v0.13.0"); err != nil || !ok {
+		t.Fatalf("dismiss the stored latest = %v, %v; want true", ok, err)
+	}
+	var day, latest, notes, checked, dismissed, unrelated string
+	if err := pool.QueryRow(ctx, `SELECT value->>'last_attempt_day', value->>'latest_version', value->>'release_notes_url',
+		value->>'checked_at', value->>'dismissed_version', value->>'unrelated' FROM system_config WHERE key = $1`,
+		sysconfig.KeyUpdateCheckState).Scan(&day, &latest, &notes, &checked, &dismissed, &unrelated); err != nil {
+		t.Fatal(err)
+	}
+	if day != "2026-12-06" || latest != "v0.13.0" || notes != "https://artist-alley.org/releases/v0.13.0" ||
+		checked != "2026-12-06T09:30:00Z" || dismissed != "v0.13.0" || unrelated != "kept" {
+		t.Fatalf("state after dismissal = day %q latest %q notes %q checked %q dismissed %q unrelated %q",
+			day, latest, notes, checked, dismissed, unrelated)
+	}
+}
+
+// TestDismissUpdateCheckVersion_LateDismissalCannotHideNewerAnswer: an
+// admin dismisses v0.13.0 after the checker has already recorded
+// v0.14.0. The dismissal is refused and the newer answer stays visible.
+// And a dismissal of v0.13.0 made in time does not hide a later v0.14.0.
+func TestDismissUpdateCheckVersion_LateDismissalCannotHideNewerAnswer(t *testing.T) {
+	pool, store := withUpdateCheckStore(t)
+	ctx := t.Context()
+	if err := store.SetUpdateCheckConsent(ctx, sysconfig.UpdateCheckConsent{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	seedUpdateCheckAnswer(t, store, ucDay1, "v0.13.0", "https://artist-alley.org/releases/v0.13.0")
+	seedUpdateCheckAnswer(t, store, ucDay2, "v0.14.0", "https://artist-alley.org/releases/v0.14.0")
+	before := stateJSON(t, pool)
+	if ok, err := store.DismissUpdateCheckVersion(ctx, "v0.13.0"); err != nil || ok {
+		t.Fatalf("late dismissal = %v, %v; want false", ok, err)
+	}
+	if after := stateJSON(t, pool); after != before {
+		t.Fatalf("a late dismissal changed state:\nbefore %s\nafter  %s", before, after)
+	}
+
+	// In-time dismissal, then a newer answer: the dismissal stays bound
+	// to the old release and the new answer is recorded beside it.
+	if ok, _ := store.DismissUpdateCheckVersion(ctx, "v0.14.0"); !ok {
+		t.Fatal("in-time dismissal refused")
+	}
+	seedUpdateCheckAnswer(t, store, ucDay2.Add(24*time.Hour), "v0.15.0", "https://artist-alley.org/releases/v0.15.0")
+	st, err := store.GetUpdateCheckState(ctx)
+	if err != nil || st.LatestVersion != "v0.15.0" || st.DismissedVersion != "v0.14.0" || st.LastAttemptDay != "2026-12-08" {
+		t.Fatalf("state = %+v, %v; want latest v0.15.0 with v0.14.0 still the dismissed one", st, err)
+	}
+}
+
+// TestSetUpdateCheckConsentTx_OnlyLandsWithTheCommit: setup writes the
+// opt-in inside its transaction, so a rollback leaves consent absent.
+func TestSetUpdateCheckConsentTx_OnlyLandsWithTheCommit(t *testing.T) {
+	pool, store := withUpdateCheckStore(t)
+	ctx := t.Context()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpdateCheckConsentTx(ctx, tx, sysconfig.UpdateCheckConsent{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := store.UpdateCheckEnabled(ctx); on {
+		t.Fatal("a rolled-back setup left consent on")
+	}
+	tx, err = pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetUpdateCheckConsentTx(ctx, tx, sysconfig.UpdateCheckConsent{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := store.UpdateCheckEnabled(ctx); err != nil || !on {
+		t.Fatalf("committed consent = %v, %v; want true", on, err)
+	}
+}
