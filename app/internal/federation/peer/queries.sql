@@ -105,6 +105,11 @@ RETURNING id, instance_url, display_name, instance_public_key,
           handshake_at, handshake_by_user_ref, last_seen_at,
           notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at;
 
+-- name: LockPeerEnabled :one
+-- #73: the peer's enabled flag, row-locked for the admin PATCH that may
+-- change it, so the audited previous state is exact when PATCHes race.
+SELECT enabled FROM federation_peers WHERE id = $1 FOR UPDATE;
+
 -- name: CompleteOutboundHandshake :one
 -- Atomically replaces the pending_outbound placeholder pubkey
 -- with the peer's real key (delivered in the confirm envelope)

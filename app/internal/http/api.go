@@ -1234,6 +1234,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// with the shared cache.Registry so federated replicas
 	// invalidate in lockstep on every peer mutation.
 	s.peers = peer.NewRegistry(pool, logger, cacheReg)
+	s.peers.SetEnabledChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.EnabledChange) {
+		auditRec.PeerEnabledChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.Previous, c.Current, c.Note)
+	})
 	s.peersAdmin = peer.NewAdminHandler(s.peers)
 
 	// Federation instance identity (Phase 1.22.B-b). Singleton

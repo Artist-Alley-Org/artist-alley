@@ -220,6 +220,11 @@ const (
 	// and the stored intersection before and after it.
 	EventFederationPeerRenegotiated = "federation.peer.renegotiated"
 
+	// #73: an admin paused or resumed a peer (its enabled flag changed).
+	// Written in the transaction that made the change; never for a
+	// PATCH that left the flag as it was.
+	EventFederationPeerEnabledChanged = "federation.peer.enabled_changed"
+
 	// 1.22.I-b per-user federation keypair events. Fired from the
 	// three user-create paths (bootstrap, /setup, /admin/seed/users)
 	// when EnsureCurrentForUser actually mints a new keypair — the
@@ -1194,6 +1199,36 @@ func (r *Recorder) FederationUserKeyGeneratedSystem(
 		"algorithm": algorithm,
 	}
 	r.write(ctx, EventFederationUserKeyGenerated, &subjectUserRef, nil, reqContext{}, meta)
+}
+
+// peerEnabledNoteLimit bounds the operator note kept in a
+// federation.peer.enabled_changed record, in characters.
+const peerEnabledNoteLimit = 500
+
+// PeerEnabledChangedInTx records federation.peer.enabled_changed (#73):
+// the acting admin, the peer, its enabled flag before and after, and
+// the note the same PATCH supplied, if any, cut to peerEnabledNoteLimit
+// characters. q must be bound to the transaction that changed the flag.
+func (r *Recorder) PeerEnabledChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID string,
+	previous, current bool, note *string) {
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"previous_enabled": previous,
+		"current_enabled":  current,
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerEnabledChanged, nil, actor, meta)
 }
 
 // WriteInTx is the tx-aware public funnel. Callers needing the

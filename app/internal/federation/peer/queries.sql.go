@@ -512,6 +512,19 @@ func (q *Queries) ListVisiblePeers(ctx context.Context) ([]FederationPeer, error
 	return items, nil
 }
 
+const lockPeerEnabled = `-- name: LockPeerEnabled :one
+SELECT enabled FROM federation_peers WHERE id = $1 FOR UPDATE
+`
+
+// #73: the peer's enabled flag, row-locked for the admin PATCH that may
+// change it, so the audited previous state is exact when PATCHes race.
+func (q *Queries) LockPeerEnabled(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockPeerEnabled, id)
+	var enabled bool
+	err := row.Scan(&enabled)
+	return enabled, err
+}
+
 const setPeerCapabilities = `-- name: SetPeerCapabilities :exec
 
 UPDATE federation_peers
