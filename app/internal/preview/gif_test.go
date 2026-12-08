@@ -313,7 +313,7 @@ func buildGIF(t *testing.T, frames int) []byte {
 
 func runGifJob(t *testing.T, h *GifHandler, assetID uuid.UUID, hash string) GifResult {
 	t.Helper()
-	payload, err := json.Marshal(dispatch.NewPayload(assetID, hash, strPtr("gif"), false))
+	payload, err := json.Marshal(dispatch.NewPayload(assetID, uuid.NullUUID{}, hash, strPtr("gif"), false))
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}

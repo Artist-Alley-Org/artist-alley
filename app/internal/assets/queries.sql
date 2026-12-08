@@ -15,7 +15,7 @@ RETURNING id, title, description, asset_type, owner_user_ref, status,
           file_hash, file_extension, file_size_bytes, metadata,
           origin_server_id, state_id, processing_status, thumbhash,
           created_at, updated_at, team_id, mature, ai_provenance,
-          original_basename, original_basename_source;
+          original_basename, original_basename_source, current_version_id;
 
 -- name: GetAsset :one
 -- Pixel dimensions are deliberately NOT selected here (#640). sqlc types
@@ -227,30 +227,95 @@ INSERT INTO asset_tag (asset_id, tag)
 SELECT $1, unnest($2::TEXT[])
 ON CONFLICT (asset_id, tag) DO NOTHING;
 
+-- name: LockPreviewJobClaim :one
+-- #1639: the first statement of a preview job's processing-state
+-- transition (preview.setProcessingState). It holds the job row's claim
+-- with FOR SHARE until the transition commits, so the lease watchdog,
+-- a requeue, a completion or a new claim (each an UPDATE of the row)
+-- waits for the transition instead of interleaving with it. No row:
+-- this exact claim (row, worker id, attempt, claim time) is not the
+-- row's live one, or its lease has expired.
+-- The lease is compared with clock_timestamp(), the wall clock when the
+-- row is checked, not now(), which is fixed at the start of the
+-- transaction: a transition that waits on a lock must not carry an
+-- earlier moment's lease into its write.
+SELECT id
+  FROM jobs
+ WHERE id = sqlc.arg('job_id')::UUID
+   AND status = 'running'
+   AND claimed_by = sqlc.arg('claimed_by')::TEXT
+   AND attempts = sqlc.arg('attempt')::INTEGER
+   AND claimed_at = sqlc.arg('claimed_at')::TIMESTAMPTZ
+   AND lease_expires_at > clock_timestamp()
+   FOR SHARE;
+
+-- name: LockAssetForPreviewState :one
+-- #1639: the second statement of a processing-state transition. The
+-- asset row lock comes after the job claim lock (above) and before the
+-- write, so the write below reads the asset's versions as committed
+-- once no replacement can be holding the row; a replacement locks the
+-- same row first (LockAssetForReplace).
+SELECT id FROM assets WHERE id = $1 FOR UPDATE;
+
 -- ---------------------------------------------------------------------------
 -- Preview-pipeline state transitions (Phase 1.18.A)
 -- ---------------------------------------------------------------------------
+--
+-- #1639: each transition is written only for the preview job's own live
+-- claim and the asset's current version, checked in the same statement
+-- as the write:
+--   - the claim: the job row is still running under exactly this claim
+--     (worker id, attempt, claim time) with a lease unexpired by the wall
+--     clock at the moment of the write (clock_timestamp(), not the
+--     transaction's start), so a transition that waited on the asset row
+--     past its lease writes nothing;
+--   - the version: a payload naming a version needs that version to be
+--     the asset's current one. A payload without one (queued before
+--     version_id existed, or an asset without versions) binds only when
+--     the bytes are unambiguous: the asset has no versions at all, or its
+--     current version holds these bytes and no other version of the asset
+--     does. Two versions holding the same bytes (A to B to A) refuse it.
+-- Run through preview.setProcessingState, which takes the claim and asset
+-- locks above first. A refusal changes nothing.
 
--- name: MarkAssetProcessing :exec
+-- name: MarkAssetProcessing :execrows
 -- Worker claimed a preview job for this asset. Best-effort — failing
 -- here just means the admin queue view shows the asset as pending a
 -- moment longer.
 -- #1596: guarded by the file_hash the job was dispatched for. A job
 -- for bytes the asset no longer shows (its original was replaced)
--- matches nothing, so it cannot stamp the newer version. The compare
--- is in the same statement as the write: under READ COMMITTED an
--- UPDATE that waits on a replacement's row lock re-evaluates the
--- WHERE on the replaced row, so there is no check-then-write gap.
+-- matches nothing, so it cannot stamp the newer version.
 UPDATE assets
    SET processing_status     = 'processing',
        processing_started_at = COALESCE(processing_started_at, NOW()),
        processing_attempts   = processing_attempts + 1,
        updated_at            = NOW()
- WHERE id = sqlc.arg('id')
-   AND file_hash = sqlc.arg('file_hash')::TEXT
-   AND processing_status <> 'ready';
+ WHERE assets.id = sqlc.arg('id')
+   AND assets.file_hash = sqlc.arg('file_hash')::TEXT
+   AND assets.processing_status <> 'ready'
+   AND (
+         (sqlc.narg('version_id')::UUID IS NOT NULL
+          AND assets.current_version_id = sqlc.narg('version_id')::UUID)
+      OR (sqlc.narg('version_id')::UUID IS NULL
+          AND ((assets.current_version_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = assets.id))
+            OR (EXISTS (SELECT 1 FROM asset_versions v
+                         WHERE v.id = assets.current_version_id
+                           AND v.original_hash = sqlc.arg('file_hash')::TEXT)
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v
+                                 WHERE v.asset_id = assets.id
+                                   AND v.original_hash = sqlc.arg('file_hash')::TEXT
+                                   AND v.id <> assets.current_version_id))))
+       )
+   AND EXISTS (SELECT 1 FROM jobs j
+                WHERE j.id = sqlc.arg('job_id')::UUID
+                  AND j.status = 'running'
+                  AND j.claimed_by = sqlc.arg('claimed_by')::TEXT
+                  AND j.attempts = sqlc.arg('attempt')::INTEGER
+                  AND j.claimed_at = sqlc.arg('claimed_at')::TIMESTAMPTZ
+                  AND j.lease_expires_at > clock_timestamp());
 
--- name: MarkAssetReady :exec
+-- name: MarkAssetReady :execrows
 -- All configured variants are written; flip to steady state.
 -- Guarded by file_hash like MarkAssetProcessing: an old job finishing
 -- after a replacement must not mark the new version ready, because
@@ -260,10 +325,31 @@ UPDATE assets
        processing_finished_at = NOW(),
        processing_error       = NULL,
        updated_at             = NOW()
- WHERE id = sqlc.arg('id')
-   AND file_hash = sqlc.arg('file_hash')::TEXT;
+ WHERE assets.id = sqlc.arg('id')
+   AND assets.file_hash = sqlc.arg('file_hash')::TEXT
+   AND (
+         (sqlc.narg('version_id')::UUID IS NOT NULL
+          AND assets.current_version_id = sqlc.narg('version_id')::UUID)
+      OR (sqlc.narg('version_id')::UUID IS NULL
+          AND ((assets.current_version_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = assets.id))
+            OR (EXISTS (SELECT 1 FROM asset_versions v
+                         WHERE v.id = assets.current_version_id
+                           AND v.original_hash = sqlc.arg('file_hash')::TEXT)
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v
+                                 WHERE v.asset_id = assets.id
+                                   AND v.original_hash = sqlc.arg('file_hash')::TEXT
+                                   AND v.id <> assets.current_version_id))))
+       )
+   AND EXISTS (SELECT 1 FROM jobs j
+                WHERE j.id = sqlc.arg('job_id')::UUID
+                  AND j.status = 'running'
+                  AND j.claimed_by = sqlc.arg('claimed_by')::TEXT
+                  AND j.attempts = sqlc.arg('attempt')::INTEGER
+                  AND j.claimed_at = sqlc.arg('claimed_at')::TIMESTAMPTZ
+                  AND j.lease_expires_at > clock_timestamp());
 
--- name: MarkAssetFailed :exec
+-- name: MarkAssetFailed :execrows
 -- Variant generation hit a terminal error. The admin UI surfaces
 -- processing_error and offers a retry that re-enqueues.
 -- Guarded by file_hash like MarkAssetReady: an old job's late failure
@@ -273,15 +359,56 @@ UPDATE assets
        processing_error       = sqlc.arg('processing_error')::TEXT,
        processing_finished_at = NOW(),
        updated_at             = NOW()
- WHERE id = sqlc.arg('id')
-   AND file_hash = sqlc.arg('file_hash')::TEXT;
+ WHERE assets.id = sqlc.arg('id')
+   AND assets.file_hash = sqlc.arg('file_hash')::TEXT
+   AND (
+         (sqlc.narg('version_id')::UUID IS NOT NULL
+          AND assets.current_version_id = sqlc.narg('version_id')::UUID)
+      OR (sqlc.narg('version_id')::UUID IS NULL
+          AND ((assets.current_version_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = assets.id))
+            OR (EXISTS (SELECT 1 FROM asset_versions v
+                         WHERE v.id = assets.current_version_id
+                           AND v.original_hash = sqlc.arg('file_hash')::TEXT)
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v
+                                 WHERE v.asset_id = assets.id
+                                   AND v.original_hash = sqlc.arg('file_hash')::TEXT
+                                   AND v.id <> assets.current_version_id))))
+       )
+   AND EXISTS (SELECT 1 FROM jobs j
+                WHERE j.id = sqlc.arg('job_id')::UUID
+                  AND j.status = 'running'
+                  AND j.claimed_by = sqlc.arg('claimed_by')::TEXT
+                  AND j.attempts = sqlc.arg('attempt')::INTEGER
+                  AND j.claimed_at = sqlc.arg('claimed_at')::TIMESTAMPTZ
+                  AND j.lease_expires_at > clock_timestamp());
+
+-- name: ExplainPreviewStateRefusal :one
+-- #1639: why a processing-state transition matched no row, read in the
+-- same transaction, under the same locks, right after it. The caller
+-- maps it to a refusal reason; nothing is written.
+SELECT a.file_hash,
+       a.current_version_id,
+       a.processing_status,
+       (SELECT count(*) FROM asset_versions v WHERE v.asset_id = a.id)::INTEGER AS versions,
+       (SELECT count(*) FROM asset_versions v
+         WHERE v.asset_id = a.id AND v.original_hash = sqlc.arg('file_hash')::TEXT)::INTEGER AS versions_with_hash
+  FROM assets a
+ WHERE a.id = sqlc.arg('id');
+
+-- name: GetAssetPreviewBinding :one
+-- #1639: what a preview enqueue site puts in the payload: the asset's
+-- bytes, extension and current version, read together.
+SELECT file_hash, file_extension, current_version_id
+  FROM assets
+ WHERE id = $1 AND deleted_at IS NULL;
 
 -- name: ListAssetsForBackfill :many
 -- Backfill helper. Returns asset rows whose extension is in the given
 -- allowlist and whose processing_status is anything other than the
 -- in-flight states. The admin / CLI uses this to enqueue jobs for
 -- existing data.
-SELECT id, file_hash, file_extension
+SELECT id, file_hash, file_extension, current_version_id
   FROM assets
  WHERE deleted_at IS NULL
    AND file_hash  IS NOT NULL

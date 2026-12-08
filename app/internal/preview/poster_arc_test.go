@@ -91,7 +91,7 @@ func (r *previewTestRig) variantRows(t *testing.T, hash string) map[string]strin
 func runTextPreview(t *testing.T, rig *previewTestRig, assetID uuid.UUID, hash string, force bool) TextResult {
 	t.Helper()
 	h := NewTextHandler(rig.pool, rig.storage, rig.sysCfg, rig.logger)
-	payload, err := json.Marshal(dispatch.NewPayload(assetID, hash, ptr("txt"), force))
+	payload, err := json.Marshal(dispatch.NewPayload(assetID, uuid.NullUUID{}, hash, ptr("txt"), force))
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}
@@ -533,7 +533,7 @@ func runPosterJob(t *testing.T, rig *previewTestRig, assetID uuid.UUID, hash str
 	_, ffmpeg, ffprobe := videoShims(t, 600)
 	h := NewVideoPosterHandler(rig.pool, rig.storage, rig.sysCfg, rig.logger)
 	h.FFmpegPath, h.FFprobePath, h.TempDir = ffmpeg, ffprobe, t.TempDir()
-	payload, err := json.Marshal(dispatch.NewPayload(assetID, hash, ptr("mp4"), force))
+	payload, err := json.Marshal(dispatch.NewPayload(assetID, uuid.NullUUID{}, hash, ptr("mp4"), force))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -606,7 +606,7 @@ func TestVideoJob_SkipsThePosterTheCheapJobAlreadyMade(t *testing.T) {
 	_, ffmpeg, ffprobe := videoShims(t, 600)
 	h := NewVideoHandler(rig.pool, rig.storage, rig.sysCfg, rig.logger)
 	h.FFmpegPath, h.FFprobePath, h.TempDir = ffmpeg, ffprobe, t.TempDir()
-	payload, err := json.Marshal(dispatch.NewPayload(assetID, hash, ptr("mp4"), false))
+	payload, err := json.Marshal(dispatch.NewPayload(assetID, uuid.NullUUID{}, hash, ptr("mp4"), false))
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}

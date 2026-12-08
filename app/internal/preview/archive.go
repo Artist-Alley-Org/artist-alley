@@ -89,11 +89,11 @@ func (h *ArchiveHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawM
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessingArchive(jobCtx, p.AssetID, p.FileHash)
+	h.markProcessingArchive(jobCtx, job, p)
 
 	manifest, err := h.extractManifest(jobCtx, p.FileHash, format)
 	if err != nil {
-		h.markFailedArchive(jobCtx, p.AssetID, p.FileHash, err.Error())
+		h.markFailedArchive(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 
@@ -102,7 +102,7 @@ func (h *ArchiveHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawM
 			slog.String("asset_id", p.AssetID.String()),
 			slog.String("err", err.Error()))
 	}
-	h.markReadyArchive(jobCtx, p.AssetID, p.FileHash)
+	h.markReadyArchive(jobCtx, job, p)
 
 	return json.Marshal(ArchiveResult{
 		Manifest: manifest,
@@ -162,30 +162,14 @@ func (h *ArchiveHandler) persistArchiveMetadata(ctx context.Context, id uuid.UUI
 	})
 }
 
-func (h *ArchiveHandler) markProcessingArchive(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, assets.MarkAssetProcessingParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.archive.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *ArchiveHandler) markProcessingArchive(ctx context.Context, job *jobs.Claim, p ArchivePayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "archive", job, p, stateProcessing, "")
 }
-func (h *ArchiveHandler) markReadyArchive(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, assets.MarkAssetReadyParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.archive.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *ArchiveHandler) markReadyArchive(ctx context.Context, job *jobs.Claim, p ArchivePayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "archive", job, p, stateReady, "")
 }
-func (h *ArchiveHandler) markFailedArchive(ctx context.Context, id uuid.UUID, hash, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-		FileHash:        hash,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.archive.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *ArchiveHandler) markFailedArchive(ctx context.Context, job *jobs.Claim, p ArchivePayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "archive", job, p, stateFailed, msg)
 }
 
 func IsArchiveExt(ext string) bool {

@@ -118,11 +118,11 @@ func (h *TextHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMess
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessing(jobCtx, p.AssetID, p.FileHash)
+	h.markProcessing(jobCtx, job, p)
 
 	body, cleanup, err := h.stage(jobCtx, p.FileHash)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, p.FileHash, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 	defer cleanup()
@@ -157,7 +157,7 @@ func (h *TextHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMess
 			slog.String("err", err.Error()))
 	}
 
-	h.markReady(jobCtx, p.AssetID, p.FileHash)
+	h.markReady(jobCtx, job, p)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -319,30 +319,14 @@ func (h *TextHandler) persistMetadata(ctx context.Context, id uuid.UUID, hash st
 	})
 }
 
-func (h *TextHandler) markProcessing(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, assets.MarkAssetProcessingParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.text.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *TextHandler) markProcessing(ctx context.Context, job *jobs.Claim, p TextPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "text", job, p, stateProcessing, "")
 }
-func (h *TextHandler) markReady(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, assets.MarkAssetReadyParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.text.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *TextHandler) markReady(ctx context.Context, job *jobs.Claim, p TextPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "text", job, p, stateReady, "")
 }
-func (h *TextHandler) markFailed(ctx context.Context, id uuid.UUID, hash, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-		FileHash:        hash,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.text.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *TextHandler) markFailed(ctx context.Context, job *jobs.Claim, p TextPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "text", job, p, stateFailed, msg)
 }
 
 func isTextExt(ext string) bool {

@@ -541,11 +541,11 @@ func TestReplace_ProcessingEndSealsTheNewVersion(t *testing.T) {
 		b := rr.ladder(h2, "preview", "hires") // what the preview job writes
 		pg := pgtype.UUID{Bytes: a, Valid: true}
 		if ok {
-			if err := assets.New(rr.pool).MarkAssetReady(rr.ctx, assets.MarkAssetReadyParams{ID: pg, FileHash: h2}); err != nil {
-				t.Fatal(err)
+			if n, err := assets.New(rr.pool).MarkAssetReady(rr.ctx, claimedReady(t, rr.pool, pg, h2)); err != nil || n != 1 {
+				t.Fatal(n, err)
 			}
-		} else if err := assets.New(rr.pool).MarkAssetFailed(rr.ctx, assets.MarkAssetFailedParams{ID: pg, FileHash: h2, ProcessingError: "boom"}); err != nil {
-			t.Fatal(err)
+		} else if n, err := assets.New(rr.pool).MarkAssetFailed(rr.ctx, claimedFailed(t, rr.pool, pg, h2, "boom")); err != nil || n != 1 {
+			t.Fatal(n, err)
 		}
 		if rr.reconcileJobs(h2) < 1 {
 			t.Fatal("the end of processing requested no reconcile")
@@ -718,15 +718,13 @@ func (rr *reconcileRig) clearJobsFor(a uuid.UUID) {
 	})
 }
 
-// runRaster runs the real preview.raster handler on one payload.
+// runRaster runs the real preview.raster handler on one payload under a
+// real queue claim (#1639). The payload names no version, as one queued
+// before version_id did.
 func (rr *reconcileRig) runRaster(a uuid.UUID, hash string) error {
 	rr.t.Helper()
 	h := preview.NewRasterHandler(rr.pool, rr.h.Storage, sysconfig.NewStore(rr.pool), slog.New(slog.DiscardHandler))
-	b, err := json.Marshal(dispatch.NewPayload(a, hash, ptr("png"), false))
-	if err != nil {
-		rr.t.Fatal(err)
-	}
-	_, err = h.Handle(rr.ctx, &jobs.Claim{Type: jobs.TypePreviewRaster, Payload: b})
+	_, err := h.Handle(rr.ctx, queueClaim(rr.t, rr.pool, "test-raster", dispatch.NewPayload(a, uuid.NullUUID{}, hash, ptr("png"), false)))
 	return err
 }
 
@@ -922,10 +920,13 @@ func TestReplace_OldBytesWritesRacingTheReplacementMatchNothing(t *testing.T) {
 	q := assets.New(rr.pool)
 	rq, rvs := assets.New(racers), visualstore.New(racers)
 	var embedRows int64
+	// Under live claims, so what refuses the late writes is the bytes.
+	lateReady, lateFailed := claimedReady(t, rr.pool, pg, h1), claimedFailed(t, rr.pool, pg, h1, "late")
 	writes := []func() error{
-		func() error { return rq.MarkAssetReady(bg, assets.MarkAssetReadyParams{ID: pg, FileHash: h1}) },
+		func() error { _, err := rq.MarkAssetReady(bg, lateReady); return err },
 		func() error {
-			return rq.MarkAssetFailed(bg, assets.MarkAssetFailedParams{ID: pg, FileHash: h1, ProcessingError: "late"})
+			_, err := rq.MarkAssetFailed(bg, lateFailed)
+			return err
 		},
 		func() error {
 			return rq.MergeAssetMetadata(bg, assets.MergeAssetMetadataParams{ID: pg, FileHash: h1, Metadata: []byte(`{"late":true}`)})
@@ -972,8 +973,8 @@ func TestReplace_OldBytesWritesRacingTheReplacementMatchNothing(t *testing.T) {
 		t.Fatal("a racing old-bytes write sealed, or requested the seal of, the new version")
 	}
 	// Its own end still works.
-	if err := q.MarkAssetReady(rr.ctx, assets.MarkAssetReadyParams{ID: pg, FileHash: h2}); err != nil {
-		t.Fatal(err)
+	if n, err := q.MarkAssetReady(rr.ctx, claimedReady(t, rr.pool, pg, h2)); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
 	if rr.state(a).status != "ready" || rr.reconcileJobs(h2) < 1 {
 		t.Fatal("the new bytes' own completion did not land")

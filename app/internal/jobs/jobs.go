@@ -162,6 +162,47 @@ type Claim struct {
 	Payload     json.RawMessage
 	Attempts    int32
 	MaxAttempts int32
+
+	// fence is this claim as the queue recorded it. Only ClaimNext and
+	// ClaimBatch set it, from the row their claim statement returned;
+	// a Claim built any other way has none (see Fence).
+	fence *ClaimFence
+}
+
+// ClaimFence identifies one claim of one job row exactly as the queue
+// recorded it (#1639): the row, the worker id it was claimed under, the
+// attempt number that claim set and the time it was made. Another
+// claim of the same row always differs in at least one of them: a
+// requeue or retry claims again with a new attempt and claim time, and
+// so does the same stable worker id claiming the row again, or a claim
+// after an admin requeue reset the attempt count. A handler that writes
+// state outside the jobs row can require this exact claim to be the
+// row's live one in the statement that writes, so a job whose lease
+// expired or moved to another claim writes nothing.
+type ClaimFence struct {
+	JobID     uuid.UUID
+	ClaimedBy string
+	Attempt   int32
+	ClaimedAt time.Time
+}
+
+// Fence returns the claim's fence and true when the queue made this
+// claim (ClaimNext or ClaimBatch). Any other Claim reports false; a
+// caller that needs a live claim must refuse it.
+func (c *Claim) Fence() (ClaimFence, bool) {
+	if c == nil || c.fence == nil {
+		return ClaimFence{}, false
+	}
+	return *c.fence, true
+}
+
+// claimFence is the fence for a row a claim statement returned, or nil
+// when the row does not carry a complete claim.
+func claimFence(id pgtype.UUID, claimedBy *string, attempts int32, claimedAt pgtype.Timestamptz) *ClaimFence {
+	if !id.Valid || claimedBy == nil || !claimedAt.Valid {
+		return nil
+	}
+	return &ClaimFence{JobID: uuid.UUID(id.Bytes), ClaimedBy: *claimedBy, Attempt: attempts, ClaimedAt: claimedAt.Time}
 }
 
 // Handler is the contract a feature package implements to process a
@@ -385,6 +426,7 @@ func (s *Service) ClaimNext(ctx context.Context, workerID string, scopeTypes []J
 		Payload:     row.Payload,
 		Attempts:    row.Attempts,
 		MaxAttempts: row.MaxAttempts,
+		fence:       claimFence(row.ID, row.ClaimedBy, row.Attempts, row.ClaimedAt),
 	}, nil
 }
 
@@ -422,6 +464,7 @@ func (s *Service) ClaimBatch(ctx context.Context, workerID string, scopeTypes []
 			Payload:     r.Payload,
 			Attempts:    r.Attempts,
 			MaxAttempts: r.MaxAttempts,
+			fence:       claimFence(r.ID, r.ClaimedBy, r.Attempts, r.ClaimedAt),
 		})
 	}
 	return out, nil

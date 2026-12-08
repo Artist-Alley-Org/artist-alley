@@ -277,7 +277,7 @@ func (h *Handler) CreateAssetVersion(ctx context.Context, req openapi.CreateAsse
 		}
 		return nil, fmt.Errorf("assets: replace: move asset: %w", err)
 	}
-	payload, err := json.Marshal(dispatch.NewPayload(assetID, in.FileHash, ext, false))
+	payload, err := json.Marshal(dispatch.NewPayload(assetID, uuid.NullUUID{UUID: version, Valid: true}, in.FileHash, ext, false))
 	if err != nil {
 		return nil, err
 	}

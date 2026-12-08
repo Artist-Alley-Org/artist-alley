@@ -117,11 +117,11 @@ func (h *FontHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMess
 		return nil, &jobs.TerminalError{Err: fmt.Errorf("preview.font: extension %q is not a supported font format", p.FileExtension)}
 	}
 
-	h.markProcessing(ctx, p.AssetID, p.FileHash)
+	h.markProcessing(ctx, job, p)
 
 	data, err := h.loadSource(ctx, p.FileHash)
 	if err != nil {
-		h.markFailed(ctx, p.AssetID, p.FileHash, err.Error())
+		h.markFailed(ctx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 
@@ -161,7 +161,7 @@ func (h *FontHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMess
 			slog.String("err", err.Error()))
 	}
 
-	h.markReady(ctx, p.AssetID, p.FileHash)
+	h.markReady(ctx, job, p)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -322,30 +322,14 @@ func (h *FontHandler) persistMetadata(ctx context.Context, id uuid.UUID, hash st
 	})
 }
 
-func (h *FontHandler) markProcessing(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, assets.MarkAssetProcessingParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *FontHandler) markProcessing(ctx context.Context, job *jobs.Claim, p FontPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "font", job, p, stateProcessing, "")
 }
-func (h *FontHandler) markReady(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, assets.MarkAssetReadyParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *FontHandler) markReady(ctx context.Context, job *jobs.Claim, p FontPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "font", job, p, stateReady, "")
 }
-func (h *FontHandler) markFailed(ctx context.Context, id uuid.UUID, hash, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-		FileHash:        hash,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *FontHandler) markFailed(ctx context.Context, job *jobs.Claim, p FontPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "font", job, p, stateFailed, msg)
 }
 
 func isFontExt(ext string) bool {

@@ -758,7 +758,10 @@ func (h *Handler) CreateAsset(
 		// force=false: a brand-new asset has no variants to overwrite,
 		// and the skip check is what keeps a re-upload of identical
 		// bytes (same hash, same variants) nearly free.
-		payload := dispatch.NewPayload(newID, *fileHashPtr, in.FileExtension, false)
+		// The version the insert trigger assigned, so the job can only
+		// ever finish this draft (#1639).
+		payload := dispatch.NewPayload(newID, uuid.NullUUID{UUID: uuid.UUID(row.CurrentVersionID.Bytes), Valid: row.CurrentVersionID.Valid},
+			*fileHashPtr, in.FileExtension, false)
 		// Only enqueue when something can actually render this ext.
 		// Unroutable extensions fall through to preview.raster, which
 		// terminal-rejects them — a guaranteed dead job (#366). Skip
@@ -2549,7 +2552,9 @@ func (h *Handler) RecreateAssetPreview(
 		return nil, fmt.Errorf("assets: jobs service not configured")
 	}
 	pgID := pgtype.UUID{Bytes: uuid.UUID(req.Id), Valid: true}
-	row, err := New(h.Pool).GetAsset(ctx, pgID)
+	// The bytes, extension and current version in one read (#1639): the
+	// job is bound to the version whose bytes it renders.
+	row, err := New(h.Pool).GetAssetPreviewBinding(ctx, pgID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return openapi.RecreateAssetPreview404JSONResponse{
@@ -2577,7 +2582,8 @@ func (h *Handler) RecreateAssetPreview(
 	if req.Params.Force != nil {
 		force = *req.Params.Force
 	}
-	payload := dispatch.NewPayload(uuid.UUID(req.Id), *row.FileHash, row.FileExtension, force)
+	payload := dispatch.NewPayload(uuid.UUID(req.Id), uuid.NullUUID{UUID: uuid.UUID(row.CurrentVersionID.Bytes), Valid: row.CurrentVersionID.Valid},
+		*row.FileHash, row.FileExtension, force)
 	priority := jobs.PriorityHigh
 
 	// A video plans two jobs (#818): the poster refreshes in seconds so
