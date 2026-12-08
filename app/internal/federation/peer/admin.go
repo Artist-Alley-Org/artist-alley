@@ -207,6 +207,7 @@ func (h *AdminHandler) UpdateFederationPeer(
 		Enabled:            req.Body.Enabled,
 		Notes:              req.Body.Notes,
 		ShareInVisibleList: req.Body.ShareInVisibleList,
+		ActorUserRef:       id.UserRef,
 	}
 	if req.Body.TrustTier != nil {
 		v := federation.TrustTier(*req.Body.TrustTier)

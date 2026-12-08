@@ -156,7 +156,25 @@ type UpdateInput struct {
 	Enabled            *bool
 	Notes              *string
 	ShareInVisibleList *bool
+	// ActorUserRef is the admin making the change, recorded when the
+	// enabled flag changes (#73). Zero when there is no acting user.
+	ActorUserRef int64
 }
+
+// EnabledChange is one real change of a peer's enabled flag: the
+// pause or resume an operator made (#73). Note is the notes value the
+// same PATCH supplied, if any.
+type EnabledChange struct {
+	ActorUserRef      int64
+	PeerID            uuid.UUID
+	Previous, Current bool
+	Note              *string
+}
+
+// EnabledChangeAudit records an EnabledChange inside tx, the
+// transaction that made it, so the record commits or rolls back with
+// the change.
+type EnabledChangeAudit func(ctx context.Context, tx pgx.Tx, change EnabledChange)
 
 // Registry is the package's central state. Constructed once at
 // boot; safe for concurrent use.
@@ -167,6 +185,10 @@ type Registry struct {
 	byURL           *cache.Cache[Peer]
 	enabledSnapshot *cache.Cache[enabledSnapshot]
 	visibleSnapshot *cache.Cache[enabledSnapshot]
+
+	// enabledAudit, when set, records each real change of a peer's
+	// enabled flag in the transaction that made it (#73).
+	enabledAudit EnabledChangeAudit
 }
 
 // enabledSnapshot is the cached list of all enabled peers —
@@ -337,9 +359,18 @@ func (r *Registry) Add(ctx context.Context, in AddInput) (*Peer, error) {
 	return p, nil
 }
 
+// SetEnabledChangeAudit installs the hook that records each real
+// change of a peer's enabled flag (#73).
+func (r *Registry) SetEnabledChangeAudit(fn EnabledChangeAudit) { r.enabledAudit = fn }
+
 // Update applies a PATCH. Returns ErrPeerNotFound when the row
 // doesn't exist. Invalidates the cached row + the enabled
 // snapshot (since enabled/tier/policy may have changed).
+//
+// A PATCH that sets enabled runs in one transaction: the row is
+// locked, its previous enabled value read, the update applied and, only
+// when the value actually changed, the EnabledChangeAudit hook called
+// in the same transaction (#73). Caches are invalidated after commit.
 func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Peer, error) {
 	// Validate the typed fields before hitting the DB — fail
 	// fast so the caller sees the right error class.
@@ -364,11 +395,45 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 		s := string(*in.EncryptionPolicy)
 		params.EncryptionPolicy = &s
 	}
-	row, err := New(r.Pool).UpdatePeer(ctx, params)
+	if in.Enabled == nil {
+		row, err := New(r.Pool).UpdatePeer(ctx, params)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrPeerNotFound
+			}
+			return nil, err
+		}
+		p := rowToPeer(row)
+		r.invalidate(ctx, p.InstanceURL)
+		return p, nil
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := New(tx)
+	previous, err := q.LockPeerEnabled(ctx, pgtype.UUID{Bytes: id, Valid: true})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrPeerNotFound
 		}
+		return nil, err
+	}
+	row, err := q.UpdatePeer(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	if row.Enabled != previous && r.enabledAudit != nil {
+		r.enabledAudit(ctx, tx, EnabledChange{
+			ActorUserRef: in.ActorUserRef,
+			PeerID:       id,
+			Previous:     previous,
+			Current:      row.Enabled,
+			Note:         in.Notes,
+		})
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	p := rowToPeer(row)
