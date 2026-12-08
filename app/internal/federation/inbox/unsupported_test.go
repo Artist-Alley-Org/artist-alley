@@ -34,6 +34,7 @@ import (
 	"github.com/mscrnt/artist-alley/app/internal/federation"
 	"github.com/mscrnt/artist-alley/app/internal/federation/httpsig"
 	"github.com/mscrnt/artist-alley/app/internal/federation/inbox"
+	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
 )
 
 // --- helpers ----------------------------------------------------------
@@ -1031,4 +1032,130 @@ func TestPostInboxBatch_StoredUnsupported_FreshReceiverAfterHandlerLands_SameAns
 		t.Errorf("stored-row read failure: got %d want 503", rr.Code)
 	}
 	fx.assertRowUnchanged(id, before)
+}
+
+// --- #1579: collection membership and review verbs -------------------
+
+// collectionAndReviewVerbs are the six §7 types #1579 names. v0.12.0
+// applies none of them: each is refused like any unapplied type (§7.6),
+// whatever capabilities the peer negotiated.
+var collectionAndReviewVerbs = []federation.ActivityType{
+	federation.ActivityAdd, federation.ActivityRemove,
+	federation.ActivityAAApprove, federation.ActivityAARequestChanges,
+	federation.ActivityAAMarkReviewed, federation.ActivityAAWorkflowTransition,
+}
+
+// issue1579CapabilitySets are the negotiated sets the refusal is checked
+// under: none; exactly what this release advertises
+// (peer.KnownCapabilities, whose only profile is share-lifecycle-1); and
+// an injected test-only set holding every profile token the federation
+// package defines. The injected set is deliberately larger than anything
+// this release advertises or negotiates; it shows that no profile token
+// enables these verbs, not that any of them ships.
+func issue1579CapabilitySets() map[string][]string {
+	var advertised []string
+	for _, c := range peer.KnownCapabilities {
+		advertised = append(advertised, string(c))
+	}
+	return map[string][]string{
+		"none":       nil,
+		"advertised": advertised,
+		"injected every defined profile": {
+			federation.ProfileShareLifecycle1, federation.ProfileArchival1, federation.ProfileOriginalTransfer1,
+			federation.ProfileDerivedTransfer1, federation.ProfileAssetMetadata1,
+		},
+	}
+}
+
+func TestIssue1579_CollectionAndReviewVerbs_RefusedUnderAnyNegotiatedCapabilities(t *testing.T) {
+	sets := issue1579CapabilitySets()
+	names := make([]string, 0, len(sets))
+	for name := range sets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	// No database: recognised by the parser, applied under none of the
+	// sets, no registry handler, never sent by this implementation.
+	d := inbox.NewDispatcher(inbox.DispatcherConfig{}, nil, nil, nil, nil)
+	reg := inbox.BuildRegistry(d, nil)
+	for _, v := range collectionAndReviewVerbs {
+		if _, ok := federation.KnownActivityTypes[v]; !ok {
+			t.Errorf("%s: not in the parser's catalogue", v)
+		}
+		for _, name := range names {
+			if inbox.Applies(v, sets[name]) {
+				t.Errorf("%s: applied with the %s capability set %v", v, name, sets[name])
+			}
+		}
+		if _, ok := reg[v]; ok {
+			t.Errorf("%s: has a registry handler", v)
+		}
+		for _, kind := range []string{"asset", "post", "collection", "comment", "activity", ""} {
+			if federation.Federated(v, kind, nil) {
+				t.Errorf("%s about %q: federated by the sender", v, kind)
+			}
+		}
+	}
+
+	// The production endpoints and dispatcher, once per capability set.
+	for _, name := range names {
+		fx := newFixture(t)
+		fx.withProfiles(sets[name]...)
+
+		for _, typ := range collectionAndReviewVerbs {
+			envelope := fx.envelopeOf(typ, "")
+			id := activityIDOf(t, envelope)
+			for i := 0; i < 2; i++ { // first delivery and a replay
+				rr := fx.postSingle(envelope)
+				if rr.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("%s/%s delivery %d: status %d want 422; body=%s", name, typ, i, rr.Code, rr.Body.String())
+				}
+				assertReasonInBody(t, rr.Body.Bytes(), federation.InboxStatusUnsupportedActivity)
+			}
+			if n := fx.countRows(id); n != 1 {
+				t.Errorf("%s/%s: %d rows want 1", name, typ, n)
+			}
+			// Rejected with unsupported_activity, envelope kept, never
+			// dispatched (dispatch_attempts 0) and never processed
+			// (processed_at unset).
+			fx.assertStoredUnsupported(id, envelope)
+			if e := fx.rejects.last(); e == nil || e.reason != federation.InboxStatusUnsupportedActivity || e.activityURI != id {
+				t.Errorf("%s/%s: audit hook got %+v want unsupported_activity for %s", name, typ, e, id)
+			}
+		}
+
+		batch := make([][]byte, len(collectionAndReviewVerbs))
+		for i, typ := range collectionAndReviewVerbs {
+			batch[i] = fx.envelopeOf(typ, "")
+		}
+		for i, res := range fx.postBatch(batch...) {
+			if res.Status != "rejected" || res.Reason != string(federation.InboxStatusUnsupportedActivity) {
+				t.Errorf("%s batch %s: %+v want rejected/unsupported_activity", name, collectionAndReviewVerbs[i], res)
+			}
+			fx.assertStoredUnsupported(activityIDOf(t, batch[i]), batch[i])
+		}
+
+		// A pending row of any of them (stored by an earlier release, or
+		// re-queued by an operator) has no handler: the dispatcher rejects
+		// it and never processes it.
+		disp := fx.newDispatcher(nil)
+		for _, typ := range collectionAndReviewVerbs {
+			envelope := fx.envelopeOf(typ, "")
+			id := activityIDOf(t, envelope)
+			row, err := fx.q.InsertInbox(context.Background(), inbox.InsertInboxParams{
+				ActivityUri: id, PeerID: pgUUID(fx.peerID), ActorUri: fx.peerURL + "/users/alice",
+				ActivityType: string(typ), EnvelopeJson: envelope, HttpSigKey: fx.peerKeyID,
+			})
+			if err != nil {
+				t.Fatalf("%s: seed pending %s: %v", name, typ, err)
+			}
+			if got := disp.DispatchRow(context.Background(), row); got != inbox.OutcomeRejected {
+				t.Errorf("%s/%s: dispatcher outcome %v want OutcomeRejected", name, typ, got)
+			}
+			if stored, _ := fx.storedRow(id); stored.Status != "rejected" || stored.ProcessedAt.Valid {
+				t.Errorf("%s/%s: stored status %q processed=%v want rejected, never processed", name, typ, stored.Status, stored.ProcessedAt.Valid)
+			}
+		}
+	}
 }
