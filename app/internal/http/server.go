@@ -843,6 +843,25 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		r.Post("/federation/inbox/batch", impl.inboxHandler.PostInboxBatch)
 	}
 
+	// Legacy handshake path (#1580), ROOT POST
+	// /federation/peers/handshake. Releases up to v0.11.1 send their
+	// handshake offers there; the handshake itself is only served at
+	// /api/v1/federation/peers/handshake (above). Unrouted, this path
+	// falls through to the SPA fallback, which answers 200 with the
+	// web page, and those releases count any answer below 400 as a
+	// sent offer. A fixed 400 JSON refusal makes such a sender record
+	// a failed offer with the reason instead. The body is never read
+	// and nothing is stored. Other methods on the path fall through to
+	// the not-found handler (the SPA fallback once mounted, resolved
+	// per request) exactly as before.
+	r.HandleFunc(legacyHandshakePath, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			r.NotFoundHandler().ServeHTTP(w, req)
+			return
+		}
+		serveLegacyHandshakeRefusal(w)
+	})
+
 	// Actor document (#1526) at the actor URI itself, ROOT
 	// GET /users/{username}, also outside /api/v1. Answers only an
 	// HTTP-signed request from a paired peer; anything else falls
@@ -1327,4 +1346,22 @@ func (s iiifStreamer) OpenVariant(ctx context.Context, hash, key string) (io.Rea
 		return nil, 0, "", err
 	}
 	return body, info.Size, info.ContentType, nil
+}
+
+// legacyHandshakePath is the root path releases up to v0.11.1 post
+// handshake envelopes to (#1580); see the route in New.
+const legacyHandshakePath = "/federation/peers/handshake"
+
+// legacyHandshakeRefusal is the whole answer at legacyHandshakePath:
+// fixed bytes, so the refusal never depends on what was sent.
+const legacyHandshakeRefusal = `{"error":"legacy_handshake_path","message":"This instance receives handshakes at /api/v1/federation/peers/handshake. Upgrade the sending instance, then retry pairing."}` + "\n"
+
+// serveLegacyHandshakeRefusal answers 400 with legacyHandshakeRefusal.
+// It does not read the request body.
+func serveLegacyHandshakeRefusal(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = io.WriteString(w, legacyHandshakeRefusal)
 }

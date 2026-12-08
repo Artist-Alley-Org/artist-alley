@@ -290,10 +290,16 @@ func TestHandshake_ProductionRouter_Pairs(t *testing.T) {
 			assertOnlyCanonical(t, "B (offer)", b.handshakeRequests(), 1)
 			assertOnlyCanonical(t, "A (confirm)", a.handshakeRequests(), 1)
 
-			// The canonical route wins over the fallback, and the old
-			// root path is exactly the trap: with the fallback mounted it
-			// answers a POST with 200 and the HTML shell.
-			resp, err := b.ts.Client().Post(b.url+"/federation/peers/handshake", "application/json", strings.NewReader("{}"))
+			// The old root path (#1580): a POST there is refused with the
+			// fixed legacy answer in every mode, ahead of the fallback
+			// that used to answer it 200 with the HTML shell, and stores
+			// nothing. Other methods there still reach the fallback.
+			rows := h.peerRows()
+			assertLegacyRefusal(t, b)
+			if got := h.peerRows(); got != rows {
+				t.Errorf("a POST to the legacy path changed federation_peers: %d -> %d rows", rows, got)
+			}
+			resp, err := b.ts.Client().Get(b.url + "/federation/peers/handshake")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -302,17 +308,104 @@ func TestHandshake_ProductionRouter_Pairs(t *testing.T) {
 			ct := resp.Header.Get("Content-Type")
 			if spa {
 				if resp.StatusCode != http.StatusOK || !strings.HasPrefix(ct, "text/html") || !strings.Contains(string(body), "<!doctype html>") {
-					t.Errorf("root path with SPA fallback: %d %q; want 200 text/html shell", resp.StatusCode, ct)
+					t.Errorf("GET on the root path with SPA fallback: %d %q; want 200 text/html shell", resp.StatusCode, ct)
 				}
 			} else if !hasEmbeddedFrontend() {
 				if resp.StatusCode != http.StatusNotFound {
-					t.Errorf("root path on the dev router: %d; want 404", resp.StatusCode)
+					t.Errorf("GET on the root path on the dev router: %d; want 404", resp.StatusCode)
 				}
 			} else if resp.StatusCode < 300 {
 				// -tags embed_web with only the checked-in placeholder
 				// bundle (no index.html): the production fallback answers
 				// 500 "frontend bundle missing". Never a 2xx.
-				t.Errorf("root path on the embed_web build without a bundle: %d %q; want a non-2xx", resp.StatusCode, ct)
+				t.Errorf("GET on the root path on the embed_web build without a bundle: %d %q; want a non-2xx", resp.StatusCode, ct)
+			}
+		})
+	}
+}
+
+// The exact legacy-path answer (#1580), spelled out here so this file
+// states the contract independently of the server's constant.
+const hsLegacyRefusal = `{"error":"legacy_handshake_path","message":"This instance receives handshakes at /api/v1/federation/peers/handshake. Upgrade the sending instance, then retry pairing."}` + "\n"
+
+// assertLegacyRefusal POSTs to the legacy root path and requires the
+// fixed 400 JSON answer.
+func assertLegacyRefusal(t *testing.T, in *hsInstance) {
+	t.Helper()
+	resp, err := in.ts.Client().Post(in.url+"/federation/peers/handshake", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || resp.Header.Get("Content-Type") != "application/json" || string(body) != hsLegacyRefusal {
+		t.Errorf("POST on the legacy root path: %d %q %q; want 400 application/json %q",
+			resp.StatusCode, resp.Header.Get("Content-Type"), body, hsLegacyRefusal)
+	}
+}
+
+func (h *hsHarness) peerRows() int {
+	h.t.Helper()
+	var n int
+	if err := h.pool.QueryRow(h.ctx, `SELECT count(*) FROM federation_peers`).Scan(&n); err != nil {
+		h.t.Fatal(err)
+	}
+	return n
+}
+
+// legacyPathTransport sends every request to the legacy root path on
+// its own host, as releases up to v0.11.1 do.
+type legacyPathTransport struct{}
+
+func (legacyPathTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.URL.Path = "/federation/peers/handshake"
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// #1580: a signed offer sent to the legacy root path, as a v0.11.1
+// sender sends it, is refused with the fixed 400 in both router modes.
+// The receiver creates no record of the sender, and the sender's own
+// record stays pending with the refusal in its notes. (The sender here
+// is a current engine whose transport is pinned to the legacy path; a
+// released v0.11.1 sender records the 400 body the same way.)
+func TestHandshake_ProductionRouter_LegacyRootPathRefused(t *testing.T) {
+	for _, spa := range []bool{false, true} {
+		name := "dev_router"
+		if spa {
+			name = "embedded_spa_fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHSHarness(t)
+			b := h.instance("Studio B", spa)
+			c, _ := h.fakePeer(htmlShell)
+
+			idMgr := identity.NewManager(h.pool, h.logger)
+			if _, err := idMgr.Load(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			cEngine := peer.NewEngine(peer.NewRegistry(h.pool, h.logger, nil), idMgr,
+				&http.Client{Transport: legacyPathTransport{}})
+			cEngine.SetLocalBaseURL(c.URL)
+			cEngine.SetLocalDisplayName("Studio C")
+			h.forgetURL(b.url)
+
+			_, err := cEngine.InitiateOffer(h.ctx, b.url, "Studio B", h.admin)
+			if err == nil || !strings.Contains(err.Error(), "legacy_handshake_path") {
+				t.Fatalf("offer to the legacy path: err = %v, want the legacy_handshake_path refusal", err)
+			}
+			if n := h.rowCount(c.URL); n != 0 {
+				t.Errorf("B recorded the sender of a legacy-path offer: %d rows", n)
+			}
+			p := h.row(b, b.url) // C's record of B (shared table, told apart by URL)
+			if p.Status != federation.PeerStatusPendingOutbound || p.CapabilitiesNegotiatedAt.Valid {
+				t.Errorf("sender's record after the refusal: %s, negotiated %v; want pending_outbound, none", p.Status, p.CapabilitiesNegotiatedAt.Valid)
+			}
+			if !strings.Contains(p.Notes, "legacy_handshake_path") {
+				t.Errorf("sender's notes %q do not carry the refusal", p.Notes)
+			}
+			if got := b.handshakeRequests(); !slices.Equal(got, []string{"POST /federation/peers/handshake"}) {
+				t.Errorf("B received %q, want one POST on the legacy path", got)
 			}
 		})
 	}
