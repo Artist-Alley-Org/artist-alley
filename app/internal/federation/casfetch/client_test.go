@@ -1495,3 +1495,245 @@ func TestReconcile_KeepsTempOfLiveTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// fetchRecord is one federation.cas.fetched row's transfer accounting.
+type fetchRecord struct {
+	Deduped      bool  `json:"deduped"`
+	Reused       bool  `json:"reused"`
+	FetchedBytes int64 `json:"fetched_bytes"`
+	AvoidedBytes int64 `json:"avoided_bytes"`
+	keys         map[string]bool
+}
+
+// auditRows is every audit row of event for the fixture's asset, as raw
+// metadata.
+func (f *fx) auditRows(event string) []map[string]any {
+	f.t.Helper()
+	rows, err := f.pool.Query(context.Background(),
+		`SELECT metadata FROM audit_events WHERE event_type = $1 AND metadata->>'asset_id' = $2`, event, f.asset.String())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	raw, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, b := range raw {
+		m := map[string]any{}
+		if err := json.Unmarshal(b, &m); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// fetchRecords is the accounting of every success row for the asset; each
+// must carry all three accounting fields, with exactly one of the two
+// byte counts equal to the request's size.
+func (f *fx) fetchRecords() []fetchRecord {
+	f.t.Helper()
+	var out []fetchRecord
+	for _, m := range f.auditRows("federation.cas.fetched") {
+		b, _ := json.Marshal(m)
+		var r fetchRecord
+		if err := json.Unmarshal(b, &r); err != nil {
+			f.t.Fatal(err)
+		}
+		r.keys = map[string]bool{}
+		for k := range m {
+			r.keys[k] = true
+		}
+		for _, k := range []string{"reused", "fetched_bytes", "avoided_bytes", "deduped"} {
+			if !r.keys[k] {
+				f.t.Fatalf("success row without %s: %v", k, m)
+			}
+		}
+		size := int64(len(f.body))
+		if (r.Reused && (r.AvoidedBytes != size || r.FetchedBytes != 0)) || (!r.Reused && (r.FetchedBytes != size || r.AvoidedBytes != 0)) {
+			f.t.Fatalf("success row accounting %+v for size %d", r, size)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// logObserved writes what a test observed, as evidence: the origin's GET
+// and HEAD counts, the result and every success row's accounting.
+func (f *fx) logObserved(t *testing.T, res *casfetch.Result, recs []fetchRecord) {
+	t.Helper()
+	t.Logf("observed: size %d GETs %d HEADs %d ingest pins %d", len(f.body), f.origin.gets.Load(), f.origin.heads.Load(), f.ingestPins())
+	if res != nil {
+		t.Logf("observed result: size %d deduped %v reused %v", res.Size, res.Deduped, res.Reused)
+	}
+	for i, r := range recs {
+		t.Logf("observed audit row %d: deduped %v reused %v fetched_bytes %d avoided_bytes %d", i, r.Deduped, r.Reused, r.FetchedBytes, r.AvoidedBytes)
+	}
+}
+
+// #72 transfer accounting: the first fetch of bytes not held makes one GET
+// and records them as fetched.
+func TestFetch_Accounting_FirstGETCountsFetchedBytes(t *testing.T) {
+	f := newFx(t)
+	res, err := f.client.Fetch(context.Background(), f.req())
+	if err != nil || res.Reused || res.Deduped {
+		t.Fatalf("%+v %v", res, err)
+	}
+	recs := f.fetchRecords()
+	f.logObserved(t, res, recs)
+	if g := f.origin.gets.Load(); g != 1 || len(recs) != 1 {
+		t.Fatalf("GETs %d, success rows %d", g, len(recs))
+	}
+	if r := recs[0]; r.Reused || r.Deduped || r.FetchedBytes != int64(len(f.body)) || r.AvoidedBytes != 0 {
+		t.Fatalf("%+v", r)
+	}
+	if n := len(f.auditRows("federation.cas.fetch_failed")); n != 0 {
+		t.Fatalf("%d failure rows", n)
+	}
+}
+
+// Bytes already held, authorised by the origin's HEAD and re-verified,
+// are reused with no GET and recorded as avoided.
+func TestFetch_Accounting_HeldReuseCountsAvoidedBytes(t *testing.T) {
+	f := newFx(t)
+	f.holdLocally()
+	res, err := f.client.Fetch(context.Background(), f.req())
+	if err != nil || !res.Reused || !res.Deduped {
+		t.Fatalf("%+v %v", res, err)
+	}
+	recs := f.fetchRecords()
+	f.logObserved(t, res, recs)
+	if f.origin.gets.Load() != 0 || f.origin.heads.Load() != 2 || len(recs) != 1 {
+		t.Fatalf("GETs %d HEADs %d success rows %d", f.origin.gets.Load(), f.origin.heads.Load(), len(recs))
+	}
+	if r := recs[0]; !r.Reused || !r.Deduped || r.AvoidedBytes != int64(len(f.body)) || r.FetchedBytes != 0 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// Concurrent callers for one file: one GET; exactly one success row counts
+// fetched bytes (one per GET), every other caller reused the verified
+// bytes, and the totals are the size times each count.
+func TestFetch_Accounting_ConcurrentOneGET(t *testing.T) {
+	f := newFx(t)
+	f.origin.getDelay = 300 * time.Millisecond
+	const n = 8
+	var wg sync.WaitGroup
+	results := make([]*casfetch.Result, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			results[i], errs[i] = f.client.Fetch(context.Background(), f.req())
+		}(i)
+	}
+	wg.Wait()
+	reusedResults := 0
+	for i := range results {
+		if errs[i] != nil {
+			t.Fatal(errs[i])
+		}
+		if results[i].Reused {
+			reusedResults++
+		}
+	}
+	gets := int64(f.origin.gets.Load())
+	recs := f.fetchRecords()
+	f.logObserved(t, nil, recs)
+	var fetched, avoided, fetchedRows int64
+	for _, r := range recs {
+		fetched += r.FetchedBytes
+		avoided += r.AvoidedBytes
+		if !r.Reused {
+			fetchedRows++
+		}
+	}
+	size := int64(len(f.body))
+	t.Logf("observed totals: callers %d reused results %d fetched rows %d fetched_bytes %d avoided_bytes %d", n, reusedResults, fetchedRows, fetched, avoided)
+	if gets != 1 || len(recs) != n || fetchedRows != gets || int64(reusedResults) != n-gets {
+		t.Fatalf("GETs %d, success rows %d, fetched rows %d, reused results %d", gets, len(recs), fetchedRows, reusedResults)
+	}
+	if fetched != size*gets || avoided != size*(n-gets) {
+		t.Fatalf("fetched_bytes total %d (want %d), avoided_bytes total %d (want %d)", fetched, size*gets, avoided, size*(n-gets))
+	}
+}
+
+// A GET whose storage import then finds the object already stored (it was
+// written by another path while the bytes streamed) is deduped, but the
+// bytes were received: they count as fetched, never avoided.
+func TestFetch_Accounting_GETThenStorageDedupCountsFetched(t *testing.T) {
+	f := newFx(t)
+	uploaded := make(chan error, 1)
+	f.origin.beforeGET = func() {
+		_, err := f.svc.UploadOriginal(context.Background(), bytes.NewReader(f.body), "image/png",
+			storage.PinRef{SubjectType: "user", SubjectID: "concurrent-upload"})
+		uploaded <- err
+	}
+	res, err := f.client.Fetch(context.Background(), f.req())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uerr := <-uploaded; uerr != nil {
+		t.Fatal(uerr)
+	}
+	if !res.Deduped || res.Reused {
+		t.Fatalf("want a GET whose import deduplicated: %+v", res)
+	}
+	recs := f.fetchRecords()
+	f.logObserved(t, res, recs)
+	if g := f.origin.gets.Load(); g != 1 || len(recs) != 1 {
+		t.Fatalf("GETs %d, success rows %d", g, len(recs))
+	}
+	if r := recs[0]; !r.Deduped || r.Reused || r.FetchedBytes != int64(len(f.body)) || r.AvoidedBytes != 0 {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// A fetch that fails (unauthorised, refused, revoked, tampered or invalid)
+// records no success row, and its failure row is as before: no accounting
+// field.
+func TestFetch_Accounting_FailuresRecordNoSuccess(t *testing.T) {
+	failureKeys := map[string]bool{"peer_id": true, "asset_id": true, "hash": true, "size": true, "signer": true,
+		"class": true, "version": true, "reason": true, "origin_reason": true, "status": true, "error": true}
+	for name, tc := range map[string]struct {
+		setup  func(f *fx)
+		mutate func(r *casfetch.Request)
+		reason string
+	}{
+		"held bytes without an inbound grant": {setup: func(f *fx) { f.holdLocally(); f.grants.set(false) }, reason: casfetch.ReasonNoInboundGrant},
+		"held bytes the origin refuses":       {setup: func(f *fx) { f.holdLocally(); f.origin.headCode.Store(403) }, reason: casfetch.ReasonOriginRefused},
+		"revoked at the origin during the GET": {setup: func(f *fx) {
+			f.origin.afterGET = func() { f.origin.headCode.Store(403) }
+		}, reason: casfetch.ReasonRevokedDuringFetch},
+		"tampered bytes":  {setup: func(f *fx) { f.origin.getMode.Store("tamper") }, reason: casfetch.ReasonFixityMismatch},
+		"invalid request": {mutate: func(r *casfetch.Request) { r.Size = -1 }, reason: casfetch.ReasonInvalidRequest},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFx(t)
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			req := f.req()
+			if tc.mutate != nil {
+				tc.mutate(&req)
+			}
+			_, err := f.client.Fetch(context.Background(), req)
+			wantReason(t, err, tc.reason)
+			if recs := f.fetchRecords(); len(recs) != 0 {
+				t.Fatalf("a failed fetch recorded %d success rows", len(recs))
+			}
+			failed := f.auditRows("federation.cas.fetch_failed")
+			if len(failed) != 1 || failed[0]["reason"] != tc.reason {
+				t.Fatalf("failure rows %v", failed)
+			}
+			t.Logf("observed: reason %v, success rows 0, failure row keys %d, GETs %d", failed[0]["reason"], len(failed[0]), f.origin.gets.Load())
+			for k := range failed[0] {
+				if !failureKeys[k] {
+					t.Fatalf("failure row carries %q: %v", k, failed[0])
+				}
+			}
+		})
+	}
+}

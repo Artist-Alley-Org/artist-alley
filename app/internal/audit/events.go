@@ -369,7 +369,9 @@ const (
 	// /federation/assets/{asset_id}/files/{class}/{sha256}, with the
 	// precise internal reason (the response itself says only
 	// not_available for every asset-level refusal). On the receiver:
-	// one row per fetch outcome, with a typed reason on failure.
+	// one row per fetch outcome, with a typed reason on failure. A
+	// fetched row also carries reused, fetched_bytes and avoided_bytes
+	// (transfer accounting; docs/operator/federation-cas-transfer.md).
 	EventFederationCASServed      = "federation.cas.served"
 	EventFederationCASRefused     = "federation.cas.refused"
 	EventFederationCASFetched     = "federation.cas.fetched"
@@ -1653,7 +1655,8 @@ func (r *Recorder) FederationAssetIngest(ctx context.Context, eventType string, 
 // FederationCAS records one #72 original-file transfer event
 // (EventFederationCASServed / Refused on the origin, Fetched /
 // FetchFailed on the receiver). meta carries peer_id, asset_id, class,
-// hash, size, signer and, where it applies, share_id, reason, deduped.
+// hash, size, signer and, where it applies, share_id, reason, deduped
+// and, on Fetched only, reused, fetched_bytes and avoided_bytes.
 // No acting local user: these are instance-to-instance transfers.
 func (r *Recorder) FederationCAS(ctx context.Context, eventType string, meta map[string]any) {
 	r.write(ctx, eventType, nil, nil, reqContext{}, meta)
