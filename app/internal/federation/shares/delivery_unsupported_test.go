@@ -20,8 +20,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // unsupportedRecord writes the row the dispatcher would leave for an

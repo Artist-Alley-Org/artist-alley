@@ -4,8 +4,8 @@
 package emit
 
 import (
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // PostVisibility mirrors the post visibility column shipped in

@@ -31,9 +31,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/federation/inboundgrants"
-	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 )
 
 // dispatcherFixture seeds: one user, one peer, one post, one

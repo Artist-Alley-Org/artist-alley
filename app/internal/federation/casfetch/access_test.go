@@ -40,10 +40,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/cas"
-	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
-	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/cas"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 )
 
 // grantCall is one question the client asked its inbound record.

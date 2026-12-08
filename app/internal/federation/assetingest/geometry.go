@@ -75,8 +75,8 @@ import (
 
 	"golang.org/x/image/webp"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/exif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/exif"
 )
 
 // GeometryBy names the measurement recorded as geometry_by.

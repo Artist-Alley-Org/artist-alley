@@ -36,10 +36,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/pixeldims"
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	storagefs "github.com/mscrnt/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/pixeldims"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	storagefs "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
 )
 
 // verifyFieldTypes is the typed coverage the acceptance requires: text,

@@ -33,7 +33,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 func TestPostCounterCache_InvalidationMakesTheNewCountVisible(t *testing.T) {

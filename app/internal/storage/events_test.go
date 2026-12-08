@@ -49,8 +49,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 const eventAgentVersion = "0.11.2-test"

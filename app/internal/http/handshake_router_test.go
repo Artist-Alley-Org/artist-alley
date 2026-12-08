@@ -37,12 +37,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/identity"
-	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/identity"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // hsCanonicalPath is spelled out (not peer.HandshakePath) so this

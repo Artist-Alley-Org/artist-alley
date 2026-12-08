@@ -14,8 +14,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	storagefs "github.com/mscrnt/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	storagefs "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
 )
 
 // W6 (#1319). PRESERVATION, NOT REGRESSION: every assertion here passes

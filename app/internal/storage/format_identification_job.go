@@ -63,8 +63,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 )
 
 // FormatIdentifier is the bounded identifier: formatid.Runner.

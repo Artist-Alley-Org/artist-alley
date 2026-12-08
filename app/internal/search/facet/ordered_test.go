@@ -27,7 +27,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // TestOrderedBound_NumericIsALexicallyValidBound is the case that MOVED

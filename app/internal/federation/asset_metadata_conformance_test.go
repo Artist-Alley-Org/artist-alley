@@ -24,7 +24,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // assetMetadataVector is the on-disk shape of an asset-metadata-1 vector.

@@ -6,8 +6,8 @@ package emit
 import (
 	"strconv"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // ProfileSnapshot is the post-write subset of a user_profiles row

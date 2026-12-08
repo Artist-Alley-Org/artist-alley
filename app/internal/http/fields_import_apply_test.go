@@ -24,8 +24,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
 )
 
 func (e *importEnv) applyURL() string { return strings.Replace(e.preview, "/preview", "/apply", 1) }

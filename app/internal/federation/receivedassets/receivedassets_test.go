@@ -29,14 +29,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
-	"github.com/mscrnt/artist-alley/app/internal/federation/inboundgrants"
-	"github.com/mscrnt/artist-alley/app/internal/federation/receivedassets"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
 )
 
 const localBase = "https://receiver.example"

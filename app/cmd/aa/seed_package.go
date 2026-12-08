@@ -10,7 +10,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/mscrnt/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
 )
 
 // `aa seed-package ...` builds the LOCAL CI seed package (#1514): a

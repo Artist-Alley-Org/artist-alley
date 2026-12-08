@@ -11,10 +11,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
-	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
-	"github.com/mscrnt/artist-alley/app/internal/federation/inboundgrants"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
 )
 
 // #1574 slice 3: an announcement bound before its grant waits for it

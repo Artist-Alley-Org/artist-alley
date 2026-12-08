@@ -46,9 +46,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/iiif"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 const regressionAssetID = "11111111-1111-1111-1111-111111111111"

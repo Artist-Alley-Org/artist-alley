@@ -20,9 +20,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 const earlierFingerprint = "formatid-v1:1111111111111111111111111111111111111111111111111111111111111111"

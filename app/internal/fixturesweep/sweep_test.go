@@ -10,8 +10,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/fixturesweep"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/fixturesweep"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // The sweep deletes from a shared database, so the property that matters

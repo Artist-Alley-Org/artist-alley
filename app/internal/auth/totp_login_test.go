@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/auth/totp"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth/totp"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // enrollFixtureUserForTOTP plants a confirmed enrollment + N

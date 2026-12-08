@@ -19,13 +19,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
-	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
-	"github.com/mscrnt/artist-alley/app/internal/federation/receivedassets"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // #1574 slice 2: the transfer and fixity event ledger

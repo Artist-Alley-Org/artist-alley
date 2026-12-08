@@ -20,7 +20,7 @@ package sysconfig
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 func TestAuthConverters_SelfRegistrationRoundTrips(t *testing.T) {

@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/email"
-	"github.com/mscrnt/artist-alley/app/internal/userprefs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/userprefs"
 )
 
 // unsubscribeHandler implements RFC 8058 one-click unsubscribe (Phase

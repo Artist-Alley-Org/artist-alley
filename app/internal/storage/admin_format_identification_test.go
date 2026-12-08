@@ -18,7 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
 )
 
 // addVersion appends version number n (origin, predecessor) with hash as

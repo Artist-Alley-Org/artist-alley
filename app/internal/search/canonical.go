@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
 )
 
 // This file is the two halves of ONE contract, kept side by side so

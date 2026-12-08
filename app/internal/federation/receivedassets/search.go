@@ -36,7 +36,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
 )
 
 // searchMaxRunes is the longest q, in characters, after trimming.

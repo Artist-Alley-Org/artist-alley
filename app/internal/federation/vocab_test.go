@@ -12,7 +12,7 @@ package federation_test
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 func TestActivityTypeValid(t *testing.T) {

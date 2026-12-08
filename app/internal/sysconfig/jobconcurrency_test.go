@@ -11,7 +11,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 func TestGetJobTypeConcurrency(t *testing.T) {

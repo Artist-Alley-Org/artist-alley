@@ -20,7 +20,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetsend"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 )
 
 // syncBuffer is a log sink safe for the runner's goroutine.

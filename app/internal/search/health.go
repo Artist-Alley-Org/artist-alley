@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/observability/healthhandler"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/observability/healthhandler"
 )
 
 func strconvFormatInt(n int64) string { return strconv.FormatInt(n, 10) }

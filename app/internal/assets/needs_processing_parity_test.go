@@ -22,7 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 )
 
 func TestNeedsProcessing_MatchesCanPreview(t *testing.T) {

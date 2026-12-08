@@ -20,7 +20,7 @@ package metadata
 // ⛔ NOTHING NON-TEST MAY CALL THESE. If production code needs one of
 // them, move the function itself rather than promoting its test alias.
 
-import "github.com/mscrnt/artist-alley/app/internal/search/facet"
+import "github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
 
 // DisplayConditionOpAllowedForTest exposes the closed operator/type table
 // so the shared corpus can assert it entry by entry, including the

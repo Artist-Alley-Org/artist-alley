@@ -21,7 +21,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/inbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
 )
 
 // AdminHandler owns the /admin/federation/outbox + /inbox +

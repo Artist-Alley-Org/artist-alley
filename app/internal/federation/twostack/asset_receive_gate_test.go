@@ -42,7 +42,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 // archivalGate is a CAS gate with archival-1 advertised (test-only).

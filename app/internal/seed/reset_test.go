@@ -38,8 +38,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // Local copies of the two helpers admin_test.go defines — that file is

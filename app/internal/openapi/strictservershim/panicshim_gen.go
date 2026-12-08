@@ -10,7 +10,7 @@ package strictservershim
 import (
 	"context"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // PanicShim is a zero-value default implementation of

@@ -16,8 +16,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/iiif"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // allowAllContent is a visibility.ContentPool that reports every asset

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // #1574 sender: an aa:AssetVersion of an asset federates; its only wire

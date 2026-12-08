@@ -3,7 +3,7 @@
 
 package metadata
 
-import "github.com/mscrnt/artist-alley/app/internal/openapi"
+import "github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 
 // The `aa-field-schema/1` FORMAT limits (ADR 0083, 2026-11-22
 // amendments). The exporter and the import preview enforce the same

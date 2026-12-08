@@ -29,7 +29,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
 )
 
 const defaultsTestUserRef = int64(420000) // matches makeRouter's synthetic identity

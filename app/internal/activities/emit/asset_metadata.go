@@ -11,7 +11,7 @@ package emit
 import (
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // AssetMetadataUpdateRef names what a metadata Update tells one peer.

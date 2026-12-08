@@ -21,8 +21,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/cmd/aa-directory/internal/store"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/cmd/aa-directory/internal/store"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // newServerForTest wires a serverConfig + httptest.Server with

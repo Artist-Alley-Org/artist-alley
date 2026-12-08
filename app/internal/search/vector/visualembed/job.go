@@ -17,9 +17,9 @@ import (
 	"github.com/pgvector/pgvector-go"
 	"golang.org/x/time/rate"
 
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualprovider"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualstore"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualprovider"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualstore"
 )
 
 // JobTypeVisualEmbed is the async upload-hook job. One job per new

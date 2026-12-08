@@ -23,10 +23,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
-	apphttp "github.com/mscrnt/artist-alley/app/internal/http"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	apphttp "github.com/Artist-Alley-Org/artist-alley/app/internal/http"
 )
 
 // flowGate is one direction of the gate: a is the SOURCE and b the

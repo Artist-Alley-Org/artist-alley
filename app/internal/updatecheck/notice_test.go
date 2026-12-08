@@ -6,7 +6,7 @@ package updatecheck
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 const noticeNotes = "https://github.com/Artist-Alley-Org/artist-alley/releases/tag/v0.13.0"

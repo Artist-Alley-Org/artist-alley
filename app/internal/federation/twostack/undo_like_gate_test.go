@@ -52,8 +52,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities/emit"
-	"github.com/mscrnt/artist-alley/app/internal/social"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/social"
 )
 
 type undoGate struct {

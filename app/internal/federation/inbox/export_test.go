@@ -6,7 +6,7 @@ package inbox
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // RegisterAppliedForTest makes verb applied for the rest of tb, exactly

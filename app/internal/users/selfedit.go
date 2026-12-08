@@ -38,7 +38,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 // SelfEditField is the typed identifier for each gateable profile

@@ -16,7 +16,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
 )
 
 func randomFingerprint(t *testing.T) string {

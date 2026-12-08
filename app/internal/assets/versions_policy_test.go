@@ -10,10 +10,10 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/viewkind"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/viewkind"
 )
 
 // Every key some preview handler writes today, ladder and non-ladder.

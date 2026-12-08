@@ -38,7 +38,7 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
 )
 
 // Config is the per-server runtime config the boot wire materialises

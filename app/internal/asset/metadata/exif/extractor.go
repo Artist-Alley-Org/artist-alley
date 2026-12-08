@@ -46,7 +46,7 @@ import (
 	exifv3 "github.com/dsoprea/go-exif/v3"
 	exifcommon "github.com/dsoprea/go-exif/v3/common"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
 )
 
 // ensure exifcommon import stays alive (Rational type below uses it).

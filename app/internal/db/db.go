@@ -13,7 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
 )
 
 // Open builds a connection pool from cfg. The pool eagerly verifies one

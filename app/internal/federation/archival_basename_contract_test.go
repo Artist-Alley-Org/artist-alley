@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/provenance"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/provenance"
 )
 
 func TestArchivalOriginalFilename_ContractWithIngestProvenance(t *testing.T) {

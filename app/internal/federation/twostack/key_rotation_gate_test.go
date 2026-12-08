@@ -68,9 +68,9 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities/emit"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/federation/remote"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/remote"
 )
 
 type rotationGate struct {

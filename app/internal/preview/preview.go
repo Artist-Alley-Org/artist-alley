@@ -56,15 +56,15 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 
-	metadata "github.com/mscrnt/artist-alley/app/internal/asset/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/exif"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/orientation"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/raw"
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	metadata "github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/exif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/orientation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/raw"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // exifExtractor is the single Phase 1.18.A-2 EXIF extractor used

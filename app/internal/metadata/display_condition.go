@@ -51,7 +51,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
 )
 
 // ---------------------------------------------------------------------------

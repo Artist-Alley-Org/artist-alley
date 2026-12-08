@@ -36,8 +36,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 )
 
 func newDeliveryFixture(t *testing.T, inboxStatus int, captureBody *[]byte) (worker *outbox.Worker, peerID uuid.UUID, postID uuid.UUID, grantorRef int64, activityID uuid.UUID, srv *httptest.Server) {

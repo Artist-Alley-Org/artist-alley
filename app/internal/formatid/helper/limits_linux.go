@@ -11,7 +11,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
 )
 
 // CheckInput reports whether f is exactly the parent's input: a regular

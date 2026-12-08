@@ -45,7 +45,7 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // appliedHandlers maps each activity type this release applies to the

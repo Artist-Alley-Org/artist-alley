@@ -38,7 +38,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
 )
 
 // Well-known XMP namespace URIs the parser recognises. Prefixes

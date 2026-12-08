@@ -26,8 +26,8 @@ import (
 
 	"github.com/richardlehane/siegfried"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
-	"github.com/mscrnt/artist-alley/app/internal/formatid/signature"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid/signature"
 )
 
 // applyLimits bounds the helper itself; tests may replace it.

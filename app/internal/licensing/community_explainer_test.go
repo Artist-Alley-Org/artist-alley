@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/ldapauth"
-	"github.com/mscrnt/artist-alley/app/internal/samlauth"
-	"github.com/mscrnt/artist-alley/app/internal/sitetext"
-	"github.com/mscrnt/artist-alley/app/internal/tenancy"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ldapauth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/samlauth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sitetext"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/tenancy"
 )
 
 // communityExplainerKey is the sentence the admin License page shows
