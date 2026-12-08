@@ -51,6 +51,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/mscrnt/artist-alley/app/internal/assets"
+	"github.com/mscrnt/artist-alley/app/internal/jobs"
 	"github.com/mscrnt/artist-alley/app/internal/storage"
 )
 
@@ -721,5 +722,574 @@ func TestDigestHistory_IsInsertOnlyAndMirrorsVerifiedRows(t *testing.T) {
 	if err := rr.pool.QueryRow(rr.ctx, `SELECT count(*) FROM storage_variant_digest_history WHERE object_hash = $1 AND variant_key = 'hires'
 		AND content_sha256 IN ($2, $3)`, h, digest(b["hires"]), digest(nb["hires"])).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("%d provenance rows after a regeneration (%v), want both generations", n, err)
+	}
+}
+
+// --- #1639: operator reconcile request for a terminal draft -------------
+
+// terminalDraft is a local asset whose processing ended (status), with
+// its unsealed version 1 and NO asset.version_reconcile job: the terminal
+// event's request is removed, as when the job was lost.
+func (rr *reconcileRig) terminalDraft(owner int64, status string) (uuid.UUID, uuid.UUID, string) {
+	rr.t.Helper()
+	a, h := rr.readyImage(owner)
+	if status != "ready" {
+		rr.setProcessing(a, status)
+	}
+	rr.execJobs(`DELETE FROM jobs WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, h)
+	v := rr.versions(a)
+	if len(v) != 1 || v[0].SealedAt != nil {
+		rr.t.Fatalf("terminalDraft: versions %+v, want one draft", v)
+	}
+	return a, v[0].ID, h
+}
+
+func (rr *reconcileRig) execJobs(sql string, args ...any) {
+	rr.t.Helper()
+	if _, err := rr.pool.Exec(rr.ctx, sql, args...); err != nil {
+		rr.t.Fatal(err)
+	}
+}
+
+type reconcileJobRow struct {
+	ID        uuid.UUID
+	Status    string
+	Attempts  int32
+	Key       string
+	LastError string
+	Finished  bool
+	ClaimedBy string
+}
+
+// jobsOf lists the asset.version_reconcile jobs for hash, oldest first.
+// (Other types name the same bytes too, such as storage.format_identify;
+// allJobsOf lists those.)
+func (rr *reconcileRig) jobsOf(hash string) []reconcileJobRow {
+	return rr.jobsWhere(hash, true)
+}
+
+// allJobsOf lists every job whose payload names hash, of any type.
+func (rr *reconcileRig) allJobsOf(hash string) []reconcileJobRow {
+	return rr.jobsWhere(hash, false)
+}
+
+func (rr *reconcileRig) jobsWhere(hash string, reconcileOnly bool) []reconcileJobRow {
+	rr.t.Helper()
+	rows, err := rr.pool.Query(rr.ctx, `SELECT id, status, attempts, COALESCE(idempotency_key, ''), COALESCE(last_error, ''),
+		finished_at IS NOT NULL, COALESCE(claimed_by, '') FROM jobs
+		WHERE (payload->>'object_hash' = $1 OR payload->>'file_hash' = $1)
+		  AND (NOT $2 OR type = 'asset.version_reconcile') ORDER BY enqueued_at, id`, hash, reconcileOnly)
+	if err != nil {
+		rr.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []reconcileJobRow
+	for rows.Next() {
+		var j reconcileJobRow
+		if err := rows.Scan(&j.ID, &j.Status, &j.Attempts, &j.Key, &j.LastError, &j.Finished, &j.ClaimedBy); err != nil {
+			rr.t.Fatal(err)
+		}
+		out = append(out, j)
+	}
+	return out
+}
+
+// queueSnapshot is every column of every job naming hash, as text.
+func (rr *reconcileRig) queueSnapshot(hash string) string {
+	rr.t.Helper()
+	var s string
+	if err := rr.pool.QueryRow(rr.ctx, `SELECT COALESCE(string_agg(to_jsonb(j)::text, ',' ORDER BY id), '') FROM jobs j
+		WHERE payload->>'object_hash' = $1 OR payload->>'file_hash' = $1`, hash).Scan(&s); err != nil {
+		rr.t.Fatal(err)
+	}
+	return s
+}
+
+// draftState is the asset's processing and version state the request must
+// never change: processing status and error, current version, and each
+// version's seal and announcement.
+func (rr *reconcileRig) draftState(a uuid.UUID) string {
+	rr.t.Helper()
+	var s string
+	if err := rr.pool.QueryRow(rr.ctx, `SELECT COALESCE((SELECT a.processing_status || '|' || COALESCE(a.processing_error, '') || '|' ||
+		COALESCE(a.current_version_id::text, '') || '|' || COALESCE((SELECT string_agg(v.id::text || ':' ||
+		COALESCE(v.sealed_at::text, '') || ':' || COALESCE(v.announced_at::text, ''), ',' ORDER BY v.number)
+		FROM asset_versions v WHERE v.asset_id = a.id), '') FROM assets a WHERE a.id = $1), '')`, a).Scan(&s); err != nil {
+		rr.t.Fatal(err)
+	}
+	return s
+}
+
+func (rr *reconcileRig) terminalRequest(a uuid.UUID, version *uuid.UUID, apply bool) *assets.TerminalDraftReconcile {
+	rr.t.Helper()
+	res, err := assets.TerminalDraftReconcileRequest(rr.ctx, rr.pool, a, version, apply)
+	if err != nil {
+		rr.t.Fatalf("TerminalDraftReconcileRequest: %v", err)
+	}
+	return res
+}
+
+// runRequestedJob hands the requested job's own payload to the ordinary
+// reconcile handler, as a worker that claimed it would.
+func (rr *reconcileRig) runRequestedJob(id uuid.UUID) {
+	rr.t.Helper()
+	var payload []byte
+	if err := rr.pool.QueryRow(rr.ctx, `SELECT payload FROM jobs WHERE id = $1`, id).Scan(&payload); err != nil {
+		rr.t.Fatal(err)
+	}
+	if _, err := rr.r.Handle(rr.ctx, &jobs.Claim{ID: id, Type: jobs.TypeAssetVersionReconcile, Payload: payload}); err != nil {
+		rr.t.Fatalf("reconcile handler: %v", err)
+	}
+}
+
+func TestTerminalDraftReconcile_LostRequest_DryRunThenOneRequestThenWorkerSealsTheSameVersion(t *testing.T) {
+	rr := newReconcileRig(t)
+	a, v, h := rr.terminalDraft(rr.user("td-lost"), "ready")
+	before := rr.draftState(a)
+
+	dry := rr.terminalRequest(a, nil, false)
+	if dry.Outcome != assets.TerminalDraftEligible || dry.RequestedJobID != nil || dry.VersionID == nil || *dry.VersionID != v ||
+		dry.OriginalHash != h || dry.ProcessingStatus != "ready" || dry.Retired != 0 {
+		t.Fatalf("dry run %+v, want eligible for version %s", dry, v)
+	}
+	if j := rr.jobsOf(h); len(j) != 0 {
+		t.Fatalf("a dry run wrote jobs %+v", j)
+	}
+	if _, err := assets.TerminalDraftReconcileRequest(rr.ctx, rr.pool, a, nil, true); err == nil {
+		t.Fatal("apply without the expected version was accepted")
+	}
+
+	got := rr.terminalRequest(a, &v, true)
+	if got.Outcome != assets.TerminalDraftEligible || got.RequestedJobID == nil || got.Retired != 0 {
+		t.Fatalf("apply %+v, want one request", got)
+	}
+	j := rr.jobsOf(h)
+	if len(j) != 1 || j[0].ID != *got.RequestedJobID || j[0].Status != "pending" || j[0].Key != "version-reconcile:"+h {
+		t.Fatalf("queue %+v, want one pending version-reconcile:%s", j, h)
+	}
+	if after := rr.draftState(a); after != before {
+		t.Fatalf("the request changed the asset or its versions: %s -> %s", before, after)
+	}
+
+	// A repeat is a no-op: the queued job already covers the draft.
+	again := rr.terminalRequest(a, &v, true)
+	if again.RequestedJobID != nil || again.Outcome != assets.TerminalDraftReconcilePending {
+		t.Fatalf("repeat %+v, want reconcile_pending", again)
+	}
+	if n := len(rr.jobsOf(h)); n != 1 {
+		t.Fatalf("repeat left %d jobs, want 1", n)
+	}
+
+	// The ordinary worker seals the same immutable version.
+	rr.runRequestedJob(*got.RequestedJobID)
+	vs := rr.versions(a)
+	if len(vs) != 1 || vs[0].ID != v || vs[0].SealedAt == nil || vs[0].OriginalHash != h {
+		t.Fatalf("after the worker: versions %+v, want version %s sealed", vs, v)
+	}
+	if res := rr.terminalRequest(a, &v, false); res.Outcome != assets.TerminalDraftAlreadySealed {
+		t.Fatalf("after sealing: %+v, want already_sealed", res)
+	}
+}
+
+func TestTerminalDraftReconcile_ExhaustedPendingRowIsRetiredThenRequested(t *testing.T) {
+	rr := newReconcileRig(t)
+	a, v, h := rr.terminalDraft(rr.user("td-exhausted"), "failed")
+	// The shape the lease watchdog left before #1639: pending, attempts
+	// used up, holding the in-flight key, so every new request coalesced
+	// into it and nothing ran.
+	if err := assets.EnqueueVersionReconcile(rr.ctx, rr.pool, h); err != nil {
+		t.Fatal(err)
+	}
+	rr.execJobs(`UPDATE jobs SET attempts = max_attempts, last_error = 'boom [lease expired]'
+		WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, h)
+	old := rr.jobsOf(h)
+	if len(old) != 1 || old[0].Status != "pending" {
+		t.Fatalf("seed %+v", old)
+	}
+	if err := assets.EnqueueVersionReconcile(rr.ctx, rr.pool, h); err != nil {
+		t.Fatal(err)
+	}
+	if j := rr.jobsOf(h); len(j) != 1 {
+		t.Fatalf("precondition: the exhausted row should absorb a normal request, queue %+v", j)
+	}
+	// A chained key, as the enqueue function writes after a running job
+	// ("...:after:<id>"), also left exhausted.
+	chained := uuid.New()
+	rr.execJobs(`INSERT INTO jobs (id, type, payload, priority, attempts, max_attempts, idempotency_key, enqueued_at)
+		VALUES ($1, 'asset.version_reconcile', jsonb_build_object('object_hash', $2::text), 200, 3, 3,
+		        'version-reconcile:' || $2::text || ':after:' || $3::text, now() + interval '1 second')`, chained, h, old[0].ID)
+
+	before := rr.queueSnapshot(h)
+	dry := rr.terminalRequest(a, &v, false)
+	if dry.Outcome != assets.TerminalDraftEligible || dry.Retired != 2 || dry.RequestedJobID != nil {
+		t.Fatalf("dry run %+v, want eligible with both exhausted rows to retire", dry)
+	}
+	if rr.queueSnapshot(h) != before {
+		t.Fatal("a dry run changed the queue")
+	}
+	got := rr.terminalRequest(a, &v, true)
+	if got.RequestedJobID == nil || *got.RequestedJobID == old[0].ID || got.Retired != 2 {
+		t.Fatalf("apply %+v, want a new request", got)
+	}
+	j := rr.jobsOf(h)
+	if len(j) != 3 {
+		t.Fatalf("queue %+v, want the two retired rows and one new request", j)
+	}
+	byID := map[uuid.UUID]reconcileJobRow{}
+	for _, r := range j {
+		byID[r.ID] = r
+	}
+	retired, chainedRow, fresh := byID[old[0].ID], byID[chained], byID[*got.RequestedJobID]
+	if retired.ID != old[0].ID || retired.Status != "failed" || !retired.Finished ||
+		!strings.HasPrefix(retired.LastError, "boom [lease expired]") || !strings.Contains(retired.LastError, "retired by aa reconcile-asset-versions") {
+		t.Fatalf("retired row %+v", retired)
+	}
+	if chainedRow.ID != chained || chainedRow.Status != "failed" || !chainedRow.Finished {
+		t.Fatalf("chained row %+v, want retired", chainedRow)
+	}
+	if fresh.ID != *got.RequestedJobID || fresh.Status != "pending" || fresh.Attempts != 0 || fresh.Key != "version-reconcile:"+h {
+		t.Fatalf("new request %+v", fresh)
+	}
+	rr.runRequestedJob(fresh.ID)
+	if vs := rr.versions(a); len(vs) != 1 || vs[0].ID != v || vs[0].SealedAt == nil {
+		t.Fatalf("after the worker: %+v, want version %s sealed", vs, v)
+	}
+}
+
+func TestTerminalDraftReconcile_ConcurrentRequestsOnSharedBytesQueueOneJob(t *testing.T) {
+	rr := newReconcileRig(t)
+	a, va, h := rr.terminalDraft(rr.user("td-share-a"), "ready")
+	b := rr.createWithFile(rr.user("td-share-b"), h)
+	rr.setProcessing(b, "failed")
+	rr.execJobs(`DELETE FROM jobs WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, h)
+	vb := rr.versions(b)[0].ID
+
+	type req struct {
+		asset, version uuid.UUID
+	}
+	reqs := []req{{a, va}, {a, va}, {b, vb}, {b, vb}}
+	results := make([]*assets.TerminalDraftReconcile, len(reqs))
+	errs := make([]error, len(reqs))
+	var wg sync.WaitGroup
+	for i, r := range reqs {
+		wg.Add(1)
+		go func(i int, r req) {
+			defer wg.Done()
+			v := r.version
+			results[i], errs[i] = assets.TerminalDraftReconcileRequest(rr.ctx, rr.pool, r.asset, &v, true)
+		}(i, r)
+	}
+	wg.Wait()
+	applied := 0
+	for i, res := range results {
+		if errs[i] != nil {
+			t.Fatalf("request %d: %v", i, errs[i])
+		}
+		switch {
+		case res.RequestedJobID != nil:
+			applied++
+		case res.Outcome != assets.TerminalDraftReconcilePending:
+			t.Fatalf("request %d: %+v, want applied or reconcile_pending", i, res)
+		}
+	}
+	j := rr.jobsOf(h)
+	if applied != 1 || len(j) != 1 || j[0].Status != "pending" {
+		t.Fatalf("applied %d, queue %+v; want exactly one request for the shared bytes", applied, j)
+	}
+	rr.runRequestedJob(j[0].ID)
+	for who, id := range map[string]uuid.UUID{"a": a, "b": b} {
+		if vs := rr.versions(id); len(vs) != 1 || vs[0].SealedAt == nil {
+			t.Fatalf("asset %s: %+v, want its version sealed by the one job", who, vs)
+		}
+	}
+}
+
+func TestTerminalDraftReconcile_LiveOrUnrelatedJobsAreLeftAlone(t *testing.T) {
+	cases := []struct {
+		name    string
+		shape   string // SQL on the draft's own reconcile job ($1 = hash)
+		outcome string
+	}{
+		{"claimable", ``, assets.TerminalDraftReconcilePending},
+		{"scheduled", `UPDATE jobs SET scheduled_for = now() + interval '1 hour' WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, assets.TerminalDraftReconcileScheduled},
+		{"running", `UPDATE jobs SET status = 'running', attempts = 1, claimed_by = 'aa://test/w0', claimed_at = now(),
+			lease_expires_at = now() + interval '5 minutes' WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, assets.TerminalDraftReconcileRunning},
+		{"running, lease expired", `UPDATE jobs SET status = 'running', attempts = 3, claimed_by = 'aa://test/w0', claimed_at = now(),
+			lease_expires_at = now() - interval '1 minute' WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, assets.TerminalDraftReconcileRunning},
+		// The handler runs a matching local row whatever its key, so these
+		// block too (and a NULL key must not break the read).
+		{"claimable, no key", `UPDATE jobs SET idempotency_key = NULL WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, assets.TerminalDraftReconcilePending},
+		{"running, custom key", `UPDATE jobs SET idempotency_key = 'custom', status = 'running', attempts = 1, claimed_by = 'aa://test/w0',
+			claimed_at = now(), lease_expires_at = now() + interval '5 minutes' WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, assets.TerminalDraftReconcileRunning},
+		{"scheduled, malformed key", `UPDATE jobs SET idempotency_key = idempotency_key || ':after:not-a-uuid',
+			scheduled_for = now() + interval '1 hour' WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, assets.TerminalDraftReconcileScheduled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := newReconcileRig(t)
+			a, v, h := rr.terminalDraft(rr.user("td-live"), "ready")
+			if err := assets.EnqueueVersionReconcile(rr.ctx, rr.pool, h); err != nil {
+				t.Fatal(err)
+			}
+			if tc.shape != "" {
+				rr.execJobs(tc.shape, h)
+			}
+			before, state := rr.queueSnapshot(h), rr.draftState(a)
+			for _, apply := range []bool{false, true} {
+				res := rr.terminalRequest(a, &v, apply)
+				if res.Outcome != tc.outcome || res.RequestedJobID != nil || res.Retired != 0 {
+					t.Fatalf("apply=%v: %+v, want %s and no write", apply, res, tc.outcome)
+				}
+			}
+			if after := rr.queueSnapshot(h); after != before {
+				t.Fatalf("the queue changed:\n%s\n%s", before, after)
+			}
+			if after := rr.draftState(a); after != state {
+				t.Fatalf("the draft changed: %s -> %s", state, after)
+			}
+		})
+	}
+
+	// Rows that cannot run and do not hold the enqueue function's key are
+	// left alone and do not block: exhausted local rows with no key, a
+	// custom key or a malformed suffix. Never touched either: another job
+	// type naming the bytes, another origin's exhausted row, and an
+	// exhausted row for OTHER bytes.
+	rr := newReconcileRig(t)
+	a, v, h := rr.terminalDraft(rr.user("td-scope"), "ready")
+	_, _, other := rr.terminalDraft(rr.user("td-scope-other"), "ready")
+	ins := `INSERT INTO jobs (type, payload, attempts, max_attempts, idempotency_key, origin_server_id)
+		VALUES ('asset.version_reconcile', jsonb_build_object('object_hash', $1::text), 3, 3, $2, $3)`
+	rr.execJobs(ins, h, nil, nil)
+	rr.execJobs(ins, h, "someone-else", nil)
+	rr.execJobs(ins, h, "version-reconcile:"+h+":after:not-a-uuid", nil)
+	rr.execJobs(ins, h, "version-reconcile:"+h+":after:"+uuid.NewString(), uuid.New()) // another origin's
+	rr.execJobs(`INSERT INTO jobs (type, payload, attempts, max_attempts) VALUES ('preview.raster', jsonb_build_object('file_hash', $1::text), 3, 3)`, h)
+	if err := assets.EnqueueVersionReconcile(rr.ctx, rr.pool, other); err != nil {
+		t.Fatal(err)
+	}
+	rr.execJobs(`UPDATE jobs SET attempts = max_attempts WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, other)
+	t.Cleanup(func() {
+		_, _ = rr.pool.Exec(context.Background(), `DELETE FROM jobs WHERE payload->>'file_hash' = $1`, h)
+	})
+	before, otherBefore := rr.allJobsOf(h), rr.queueSnapshot(other)
+	dry := rr.terminalRequest(a, &v, false)
+	if dry.Outcome != assets.TerminalDraftEligible || dry.Retired != 0 || dry.RequestedJobID != nil {
+		t.Fatalf("dry run %+v, want eligible with nothing to retire", dry)
+	}
+	res := rr.terminalRequest(a, &v, true)
+	if res.RequestedJobID == nil || res.Retired != 0 {
+		t.Fatalf("apply %+v, want a request with nothing retired", res)
+	}
+	after := rr.allJobsOf(h)
+	for _, b := range before {
+		found := false
+		for _, g := range after {
+			if g == b {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("job %+v changed; now %+v", b, after)
+		}
+	}
+	if len(after) != len(before)+1 {
+		t.Fatalf("jobs %d -> %d, want exactly one new request", len(before), len(after))
+	}
+	if s := rr.queueSnapshot(other); s != otherBefore {
+		t.Fatal("another hash's exhausted row was touched")
+	}
+}
+
+// More than a hundred old exhausted rows with no key, a custom key or a
+// malformed suffix neither block recovery nor are touched by it: the queue
+// is read as one aggregate, with no row cap, and only the row holding the
+// enqueue function's key is retired.
+func TestTerminalDraftReconcile_ManyOldUnkeyedRowsDoNotBlockRecovery(t *testing.T) {
+	rr := newReconcileRig(t)
+	a, v, h := rr.terminalDraft(rr.user("td-many"), "failed")
+	const old = 150
+	rr.execJobs(`INSERT INTO jobs (type, payload, attempts, max_attempts, idempotency_key, last_error, enqueued_at)
+		SELECT 'asset.version_reconcile', jsonb_build_object('object_hash', $1::text), 3, 3,
+		       CASE g % 3 WHEN 0 THEN NULL WHEN 1 THEN 'custom-' || g
+		                  ELSE 'version-reconcile:' || $1::text || ':after:bad-' || g END,
+		       'old ' || g, now() - interval '1 day' + g * interval '1 second'
+		  FROM generate_series(1, $2::int) g`, h, old)
+	if err := assets.EnqueueVersionReconcile(rr.ctx, rr.pool, h); err != nil {
+		t.Fatal(err)
+	}
+	rr.execJobs(`UPDATE jobs SET attempts = max_attempts
+		WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1 AND idempotency_key = 'version-reconcile:' || $1::text`, h)
+	before := rr.jobsOf(h)
+	var root uuid.UUID
+	for _, j := range before {
+		if j.Key == "version-reconcile:"+h {
+			root = j.ID
+		}
+	}
+	if len(before) != old+1 || root == uuid.Nil {
+		t.Fatalf("seed: %d reconcile rows, want %d plus the exhausted root-key row", len(before), old+1)
+	}
+	snap := rr.queueSnapshot(h)
+	dry := rr.terminalRequest(a, &v, false)
+	if dry.Outcome != assets.TerminalDraftEligible || dry.Retired != 1 || dry.RequestedJobID != nil {
+		t.Fatalf("dry run %+v, want eligible with the one root-key row to retire", dry)
+	}
+	if rr.queueSnapshot(h) != snap {
+		t.Fatal("a dry run changed the queue")
+	}
+	got := rr.terminalRequest(a, &v, true)
+	if got.Outcome != assets.TerminalDraftEligible || got.RequestedJobID == nil || got.Retired != 1 {
+		t.Fatalf("apply %+v, want one request with one row retired", got)
+	}
+	after := map[uuid.UUID]reconcileJobRow{}
+	for _, j := range rr.jobsOf(h) {
+		after[j.ID] = j
+	}
+	if len(after) != old+2 {
+		t.Fatalf("%d reconcile rows after, want %d (the old rows plus one request)", len(after), old+2)
+	}
+	for _, b := range before {
+		g := after[b.ID]
+		switch {
+		case b.ID == root:
+			if g.Status != "failed" || !g.Finished || !strings.Contains(g.LastError, "retired by aa reconcile-asset-versions") {
+				t.Fatalf("root-key row %+v, want retired", g)
+			}
+		case g != b:
+			t.Fatalf("old row changed: %+v -> %+v", b, g)
+		}
+	}
+	fresh := after[*got.RequestedJobID]
+	if fresh.Status != "pending" || fresh.Attempts != 0 || fresh.Key != "version-reconcile:"+h {
+		t.Fatalf("new request %+v", fresh)
+	}
+	rr.runRequestedJob(fresh.ID)
+	if vs := rr.versions(a); len(vs) != 1 || vs[0].ID != v || vs[0].SealedAt == nil {
+		t.Fatalf("after the worker: %+v, want version %s sealed", vs, v)
+	}
+}
+
+// Another origin's row holding the request's key absorbs the enqueue: the
+// request leaves no claimable local job, so nothing is kept (not even the
+// retire) and the refusal says which row holds the key.
+func TestTerminalDraftReconcile_KeyHeldElsewhereIsReportedAndRolledBack(t *testing.T) {
+	rr := newReconcileRig(t)
+	a, v, h := rr.terminalDraft(rr.user("td-held"), "ready")
+	holder := uuid.New()
+	rr.execJobs(`INSERT INTO jobs (id, type, payload, idempotency_key, origin_server_id)
+		VALUES ($1, 'asset.version_reconcile', jsonb_build_object('object_hash', $2::text), 'version-reconcile:' || $2::text, $3)`, holder, h, uuid.New())
+	rr.execJobs(`INSERT INTO jobs (type, payload, attempts, max_attempts, idempotency_key)
+		VALUES ('asset.version_reconcile', jsonb_build_object('object_hash', $1::text), 3, 3,
+		        'version-reconcile:' || $1::text || ':after:' || $2::text)`, h, uuid.NewString())
+	dry := rr.terminalRequest(a, &v, false)
+	if dry.Outcome != assets.TerminalDraftEligible || dry.Retired != 1 {
+		t.Fatalf("dry run %+v, want eligible with the local exhausted row to retire", dry)
+	}
+	before, state := rr.queueSnapshot(h), rr.draftState(a)
+	res := rr.terminalRequest(a, &v, true)
+	if res.RequestedJobID != nil || res.Retired != 0 || res.Outcome != assets.TerminalDraftRequestBlocked || !strings.Contains(res.Detail, holder.String()) {
+		t.Fatalf("apply %+v, want request_blocked naming job %s", res, holder)
+	}
+	if rr.queueSnapshot(h) != before || rr.draftState(a) != state {
+		t.Fatal("a blocked request changed the queue or the draft")
+	}
+}
+
+func TestTerminalDraftReconcile_Refusals(t *testing.T) {
+	rr := newReconcileRig(t)
+	owner := rr.user("td-refuse")
+	check := func(name string, a uuid.UUID, version *uuid.UUID, want string) {
+		t.Helper()
+		var hash string
+		_ = rr.pool.QueryRow(rr.ctx, `SELECT COALESCE(file_hash, '') FROM assets WHERE id = $1`, a).Scan(&hash)
+		before, state := rr.queueSnapshot(hash), rr.draftState(a)
+		for _, apply := range []bool{false, true} {
+			v := version
+			if apply && v == nil {
+				vv := uuid.New()
+				v = &vv
+			}
+			res, err := assets.TerminalDraftReconcileRequest(rr.ctx, rr.pool, a, v, apply)
+			if err != nil {
+				t.Fatalf("%s apply=%v: %v", name, apply, err)
+			}
+			if want == assets.TerminalDraftVersionMismatch && !apply && version == nil {
+				continue // a dry run without a version cannot mismatch
+			}
+			if res.Outcome != want || res.RequestedJobID != nil || res.Retired != 0 {
+				t.Fatalf("%s apply=%v: %+v, want %s", name, apply, res, want)
+			}
+		}
+		if hash != "" && rr.queueSnapshot(hash) != before {
+			t.Fatalf("%s: the queue changed", name)
+		}
+		if rr.draftState(a) != state {
+			t.Fatalf("%s: the draft changed", name)
+		}
+	}
+
+	check("unknown asset", uuid.New(), nil, assets.TerminalDraftAssetNotFound)
+
+	for _, status := range []string{"pending", "processing"} {
+		a, v, _ := rr.terminalDraft(owner, "ready")
+		rr.setProcessing(a, status)
+		rr.execJobs(`DELETE FROM jobs WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = (SELECT file_hash FROM assets WHERE id = $1)`, a)
+		check("processing "+status, a, &v, assets.TerminalDraftProcessingNotTerminal)
+	}
+
+	a, _, _ := rr.terminalDraft(owner, "failed")
+	wrong := uuid.New()
+	check("wrong version", a, &wrong, assets.TerminalDraftVersionMismatch)
+
+	ua, uv, uh := rr.terminalDraft(owner, "ready")
+	rr.execJobs(`UPDATE storage_variants SET fixity_status = 'unverifiable', content_sha256 = NULL, content_size_bytes = NULL, digest_source = NULL
+		WHERE object_hash = $1 AND variant_key = 'original'`, uh)
+	check("unverified original", ua, &uv, assets.TerminalDraftOriginalUnverified)
+
+	sa, sv, sh := rr.terminalDraft(owner, "ready")
+	rr.reconcile(sh)
+	check("already sealed", sa, &sv, assets.TerminalDraftAlreadySealed)
+
+	da, dv, _ := rr.terminalDraft(owner, "ready")
+	rr.execJobs(`UPDATE assets SET deleted_at = now() WHERE id = $1`, da)
+	check("deleted", da, &dv, assets.TerminalDraftAssetDeleted)
+
+	rh, _ := rr.upload(owner, "td-remote")
+	rr.track(rh)
+	remote := uuid.New()
+	rr.execJobs(`INSERT INTO assets (id, title, asset_type, file_hash, origin_server_id, processing_status)
+		VALUES ($1, 'received', (SELECT MIN(ref) FROM asset_types), $2, $3, 'ready')`, remote, rh, uuid.New())
+	t.Cleanup(func() { _, _ = rr.pool.Exec(context.Background(), `DELETE FROM assets WHERE id = $1`, remote) })
+	check("remote", remote, nil, assets.TerminalDraftAssetRemote)
+}
+
+func TestTerminalDraftReconcile_AFailureAfterRetiringKeepsNothing(t *testing.T) {
+	rr := newReconcileRig(t)
+	a, v, h := rr.terminalDraft(rr.user("td-rollback"), "ready")
+	if err := assets.EnqueueVersionReconcile(rr.ctx, rr.pool, h); err != nil {
+		t.Fatal(err)
+	}
+	rr.execJobs(`UPDATE jobs SET attempts = max_attempts WHERE type = 'asset.version_reconcile' AND payload->>'object_hash' = $1`, h)
+	// The request's INSERT fails AFTER the exhausted row was retired in
+	// the same transaction (a trigger scoped to these test bytes).
+	fn := "td_rollback_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	rr.execJobs(`CREATE FUNCTION ` + fn + `() RETURNS trigger LANGUAGE plpgsql AS $f$
+		BEGIN IF NEW.payload->>'object_hash' = '` + h + `' THEN RAISE EXCEPTION 'injected failure'; END IF; RETURN NEW; END $f$`)
+	rr.execJobs(`CREATE TRIGGER ` + fn + ` BEFORE INSERT ON jobs FOR EACH ROW EXECUTE FUNCTION ` + fn + `()`)
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = rr.pool.Exec(c, `DROP TRIGGER IF EXISTS `+fn+` ON jobs`)
+		_, _ = rr.pool.Exec(c, `DROP FUNCTION IF EXISTS `+fn+`()`)
+	})
+	before, state := rr.queueSnapshot(h), rr.draftState(a)
+	if _, err := assets.TerminalDraftReconcileRequest(rr.ctx, rr.pool, a, &v, true); err == nil || !strings.Contains(err.Error(), "injected failure") {
+		t.Fatalf("err %v, want the injected failure", err)
+	}
+	if after := rr.queueSnapshot(h); after != before {
+		t.Fatalf("a failed request left a partial change:\n%s\n%s", before, after)
+	}
+	if rr.draftState(a) != state {
+		t.Fatal("a failed request changed the draft")
 	}
 }
