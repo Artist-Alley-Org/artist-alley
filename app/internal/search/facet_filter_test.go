@@ -35,10 +35,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	appcache "github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	appcache "github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // ---------------------------------------------------------------------------

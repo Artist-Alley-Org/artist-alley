@@ -37,7 +37,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // AssetScheduled is what the asset receiver decided for one

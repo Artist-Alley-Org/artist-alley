@@ -31,12 +31,12 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/collections"
-	"github.com/mscrnt/artist-alley/app/internal/featured"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/collections"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/featured"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 const hubOwner int64 = 11041101

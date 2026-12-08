@@ -10,7 +10,7 @@ import (
 	"encoding/hex"
 	"hash"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // Where an [Observation] came from (#1574 transfer ledger,

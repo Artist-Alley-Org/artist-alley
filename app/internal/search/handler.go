@@ -12,8 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector"
 )
 
 // Service is the boot-time integration point. Wraps the Engine +

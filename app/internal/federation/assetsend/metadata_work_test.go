@@ -26,8 +26,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetsend"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 )
 
 type workRow struct {

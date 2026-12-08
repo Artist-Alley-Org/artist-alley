@@ -6,9 +6,9 @@ package fs_test
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/storage/fs"
-	"github.com/mscrnt/artist-alley/app/internal/storage/storagetest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage/storagetest"
 )
 
 func TestFS_BackendContract(t *testing.T) {

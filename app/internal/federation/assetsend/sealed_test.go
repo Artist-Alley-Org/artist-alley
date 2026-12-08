@@ -17,8 +17,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetsend"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 )
 
 // #1575: a newly sealed version is announced under the asset's existing

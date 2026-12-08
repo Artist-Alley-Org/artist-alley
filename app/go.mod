@@ -1,4 +1,4 @@
-module github.com/mscrnt/artist-alley/app
+module github.com/Artist-Alley-Org/artist-alley/app
 
 go 1.26.0
 

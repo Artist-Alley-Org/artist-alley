@@ -39,13 +39,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/pixeldims"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/iiif"
-	"github.com/mscrnt/artist-alley/app/internal/iiif/presentation"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/pixeldims"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif/presentation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 const dimsOwner int64 = 4290664

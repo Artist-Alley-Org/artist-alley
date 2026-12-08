@@ -32,8 +32,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 )
 
 // fakeIdentifier consumes up to readN bytes of the stream (-1: all of

@@ -8,7 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
 )
 
 // #1571: the inbound grant is asked again INSIDE the recording

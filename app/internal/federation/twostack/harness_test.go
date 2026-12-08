@@ -26,15 +26,15 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	apphttp "github.com/mscrnt/artist-alley/app/internal/http"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/storage/fs"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	apphttp "github.com/Artist-Alley-Org/artist-alley/app/internal/http"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 func env(k, def string) string {

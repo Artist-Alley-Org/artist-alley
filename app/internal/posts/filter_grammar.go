@@ -4,10 +4,10 @@
 package posts
 
 import (
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
-	"github.com/mscrnt/artist-alley/app/internal/viewkind"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/viewkind"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // The browse feed's FILTER parameters, translated into the shared filter

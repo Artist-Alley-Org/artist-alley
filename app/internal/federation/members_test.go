@@ -22,7 +22,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // memberReason maps a parse or member refusal to its §12.1 reason, so

@@ -35,9 +35,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/subtitles"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/subtitles"
 )
 
 // StorageWriter is the narrow surface this package needs from

@@ -26,12 +26,12 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/shares"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/shares"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // adminFixture wires the full admin handler + its dependencies

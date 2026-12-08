@@ -15,8 +15,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 )
 
 // JobTypeReap is the recurring reaper. It runs ON the jobs queue and

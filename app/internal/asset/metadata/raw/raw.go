@@ -48,7 +48,7 @@ import (
 	"io"
 	"strings"
 
-	metadata "github.com/mscrnt/artist-alley/app/internal/asset/metadata"
+	metadata "github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
 )
 
 // MaxSourceBytes guards against unbounded raw uploads. Mirrors the

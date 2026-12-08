@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/memlimit"
-	"github.com/mscrnt/artist-alley/app/internal/memwatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memlimit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memwatch"
 )
 
 // Config holds every knob the app reads. Add a field here when you need a

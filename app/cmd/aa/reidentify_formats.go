@@ -13,10 +13,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // runReidentifyFormats is `aa reidentify-formats` (#1594): the operator

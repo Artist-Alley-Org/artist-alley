@@ -42,7 +42,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/preview/format3d"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/format3d"
 )
 
 // CISelectionSchema versions the report layout. Bump it on any change to

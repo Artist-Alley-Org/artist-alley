@@ -3,7 +3,7 @@
 
 package preview
 
-import "github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
+import "github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 
 // ---------------------------------------------------------------------------
 // One payload, thirteen names.

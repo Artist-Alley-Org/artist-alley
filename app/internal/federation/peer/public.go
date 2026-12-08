@@ -19,9 +19,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/identity"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/identity"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // PublicHandler is the openapi-strict adapter for the public

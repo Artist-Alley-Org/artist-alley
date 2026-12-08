@@ -34,10 +34,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/federation/assetingest"
-	"github.com/mscrnt/artist-alley/app/internal/federation/cas"
-	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/cas"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
 )
 
 // hookedFetcher is the production client with callbacks around the access

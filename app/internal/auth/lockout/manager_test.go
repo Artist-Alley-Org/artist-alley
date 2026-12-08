@@ -15,8 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth/lockout"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth/lockout"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // openTestPool matches the pattern used by other auth-package tests

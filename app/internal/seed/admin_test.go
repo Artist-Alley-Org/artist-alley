@@ -23,9 +23,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/seed"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // TestMain initialises atrest with a throwaway master key so the

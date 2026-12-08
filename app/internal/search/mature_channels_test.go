@@ -47,10 +47,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
-	"github.com/mscrnt/artist-alley/app/internal/search/suggest"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/suggest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // Synthetic refs, outside any seeded range. Nothing here needs a row in

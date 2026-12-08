@@ -30,7 +30,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // The three declared states. NULL — undeclared — is the fourth

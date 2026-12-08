@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // #1611: a Like's wire object is the liked object on the instance that

@@ -68,11 +68,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/cas"
-	"github.com/mscrnt/artist-alley/app/internal/federation/casfetch"
-	"github.com/mscrnt/artist-alley/app/internal/federation/inboundgrants"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/cas"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // File states of an access row (federation_received_asset_files.state).

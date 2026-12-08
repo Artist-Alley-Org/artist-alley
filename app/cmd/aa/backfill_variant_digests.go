@@ -12,10 +12,10 @@ import (
 	"sort"
 	"syscall"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	aahttp "github.com/mscrnt/artist-alley/app/internal/http"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	aahttp "github.com/Artist-Alley-Org/artist-alley/app/internal/http"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // runBackfillVariantDigests is `aa backfill-variant-digests` (#1597): the

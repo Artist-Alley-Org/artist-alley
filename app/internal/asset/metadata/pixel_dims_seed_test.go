@@ -62,11 +62,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	metadata "github.com/mscrnt/artist-alley/app/internal/asset/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/exif"
-	"github.com/mscrnt/artist-alley/app/internal/asset/pixeldims"
-	"github.com/mscrnt/artist-alley/app/internal/iiif"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	metadata "github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/exif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/pixeldims"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // TestMigrationProvidesUnwiredPixelDimensionDefinitions replaces #618's

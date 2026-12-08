@@ -39,11 +39,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/seed"
-	"github.com/mscrnt/artist-alley/app/internal/softdelete"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/softdelete"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 type versionRow struct {

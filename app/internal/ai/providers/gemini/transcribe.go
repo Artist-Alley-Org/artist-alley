@@ -37,8 +37,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
-	"github.com/mscrnt/artist-alley/app/internal/ai/providers/openaicompat"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai/providers/openaicompat"
 )
 
 // transcribeDefaultModel matches the system_config seed from

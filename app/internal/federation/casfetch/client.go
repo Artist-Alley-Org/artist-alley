@@ -92,12 +92,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/cas"
-	"github.com/mscrnt/artist-alley/app/internal/federation/httpsig"
-	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/cas"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/httpsig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // IngestPinType is the pin subject a fetch holds bytes under. It is

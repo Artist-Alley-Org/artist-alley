@@ -3,7 +3,7 @@
 
 package updatecheck
 
-import "github.com/mscrnt/artist-alley/app/internal/sysconfig"
+import "github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 
 // Notice decides the admin update notice (#1518, ADR 0107) from the
 // running build's version and the stored state. It returns the latest

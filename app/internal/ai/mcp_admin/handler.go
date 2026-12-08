@@ -31,9 +31,9 @@ import (
 	"github.com/google/uuid"
 	openapitypes "github.com/oapi-codegen/runtime/types"
 
-	mcpregistry "github.com/mscrnt/artist-alley/app/internal/ai/mcp_registry"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	mcpregistry "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_registry"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // CapMCPClientAdmin is the capability gating every endpoint here.

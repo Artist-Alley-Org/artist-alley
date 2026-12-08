@@ -42,9 +42,9 @@ import (
 	"regexp"
 	"sort"
 
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/viewkind"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/viewkind"
 )
 
 // AccessRole is a version file role chosen by the policy (§17.2.2).

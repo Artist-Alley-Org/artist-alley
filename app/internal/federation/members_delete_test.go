@@ -8,7 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // #1572: the only Delete v1 applies is a Delete of a comment. Its object

@@ -21,8 +21,8 @@ package preview
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 )
 
 // accepts maps a preview job type to that handler's decode-capability

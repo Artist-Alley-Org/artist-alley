@@ -6,7 +6,7 @@ package posts
 import (
 	"context"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // feedFilterReader is the userprefs slice this package needs: one

@@ -16,10 +16,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/httpsig"
-	"github.com/mscrnt/artist-alley/app/internal/federation/inbox"
-	"github.com/mscrnt/artist-alley/app/internal/social"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/httpsig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/social"
 )
 
 // #1570: inbound likes and comments through the real inbox, dispatcher,

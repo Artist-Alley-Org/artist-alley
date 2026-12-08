@@ -43,15 +43,15 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/identity"
-	"github.com/mscrnt/artist-alley/app/internal/federation/inbox"
-	"github.com/mscrnt/artist-alley/app/internal/federation/outbox"
-	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
-	"github.com/mscrnt/artist-alley/app/internal/federation/remote"
-	"github.com/mscrnt/artist-alley/app/internal/federation/userkeys"
-	"github.com/mscrnt/artist-alley/app/internal/users"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/identity"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/remote"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/userkeys"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
 // actor document modes A's server can be switched into.

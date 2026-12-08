@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 // fakeCounter is a stub Counter for tests.

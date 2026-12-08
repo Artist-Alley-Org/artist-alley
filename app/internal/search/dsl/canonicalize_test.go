@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
 )
 
 // ── C. Canonical text ────────────────────────────────────────────────

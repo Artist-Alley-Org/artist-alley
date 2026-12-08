@@ -50,7 +50,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // UserState is the typed user lifecycle state. The underlying int

@@ -19,9 +19,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid"
-	"github.com/mscrnt/artist-alley/app/internal/formatid/helper"
-	"github.com/mscrnt/artist-alley/app/internal/formatid/signature"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid/helper"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid/signature"
 )
 
 // The test binary doubles as the real helper: the Runner re-executes it

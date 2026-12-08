@@ -6,7 +6,7 @@ package assets
 import (
 	"errors"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // errUploadReceiptInvalid is the one answer for an AssetCreate

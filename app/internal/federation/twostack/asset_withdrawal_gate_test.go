@@ -33,7 +33,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/softdelete"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/softdelete"
 )
 
 // importedOnB uploads, seals, grants and announces a new asset on A and

@@ -16,8 +16,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 var assetProfiles = []string{federation.ProfileShareLifecycle1, federation.ProfileArchival1, federation.ProfileOriginalTransfer1}

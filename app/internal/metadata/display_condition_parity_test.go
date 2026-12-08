@@ -31,8 +31,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
 )
 
 const displayConditionCasesPath = "../../../web/src/lib/displayCondition.cases.json"

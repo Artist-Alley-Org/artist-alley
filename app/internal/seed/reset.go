@@ -97,7 +97,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
 )
 
 // polyTarget is the table + primary-key column a single kind value

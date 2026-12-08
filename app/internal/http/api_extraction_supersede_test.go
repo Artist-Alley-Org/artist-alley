@@ -23,8 +23,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	assetmetadata "github.com/mscrnt/artist-alley/app/internal/asset/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/assets"
+	assetmetadata "github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
 )
 
 func TestMetaValueWriter_RefusesAReplacedOriginal(t *testing.T) {

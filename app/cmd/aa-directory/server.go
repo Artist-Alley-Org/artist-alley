@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/cmd/aa-directory/internal/store"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/dnstxt"
+	"github.com/Artist-Alley-Org/artist-alley/app/cmd/aa-directory/internal/store"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/dnstxt"
 )
 
 // serverConfig is the shared state every handler closure needs.

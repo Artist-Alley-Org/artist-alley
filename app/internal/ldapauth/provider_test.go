@@ -8,7 +8,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 func TestProvider_InterfaceContract(t *testing.T) {

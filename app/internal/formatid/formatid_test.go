@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid/signature"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid/signature"
 )
 
 func byteMatch(puid string) Match {
@@ -145,7 +145,7 @@ func TestParserStaysInTheHelper(t *testing.T) {
 		}
 		for _, im := range f.Imports {
 			p, _ := strconv.Unquote(im.Path.Value)
-			if strings.HasPrefix(p, "github.com/richardlehane/") || p == "github.com/mscrnt/artist-alley/app/internal/formatid/helper" {
+			if strings.HasPrefix(p, "github.com/richardlehane/") || p == "github.com/Artist-Alley-Org/artist-alley/app/internal/formatid/helper" {
 				t.Errorf("%s imports %s", path, p)
 			}
 		}

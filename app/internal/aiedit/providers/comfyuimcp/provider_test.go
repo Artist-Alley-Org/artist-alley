@@ -17,9 +17,9 @@ import (
 
 	"github.com/google/uuid"
 
-	mcpdispatch "github.com/mscrnt/artist-alley/app/internal/ai/mcp_dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/aiedit"
-	"github.com/mscrnt/artist-alley/app/internal/aiedit/providers/comfyuimcp"
+	mcpdispatch "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/aiedit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/aiedit/providers/comfyuimcp"
 )
 
 // stubDispatcher records the InvokeOpts it received + returns a

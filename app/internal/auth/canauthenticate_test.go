@@ -17,7 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // recordingAudit captures every LoginFailed call so tests can

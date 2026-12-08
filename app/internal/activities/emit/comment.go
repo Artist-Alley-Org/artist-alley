@@ -6,8 +6,8 @@ package emit
 import (
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // CommentRef is the typed reference an emit helper needs about a

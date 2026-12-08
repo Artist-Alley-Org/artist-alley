@@ -3,7 +3,7 @@
 
 package featured
 
-import "github.com/mscrnt/artist-alley/app/internal/visibility"
+import "github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 
 // Scope values for featured_items.scope, mirroring
 // featured_items_scope_check (migration 00010). Named here so the

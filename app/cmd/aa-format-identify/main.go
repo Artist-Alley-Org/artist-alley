@@ -11,7 +11,7 @@ package main
 import (
 	"os"
 
-	"github.com/mscrnt/artist-alley/app/internal/formatid/helper"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid/helper"
 )
 
 func main() {

@@ -16,9 +16,9 @@ import (
 	awss3 "github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/storage/s3"
-	"github.com/mscrnt/artist-alley/app/internal/storage/storagetest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage/s3"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage/storagetest"
 )
 
 // TestS3_BackendContract runs the shared storage contract harness

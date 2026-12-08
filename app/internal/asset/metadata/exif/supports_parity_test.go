@@ -27,9 +27,9 @@ package exif_test
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/imagefmt"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/exif"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/raw"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/imagefmt"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/exif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/raw"
 )
 
 func TestSupportedExtensionsMatchSupports(t *testing.T) {

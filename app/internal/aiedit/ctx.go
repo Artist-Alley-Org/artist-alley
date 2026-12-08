@@ -6,8 +6,8 @@ package aiedit
 import (
 	"context"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 // Context plumbing — caller identity + source asset sensitivity

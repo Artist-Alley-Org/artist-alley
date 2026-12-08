@@ -68,7 +68,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // VerifiedActorKey is an actor's pinned Ed25519 public key together

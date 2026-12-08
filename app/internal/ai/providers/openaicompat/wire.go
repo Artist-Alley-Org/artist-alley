@@ -29,7 +29,7 @@ import (
 
 	"golang.org/x/time/rate"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
 )
 
 // ---------------------------------------------------------------------------

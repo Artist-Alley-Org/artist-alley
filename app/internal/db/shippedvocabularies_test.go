@@ -32,7 +32,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
 )
 
 // optionCarryingTypes are the field types whose stored value is a slug

@@ -9,7 +9,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualprovider"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualprovider"
 )
 
 // stubProvider satisfies visualprovider.Provider with configurable

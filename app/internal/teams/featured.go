@@ -52,8 +52,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // ListFeaturedTeams serves GET /featured/teams — the curated slot that

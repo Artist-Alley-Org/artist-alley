@@ -41,7 +41,7 @@ import (
 	pdfcpuapi "github.com/pdfcpu/pdfcpu/pkg/api"
 	pdfcpumodel "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 
-	metadata "github.com/mscrnt/artist-alley/app/internal/asset/metadata"
+	metadata "github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
 )
 
 // MaxSourceBytes guards against unbounded uploads. The PDF preview

@@ -43,7 +43,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
 )
 
 // Datasets in the Application Record (record number 2). Selected

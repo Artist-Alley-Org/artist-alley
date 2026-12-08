@@ -44,8 +44,8 @@ import (
 	"errors"
 	"fmt"
 
-	mcpdispatch "github.com/mscrnt/artist-alley/app/internal/ai/mcp_dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/aiedit"
+	mcpdispatch "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/aiedit"
 )
 
 // Name is the stable provider identifier recorded in audit rows.

@@ -56,7 +56,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // RecentArm is one entity's eligibility for the recent window, already

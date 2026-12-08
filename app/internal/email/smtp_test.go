@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/email"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
 )
 
 // fakeSMTPRelay is a minimal in-process SMTP-over-plaintext server

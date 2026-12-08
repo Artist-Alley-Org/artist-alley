@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/saved"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/saved"
 )
 
 func TestNextCoordinatorTick_AlignsToGrid(t *testing.T) {
