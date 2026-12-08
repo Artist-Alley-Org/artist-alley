@@ -510,7 +510,7 @@ func (e *Engine) InitiateOffer(
 			TrustTier:          federation.TrustConnected,
 			EncryptionPolicy:   federation.EncryptionPlaintext,
 			HandshakeByUserRef: initiatorUserRef,
-			Notes:              "auto-handshake: offer sent, awaiting peer admin",
+			Notes:              pairingRequestedNote,
 			Enabled:            &enabledFalse,
 			Status:             federation.PeerStatusPendingOutbound,
 		})
@@ -541,7 +541,12 @@ func (e *Engine) InitiateOffer(
 		}
 	}
 	if err != nil {
-		_ = e.registry.appendNote(ctx, row.ID, "offer failed: "+err.Error())
+		note := "offer failed: " + err.Error()
+		var refused *peerAnswerStatusError
+		if errors.As(err, &refused) && refused.code == http.StatusBadRequest {
+			note += offerRefusedGuidance
+		}
+		_ = e.registry.appendNote(ctx, row.ID, note)
 		if cur, gerr := e.registry.ByID(ctx, row.ID); gerr == nil {
 			row = cur
 		}
@@ -822,6 +827,29 @@ func canonicalize(env Envelope) ([]byte, error) {
 	return federation.Canonicalize(raw)
 }
 
+// pairingRequestedNote is the first note on a pending_outbound row
+// that Pair by URL creates. It records that pairing was requested: the
+// row is written before the offer is POSTed (#1580). A failed offer
+// appends its reason as a further note. An offer the peer accepts
+// (accepted_pending) leaves this as the only note, and a retry keeps
+// the earlier notes.
+const pairingRequestedNote = "auto-handshake: pairing requested by this instance"
+
+// offerRefusedGuidance follows the diagnostic of an offer the peer
+// refused with HTTP 400 (#1580). A status and its text do not show
+// which release the peer runs, so the advice is conditional.
+const offerRefusedGuidance = ". Check the instance URL. If the peer runs Artist Alley v0.11.1 or earlier, upgrade it before retrying."
+
+// peerAnswerStatusError is a handshake answer whose status is neither
+// 200 nor a redirect. Its text is the bounded operator diagnostic;
+// code lets a caller tell a refusal (400) from other failures.
+type peerAnswerStatusError struct {
+	code int
+	msg  string
+}
+
+func (e *peerAnswerStatusError) Error() string { return e.msg }
+
 // postEnvelope signs env, POSTs it to peerURL+HandshakePath and
 // returns the answer's status, which is one this envelope type
 // accepts: accepted_pending or completed for an offer, completed for
@@ -855,7 +883,7 @@ func (e *Engine) postEnvelope(ctx context.Context, peerURL string, env Envelope,
 	defer resp.Body.Close()
 	status, err := readHandshakeAnswer(resp, env.Type)
 	if err != nil {
-		return "", fmt.Errorf("%w: POST %s: %s", ErrHandshakeAnswer, target, err.Error())
+		return "", fmt.Errorf("%w: POST %s: %w", ErrHandshakeAnswer, target, err)
 	}
 	return status, nil
 }
@@ -873,7 +901,8 @@ func readHandshakeAnswer(resp *http.Response, envType string) (string, error) {
 			resp.StatusCode, quoteForOperator(resp.Header.Get("Location")))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("peer answered HTTP %d%s", resp.StatusCode, bodyExcerpt(resp.Body))
+		return "", &peerAnswerStatusError{code: resp.StatusCode,
+			msg: fmt.Sprintf("peer answered HTTP %d%s", resp.StatusCode, bodyExcerpt(resp.Body))}
 	}
 	ct := resp.Header.Get("Content-Type")
 	if mt, _, err := mime.ParseMediaType(ct); err != nil || mt != "application/json" {

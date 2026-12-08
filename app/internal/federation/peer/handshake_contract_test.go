@@ -222,6 +222,9 @@ func offerCases() []answerCase {
 		{"refused_400", func() *http.Response {
 			return answer(400, "application/json", `{"error":"handshake: addressed to a different instance"}`)
 		}, "different instance"},
+		{"unavailable_503", func() *http.Response {
+			return answer(503, "application/json", `{"error":"handshake: no instance identity yet"}`)
+		}, "HTTP 503"},
 	}
 }
 
@@ -1088,4 +1091,142 @@ func TestHandleInbound_NormalisesEnvelopeURLs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// v0111SignatureRefusal is the exact answer the published v0.11.1 image
+// gave a current offer in the rev1207 rehearsal: 400, application/json,
+// these 92 bytes (#1580).
+const v0111SignatureRefusal = `{"error":"handshake: signature verification failed: federation: signature does not verify"}`
+
+const refusalGuidance = "If the peer runs Artist Alley v0.11.1 or earlier, upgrade it before retrying."
+
+// deadlineDoer fails every request before an answer arrives.
+type deadlineDoer struct{ err error }
+
+func (d deadlineDoer) Do(*http.Request) (*http.Response, error) { return nil, d.err }
+
+// #1580: the operator notes of a Pair by URL row. The row is created
+// before the offer is sent, so its first note claims no delivery; a
+// 400 refusal adds conditional upgrade guidance after the bounded
+// diagnostic, and no other failure does.
+func TestInitiateOffer_OperatorNotes(t *testing.T) {
+	ctx := context.Background()
+	t.Run("accepted_offer_has_the_neutral_note_only", func(t *testing.T) {
+		doer := &fakeDoer{respond: func(string) *http.Response {
+			return answer(200, "application/json", ack("accepted_pending"))
+		}}
+		fx, eng := contractEngine(t, doer)
+		url := peerURL(t, fx)
+		if _, err := eng.InitiateOffer(ctx, url, "", fixtureAdmin(t, ctx, fx.pool)); err != nil {
+			t.Fatalf("valid answer refused: %v", err)
+		}
+		p := assertNotCompleted(t, fx, url, federation.PeerStatusPendingOutbound)
+		if p.Notes != "auto-handshake: pairing requested by this instance" {
+			t.Errorf("notes %q, want only the neutral pairing-requested note", p.Notes)
+		}
+	})
+
+	t.Run("v0111_signature_refusal_gets_upgrade_guidance", func(t *testing.T) {
+		doer := &fakeDoer{respond: func(string) *http.Response {
+			return answer(400, "application/json", v0111SignatureRefusal)
+		}}
+		fx, eng := contractEngine(t, doer)
+		url := peerURL(t, fx)
+		row, err := eng.InitiateOffer(ctx, url, "", fixtureAdmin(t, ctx, fx.pool))
+		wantErr := "handshake: post offer: handshake: peer's answer is not an acceptance: POST " + url + canonicalHandshakePath +
+			": peer answered HTTP 400: " + v0111SignatureRefusal
+		if err == nil || err.Error() != wantErr {
+			t.Fatalf("err = %v\nwant  %s", err, wantErr)
+		}
+		if !errors.Is(err, peer.ErrHandshakeAnswer) {
+			t.Errorf("err no longer wraps ErrHandshakeAnswer")
+		}
+		if row == nil || row.Status != federation.PeerStatusPendingOutbound {
+			t.Fatalf("returned row %+v, want the pending_outbound row", row)
+		}
+		p := assertNotCompleted(t, fx, url, federation.PeerStatusPendingOutbound)
+		lines := strings.Split(p.Notes, "\n")
+		if len(lines) != 2 || lines[0] != "auto-handshake: pairing requested by this instance" {
+			t.Fatalf("notes %q, want the neutral note then one failure line", p.Notes)
+		}
+		wantLine := "] offer failed: handshake: peer's answer is not an acceptance: POST " + url + canonicalHandshakePath +
+			": peer answered HTTP 400: " + v0111SignatureRefusal +
+			". Check the instance URL. " + refusalGuidance
+		if !strings.HasSuffix(lines[1], wantLine) || !strings.HasPrefix(lines[1], "[") {
+			t.Errorf("failure note %q\nwant suffix %q", lines[1], wantLine)
+		}
+		if p.Notes != row.Notes {
+			t.Errorf("returned row notes %q differ from the stored %q", row.Notes, p.Notes)
+		}
+		if len(p.Capabilities) != 0 {
+			t.Errorf("a refused offer stored capabilities %v", p.Capabilities)
+		}
+		if len(doer.paths) != 1 || doer.paths[0] != "POST "+canonicalHandshakePath || doer.types[0] != peer.HandshakeTypeOffer {
+			t.Errorf("requests %q %q, want one signed offer POST %s", doer.paths, doer.types, canonicalHandshakePath)
+		}
+	})
+
+	for _, c := range []struct {
+		name string
+		doer peer.HTTPDoer
+		want string
+	}{
+		{"unavailable_503", &fakeDoer{respond: func(string) *http.Response {
+			return answer(503, "application/json", `{"error":"handshake: no instance identity yet"}`)
+		}}, "HTTP 503"},
+		{"bad_gateway_502", &fakeDoer{respond: func(string) *http.Response { return answer(502, "text/plain", "upstream down") }}, "HTTP 502"},
+		{"redirect_302", &fakeDoer{respond: func(string) *http.Response {
+			r := answer(302, "text/html", "")
+			r.Header.Set("Location", "https://elsewhere.example/api/v1/federation/peers/handshake")
+			return r
+		}}, "redirect"},
+		{"html_200", &fakeDoer{respond: func(string) *http.Response { return answer(200, "text/html", "<!doctype html>") }}, "text/html"},
+		{"invalid_200", &fakeDoer{respond: func(string) *http.Response { return answer(200, "application/json", ack("all_good")) }}, "all_good"},
+		{"timeout", deadlineDoer{err: fmt.Errorf("Post: %w", context.DeadlineExceeded)}, "deadline exceeded"},
+	} {
+		t.Run("no_guidance_for_"+c.name, func(t *testing.T) {
+			fx, eng := contractEngine(t, c.doer)
+			url := peerURL(t, fx)
+			_, err := eng.InitiateOffer(ctx, url, "", fixtureAdmin(t, ctx, fx.pool))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want it to mention %q", err, c.want)
+			}
+			p := assertNotCompleted(t, fx, url, federation.PeerStatusPendingOutbound)
+			if !strings.Contains(p.Notes, c.want) {
+				t.Errorf("notes %q do not carry the reason %q", p.Notes, c.want)
+			}
+			if strings.Contains(p.Notes, "upgrade") || strings.Contains(p.Notes, "Check the instance URL") {
+				t.Errorf("notes %q carry refusal guidance for a %s", p.Notes, c.name)
+			}
+		})
+	}
+
+	t.Run("retry_after_a_refusal_keeps_the_history", func(t *testing.T) {
+		refuse := true
+		doer := &fakeDoer{respond: func(string) *http.Response {
+			if refuse {
+				return answer(400, "application/json", v0111SignatureRefusal)
+			}
+			return answer(200, "application/json", ack("accepted_pending"))
+		}}
+		fx, eng := contractEngine(t, doer)
+		url := peerURL(t, fx)
+		admin := fixtureAdmin(t, ctx, fx.pool)
+		first, err := eng.InitiateOffer(ctx, url, "", admin)
+		if err == nil {
+			t.Fatal("refusal accepted")
+		}
+		refuse = false
+		second, err := eng.InitiateOffer(ctx, url, "", admin)
+		if err != nil {
+			t.Fatalf("re-send after the peer was upgraded: %v", err)
+		}
+		if second.ID != first.ID || len(doer.paths) != 2 {
+			t.Errorf("re-send: row %s (was %s), POSTs %d; want the same row and 2 POSTs", second.ID, first.ID, len(doer.paths))
+		}
+		p := assertNotCompleted(t, fx, url, federation.PeerStatusPendingOutbound)
+		if !strings.HasPrefix(p.Notes, "auto-handshake: pairing requested by this instance\n") || !strings.Contains(p.Notes, refusalGuidance) {
+			t.Errorf("notes %q lost the neutral note or the earlier refusal", p.Notes)
+		}
+	})
 }
