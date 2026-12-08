@@ -4,6 +4,8 @@ github.com/Artist-Alley-Org/go-thumbhash v1.1.0 h1:oDyZChgbFvZnNbCk/HUwUwnMF7MIk
 github.com/Artist-Alley-Org/go-thumbhash v1.1.0/go.mod h1:mo9pP7WtfdV9ojIamGFR/Vc0PaPA2l0CUtmYQf/SweU=
 github.com/Artist-Alley-Org/goreader v0.0.0-20250314214816-f9256af1ef9f h1:AIMip0Eiv6t8Ijd0uHX+owI++ddYcFzIeoix57G2hbI=
 github.com/Artist-Alley-Org/goreader v0.0.0-20250314214816-f9256af1ef9f/go.mod h1:v2GNzFndiGB8BPEVtC4OHx62tzvg6wTDPCGb6+BlQJU=
+github.com/Artist-Alley-Org/mviewer/go v0.0.0-20261208001142-fe833f8c9326 h1:PluguSweA/cCOIm+Ly9hg4xaWvXRs3aLkkm+V8Q5lfM=
+github.com/Artist-Alley-Org/mviewer/go v0.0.0-20261208001142-fe833f8c9326/go.mod h1:xtb/OsSkulsdynp/3xKXUQT5fb5Wfk8fXctZrWwKKxE=
 github.com/Artist-Alley-Org/oksvg v0.0.0-20221011165216-be6e8873101c h1:CsGBGgeRfyYXsZ+IgJs1ZmIuo5qoonD/6GWuW+DerUE=
 github.com/Artist-Alley-Org/oksvg v0.0.0-20221011165216-be6e8873101c/go.mod h1:cNQ3dwVJtS5Hmnjxy6AgTPd0Inb3pW05ftPSX7NZO7Q=
 github.com/Artist-Alley-Org/rasterx v0.0.0-20220730225603-2ab79fcdd4ef h1:a2xsldDtwgHtTWNjWTEb7wSzce+gR163UBFme72iaOU=
@@ -145,8 +147,6 @@ github.com/mfridman/interpolate v0.2.0 h1:HM9ID8p6CUxoMJX+fECOtGQ2Mu7TW/GIMPyu48
 github.com/mfridman/interpolate v0.2.0/go.mod h1:8SfDy95IaPNnIokZh9mvIppmc3fGl8fx+Gu7uusuO9Q=
 github.com/microcosm-cc/bluemonday v1.0.27 h1:MpEUotklkwCSLeH+Qdx1VJgNqLlpY2KXwXFM08ygZfk=
 github.com/microcosm-cc/bluemonday v1.0.27/go.mod h1:jFi9vgW+H7c3V0lb6nR74Ib/DIB5OBs92Dimizgw2cA=
-github.com/mscrnt/mviewer/go v0.0.0-20260529200211-fe5325066d66 h1:ItQiH/TP+9fbDAxn7VPf2+cz3Y1vLqTiHycWvzhqnbc=
-github.com/mscrnt/mviewer/go v0.0.0-20260529200211-fe5325066d66/go.mod h1:rnZhF5Mnw0Fbj7sxVvdMJVfYJxEAEhD4n2hTSXjjhFM=
 github.com/ncruces/go-strftime v1.1.0 h1:vtPmPWMkb539RGV9WpWT9EwJGvrOCKvMNI4obWL47Hk=
 github.com/ncruces/go-strftime v1.1.0/go.mod h1:yVaq7iwCN09vHRrKBrrflXT0M9tTMG2KmZ9Fj7xeG/g=
 github.com/nwaples/rardecode/v2 v2.4.6 h1:ddDMXtry2leooYMOXn0F8RzCvt+9tfq6SpleiRRvS1o=

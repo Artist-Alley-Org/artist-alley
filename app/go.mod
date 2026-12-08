@@ -3,6 +3,7 @@ module github.com/mscrnt/artist-alley/app
 go 1.26.0
 
 require (
+	github.com/Artist-Alley-Org/mviewer/go v0.0.0-20261208001142-fe833f8c9326
 	github.com/aws/aws-sdk-go-v2 v1.48.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.22
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.4
@@ -18,7 +19,6 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/kaitai-io/kaitai_struct_go_runtime v0.11.0
 	github.com/microcosm-cc/bluemonday v1.0.27
-	github.com/mscrnt/mviewer/go v0.0.0-20260529200211-fe5325066d66
 	github.com/nwaples/rardecode/v2 v2.4.6
 	github.com/oapi-codegen/runtime v1.9.1
 	github.com/pdfcpu/pdfcpu v0.16.4

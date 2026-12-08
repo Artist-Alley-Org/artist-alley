@@ -21,10 +21,10 @@ import (
 	"strings"
 	"time"
 
+	mview "github.com/Artist-Alley-Org/mviewer/go"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	mview "github.com/mscrnt/mviewer/go"
 	xdraw "golang.org/x/image/draw"
 
 	"github.com/mscrnt/artist-alley/app/internal/assets"
