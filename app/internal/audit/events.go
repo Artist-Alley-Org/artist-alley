@@ -225,6 +225,16 @@ const (
 	// PATCH that left the flag as it was.
 	EventFederationPeerEnabledChanged = "federation.peer.enabled_changed"
 
+	// #1639: an operator's preview retry for one asset version's draft
+	// (aa reconcile-asset-versions -preview-retry -apply). Requested: the
+	// jobs it queued, in the transaction that queued them. Refused: a
+	// stable reason the retry cannot help (the original is not verified,
+	// not pinned, or not the version's bytes), written once per version
+	// and reason. Metadata names the asset, version and outcome; never a
+	// payload or file content.
+	EventAssetVersionPreviewRetryRequested = "asset.version.preview_retry_requested"
+	EventAssetVersionPreviewRetryRefused   = "asset.version.preview_retry_refused"
+
 	// 1.22.I-b per-user federation keypair events. Fired from the
 	// three user-create paths (bootstrap, /setup, /admin/seed/users)
 	// when EnsureCurrentForUser actually mints a new keypair — the
