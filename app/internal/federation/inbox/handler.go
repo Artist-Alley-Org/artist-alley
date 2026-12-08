@@ -208,10 +208,70 @@ func NewHandler(deps HandlerDeps) *Handler {
 // rejection is the typed result of a pipeline stage that failed.
 // status is the §12.1 reject reason; message is the operator-
 // facing explanation.
+//
+// ops is the operational reason logged for the refusal when it is
+// more precise than status (#73: a 413 answers invalid_context and a
+// 429 answers error on the wire); empty means status. logAttrs is
+// bounded limit metadata logged with it. Neither reaches the wire.
 type rejection struct {
 	status     federation.InboxStatus
 	httpStatus int
 	message    string
+	ops        string
+	logAttrs   []slog.Attr
+}
+
+// Operational refusal reasons (#73). Stable labels for the inbox.rejected
+// log line where the §12.1 wire reason is missing or less precise, so
+// repeated refusals can be counted from the logs. Every other refusal is
+// logged under its §12.1 reason.
+const (
+	opsPayloadTooLarge = "payload_too_large"
+	opsUnreadableBody  = "unreadable_body"
+	opsRateLimited     = "rate_limited"
+	opsMissingBody     = "missing_body"
+	opsMalformedBatch  = "malformed_batch"
+	opsBatchTooLarge   = "batch_too_large"
+)
+
+// Endpoint labels for the inbox.rejected log line.
+const (
+	endpointInbox      = "inbox"
+	endpointInboxBatch = "inbox_batch"
+)
+
+// logRefusal writes the inbox.rejected line both inbox endpoints share
+// (#73): the endpoint, a stable reason label, the HTTP status and any
+// bounded metadata. It never carries the request body, headers, key
+// material or peer-supplied error text, and it names a peer only when
+// the caller passes one that has passed HTTP signature verification.
+func logRefusal(ctx context.Context, logger *slog.Logger, endpoint, opsReason string, status int, attrs ...slog.Attr) {
+	if logger == nil {
+		return
+	}
+	all := make([]slog.Attr, 0, 3+len(attrs))
+	all = append(all,
+		slog.String("endpoint", endpoint),
+		slog.String("ops_reason", opsReason),
+		slog.Int("status", status),
+	)
+	logger.LogAttrs(ctx, slog.LevelWarn, "inbox.rejected", append(all, attrs...)...)
+}
+
+// rateLimitedAttrs is the bounded metadata for a rate-limited request:
+// the Retry-After value sent and the peer, which the limiter is only
+// reached after HTTP signature verification has authenticated.
+func rateLimitedAttrs(peerID uuid.UUID, retryAfterSeconds int) []slog.Attr {
+	return []slog.Attr{
+		slog.Int("retry_after_seconds", retryAfterSeconds),
+		slog.String("peer_id", peerID.String()),
+	}
+}
+
+// httpSigReason is the §12.1 reason for an httpsig error, as the
+// singleton endpoint answers it; the batch endpoint logs it too.
+func httpSigReason(err error) federation.InboxStatus {
+	return mapHTTPSigErr(err).(rejection).status
 }
 
 func (r rejection) Error() string { return r.message }
@@ -232,8 +292,15 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 	// Stage 1: body drain with size cap.
 	body, err := h.drainCappedBody(r)
 	if err != nil {
-		writeRejection(w, r, h.logger, reject(federation.InboxStatusInvalidContext, http.StatusRequestEntityTooLarge,
-			"envelope larger than 2MB; use CAS URIs for content"))
+		// The answer is the same for an oversize body and a body that
+		// could not be read; the log tells them apart (#73).
+		rej := rejection{status: federation.InboxStatusInvalidContext, httpStatus: http.StatusRequestEntityTooLarge,
+			message: "envelope larger than 2MB; use CAS URIs for content", ops: opsUnreadableBody}
+		if errors.Is(err, errBodyTooLarge) {
+			rej.ops = opsPayloadTooLarge
+			rej.logAttrs = []slog.Attr{slog.Int64("limit_bytes", MaxBodyBytes)}
+		}
+		writeRejection(w, r, h.logger, rej)
 		return
 	}
 
@@ -290,9 +357,11 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 
 	// Stage 6: per-peer rate limit.
 	if ok, wait := h.limiter.Allow(peer.ID); !ok {
-		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())))
-		writeRejection(w, r, h.logger, reject(federation.InboxStatusError, http.StatusTooManyRequests,
-			fmt.Sprintf("rate limit exceeded; retry after %v", wait)))
+		retry := int(wait.Seconds())
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		writeRejection(w, r, h.logger, rejection{status: federation.InboxStatusError, httpStatus: http.StatusTooManyRequests,
+			message: fmt.Sprintf("rate limit exceeded; retry after %v", wait),
+			ops:     opsRateLimited, logAttrs: rateLimitedAttrs(peer.ID, retry)})
 		return
 	}
 
@@ -503,9 +572,13 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 
 // --- helpers ----------------------------------------------------------
 
+// errBodyTooLarge is drainCappedBody's error for a body over
+// MaxBodyBytes, as distinct from one that could not be read.
+var errBodyTooLarge = fmt.Errorf("body exceeds %d bytes", MaxBodyBytes)
+
 // drainCappedBody reads up to MaxBodyBytes + 1 from r.Body. If
-// the body is larger, returns an error so the caller can reply
-// 413. The +1 is the standard trick for "anything-larger-than-N
+// the body is larger, returns errBodyTooLarge so the caller can
+// reply 413. The +1 is the standard trick for "anything-larger-than-N
 // is too big" without consuming the entire stream.
 func (h *Handler) drainCappedBody(r *http.Request) ([]byte, error) {
 	if r.Body == nil {
@@ -518,7 +591,7 @@ func (h *Handler) drainCappedBody(r *http.Request) ([]byte, error) {
 		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if int64(len(body)) > MaxBodyBytes {
-		return nil, fmt.Errorf("body exceeds %d bytes", MaxBodyBytes)
+		return nil, errBodyTooLarge
 	}
 	return body, nil
 }
@@ -808,6 +881,12 @@ func mapEnvelopeErr(err error) error {
 // writeRejection serialises a pipeline rejection to the HTTP
 // response. Body shape: {"error":"...","reason":"<§12.1>"} so
 // peers can machine-read the failure.
+//
+// The log line (logRefusal) keeps the §12.1 reason, adds the
+// operational reason and bounded metadata, and leaves out the message:
+// it can quote the sender's headers or envelope (#73). The message
+// still goes back to the sender, and the audit hook still records it
+// for a refusal attributed to a peer.
 func writeRejection(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err error) {
 	rej, ok := err.(rejection)
 	if !ok {
@@ -821,13 +900,12 @@ func writeRejection(w http.ResponseWriter, r *http.Request, logger *slog.Logger,
 		"reason": string(rej.status),
 	})
 	_, _ = w.Write(body)
-	if logger != nil {
-		logger.LogAttrs(r.Context(), slog.LevelWarn, "inbox.rejected",
-			slog.String("reason", string(rej.status)),
-			slog.Int("status", rej.httpStatus),
-			slog.String("message", rej.message),
-		)
+	ops := rej.ops
+	if ops == "" {
+		ops = string(rej.status)
 	}
+	logRefusal(r.Context(), logger, endpointInbox, ops, rej.httpStatus,
+		append([]slog.Attr{slog.String("reason", string(rej.status))}, rej.logAttrs...)...)
 }
 
 // auditReject calls the audit hook when wired. nil-safe.

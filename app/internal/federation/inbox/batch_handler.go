@@ -58,8 +58,18 @@ type batchResponse struct {
 func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
+	// Every refusal before the per-envelope stage is logged with
+	// logRefusal (#73): a stable reason, the status and bounded
+	// metadata, never the body, headers or error text. Signature
+	// failures use the singleton endpoint's §12.1 reasons. The wire
+	// answers are unchanged.
+	refused := func(ops string, status int, attrs ...slog.Attr) {
+		logRefusal(ctx, h.logger, endpointInboxBatch, ops, status, attrs...)
+	}
+
 	// 1. Drain + cap body.
 	if r.Body == nil {
+		refused(opsMissingBody, http.StatusBadRequest)
 		http.Error(w, "missing body", http.StatusBadRequest)
 		return
 	}
@@ -67,10 +77,12 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 	limited := io.LimitReader(r.Body, MaxBatchBodyBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
+		refused(opsUnreadableBody, http.StatusBadRequest)
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if int64(len(body)) > MaxBatchBodyBytes {
+		refused(opsPayloadTooLarge, http.StatusRequestEntityTooLarge, slog.Int64("limit_bytes", MaxBatchBodyBytes))
 		http.Error(w, "batch body exceeds 1MB", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -78,14 +90,17 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 	// 2. Parse Signature header.
 	sigParams, err := httpsig.ParseSignatureHeader(r.Header.Get("Signature"))
 	if err != nil {
+		refused(string(httpSigReason(err)), mapHTTPSigErrCode(err))
 		writeBatchError(w, mapHTTPSigErrCode(err), err.Error())
 		return
 	}
 
-	// 3. Resolve peer.
+	// 3. Resolve peer. Not authenticated yet: the refusals up to
+	// and including step 4 name no peer in the log.
 	peer, err := h.lookup.ByKeyID(ctx, sigParams.KeyID)
 	if err != nil {
 		if errors.Is(err, ErrPeerNotFound) {
+			refused(string(federation.InboxStatusUnknownPeer), http.StatusUnauthorized)
 			writeBatchError(w, http.StatusUnauthorized, "keyId does not resolve to any known peer")
 			return
 		}
@@ -94,6 +109,7 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !peer.Enabled || !peer.Connected {
+		refused(string(federation.InboxStatusPeerDisabled), http.StatusForbidden)
 		writeBatchError(w, http.StatusForbidden, "peer disabled or not connected")
 		return
 	}
@@ -106,6 +122,7 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 		return peer.InstancePublicKey, nil
 	}
 	if _, err := httpsig.Verify(r, body, resolver, h.clock()); err != nil {
+		refused(string(httpSigReason(err)), mapHTTPSigErrCode(err))
 		writeBatchError(w, mapHTTPSigErrCode(err), err.Error())
 		return
 	}
@@ -115,7 +132,9 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 	// expressed in REQUESTS not envelopes; batching is the
 	// efficiency win.
 	if ok, wait := h.limiter.Allow(peer.ID); !ok {
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(wait.Seconds())))
+		retry := int(wait.Seconds())
+		refused(opsRateLimited, http.StatusTooManyRequests, rateLimitedAttrs(peer.ID, retry)...)
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -123,6 +142,7 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 	// 6. Parse the batch envelope.
 	var batch batchRequest
 	if err := json.Unmarshal(body, &batch); err != nil {
+		refused(opsMalformedBatch, http.StatusBadRequest)
 		http.Error(w, "malformed batch body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -131,6 +151,7 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(batch.Envelopes) > MaxBatchSize {
+		refused(opsBatchTooLarge, http.StatusBadRequest, slog.Int("max_envelopes", MaxBatchSize))
 		http.Error(w, fmt.Sprintf("batch size %d exceeds cap %d", len(batch.Envelopes), MaxBatchSize), http.StatusBadRequest)
 		return
 	}
