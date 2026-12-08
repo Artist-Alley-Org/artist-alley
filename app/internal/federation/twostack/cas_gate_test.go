@@ -205,6 +205,38 @@ func (g *casGate) onB(o original, sql string) int {
 	return n
 }
 
+// fetchAccounting is one federation.cas.fetched row's transfer
+// accounting: whether the bytes were reused, and the fetched and avoided
+// byte counts.
+type fetchAccounting struct {
+	Reused           bool
+	Fetched, Avoided int64
+}
+
+// fetchedOnB is the accounting of every federation.cas.fetched row B
+// recorded for o.
+func (g *casGate) fetchedOnB(o original) (rows []fetchAccounting) {
+	g.t.Helper()
+	rs, err := g.b.pool.Query(context.Background(),
+		`SELECT (metadata->>'reused')::boolean, (metadata->>'fetched_bytes')::bigint, (metadata->>'avoided_bytes')::bigint
+		   FROM audit_events WHERE event_type = 'federation.cas.fetched' AND metadata->>'asset_id' = $1`, o.asset.String())
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer rs.Close()
+	for rs.Next() {
+		var r fetchAccounting
+		if err := rs.Scan(&r.Reused, &r.Fetched, &r.Avoided); err != nil {
+			g.t.Fatal(err)
+		}
+		rows = append(rows, r)
+	}
+	if err := rs.Err(); err != nil {
+		g.t.Fatal(err)
+	}
+	return rows
+}
+
 // nothingOnB: no object, pin, intent or lease for the hash on B.
 func (g *casGate) nothingOnB(o original) {
 	g.t.Helper()
@@ -281,12 +313,19 @@ func TestTwoStack_CAS(t *testing.T) {
 	t.Run("served bytes arrive verified on B", func(t *testing.T) {
 		o := g.newOriginal("public")
 		g.grant(o, g.peerBonA, "")
+		gets := g.a.casGETs.Load()
 		res, err := g.client().Fetch(ctx, g.req(o, g.signerB))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if res.Deduped || res.Pin.SubjectType != casfetch.IngestPinType {
 			t.Fatalf("%+v", res)
+		}
+		// #72 accounting: one GET, recorded on B as fetched bytes.
+		t.Logf("observed: size %d, A served GETs +%d, B's accounting %+v", len(o.body), g.a.casGETs.Load()-gets, g.fetchedOnB(o))
+		if rows := g.fetchedOnB(o); g.a.casGETs.Load()-gets != 1 || len(rows) != 1 || rows[0].Reused ||
+			rows[0].Fetched != int64(len(o.body)) || rows[0].Avoided != 0 {
+			t.Fatalf("GETs +%d, B's accounting %+v", g.a.casGETs.Load()-gets, rows)
 		}
 		rc, _, err := g.storageOf(g.b).Download(ctx, o.hash, storage.VariantOriginal)
 		if err != nil {
@@ -492,12 +531,18 @@ func TestTwoStack_CAS(t *testing.T) {
 		if g.a.casGETs.Load() != gets || ingest() != 1 {
 			t.Fatalf("GETs %d->%d, ingest pins %d", gets, g.a.casGETs.Load(), ingest())
 		}
+		// #72 accounting: the two refused attempts recorded no success;
+		// the reuse is recorded on B as avoided bytes, with no GET.
+		t.Logf("observed: size %d, A served GETs +%d, B's accounting %+v", len(o.body), g.a.casGETs.Load()-gets, g.fetchedOnB(o))
+		if rows := g.fetchedOnB(o); len(rows) != 1 || !rows[0].Reused || rows[0].Avoided != int64(len(o.body)) || rows[0].Fetched != 0 {
+			t.Fatalf("B's accounting %+v", rows)
+		}
 		// Revoked at the origin: the next reuse is refused.
 		g.revoke(share)
 		_, err = g.client().Fetch(ctx, g.req(o, g.signerB))
 		wantReason(t, err, casfetch.ReasonOriginRefused)
-		if ingest() != 1 {
-			t.Fatal("pinned again after the revoke")
+		if ingest() != 1 || len(g.fetchedOnB(o)) != 1 {
+			t.Fatal("pinned or recorded a success again after the revoke")
 		}
 	})
 

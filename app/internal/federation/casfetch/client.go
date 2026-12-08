@@ -445,9 +445,13 @@ type Request struct {
 
 // Result is what a successful Fetch holds.
 type Result struct {
-	Hash    string
-	Size    int64
-	Deduped bool // bytes were already held; no GET was made
+	Hash string
+	Size int64 // the verified size of the bytes held
+	// Deduped: no new object was stored. Either the bytes were already
+	// held and were reused with no GET (Reused), or a GET delivered and
+	// verified them and the storage import then found the same object
+	// already recorded.
+	Deduped bool
 	// Reused: the bytes this instance already held were re-verified and
 	// used, and nothing was fetched (#1574 ledger: observed from
 	// stored_bytes rather than received_bytes).
@@ -481,6 +485,18 @@ func (c *Client) Fetch(ctx context.Context, req Request) (*Result, error) {
 	}
 	meta["deduped"] = res.Deduped
 	meta["ingest_id"] = res.IngestID.String()
+	// Transfer accounting (#72), payload bytes only (no HTTP overhead),
+	// from the verified result: fetched_bytes were delivered by this
+	// fetch's GET and verified, including when the storage import then
+	// found them already stored (deduped); avoided_bytes were already
+	// held, re-verified and reused after the origin authorised this
+	// caller, with no GET. Exactly one of the two is the size.
+	meta["reused"] = res.Reused
+	if res.Reused {
+		meta["fetched_bytes"], meta["avoided_bytes"] = int64(0), res.Size
+	} else {
+		meta["fetched_bytes"], meta["avoided_bytes"] = res.Size, int64(0)
+	}
 	c.audit(ctx, audit.EventFederationCASFetched, meta)
 	return res, nil
 }
