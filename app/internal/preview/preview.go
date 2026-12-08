@@ -44,8 +44,6 @@ import (
 	"time"
 
 	"github.com/chai2010/webp"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	// Decoder registrations for image.Decode.
@@ -60,7 +58,6 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/exif"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/orientation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/raw"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
@@ -127,11 +124,11 @@ func (h *RasterHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMe
 		return nil, fmt.Errorf("preview.raster: load config: %w", err)
 	}
 
-	h.markProcessing(ctx, p.AssetID, p.FileHash)
+	h.markProcessing(ctx, job, p)
 
 	src, sourceBytes, err := h.loadSourceWithMeta(ctx, p.FileHash, p.FileExtension)
 	if err != nil {
-		h.markFailed(ctx, p.AssetID, p.FileHash, err.Error())
+		h.markFailed(ctx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 
@@ -165,7 +162,7 @@ func (h *RasterHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMe
 			continue
 		}
 		if err := h.writeVariant(ctx, p.FileHash, src, v); err != nil {
-			h.markFailed(ctx, p.AssetID, p.FileHash, fmt.Sprintf("variant %s: %v", v.Key, err))
+			h.markFailed(ctx, job, p, fmt.Sprintf("variant %s: %v", v.Key, err))
 			return nil, fmt.Errorf("preview.raster: variant %s: %w", v.Key, err)
 		}
 		result.Generated = append(result.Generated, v.Key)
@@ -188,7 +185,7 @@ func (h *RasterHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMe
 	// portrait, which is what the tile has to reserve.
 	stampSourceShape(ctx, h.Pool, h.Logger, "raster", p.AssetID, p.FileHash, src, p.Force)
 
-	h.markReady(ctx, p.AssetID, p.FileHash)
+	h.markReady(ctx, job, p)
 	result.DurationS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -456,38 +453,16 @@ func hasAlpha(img image.Image) bool {
 // asset-row updates
 // ---------------------------------------------------------------------------
 
-func (h *RasterHandler) markProcessing(ctx context.Context, id uuid.UUID, hash string) {
-	q := assets.New(h.Pool)
-	if err := q.MarkAssetProcessing(ctx, assets.MarkAssetProcessingParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.raster.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()),
-		)
-	}
+func (h *RasterHandler) markProcessing(ctx context.Context, job *jobs.Claim, p RasterPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "raster", job, p, stateProcessing, "")
 }
 
-func (h *RasterHandler) markReady(ctx context.Context, id uuid.UUID, hash string) {
-	q := assets.New(h.Pool)
-	if err := q.MarkAssetReady(ctx, assets.MarkAssetReadyParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.raster.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()),
-		)
-	}
+func (h *RasterHandler) markReady(ctx context.Context, job *jobs.Claim, p RasterPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "raster", job, p, stateReady, "")
 }
 
-func (h *RasterHandler) markFailed(ctx context.Context, id uuid.UUID, hash, msg string) {
-	q := assets.New(h.Pool)
-	if err := q.MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-		FileHash:        hash,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.raster.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()),
-		)
-	}
+func (h *RasterHandler) markFailed(ctx context.Context, job *jobs.Claim, p RasterPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "raster", job, p, stateFailed, msg)
 }
 
 // ---------------------------------------------------------------------------

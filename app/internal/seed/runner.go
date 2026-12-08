@@ -54,6 +54,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
@@ -965,9 +966,20 @@ func (r *Runner) applyAssets(ctx context.Context, cat *catalogues) error {
 			// difference between a browse grid that fills in as the run
 			// proceeds and one that stays blank behind 74%-of-CPU video
 			// encodes. `queued` still counts assets, not jobs.
-			payload := dispatch.NewPayload(uuid.UUID(id.Bytes), hash, &ext, r.opts.ForcePreviews)
+			// Bound to the version the insert gave the asset, read with
+			// its bytes (#1639). A failed read is a failed enqueue, like
+			// any other queue hiccup here: nothing is queued for this
+			// asset and the rest of its seeding carries on.
+			steps := dispatch.PlanForExt(&ext, previewPriority)
+			binding, bErr := assets.New(r.pool).GetAssetPreviewBinding(ctx, id)
+			if bErr != nil || binding.FileHash == nil || *binding.FileHash != hash {
+				r.log.Warn("seed.preview.binding_failed", "asset", a.ID, "err", fmt.Sprint(bErr))
+				steps = nil
+			}
+			payload := dispatch.NewPayload(uuid.UUID(id.Bytes), uuid.NullUUID{UUID: uuid.UUID(binding.CurrentVersionID.Bytes), Valid: binding.CurrentVersionID.Valid},
+				hash, &ext, r.opts.ForcePreviews)
 			enqueued := 0
-			for _, step := range dispatch.PlanForExt(&ext, previewPriority) {
+			for _, step := range steps {
 				priority := step.Priority
 				if _, jErr := r.jobs.Enqueue(ctx, step.Type, payload,
 					jobs.EnqueueOpts{Priority: &priority},

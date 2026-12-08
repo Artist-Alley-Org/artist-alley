@@ -22,10 +22,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
@@ -203,19 +201,19 @@ func (h *VideoHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessing(jobCtx, p.AssetID, p.FileHash)
+	h.markProcessing(jobCtx, job, p)
 	enc := h.detectEncoder(jobCtx)
 
 	work, cleanup, err := h.stage(jobCtx, p.FileHash)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, p.FileHash, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 	defer cleanup()
 
 	probe, err := h.probe(jobCtx, work.sourcePath)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, p.FileHash, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 
@@ -267,7 +265,7 @@ func (h *VideoHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 		result.Variants = append(result.Variants, "sprites")
 	}
 
-	h.markReady(jobCtx, p.AssetID, p.FileHash)
+	h.markReady(jobCtx, job, p)
 	result.DurationS = probe.DurationS
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
@@ -1181,30 +1179,14 @@ func runFFmpeg(cmd *exec.Cmd) error {
 	return nil
 }
 
-func (h *VideoHandler) markProcessing(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, assets.MarkAssetProcessingParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.video.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *VideoHandler) markProcessing(ctx context.Context, job *jobs.Claim, p VideoPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "video", job, p, stateProcessing, "")
 }
-func (h *VideoHandler) markReady(ctx context.Context, id uuid.UUID, hash string) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, assets.MarkAssetReadyParams{ID: pgtype.UUID{Bytes: id, Valid: true}, FileHash: hash}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.video.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *VideoHandler) markReady(ctx context.Context, job *jobs.Claim, p VideoPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "video", job, p, stateReady, "")
 }
-func (h *VideoHandler) markFailed(ctx context.Context, id uuid.UUID, hash, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-		FileHash:        hash,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.video.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *VideoHandler) markFailed(ctx context.Context, job *jobs.Claim, p VideoPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "video", job, p, stateFailed, msg)
 }
 
 // isVideoExt reports whether preview.video can decode ext.

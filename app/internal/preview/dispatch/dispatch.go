@@ -341,15 +341,32 @@ type Payload struct {
 	// omitempty keeps the ordinary payload byte-identical to what
 	// shipped before, so nothing has to be re-enqueued to upgrade.
 	Force bool `json:"force,omitempty"`
+
+	// VersionID is the asset version the job was queued for: the
+	// asset's current version, read with the bytes it names (#1639). A
+	// preview job may move the asset's processing state only while that
+	// version is still the asset's current one, so a job for an earlier
+	// version holding the same bytes (A to B to A) cannot finish the
+	// later draft. Absent on payloads queued before it existed and on
+	// assets without versions (received ones); those bind only when the
+	// asset's bytes are unambiguous (see preview.setProcessingState).
+	VersionID *uuid.UUID `json:"version_id,omitempty"`
 }
 
 // NewPayload builds the job body for one asset. Prefer it over a
 // struct literal at enqueue sites so a nil extension is normalised the
-// same way everywhere.
-func NewPayload(assetID uuid.UUID, hash string, ext *string, force bool) Payload {
+// same way everywhere. version is the asset's current version, read
+// together with hash; an invalid one (an asset without versions) is
+// left out of the payload.
+func NewPayload(assetID uuid.UUID, version uuid.NullUUID, hash string, ext *string, force bool) Payload {
 	e := ""
 	if ext != nil {
 		e = *ext
 	}
-	return Payload{AssetID: assetID, FileHash: hash, FileExtension: e, Force: force}
+	p := Payload{AssetID: assetID, FileHash: hash, FileExtension: e, Force: force}
+	if version.Valid {
+		v := version.UUID
+		p.VersionID = &v
+	}
+	return p
 }

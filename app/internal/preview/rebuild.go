@@ -190,7 +190,9 @@ func Rebuild(
 		// questions an operator asks a rebuild report — "how much of my
 		// library did this sweep" and "how much work did it make" — want
 		// different answers.
-		payload := dispatch.NewPayload(uuid.UUID(row.ID.Bytes), *row.FileHash, &ext, opts.Force)
+		// Bound to the version the row names with these bytes (#1639).
+		payload := dispatch.NewPayload(uuid.UUID(row.ID.Bytes), uuid.NullUUID{UUID: uuid.UUID(row.CurrentVersionID.Bytes), Valid: row.CurrentVersionID.Valid},
+			*row.FileHash, &ext, opts.Force)
 		enqueued := 0
 		for _, step := range steps {
 			priority := step.Priority
