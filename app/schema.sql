@@ -4778,11 +4778,23 @@ CREATE TABLE public.federation_received_post_comments (
     published_at timestamp with time zone NOT NULL,
     logical_digest text NOT NULL,
     received_at timestamp with time zone DEFAULT now() NOT NULL,
+    published_seconds bigint,
+    published_nanos integer,
+    revision_published_seconds bigint,
+    revision_published_nanos integer,
+    revision_activity_uri text,
+    deleted_at timestamp with time zone,
+    deleted_activity_uri text,
     CONSTRAINT federation_received_post_comments_pkey PRIMARY KEY (id),
     CONSTRAINT federation_received_post_comments_activity_key UNIQUE (peer_id, activity_uri),
     CONSTRAINT federation_received_post_comments_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_post_comments_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
-    CONSTRAINT federation_received_post_comments_parent_check CHECK (((parent_activity_uri IS NULL) OR (parent_activity_uri <> activity_uri)))
+    CONSTRAINT federation_received_post_comments_parent_check CHECK (((parent_activity_uri IS NULL) OR (parent_activity_uri <> activity_uri))),
+    CONSTRAINT federation_received_post_comments_published_check CHECK (((published_seconds IS NULL) = (published_nanos IS NULL))),
+    CONSTRAINT federation_received_post_comments_published_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos <= 999999999))),
+    CONSTRAINT federation_received_post_comments_revision_check CHECK ((((revision_published_seconds IS NULL) = (revision_activity_uri IS NULL)) AND ((revision_published_nanos IS NULL) = (revision_activity_uri IS NULL)))),
+    CONSTRAINT federation_received_post_comments_revision_nanos_check CHECK (((revision_published_nanos >= 0) AND (revision_published_nanos <= 999999999))),
+    CONSTRAINT federation_received_post_comments_deleted_check CHECK (((deleted_at IS NULL) = (deleted_activity_uri IS NULL)))
 );
 
 
@@ -4801,6 +4813,50 @@ COMMENT ON TABLE public.federation_received_post_comments IS 'conversation-1 rec
 
 
 --
+-- Name: COLUMN federation_received_post_comments.published_nanos; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_post_comments.published_nanos IS 'conversation-1 (#1608, spec v1 §16.8): with published_seconds, the Create''s signed published time to the nanosecond, the comment''s initial version in the edit order. NULL on a row stored before it, ordered by published_at to the microsecond.';
+
+
+--
+-- Name: COLUMN federation_received_post_comments.revision_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_post_comments.revision_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the Update whose text the comment shows, with its signed published time to the nanosecond in revision_published_seconds and revision_published_nanos. A later Update applies only when its (published, id) is greater. NULL until the first edit.';
+
+
+--
+-- Name: COLUMN federation_received_post_comments.deleted_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_post_comments.deleted_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the sender''s Delete that removed the comment, at deleted_at. The text is cleared and the comment is no longer read; a deletion is final.';
+
+
+--
+-- Name: federation_received_post_comment_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_comment_tombstones (
+    peer_id uuid NOT NULL,
+    original_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    delete_activity_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_post_comment_tombstones_pkey PRIMARY KEY (peer_id, original_activity_uri, actor_uri, grant_activity_uri),
+    CONSTRAINT federation_received_post_comment_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_received_post_comment_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_comment_tombstones IS 'conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a comment that arrived before the Create it names, for that peer, actor, original id and grant. A matching Create arriving later is stored deleted; an Update waiting for it is dropped.';
+
+
+--
 -- Name: federation_conversation_waits; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4816,7 +4872,7 @@ CREATE TABLE public.federation_conversation_waits (
     CONSTRAINT federation_conversation_waits_pkey PRIMARY KEY (inbox_id),
     CONSTRAINT federation_conversation_waits_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
     CONSTRAINT federation_conversation_waits_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
-    CONSTRAINT federation_conversation_waits_reason_check CHECK ((reason = ANY (ARRAY['awaiting_grant'::text, 'awaiting_post'::text, 'awaiting_parent'::text])))
+    CONSTRAINT federation_conversation_waits_reason_check CHECK ((reason = ANY (ARRAY['awaiting_grant'::text, 'awaiting_post'::text, 'awaiting_parent'::text, 'awaiting_original'::text])))
 );
 
 

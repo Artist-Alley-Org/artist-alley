@@ -15,9 +15,17 @@
 //     share's aa:Share id) and, for a reply, the parent's Create id when
 //     the delivery worker builds it (ConversationMembers).
 //
-// Every other activity of the profile (post Update and Delete, comment
-// Update and Delete, Like, Undo) is not built here, and named, view-only
-// and encrypted conversation deliveries are not in this slice.
+// Next slice: an edit (Update) or a retraction (Delete) of such a comment,
+// by its own author, goes to exactly the peers and grants its Create was
+// routed under (conversationFollowUpRecipients) and gains the same
+// aa:audience when it is built (ConversationMembers). An edit adds content,
+// so it is sent only while that grant is still live at comment scope and
+// the post still passes the target decision; a retraction is sent under
+// the recorded grant with no check of the grant or the post.
+//
+// Every other activity of the profile (post Update and Delete, Like, Undo)
+// is not built here, and named, view-only and encrypted conversation
+// deliveries are not in this slice.
 
 package outbox
 
@@ -223,6 +231,105 @@ func (r *Resolver) conversationRecipients(ctx context.Context, in Input) (Result
 	return Result{Recipients: out}, nil
 }
 
+// conversationFollowUpRecipients addresses an Update or a Delete of a
+// comment whose Create this author's instance routed under conversation-1
+// (§16.8 Sender): one recipient per peer that Create was routed to, under
+// exactly the share it was routed under (never another grant of the post),
+// on a peer still enabled and connected. An edit adds content, so it also
+// needs that share still live, peer-wide and at comment scope or above, the
+// peer's profiles, and the comment still live on a post that passes the
+// target decision; a recipient that fails any of these is left out. A
+// retraction needs none of these. routed is false for anything that is not
+// such a follow-up: it then takes the v1 path, unchanged.
+func (r *Resolver) conversationFollowUpRecipients(ctx context.Context, in Input) (Result, bool, error) {
+	edit := in.Verb == string(federation.ActivityUpdate)
+	if (!edit && in.Verb != string(federation.ActivityDelete)) || in.TargetKind != "comment" ||
+		in.PriorType != string(federation.ActivityCreate) || in.PriorActivityURI == "" || in.AuthorURI == "" {
+		return Result{}, false, nil
+	}
+	var q rowQuerier = r.pool
+	if tx, ok := in.Tx.(rowQuerier); ok {
+		q = tx
+	}
+	rows, err := q.Query(ctx, `SELECT d.peer_id, d.share_id, d.audience_activity_uri, p.encryption_policy,
+		       p.enabled AND p.status = 'connected', ARRAY(SELECT jsonb_array_elements_text(p.capabilities)),
+		       s.object_id,
+		       s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+		       AND s.target_user_url IS NULL AND s.scope IN ('comment', 'annotate', 'remix')
+		  FROM activities a
+		  JOIN federation_conversation_deliveries d ON d.activity_id = a.id
+		  JOIN federation_peers p ON p.id = d.peer_id
+		  JOIN federation_shares s ON s.id = d.share_id
+		 WHERE a.activity_uri = $1 AND a.activity_type = 'Create' AND a.object_kind = 'comment'
+		   AND a.source = 'local' AND a.actor_uri = $2
+		   AND EXISTS (SELECT 1 FROM federation_outbox o WHERE o.activity_id = a.id AND o.peer_id = d.peer_id
+		               AND o.status IN ('queued', 'sent', 'failed'))
+		 ORDER BY d.peer_id`, in.PriorActivityURI, in.AuthorURI)
+	if err != nil {
+		return Result{}, true, fmt.Errorf("conversation: follow-up routes: %w", err)
+	}
+	type route struct {
+		rec      Recipient
+		conv     ConversationRoute
+		usable   bool
+		caps     []string
+		postID   uuid.UUID
+		liveEdit bool
+	}
+	var routes []route
+	for rows.Next() {
+		var rt route
+		var enc string
+		if err := rows.Scan(&rt.rec.PeerID, &rt.conv.ShareID, &rt.conv.AudienceURI, &enc, &rt.usable, &rt.caps,
+			&rt.postID, &rt.liveEdit); err != nil {
+			rows.Close()
+			return Result{}, true, err
+		}
+		rt.rec.EncryptionTier = enc
+		routes = append(routes, rt)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return Result{}, true, err
+	}
+	if len(routes) == 0 {
+		return Result{}, false, nil // not a conversation-1 comment: the v1 path
+	}
+	var out []Recipient
+	for _, rt := range routes {
+		if !rt.usable {
+			continue
+		}
+		if edit {
+			if !rt.liveEdit || !federation.ConversationInEffect(func(t string) bool { return containsString(rt.caps, t) }) {
+				continue
+			}
+			target, ok, err := conversationPost(ctx, q, in.TargetID, in.AuthorRef)
+			if err != nil {
+				return Result{}, true, fmt.Errorf("conversation: bind edited comment: %w", err)
+			}
+			if !ok || target.postID != rt.postID {
+				continue
+			}
+			eligible, err := r.conversationPostEligible(ctx, q, target.postID)
+			if err != nil {
+				return Result{}, true, fmt.Errorf("conversation: post decision: %w", err)
+			}
+			if !eligible {
+				continue
+			}
+		}
+		c := rt.conv
+		rt.rec.Conversation = &c
+		rt.rec.Sensitivity = SensitivityPublic
+		out = append(out, rt.rec)
+	}
+	if len(out) == 0 {
+		return Result{Skipped: SkippedRecipientSetEmpty}, true, nil
+	}
+	return Result{Recipients: out}, true, nil
+}
+
 func containsString(list []string, s string) bool {
 	for _, v := range list {
 		if v == s {
@@ -259,6 +366,8 @@ func (s ConversationSource) Members(ctx context.Context, activityID, peerID uuid
 		return s.bootstrap(ctx, peerID, objectURI, payload)
 	case t == federation.ActivityCreate && objectKind == "comment":
 		return s.comment(ctx, activityID, peerID, payload)
+	case (t == federation.ActivityUpdate || t == federation.ActivityDelete) && objectKind == "comment":
+		return s.followUp(ctx, activityID, peerID, t == federation.ActivityUpdate, payload)
 	}
 	return payload, nil
 }
@@ -429,6 +538,93 @@ func (s ConversationSource) comment(ctx context.Context, activityID, peerID uuid
 		}
 		raw, _ := json.Marshal(*parent)
 		local["in_reply_to_uri"] = raw
+	}
+	raw, _ := json.Marshal(audience)
+	local[federation.MemberAudience] = raw
+	return json.Marshal(local)
+}
+
+// followUp adds aa:audience to an edit or a retraction of a comment routed
+// by conversationFollowUpRecipients, the same aa:Share id its Create was
+// sent under. Both are sent only after that Create reached the peer. An
+// edit is checked again at send like new content: the share still live,
+// peer-wide and at comment scope, both profiles, the post still passing
+// the target decision, and the comment still live, by its author, on that
+// post. A retraction is sent under the recorded grant with no check of the
+// grant, the post or the comment, which its own author just removed.
+func (s ConversationSource) followUp(ctx context.Context, activityID, peerID uuid.UUID, edit bool, payload []byte) ([]byte, error) {
+	var shareID uuid.UUID
+	var audience string
+	err := s.Pool.QueryRow(ctx, `SELECT share_id, audience_activity_uri
+		  FROM federation_conversation_deliveries WHERE activity_id = $1 AND peer_id = $2`,
+		activityID, peerID).Scan(&shareID, &audience)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return payload, nil // an owner-directed v1 follow-up: unchanged
+	}
+	if err != nil {
+		return nil, err
+	}
+	has, err := s.peerHasConversation(ctx, peerID)
+	if err != nil {
+		return nil, err
+	}
+	if !has {
+		return nil, fmt.Errorf("%w: %w: conversation-1 is no longer negotiated", federation.ErrNotFederated, federation.ErrProfileNotNegotiated)
+	}
+	local := map[string]json.RawMessage{}
+	if err := json.Unmarshal(payload, &local); err != nil {
+		return nil, fmt.Errorf("%w: comment follow-up payload: %v", federation.ErrNotFederated, err)
+	}
+	createURI := federation.CommentCreateURI(payload)
+	if createURI == "" {
+		return nil, fmt.Errorf("%w: the follow-up names no comment Create", federation.ErrNotFederated)
+	}
+	var createID uuid.UUID
+	if err := s.Pool.QueryRow(ctx, `SELECT id FROM activities WHERE activity_uri = $1 AND activity_type = 'Create'`,
+		createURI).Scan(&createID); err != nil {
+		return nil, fmt.Errorf("%w: the comment's Create: %v", federation.ErrNotFederated, err)
+	}
+	if edit {
+		var postID uuid.UUID
+		var live bool
+		err = s.Pool.QueryRow(ctx, `SELECT s.object_id,
+			       s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+			       AND s.target_user_url IS NULL AND s.scope IN ('comment', 'annotate', 'remix')
+			  FROM federation_shares s WHERE s.id = $1 AND s.peer_id = $2 AND s.object_kind = 'post'`,
+			shareID, peerID).Scan(&postID, &live)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+			return nil, fmt.Errorf("%w: the share this comment was routed under is no longer live at comment scope", federation.ErrNotFederated)
+		}
+		if err != nil {
+			return nil, err
+		}
+		ok, err := s.postEligible(ctx, postID)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: the commented post no longer passes the target decision", federation.ErrNotFederated)
+		}
+		// The edit's comment, bound again from the database as at
+		// resolution: still live, by the edit's own author, on this share's
+		// post. An edit queued before its comment was removed sends no new
+		// text; the comment's retraction still goes out.
+		var bound bool
+		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM activities a
+			 JOIN comments c ON c.id::text = a.object_local_id
+			 WHERE a.id = $1 AND a.object_kind = 'comment' AND c.deleted_at IS NULL
+			   AND c.target_kind = 'post' AND c.target_id = $2 AND c.author_user_ref = a.actor_user_ref)`,
+			activityID, postID).Scan(&bound); err != nil {
+			return nil, err
+		}
+		if !bound {
+			return nil, fmt.Errorf("%w: the edited comment is no longer a live comment of its author on this post", federation.ErrNotFederated)
+		}
+	}
+	// The follow-up names the Create: it is sent only after that Create
+	// reached this peer.
+	if err := s.deliveredTo(ctx, createID, peerID, "the comment's Create"); err != nil {
+		return nil, err
 	}
 	raw, _ := json.Marshal(audience)
 	local[federation.MemberAudience] = raw

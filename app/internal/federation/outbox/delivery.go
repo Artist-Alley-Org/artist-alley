@@ -1152,6 +1152,10 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	// A conversation comment's tier is its post's, rechecked below at send
 	// against the post (a comment row has no tier of its own).
 	tierKind, tierID := objectKind, objectLocalID
+	// A routed retraction (a conversation-1 Delete of a comment) is sent
+	// with no check of the post (§16.8): when the post no longer resolves
+	// it keeps the tier recorded on its row, like an asset withdrawal.
+	routedRetraction := false
 	if w.conversationMembers != nil {
 		p, err := w.conversationMembers(ctx, activityID, peerID, federation.ActivityType(activityType), kind, env.Object, payload)
 		if err != nil {
@@ -1165,6 +1169,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		if json.Unmarshal(payload, &routed) == nil && routed.Audience != "" && routed.PostID != "" {
 			postKind, postID := "post", routed.PostID
 			tierKind, tierID = &postKind, &postID
+			routedRetraction = federation.ActivityType(activityType) == federation.ActivityDelete
 		}
 	}
 	wire, err := federation.WireMembers(federation.ActivityType(activityType), kind, payload,
@@ -1226,7 +1231,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	//   EmissionRefused   — env DOES NOT dispatch; we return
 	//                       policy.ErrEmissionRefused so the
 	//                       caller marks the row refused + audits.
-	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal, tierKind, tierID)
+	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal || routedRetraction, tierKind, tierID)
 	if err := w.tryEncryptFor(ctx, env, outboxID, peerID, recipientActorURI,
 		tier, encKeyVersion, encKeyPrivateEnc); err != nil {
 		return nil, err

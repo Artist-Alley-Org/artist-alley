@@ -1,0 +1,80 @@
+{
+  "description": "A Delete of a comment under the grant that comment was accepted under, after that grant ended (revoked). It is signed by the actor of the Create it names, names that exact accepted Create, and its aa:audience is that grant, so the Retraction rule admits it. It removes the comment for that association only, finally, carries no content and shows nothing new.",
+  "spec": "v1.md §16.8 (Retraction, Admission at receipt)",
+  "stage": "receipt+dispatch",
+  "negotiated": [
+    "share-lifecycle-1",
+    "conversation-1"
+  ],
+  "state": {
+    "admitted_shares": [
+      {
+        "id": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+        "object": "https://studio-a.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "target_user": null,
+        "scope": "comment",
+        "applied": true,
+        "live": false
+      }
+    ],
+    "snapshots": [
+      {
+        "post": "https://studio-a.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "grant": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+      }
+    ],
+    "stored_activities": [
+      {
+        "id": "https://studio-a.example/activities/3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a",
+        "type": "Create",
+        "object": "https://studio-a.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "actor": "https://studio-a.example/users/alice",
+        "associations": [
+          "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+        ],
+        "logical_digest": "b600ef2d2a6b934aad9169e27ea3f4e67d02ab78bedb599062673b5fdeeb4559"
+      }
+    ]
+  },
+  "deliveries": [
+    {
+      "ingress": "singleton",
+      "envelope": {
+        "@context": "https://artist-alley.org/protocol/v1",
+        "type": "Delete",
+        "id": "https://studio-a.example/activities/6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c9d",
+        "actor": "https://studio-a.example/users/alice",
+        "published": "2026-12-08T12:00:00Z",
+        "object": "https://studio-a.example/activities/3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a",
+        "object_type": "Note",
+        "aa:audience": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+      }
+    }
+  ],
+  "expected": {
+    "receipt": [
+      {
+        "ingress": "singleton",
+        "outcome": "accepted",
+        "status": 202,
+        "reason": ""
+      }
+    ],
+    "dispatch": {
+      "state": "applied",
+      "retracts": "https://studio-a.example/activities/3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a",
+      "associations": [
+        {
+          "activity": "https://studio-a.example/activities/3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a",
+          "grant": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+        }
+      ],
+      "shows": null
+    }
+  },
+  "enforcement": {
+    "now": null,
+    "pending": "#1608",
+    "note": "Proposed contract (v1.md §16.8, S5). No harness runs this vector yet."
+  }
+}

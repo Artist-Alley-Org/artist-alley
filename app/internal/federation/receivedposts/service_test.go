@@ -215,3 +215,403 @@ func TestApplyComment_GrantExpiringDuringLockWaitIsRefused(t *testing.T) {
 		t.Fatal("a comment was stored under a grant that had expired")
 	}
 }
+
+// followUp is an edit (content non-empty) or a retraction (content empty)
+// of the comment createURI, by actor, under audience.
+func (f *convFx) followUp(createURI, actor, audience, content string, published time.Time) *federation.Envelope {
+	raw := func(v string) json.RawMessage { b, _ := json.Marshal(v); return b }
+	env := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityDelete,
+		ID: f.origin + "/activities/" + uuid.NewString(), Actor: actor, Published: published, Object: createURI,
+		Extra: map[string]json.RawMessage{federation.MemberObjectType: raw("Note"), federation.MemberAudience: raw(audience)}}
+	if content != "" {
+		env.Type = federation.ActivityUpdate
+		env.Extra[federation.MemberContent] = raw(content)
+	}
+	return env
+}
+
+// row is the received comment as stored: text, whether it is deleted,
+// and the edit it shows.
+func (f *convFx) row(activity string) (content string, deleted bool, revision string) {
+	f.t.Helper()
+	var rev *string
+	err := f.pool.QueryRow(context.Background(), `SELECT content, deleted_at IS NOT NULL, revision_activity_uri
+		 FROM federation_received_post_comments WHERE peer_id = $1 AND activity_uri = $2`, f.peerID, activity).Scan(&content, &deleted, &rev)
+	if err != nil {
+		f.t.Fatalf("received comment %s: %v", activity, err)
+	}
+	if rev != nil {
+		revision = *rev
+	}
+	return content, deleted, revision
+}
+
+func (f *convFx) apply(env *federation.Envelope) (bool, federation.InboxStatus, string) {
+	f.t.Helper()
+	dec, err := f.svc.ApplyCommentFollowUp(context.Background(), f.peerID, env)
+	if err != nil {
+		f.t.Fatalf("%s: %v", env.Type, err)
+	}
+	return dec.Applied, dec.Refused, dec.Wait
+}
+
+func (f *convFx) created() (*federation.Envelope, string) {
+	f.t.Helper()
+	env := f.comment()
+	if dec, err := f.svc.ApplyComment(context.Background(), f.peerID, env); err != nil || !dec.Applied {
+		f.t.Fatalf("the comment did not apply: %+v %v", dec, err)
+	}
+	return env, f.origin + "/users/alice"
+}
+
+// Edits apply in (published, id) order whatever order they arrive in; an
+// older or repeated edit changes nothing; a retraction is final, and a
+// distinct edit after it is refused.
+func TestApplyCommentFollowUp_EditOrderAndFinalDelete(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	c, alice := f.created()
+	t0 := time.Now().UTC().Truncate(time.Microsecond)
+	newer := f.followUp(c.ID, alice, f.grant, "Second edit.", t0.Add(2*time.Second))
+	older := f.followUp(c.ID, alice, f.grant, "First edit.", t0.Add(time.Second))
+	if ok, ref, _ := f.apply(newer); !ok || ref != "" {
+		t.Fatalf("the newer edit: applied=%v refused=%q", ok, ref)
+	}
+	if ok, _, _ := f.apply(older); !ok {
+		t.Fatal("an older edit must be processed (and change nothing)")
+	}
+	if content, _, rev := f.row(c.ID); content != "Second edit." || rev != newer.ID {
+		t.Fatalf("after reordered edits: %q shown by %s, want the newer edit", content, rev)
+	}
+	if ok, _, _ := f.apply(newer); !ok {
+		t.Fatal("a repeated edit must be processed")
+	}
+	// Equal published time: the greater id wins, byte by byte.
+	tie := f.followUp(c.ID, alice, f.grant, "Tie edit.", newer.Published)
+	tie.ID = newer.ID + "z"
+	f.apply(tie)
+	if content, _, rev := f.row(c.ID); content != "Tie edit." || rev != tie.ID {
+		t.Fatalf("an equal-time edit with a greater id: %q by %s", content, rev)
+	}
+	del := f.followUp(c.ID, alice, f.grant, "", t0.Add(3*time.Second))
+	if ok, ref, _ := f.apply(del); !ok || ref != "" {
+		t.Fatalf("the retraction: applied=%v refused=%q", ok, ref)
+	}
+	if content, deleted, _ := f.row(c.ID); !deleted || content != "" {
+		t.Fatalf("after the retraction: %q deleted=%v", content, deleted)
+	}
+	late := f.followUp(c.ID, alice, f.grant, "Resurrected?", t0.Add(4*time.Second))
+	if ok, ref, _ := f.apply(late); ok || ref != federation.InboxStatusConversationInvalid {
+		t.Fatalf("a distinct edit after the retraction: applied=%v refused=%q, want conversation_invalid", ok, ref)
+	}
+	if content, deleted, _ := f.row(c.ID); !deleted || content != "" {
+		t.Fatalf("an edit after the retraction brought the comment back: %q deleted=%v", content, deleted)
+	}
+	if ok, _, _ := f.apply(del); !ok {
+		t.Fatal("a repeated retraction must be processed")
+	}
+}
+
+// An edit waits for a comment that has not arrived; a retraction that
+// arrives first, under the live grant of its post, is recorded, so the
+// waiting edit is refused and the comment, when it arrives, is stored
+// deleted.
+func TestApplyCommentFollowUp_BeforeTheComment(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	c := f.comment()
+	alice := f.origin + "/users/alice"
+	edit := f.followUp(c.ID, alice, f.grant, "Early edit.", time.Now().UTC())
+	if ok, ref, wait := f.apply(edit); ok || ref != "" || wait != "awaiting_original" {
+		t.Fatalf("an edit before its comment: applied=%v refused=%q wait=%q, want awaiting_original", ok, ref, wait)
+	}
+	del := f.followUp(c.ID, alice, f.grant, "", time.Now().UTC())
+	if ok, ref, _ := f.apply(del); !ok || ref != "" {
+		t.Fatalf("a retraction before its comment: applied=%v refused=%q", ok, ref)
+	}
+	if ok, ref, wait := f.apply(edit); ok || ref != federation.InboxStatusConversationInvalid || wait != "" {
+		t.Fatalf("the waiting edit after the retraction: applied=%v refused=%q wait=%q, want conversation_invalid", ok, ref, wait)
+	}
+	if dec, err := f.svc.ApplyComment(context.Background(), f.peerID, c); err != nil || !dec.Applied {
+		t.Fatalf("the comment after its retraction: %+v %v", dec, err)
+	}
+	if content, deleted, rev := f.row(c.ID); !deleted || content != "" || rev != "" {
+		t.Fatalf("the comment arriving after its retraction: %q deleted=%v revision=%q, want stored deleted", content, deleted, rev)
+	}
+}
+
+// Only the exact association: another actor or another grant is refused,
+// and nothing changes.
+func TestApplyCommentFollowUp_RefusesAnotherActorOrGrant(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	c, alice := f.created()
+	other := f.origin + "/activities/" + uuid.NewString()
+	if _, err := f.pool.Exec(context.Background(), `INSERT INTO federation_inbound_grants
+		 (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+		 VALUES ($1, $2, $3, 'post', $4, 'comment', 'live')`, f.peerID, other, alice, f.origin+"/posts/"+uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]*federation.Envelope{
+		"edit by another actor":          f.followUp(c.ID, f.origin+"/users/mallory", f.grant, "Not mine.", time.Now().UTC()),
+		"retraction by another actor":    f.followUp(c.ID, f.origin+"/users/mallory", f.grant, "", time.Now().UTC()),
+		"retraction under another grant": f.followUp(c.ID, alice, other, "", time.Now().UTC()),
+	}
+	for name, env := range cases {
+		if ok, ref, _ := f.apply(env); ok || ref != federation.InboxStatusConversationInvalid {
+			t.Errorf("%s: applied=%v refused=%q, want conversation_invalid", name, ok, ref)
+		}
+	}
+	if content, deleted, rev := f.row(c.ID); content != "Nice lighting." || deleted || rev != "" {
+		t.Fatalf("a refused follow-up changed the comment: %q deleted=%v revision=%q", content, deleted, rev)
+	}
+}
+
+// Under a grant that ended (revoked) or expired, an edit is refused, so no
+// new content arrives, and the exact retraction still applies.
+func TestApplyCommentFollowUp_AfterTheGrantEnds(t *testing.T) {
+	for _, end := range []string{
+		`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1 AND grant_activity_uri = $2`,
+		`UPDATE federation_inbound_grants SET expires_at = clock_timestamp() - interval '1 second' WHERE peer_id = $1 AND grant_activity_uri = $2`,
+	} {
+		f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+		c, alice := f.created()
+		if _, err := f.pool.Exec(context.Background(), end, f.peerID, f.grant); err != nil {
+			t.Fatal(err)
+		}
+		edit := f.followUp(c.ID, alice, f.grant, "Too late.", time.Now().UTC())
+		if ok, ref, _ := f.apply(edit); ok || ref != federation.InboxStatusAudienceRefused {
+			t.Fatalf("an edit under an ended grant: applied=%v refused=%q, want audience_refused", ok, ref)
+		}
+		if content, _, _ := f.row(c.ID); content != "Nice lighting." {
+			t.Fatalf("new content arrived under an ended grant: %q", content)
+		}
+		if ok, ref, _ := f.apply(f.followUp(c.ID, alice, f.grant, "", time.Now().UTC())); !ok || ref != "" {
+			t.Fatalf("the exact retraction under an ended grant: applied=%v refused=%q", ok, ref)
+		}
+		if _, deleted, _ := f.row(c.ID); !deleted {
+			t.Fatal("the exact retraction did not remove the comment")
+		}
+		// A retraction of a comment that never arrived, under the ended
+		// grant, records nothing.
+		if ok, ref, _ := f.apply(f.followUp(f.origin+"/activities/"+uuid.NewString(), alice, f.grant, "", time.Now().UTC())); ok || ref != federation.InboxStatusAudienceRefused {
+			t.Fatalf("a retraction of an unknown comment under an ended grant: applied=%v refused=%q", ok, ref)
+		}
+	}
+}
+
+// The peer is decided in the receiver's transaction, not by the
+// dispatcher's earlier snapshot: a retraction queued while the peer is
+// paused, or after it renegotiated without the profile, is refused and
+// changes nothing.
+func TestApplyCommentFollowUp_PeerStateDecides(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	c, alice := f.created()
+	ctx := context.Background()
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, f.peerID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, ref, _ := f.apply(f.followUp(c.ID, alice, f.grant, "", time.Now().UTC())); ok || ref != federation.InboxStatusPeerDisabled {
+		t.Fatalf("a retraction from a paused peer: applied=%v refused=%q, want peer_disabled", ok, ref)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_peers SET enabled = TRUE, capabilities = $2::jsonb WHERE id = $1`,
+		f.peerID, `["`+federation.ProfileShareLifecycle1+`"]`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, ref, _ := f.apply(f.followUp(c.ID, alice, f.grant, "", time.Now().UTC())); ok || ref != federation.InboxStatusProfileNotNegotiated {
+		t.Fatalf("a retraction after the peer renegotiated without the profile: applied=%v refused=%q", ok, ref)
+	}
+	if content, deleted, _ := f.row(c.ID); deleted || content != "Nice lighting." {
+		t.Fatalf("a refused retraction changed the comment: %q deleted=%v", content, deleted)
+	}
+}
+
+// A retraction with no applied grant and no accepted comment is refused
+// and records no tombstone.
+func TestApplyCommentFollowUp_NoAppliedGrant(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	alice := f.origin + "/users/alice"
+	original := f.origin + "/activities/" + uuid.NewString()
+	unknownGrant := f.origin + "/activities/" + uuid.NewString()
+	if ok, ref, _ := f.apply(f.followUp(original, alice, unknownGrant, "", time.Now().UTC())); ok || ref != federation.InboxStatusAudienceRefused {
+		t.Fatalf("a retraction under no applied grant: applied=%v refused=%q, want audience_refused", ok, ref)
+	}
+	var n int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM federation_received_post_comment_tombstones WHERE peer_id = $1`, f.peerID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("a refused retraction recorded %d tombstones (%v)", n, err)
+	}
+}
+
+// An original and its early retraction serialize on the comment identity:
+// with both observed waiting for it, whichever runs first, the comment
+// ends deleted.
+func TestApplyCommentFollowUp_OriginalAndRetractionSerialize(t *testing.T) {
+	ctx := context.Background()
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	c := f.comment()
+	alice := f.origin + "/users/alice"
+	holder, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	if _, err := holder.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text || ' ' || $2, 0))`, f.peerID, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		what string
+		ok   bool
+		err  error
+	}
+	done := make(chan result, 2)
+	go func() {
+		dec, err := f.svc.ApplyComment(ctx, f.peerID, c)
+		done <- result{"original", dec.Applied, err}
+	}()
+	go func() {
+		dec, err := f.svc.ApplyCommentFollowUp(ctx, f.peerID, f.followUp(c.ID, alice, f.grant, "", time.Now().UTC()))
+		done <- result{"retraction", dec.Applied, err}
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			 WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the original and the retraction did not both wait on the comment identity (%d waiting)", waiting)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		r := <-done
+		if r.err != nil || !r.ok {
+			t.Fatalf("the %s: applied=%v err=%v", r.what, r.ok, r.err)
+		}
+	}
+	if content, deleted, _ := f.row(c.ID); !deleted || content != "" {
+		t.Fatalf("after the original and its retraction: %q deleted=%v, want stored deleted", content, deleted)
+	}
+}
+
+// Edits are ordered by the full signed published instant: two edits
+// inside one microsecond apply in nanosecond order whatever order they
+// arrive in, and the nanoseconds are kept.
+func TestApplyCommentFollowUp_NanosecondOrder(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	c, alice := f.created()
+	// After the comment's Create, which is now its initial version.
+	base := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	later := f.followUp(c.ID, alice, f.grant, "Later by 500ns.", base.Add(600*time.Nanosecond))
+	earlier := f.followUp(c.ID, alice, f.grant, "Earlier by 500ns.", base.Add(100*time.Nanosecond))
+	later.ID, earlier.ID = f.origin+"/activities/00000000-0000-4000-8000-000000000001", f.origin+"/activities/ffffffff-ffff-4fff-bfff-ffffffffffff"
+	f.apply(later)
+	f.apply(earlier)
+	content, _, rev := f.row(c.ID)
+	if content != "Later by 500ns." || rev != later.ID {
+		t.Fatalf("edits inside one microsecond: %q by %s, want the later one whatever the id order", content, rev)
+	}
+	var seconds int64
+	var nanos int32
+	if err := f.pool.QueryRow(context.Background(), `SELECT revision_published_seconds, revision_published_nanos
+		 FROM federation_received_post_comments WHERE peer_id = $1 AND activity_uri = $2`, f.peerID, c.ID).Scan(&seconds, &nanos); err != nil {
+		t.Fatal(err)
+	}
+	if seconds != later.Published.Unix() || nanos != int32(later.Published.Nanosecond()) || nanos%1000 == 0 {
+		t.Fatalf("stored revision time %d.%09d, want %d.%09d", seconds, nanos, later.Published.Unix(), later.Published.Nanosecond())
+	}
+}
+
+// §16.8: a retraction waits for nothing. Received under an applied, live,
+// peer-wide comment grant before that grant's snapshot is stored, it is
+// kept for the exact peer, actor, grant and Create; the snapshot and then
+// the comment arrive, and the comment is stored retracted.
+func TestApplyCommentFollowUp_EarlyRetractionBeforeSnapshot(t *testing.T) {
+	ctx := context.Background()
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	if _, err := f.pool.Exec(ctx, `DELETE FROM federation_received_posts WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant); err != nil {
+		t.Fatal(err)
+	}
+	c := f.comment()
+	alice := f.origin + "/users/alice"
+	if ok, ref, wait := f.apply(f.followUp(c.ID, alice, f.grant, "", time.Now().UTC())); !ok || ref != "" || wait != "" {
+		t.Fatalf("an early retraction before the snapshot: applied=%v refused=%q wait=%q, want recorded", ok, ref, wait)
+	}
+	var n int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM federation_received_post_comment_tombstones
+		 WHERE peer_id = $1 AND original_activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4`,
+		f.peerID, c.ID, alice, f.grant).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the early retraction was not kept for its exact identity (%d, %v)", n, err)
+	}
+	// The snapshot arrives, then the comment.
+	if _, err := f.pool.Exec(ctx, `INSERT INTO federation_received_posts
+		 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
+		  comments_enabled, published_at, updated_at, logical_digest)
+		 VALUES ($1, $2, $3, $4, 'Harbour', 'Lighting pass.', 'public', TRUE, now(), now(), 'fixture')`,
+		f.peerID, f.grant, f.post, alice); err != nil {
+		t.Fatal(err)
+	}
+	if dec, err := f.svc.ApplyComment(ctx, f.peerID, c); err != nil || !dec.Applied {
+		t.Fatalf("the comment after its early retraction: %+v %v", dec, err)
+	}
+	if content, deleted, _ := f.row(c.ID); !deleted || content != "" {
+		t.Fatalf("the comment arriving after the snapshot: %q deleted=%v, want stored retracted", content, deleted)
+	}
+}
+
+// ADR 0108 Lifecycle: an edit replaces the current version only when it is
+// newer by signed published, then activity id, and before any edit the
+// current version is the signed Create. A first edit that sorts before the
+// Create leaves the original text; an edit later in the same microsecond
+// is ordered by the exact instant.
+func TestApplyCommentFollowUp_FirstEditOrderedAfterCreate(t *testing.T) {
+	ctx := context.Background()
+	f := newConvFx(t, "clock_timestamp() + interval '1 hour'")
+	created := time.Date(2026, 12, 9, 9, 0, 0, 123456500, time.UTC)
+	c := f.comment()
+	c.Published = created
+	if dec, err := f.svc.ApplyComment(ctx, f.peerID, c); err != nil || !dec.Applied {
+		t.Fatalf("the comment: %+v %v", dec, err)
+	}
+	alice := f.origin + "/users/alice"
+	before := f.followUp(c.ID, alice, f.grant, "Before the Create.", created.Add(-200*time.Nanosecond))
+	before.ID = f.origin + "/activities/ffffffff-ffff-4fff-bfff-ffffffffffff"
+	if ok, ref, _ := f.apply(before); !ok || ref != "" {
+		t.Fatalf("a first edit older than the Create: applied=%v refused=%q, want processed and unchanged", ok, ref)
+	}
+	if content, _, rev := f.row(c.ID); content != "Nice lighting." || rev != "" {
+		t.Fatalf("a first edit older than the Create changed the comment: %q revision %q", content, rev)
+	}
+	after := f.followUp(c.ID, alice, f.grant, "After the Create.", created.Add(200*time.Nanosecond))
+	after.ID = f.origin + "/activities/00000000-0000-4000-8000-000000000001"
+	f.apply(after)
+	if content, _, rev := f.row(c.ID); content != "After the Create." || rev != after.ID {
+		t.Fatalf("an edit later in the same microsecond: %q revision %q, want it applied", content, rev)
+	}
+	// A row stored before the Create's nanoseconds were kept is ordered by
+	// published_at, to the microsecond.
+	legacy := f.comment()
+	if dec, err := f.svc.ApplyComment(ctx, f.peerID, legacy); err != nil || !dec.Applied {
+		t.Fatalf("the legacy comment: %+v %v", dec, err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_received_post_comments SET published_seconds = NULL, published_nanos = NULL
+		 WHERE peer_id = $1 AND activity_uri = $2`, f.peerID, legacy.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _, _ := f.apply(f.followUp(legacy.ID, alice, f.grant, "Older than the legacy Create.", legacy.Published.Add(-time.Second))); !ok {
+		t.Fatal("an older edit of a legacy row must be processed")
+	}
+	if content, _, _ := f.row(legacy.ID); content != "Nice lighting." {
+		t.Fatalf("an older edit changed a legacy row: %q", content)
+	}
+	if ok, _, _ := f.apply(f.followUp(legacy.ID, alice, f.grant, "Newer than the legacy Create.", legacy.Published.Add(time.Second))); !ok {
+		t.Fatal("a newer edit of a legacy row must be processed")
+	}
+	if content, _, _ := f.row(legacy.ID); content != "Newer than the legacy Create." {
+		t.Fatalf("a newer edit did not apply to a legacy row: %q", content)
+	}
+}

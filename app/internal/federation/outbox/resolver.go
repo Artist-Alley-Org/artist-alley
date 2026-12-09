@@ -366,6 +366,13 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	if in.Verb == string(federation.ActivityCreate) && in.TargetKind == "comment" && isLocalCommentTarget(in) {
 		return r.conversationRecipients(ctx, in)
 	}
+	// conversation-1 (#1608, §16.8): an edit or a retraction of a comment
+	// whose Create was routed under conversation-1 goes to exactly the
+	// peers and grants that Create was routed under. Any other follow-up
+	// takes the v1 path below.
+	if res, routed, err := r.conversationFollowUpRecipients(ctx, in); err != nil || routed {
+		return res, err
+	}
 	// §3.9 sender-side emission refusal: restricted / embargo
 	// (and unresolved, #1525) objects require encrypted delivery.
 	// When this instance cannot encrypt at all we refuse to

@@ -893,6 +893,26 @@ type FederationReceivedPostComment struct {
 	PublishedAt       pgtype.Timestamptz `json:"published_at"`
 	LogicalDigest     string             `json:"logical_digest"`
 	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+	PublishedSeconds  *int64             `json:"published_seconds"`
+	// conversation-1 (#1608, spec v1 §16.8): with published_seconds, the Create's signed published time to the nanosecond, the comment's initial version in the edit order. NULL on a row stored before it, ordered by published_at to the microsecond.
+	PublishedNanos           *int32 `json:"published_nanos"`
+	RevisionPublishedSeconds *int64 `json:"revision_published_seconds"`
+	RevisionPublishedNanos   *int32 `json:"revision_published_nanos"`
+	// conversation-1 (#1608, spec v1 §16.8): the Update whose text the comment shows, with its signed published time to the nanosecond in revision_published_seconds and revision_published_nanos. A later Update applies only when its (published, id) is greater. NULL until the first edit.
+	RevisionActivityUri *string            `json:"revision_activity_uri"`
+	DeletedAt           pgtype.Timestamptz `json:"deleted_at"`
+	// conversation-1 (#1608, spec v1 §16.8): the sender's Delete that removed the comment, at deleted_at. The text is cleared and the comment is no longer read; a deletion is final.
+	DeletedActivityUri *string `json:"deleted_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a comment that arrived before the Create it names, for that peer, actor, original id and grant. A matching Create arriving later is stored deleted; an Update waiting for it is dropped.
+type FederationReceivedPostCommentTombstone struct {
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	OriginalActivityUri string             `json:"original_activity_uri"`
+	ActorUri            string             `json:"actor_uri"`
+	GrantActivityUri    string             `json:"grant_activity_uri"`
+	DeleteActivityUri   string             `json:"delete_activity_uri"`
+	RecordedAt          pgtype.Timestamptz `json:"recorded_at"`
 }
 
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.

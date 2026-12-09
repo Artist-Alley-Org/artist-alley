@@ -893,6 +893,26 @@ type FederationReceivedPostComment struct {
 	PublishedAt       pgtype.Timestamptz
 	LogicalDigest     string
 	ReceivedAt        pgtype.Timestamptz
+	PublishedSeconds  *int64
+	// conversation-1 (#1608, spec v1 §16.8): with published_seconds, the Create's signed published time to the nanosecond, the comment's initial version in the edit order. NULL on a row stored before it, ordered by published_at to the microsecond.
+	PublishedNanos           *int32
+	RevisionPublishedSeconds *int64
+	RevisionPublishedNanos   *int32
+	// conversation-1 (#1608, spec v1 §16.8): the Update whose text the comment shows, with its signed published time to the nanosecond in revision_published_seconds and revision_published_nanos. A later Update applies only when its (published, id) is greater. NULL until the first edit.
+	RevisionActivityUri *string
+	DeletedAt           pgtype.Timestamptz
+	// conversation-1 (#1608, spec v1 §16.8): the sender's Delete that removed the comment, at deleted_at. The text is cleared and the comment is no longer read; a deletion is final.
+	DeletedActivityUri *string
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a comment that arrived before the Create it names, for that peer, actor, original id and grant. A matching Create arriving later is stored deleted; an Update waiting for it is dropped.
+type FederationReceivedPostCommentTombstone struct {
+	PeerID              pgtype.UUID
+	OriginalActivityUri string
+	ActorUri            string
+	GrantActivityUri    string
+	DeleteActivityUri   string
+	RecordedAt          pgtype.Timestamptz
 }
 
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.

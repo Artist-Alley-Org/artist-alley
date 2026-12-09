@@ -71,6 +71,10 @@ type ConversationReceiver interface {
 	// Create in the order §16.8 gives, in one transaction that holds the
 	// peer, the grant and the received post.
 	ApplyComment(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
+	// ApplyCommentFollowUp decides and, when it can, applies an edit (an
+	// Update) or a retraction (a Delete) of a conversation comment to that
+	// comment's exact grant association only.
+	ApplyCommentFollowUp(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
 }
 
 // SetConversationReceiver wires the conversation-1 receiver (#1608). Nil
@@ -103,7 +107,7 @@ func convReject(s federation.InboxStatus, code int, msg string) *rejection {
 // failure the caller answers as unavailable.
 func (h *Handler) storedConversation(ctx context.Context, activityURI string) (bool, error) {
 	var conv bool
-	err := h.pool.db.QueryRow(ctx, `SELECT (activity_type = 'Create' AND envelope_json ? 'aa:audience')
+	err := h.pool.db.QueryRow(ctx, `SELECT (activity_type IN ('Create', 'Update', 'Delete') AND envelope_json ? 'aa:audience')
 		    OR (activity_type = 'aa:Share' AND envelope_json ? 'aa:post')
 		 FROM federation_inbox WHERE activity_uri = $1`, activityURI).Scan(&conv)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -113,17 +117,30 @@ func (h *Handler) storedConversation(ctx context.Context, activityURI string) (b
 }
 
 // admitConversation is the §16.8 admission at receipt for a conversation
-// Create. It returns nil to admit, or the terminal rejection.
+// Create, and for an edit or a retraction of a conversation comment. It
+// returns nil to admit, or the terminal rejection.
+//
+// A Create's object is its post, which must be the post of the aa:Share
+// aa:audience names. An edit's or a retraction's object is the comment's
+// Create, so only the admitted aa:Share is checked here; the comment it
+// names is bound at dispatch. An edit adds content and needs the named
+// grant live, peer-wide and at comment scope like a Create. A retraction
+// needs none of that while the grant is live or not yet applied; under a
+// grant that is no longer live it is admitted only for the exact comment
+// this receiver accepted, from the same actor, under that very grant
+// (§16.8 Retraction).
 func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) *rejection {
 	refuse := func(msg string) *rejection {
 		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity, msg)
 	}
+	followUp := federation.IsConversationCommentFollowUp(env)
+	retraction := followUp && env.Type == federation.ActivityDelete
 	audience := federation.ConversationAudience(env)
 	var shareObject string
 	err := h.pool.db.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', '') FROM federation_inbox
 		 WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'aa:Share' AND status <> 'rejected'`,
 		peerID, audience).Scan(&shareObject)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && shareObject != env.Object) {
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !followUp && shareObject != env.Object) {
 		return refuse("aa:audience names no admitted aa:Share of this peer for this post")
 	}
 	if err != nil {
@@ -141,10 +158,26 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	if err != nil {
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 	}
-	if state != "live" || (expires != nil && !expires.After(time.Now())) {
+	live := state == "live" && (expires == nil || expires.After(time.Now()))
+	if retraction {
+		if live {
+			return nil
+		}
+		var accepted bool
+		if err := h.pool.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_received_post_comments
+			 WHERE peer_id = $1 AND activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4)`,
+			peerID, env.Object, env.Actor, audience).Scan(&accepted); err != nil {
+			return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+		}
+		if !accepted {
+			return refuse("a retraction under a grant that is no longer live must name a comment this receiver accepted from the same actor under that grant")
+		}
+		return nil
+	}
+	if !live {
 		return refuse("the grant aa:audience names is not live")
 	}
-	if target != nil || objectURI != env.Object || !federation.ShareScope(scope).Covers(federation.ShareScopeComment) {
+	if target != nil || (!followUp && objectURI != env.Object) || !federation.ShareScope(scope).Covers(federation.ShareScopeComment) {
 		return refuse("the grant aa:audience names does not cover a comment on this post")
 	}
 	return nil
@@ -189,9 +222,9 @@ func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env 
 	return nil
 }
 
-// conversationComment dispatches a conversation Create to the receiver
-// and records its wait, if any. Only a plaintext delivery is in this
-// slice.
+// conversationComment dispatches a conversation Create, or an edit or a
+// retraction of a conversation comment, to the receiver and records its
+// wait, if any. Only a plaintext delivery is in this slice.
 func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	clearWait := func() {
 		_, _ = d.pool.db.Exec(ctx, `DELETE FROM federation_conversation_waits WHERE inbox_id = $1`, row.ID)
@@ -205,14 +238,25 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 		return OutcomeRejected, federation.InboxStatusConversationInvalid, uuid.UUID{},
 			fmt.Errorf("%w: an encrypted conversation delivery is not supported yet", federation.ErrConversationInvalid)
 	}
-	dec, err := d.conversation.ApplyComment(ctx, peerID, env)
+	apply := d.conversation.ApplyComment
+	if federation.IsConversationCommentFollowUp(env) {
+		apply = d.conversation.ApplyCommentFollowUp
+	}
+	dec, err := apply(ctx, peerID, env)
 	if err != nil {
 		return OutcomeFailed, "", uuid.UUID{}, err
 	}
 	switch {
 	case dec.Applied:
 		clearWait()
-		d.wakeWaiting(ctx, peerID, env.ID) // a reply may be waiting for this comment
+		switch env.Type {
+		case federation.ActivityCreate:
+			// A reply or an edit may be waiting for this comment.
+			d.wakeWaiting(ctx, peerID, env.ID)
+		case federation.ActivityDelete:
+			// An edit waiting for the deleted comment is dropped now.
+			d.wakeWaiting(ctx, peerID, env.Object)
+		}
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	case dec.Refused != "":
 		clearWait()

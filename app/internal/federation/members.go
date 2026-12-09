@@ -257,6 +257,14 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 		allowed[MemberObjectType] = true
+		// #1608, §16.8: the retraction of a comment sent under
+		// conversation-1, naming the grant that comment was sent under.
+		if _, ok := env.Extra[MemberAudience]; ok {
+			if err := validateConversationFollowUp(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberAudience] = true
+		}
 	case ActivityUpdate:
 		if _, ok := env.Extra[MemberArchivalAsset]; ok {
 			// #1575, §17.2.8: an origin's Update of its own asset's
@@ -280,6 +288,14 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 		allowed[MemberObjectType], allowed[MemberContent] = true, true
+		// #1608, §16.8: the edit of a comment sent under conversation-1,
+		// naming the grant that comment was sent under.
+		if _, ok := env.Extra[MemberAudience]; ok {
+			if err := validateConversationFollowUp(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberAudience] = true
+		}
 	case ActivityAAShare, ActivityAAUnshare, ActivityAARevokeShare:
 		share := env.Type == ActivityAAShare
 		if err := validateShareEnvelope(env, mc, share); err != nil {
@@ -1066,6 +1082,19 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		out[to] = raw
 		return nil
 	}
+	// #1608, §16.8: aa:audience, built by the delivery worker for one
+	// recipient of a comment Create, Update or Delete, is sent only under
+	// conversation-1 and never stripped.
+	copyConversationAudience := func() error {
+		if _, ok := local[MemberAudience]; !ok {
+			return nil
+		}
+		if !ConversationInEffect(has) {
+			return fmt.Errorf("%w: %w: %s is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated,
+				MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
+		}
+		return copyAs(MemberAudience, MemberAudience, true)
+	}
 	switch t {
 	case ActivityAAAssetVersion:
 		if err := copyAs(AssetVersionMemberKey, MemberArchivalAsset, true); err != nil {
@@ -1090,6 +1119,9 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		// Otherwise an author's Delete of a comment; the comment's Create
 		// is the envelope object (#1572).
 		out[MemberObjectType] = json.RawMessage(strconv.Quote(CommentObjectType))
+		if err := copyConversationAudience(); err != nil {
+			return nil, err
+		}
 	case ActivityUpdate:
 		if objectKind == "asset" {
 			// #1575: an Update of an asset's flags, its aa:asset built by
@@ -1123,6 +1155,9 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		if err := copyAs(MemberContent, MemberContent, true); err != nil {
 			return nil, err
 		}
+		if err := copyConversationAudience(); err != nil {
+			return nil, err
+		}
 	case ActivityCreate:
 		out[MemberObjectType] = json.RawMessage(strconv.Quote(CommentObjectType))
 		if err := copyAs(MemberContent, MemberContent, true); err != nil {
@@ -1134,16 +1169,8 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		if err := copyAs("in_reply_to_uri", MemberInReplyTo, false); err != nil {
 			return nil, err
 		}
-		// #1608, §16.8: aa:audience, built by the delivery worker for one
-		// recipient, is sent only under conversation-1 and never stripped.
-		if _, ok := local[MemberAudience]; ok {
-			if !ConversationInEffect(has) {
-				return nil, fmt.Errorf("%w: %w: %s is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated,
-					MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
-			}
-			if err := copyAs(MemberAudience, MemberAudience, true); err != nil {
-				return nil, err
-			}
+		if err := copyConversationAudience(); err != nil {
+			return nil, err
 		}
 	case ActivityAAShare, ActivityAAUnshare:
 		if err := copyAs("object_kind", MemberObjectKind, true); err != nil {
