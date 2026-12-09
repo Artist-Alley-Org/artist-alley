@@ -49,6 +49,13 @@
 //     needs the learned version and the old one may still be cached, the
 //     next envelope is retried a bounded number of times and every
 //     attempt's outcome is checked.
+//   - Replay: a delivery is sent again by requeueing B's own delivery row
+//     (redeliver); B's worker rebuilds and re-seals it as for any send.
+//   - Transport retry: A's inbox front (harness seam) answers the first
+//     POST of one named activity with a 503 before A's handler sees it,
+//     once (failOnceOnA); B's worker records the transient failure as
+//     usual, and its retry is brought forward with the same requeue
+//     instead of waiting out the 30 s backoff.
 
 package twostack_test
 
@@ -350,6 +357,49 @@ func (k *rotationGate) holdOnA(t *testing.T, activity string) (arrived <-chan st
 	return arr, release, timedOut
 }
 
+// failOnceOnA answers the first POST of one activity at A's inbox with
+// 503 Service Unavailable before A's handler sees it, and passes every
+// later POST unchanged. first receives that first POST's body; posts
+// counts the activity's POSTs. The front is removed when t ends.
+func (k *rotationGate) failOnceOnA(t *testing.T, activity string) (first <-chan []byte, posts *atomic.Int32) {
+	ch := make(chan []byte, 1)
+	posts = new(atomic.Int32)
+	k.a.setInboxFront(func(w http.ResponseWriter, r *http.Request, h http.Handler) {
+		body, err := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var env struct {
+			ID string `json:"id"`
+		}
+		if err == nil && json.Unmarshal(body, &env) == nil && env.ID == activity && posts.Add(1) == 1 {
+			ch <- body
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+	t.Cleanup(func() { k.a.setInboxFront(nil) })
+	return ch, posts
+}
+
+// sealedVersions is the sender and recipient key versions an envelope's
+// encryption block names (0 when absent).
+func sealedVersions(t *testing.T, body []byte) (sender, recipient int32) {
+	t.Helper()
+	var env struct {
+		Encryption *struct {
+			SenderKeyVersion    int32 `json:"sender_key_version"`
+			RecipientKeyVersion int32 `json:"recipient_key_version"`
+		} `json:"encryption"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Encryption == nil {
+		return 0, 0
+	}
+	return env.Encryption.SenderKeyVersion, env.Encryption.RecipientKeyVersion
+}
+
 func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
@@ -415,6 +465,26 @@ func TestTwoStack_KeyRotation(t *testing.T) {
 		k.wantOnA(t, p1, k.bob.uri, 1, 1, 1)
 		k.wantOnA(t, p2, k.eve.uri, 1, 1, 1)
 
+		// A replay of the in-flight Like A opened with the retained v1: B
+		// re-seals and sends it again, and A answers from the stored row.
+		// One inbox row, unchanged; no second decrypt or decrypt audit; the
+		// Like applied once.
+		openedRow := k.inboxOnA(inflight)
+		k.redeliver(inflight)
+		if n := k.countOn(k.a, `SELECT count(*) FROM federation_inbox WHERE activity_uri = $1`, inflight); n != 1 {
+			t.Fatalf("%d inbox rows after the replay", n)
+		}
+		if again := k.inboxOnA(inflight); again != openedRow || !again.opened(1) {
+			t.Fatalf("stored row after the replay: %+v, was %+v", again, openedRow)
+		}
+		if line, n := k.decryptAudit(inflight); line != "decrypted sender=1 opened_with=1" || n != 1 {
+			t.Fatalf("decrypt audit after the replay %q (%d rows)", line, n)
+		}
+		if rc, n := k.receipt(inflight); rc != "sent||encrypted=true" || n != 1 {
+			t.Fatalf("B's receipt after the replay %q (%d rows)", rc, n)
+		}
+		k.wantOnA(t, p2, k.eve.uri, 1, 1, 1)
+
 		// B has not learned the new key, so it keeps sealing to v1.
 		if v := k.mirrored(k.b, author.uri); v != 1 {
 			t.Fatalf("B caches the author's v%d before learning", v)
@@ -445,6 +515,99 @@ func TestTwoStack_KeyRotation(t *testing.T) {
 		if line, _ := k.decryptAudit(last); line != "decrypted sender=1 opened_with=2" {
 			t.Fatalf("after learning: decrypt audit %q", line)
 		}
+		k.wantOnA(t, p3, k.bob.uri, 1, 1, 1)
+
+		// A transport retry across a learned rotation. B seals eve's Like to
+		// v2; its first POST gets one 503 from A's front, so A stores
+		// nothing and B records a transient failure. A rotates to v3 and B
+		// learns it before the retry: the retry is rebuilt and sealed to v3,
+		// A opens it with v3, and the Like is applied once.
+		p4, u4 := k.postBy(author)
+		em4 := k.likeOf(k.eve, p4, u4, author)
+		retried := em4.Activity.ActivityURI
+		first, posts := k.failOnceOnA(t, retried)
+		k.record(em4, false)
+		var firstBody []byte
+		select {
+		case firstBody = <-first:
+		case <-time.After(60 * time.Second):
+			t.Fatal("B never sent the Like to be retried")
+		}
+		if sv, rv := sealedVersions(t, firstBody); sv != 1 || rv != 2 {
+			t.Fatalf("first POST sealed sender v%d, recipient v%d; want 1, 2", sv, rv)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for k.countOn(k.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+			WHERE a.activity_uri = $1 AND o.status = 'queued' AND o.attempts = 1 AND o.last_error LIKE 'HTTP 503 from %'`, retried) != 1 {
+			if time.Now().After(deadline) {
+				rc, _ := k.receipt(retried)
+				t.Fatalf("B did not record the transient failure: %q", rc)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if n := k.countOn(k.a, `SELECT count(*) FROM federation_inbox WHERE activity_uri = $1`, retried); n != 0 {
+			t.Fatalf("A stored the failed POST (%d rows)", n)
+		}
+		// Park the row (fixture, as the hold trigger does) so B's own 30 s
+		// backoff cannot send the retry before B learns v3; redeliver below
+		// brings it forward.
+		if tag, err := k.b.pool.Exec(context.Background(), `UPDATE federation_outbox SET next_attempt_at = 'infinity'
+			WHERE activity_id = (SELECT id FROM activities WHERE activity_uri = $1) AND status = 'queued'`, retried); err != nil || tag.RowsAffected() != 1 {
+			t.Fatalf("park the retried row: %v (%d rows)", err, tag.RowsAffected())
+		}
+
+		rot3, pub3 := k.rotate(k.a, author.ref)
+		if rot3.NewVersion != 3 || rot3.PreviousVersion != 2 {
+			t.Fatalf("rotation %+v, want 2 to 3", rot3)
+		}
+		if got := k.keysOf(k.a, author.ref); got != "v1:retained,v2:retained,v3:current" {
+			t.Fatalf("A's keys for the author: %s", got)
+		}
+		k.learn(k.b, author.uri, pub3, 3, 2)
+		// Until B's cache drops its v2 entry (on a NOTIFY), a new envelope
+		// may still name v2 (and opens: v2 is retained). Wait for one sealed
+		// to v3, so the retry below is sealed after B holds v3.
+		for i := 1; ; i++ {
+			probe := k.record(k.likeOf(k.bob, p3, u3, author), false)
+			if got := k.onA(probe); got != "processed" {
+				t.Fatalf("probe %d after learning v3: %s", i, got)
+			}
+			r := k.inboxOnA(probe)
+			if r.recipientVer == 3 {
+				if !r.opened(3) {
+					t.Fatalf("probe %d: A stored %+v", i, r)
+				}
+				break
+			}
+			if r.recipientVer != 2 || i == 5 {
+				t.Fatalf("probe %d after learning v3 named recipient v%d", i, r.recipientVer)
+			}
+		}
+
+		k.redeliver(retried)
+		if got := k.onA(retried); got != "processed" {
+			t.Fatalf("retried Like: %s", got)
+		}
+		if n := posts.Load(); n != 2 {
+			t.Fatalf("A's front saw %d POSTs of the retried Like; want 2 (the 503 and the retry)", n)
+		}
+		if n := k.countOn(k.a, `SELECT count(*) FROM federation_inbox WHERE activity_uri = $1`, retried); n != 1 {
+			t.Fatalf("%d inbox rows for the retried Like", n)
+		}
+		if r := k.inboxOnA(retried); !r.opened(3) || r.senderVersion != 1 || r.recipientKeyID != author.uri+"#encryption-key" {
+			t.Fatalf("retried Like: A stored %+v; want opened with v3, sender v1, the canonical key id", r)
+		}
+		if line, n := k.decryptAudit(retried); line != "decrypted sender=1 opened_with=3" || n != 1 {
+			t.Fatalf("retried Like: decrypt audit %q (%d rows)", line, n)
+		}
+		if rc, n := k.receipt(retried); !strings.HasPrefix(rc, "sent|HTTP 503 from ") || !strings.HasSuffix(rc, "|encrypted=true") || n != 1 {
+			t.Fatalf("retried Like: B's receipt %q (%d rows)", rc, n)
+		}
+		if n := k.countOn(k.b, `SELECT o.attempts FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+			WHERE a.activity_uri = $1`, retried); n != 1 {
+			t.Fatalf("retried Like: B counted %d failed attempts; want 1", n)
+		}
+		k.wantOnA(t, p4, k.eve.uri, 1, 1, 1)
 		k.wantOnA(t, p3, k.bob.uri, 1, 1, 1)
 	})
 
