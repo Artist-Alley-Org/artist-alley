@@ -170,6 +170,14 @@ func (s *Store) ListListings(limit int) []Listing {
 	return out
 }
 
+// CountListings returns how many listings the store holds, read
+// under the read lock without copying or sorting them.
+func (s *Store) CountListings() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.d.Listings)
+}
+
 // UpsertListing adds or replaces a listing by instance_url.
 // Idempotent: re-registering the same URL with a different
 // pubkey just updates the row.
