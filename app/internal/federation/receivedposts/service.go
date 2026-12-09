@@ -12,7 +12,10 @@
 //   - the aa:post snapshot of a bootstrap aa:Share, bound to the grant that
 //     aa:Share established (federation_received_posts);
 //   - a comment or reply the peer sent under the grant its aa:audience
-//     named (federation_received_post_comments).
+//     named (federation_received_post_comments), with the latest edit
+//     the peer sent for it and its final deletion, applied to that grant
+//     association only, and a deletion that arrived before its comment
+//     (federation_received_post_comment_tombstones).
 //
 // Both are written in one transaction that holds the peer, the exact
 // grant and the received post FOR SHARE, so a revoke or a downgrade (each
@@ -167,24 +170,52 @@ func (s Service) ApplyComment(ctx context.Context, peerID uuid.UUID, env *federa
 	return dec, err
 }
 
-func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
-	// 1. The peer: enabled and connected, with both profiles.
+// lockPeerLive reads the peer FOR SHARE inside tx and returns a refusal
+// unless it is enabled and connected with both profiles in its stored
+// intersection. This, not the dispatcher's earlier snapshot, decides the
+// write: a peer paused or renegotiated meanwhile is refused here.
+func lockPeerLive(ctx context.Context, tx pgx.Tx, peerID uuid.UUID) (*inbox.ConversationDecision, error) {
 	var enabled bool
 	var status string
 	var caps []string
 	err := tx.QueryRow(ctx, `SELECT enabled, status, ARRAY(SELECT jsonb_array_elements_text(capabilities))
 		 FROM federation_peers WHERE id = $1 FOR SHARE`, peerID).Scan(&enabled, &status, &caps)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return refused(federation.InboxStatusUnknownPeer, "the peer is gone"), nil
+		d := refused(federation.InboxStatusUnknownPeer, "the peer is gone")
+		return &d, nil
 	}
 	if err != nil {
-		return inbox.ConversationDecision{}, err
+		return nil, err
 	}
 	if !enabled || status != "connected" {
-		return refused(federation.InboxStatusPeerDisabled, "the peer is not enabled and connected"), nil
+		d := refused(federation.InboxStatusPeerDisabled, "the peer is not enabled and connected")
+		return &d, nil
 	}
 	if !federation.ConversationInEffect(func(t string) bool { return slices.Contains(caps, t) }) {
-		return refused(federation.InboxStatusProfileNotNegotiated, "conversation-1 is not negotiated"), nil
+		d := refused(federation.InboxStatusProfileNotNegotiated, "conversation-1 is not negotiated")
+		return &d, nil
+	}
+	return nil, nil
+}
+
+// lockCommentIdentity serializes, inside tx, everything that decides one
+// comment of one peer: its Create, its edits and its retraction (a
+// transaction-scoped advisory lock on the peer and the Create id). Every
+// writer takes the locks in one order: peer, grant, received post, this
+// identity, then the comment row, so an original and an early retraction
+// can never both miss each other.
+func lockCommentIdentity(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, createURI string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text || ' ' || $2, 0))`, peerID, createURI)
+	return err
+}
+
+func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
+	// 1. The peer: enabled and connected, with both profiles.
+	if dec, err := lockPeerLive(ctx, tx, peerID); dec != nil || err != nil {
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		return *dec, nil
 	}
 	// 2. The exact grant aa:audience names.
 	audience := federation.ConversationAudience(env)
@@ -273,13 +304,273 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	if err != nil {
 		return refused(federation.InboxStatusConversationInvalid, err.Error()), nil
 	}
+	// A Delete that arrived first, from this peer and actor, for this id,
+	// under this grant: the comment is stored already deleted (§16.8), so
+	// it is never read and no edit applies to it. The identity lock makes
+	// that Delete either committed before this read or waiting for this
+	// transaction.
+	if err := lockCommentIdentity(ctx, tx, peerID, env.ID); err != nil {
+		return inbox.ConversationDecision{}, err
+	}
+	var deletedBy *string
+	if err := tx.QueryRow(ctx, `SELECT delete_activity_uri FROM federation_received_post_comment_tombstones
+		 WHERE peer_id = $1 AND original_activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4`,
+		peerID, env.ID, env.Actor, audience).Scan(&deletedBy); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return inbox.ConversationDecision{}, err
+	}
+	if deletedBy != nil {
+		content = ""
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO federation_received_post_comments
 		 (received_post_id, peer_id, activity_uri, grant_activity_uri, actor_uri, content, parent_activity_uri,
-		  published_at, logical_digest)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		  published_at, published_seconds, published_nanos, logical_digest, deleted_at, deleted_activity_uri)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CASE WHEN $12::text IS NULL THEN NULL ELSE now() END, $12)
 		 ON CONFLICT (peer_id, activity_uri) DO NOTHING`,
-		postID, peerID, env.ID, audience, env.Actor, content, parent, env.Published, digest); err != nil {
+		postID, peerID, env.ID, audience, env.Actor, content, parent, env.Published,
+		env.Published.Unix(), int32(env.Published.Nanosecond()), digest, deletedBy); err != nil {
 		return inbox.ConversationDecision{}, fmt.Errorf("store received comment: %w", err)
+	}
+	return inbox.ConversationDecision{Applied: true}, nil
+}
+
+// ApplyCommentFollowUp decides and applies an edit (Update) or a
+// retraction (Delete) of a conversation comment (§16.8, §7.5.5) in one
+// transaction, against that comment's exact grant association only.
+//
+// Every decision is made here, under the transaction's locks, in the one
+// order every writer of a comment uses: the peer (enabled, connected, both
+// profiles), the exact grant aa:audience names, that grant's received
+// post, the comment identity (peer and Create id), then the comment row.
+// The comment must be this peer's, this actor's, accepted under this very
+// grant on this very post; anything else is refused, and nothing is ever
+// bound to another grant.
+//
+//   - An edit adds content: it needs the grant applied, live (by the
+//     database clock after its lock), peer-wide and at comment scope on a
+//     post, as for a Create. It applies only when its signed published
+//     time, to the nanosecond, then its id byte by byte, is greater than
+//     that of the version the comment shows: its last edit, or its
+//     Create; an older or equal one changes nothing. A deleted comment refuses every further edit. An edit whose
+//     comment has not arrived waits for it (awaiting_original), and is
+//     refused once a retraction of that comment was recorded.
+//   - A retraction removes the comment for that association, finally: its
+//     text is cleared and it is marked deleted, also under a grant that has
+//     since ended. One whose comment has not arrived is recorded as a
+//     tombstone only under an applied, live, peer-wide comment grant of a
+//     post, also before that grant's snapshot is stored, so the comment,
+//     if it arrives later under that grant, is stored deleted. With no
+//     applied grant and no accepted comment it is refused.
+func (s Service) ApplyCommentFollowUp(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
+	var dec inbox.ConversationDecision
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		var err error
+		dec, err = s.applyCommentFollowUp(ctx, tx, peerID, env)
+		return err
+	})
+	return dec, err
+}
+
+// receivedComment is the accepted comment a follow-up names, locked.
+type receivedComment struct {
+	postID       uuid.UUID
+	createID     string
+	actor, grant string
+	deleted      bool
+	// The Create's signed published time: to the nanosecond when stored,
+	// else (a row stored before the columns) publishedAt, to the
+	// microsecond.
+	pubSeconds  *int64
+	pubNanos    *int32
+	publishedAt time.Time
+	revSeconds  *int64
+	revNanos    *int32
+	revActivity *string
+}
+
+// lockReceivedComment reads the comment this peer delivered with the
+// Create id createURI, FOR UPDATE inside tx.
+func lockReceivedComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, createURI string) (receivedComment, bool, error) {
+	c := receivedComment{createID: createURI}
+	err := tx.QueryRow(ctx, `SELECT received_post_id, actor_uri, grant_activity_uri, deleted_at IS NOT NULL,
+		        published_seconds, published_nanos, published_at,
+		        revision_published_seconds, revision_published_nanos, revision_activity_uri
+		 FROM federation_received_post_comments WHERE peer_id = $1 AND activity_uri = $2 FOR UPDATE`,
+		peerID, createURI).Scan(&c.postID, &c.actor, &c.grant, &c.deleted, &c.pubSeconds, &c.pubNanos, &c.publishedAt,
+		&c.revSeconds, &c.revNanos, &c.revActivity)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return receivedComment{}, false, nil
+	}
+	return c, err == nil, err
+}
+
+// tombstoned reports whether a retraction of createURI was recorded for
+// this peer, actor and grant before the comment arrived.
+func tombstoned(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, createURI, actor, grant string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_received_post_comment_tombstones
+		 WHERE peer_id = $1 AND original_activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4)`,
+		peerID, createURI, actor, grant).Scan(&ok)
+	return ok, err
+}
+
+// editAfter reports whether an edit published at (seconds, nanos) with id
+// comes after the version a comment shows (ADR 0108 Lifecycle: newer by
+// signed published, then by activity id byte by byte). The version shown
+// is the last applied edit, or, before any edit, the comment's Create
+// itself: a first edit that sorts before its Create changes nothing. The
+// Create's time is compared to the nanosecond when it was stored so; a
+// row stored before that compares at the microsecond its published_at
+// keeps, the edit's time truncated to match.
+func editAfter(c receivedComment, seconds int64, nanos int32, id string) bool {
+	curSeconds, curNanos, curID := int64(0), int32(0), ""
+	switch {
+	case c.revSeconds != nil && c.revNanos != nil && c.revActivity != nil:
+		curSeconds, curNanos, curID = *c.revSeconds, *c.revNanos, *c.revActivity
+	case c.pubSeconds != nil && c.pubNanos != nil:
+		curSeconds, curNanos, curID = *c.pubSeconds, *c.pubNanos, c.createID
+	default:
+		pub := c.publishedAt.UTC()
+		curSeconds, curNanos, curID = pub.Unix(), int32(pub.Nanosecond()), c.createID
+		nanos -= nanos % 1000
+	}
+	if seconds != curSeconds {
+		return seconds > curSeconds
+	}
+	if nanos != curNanos {
+		return nanos > curNanos
+	}
+	return id > curID
+}
+
+func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
+	retraction := env.Type == federation.ActivityDelete
+	// The peer, current and authoritative for this write.
+	if dec, err := lockPeerLive(ctx, tx, peerID); dec != nil || err != nil {
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		return *dec, nil
+	}
+	// The exact grant aa:audience names.
+	audience := federation.ConversationAudience(env)
+	g, applied, err := lockGrant(ctx, tx, peerID, audience)
+	if err != nil {
+		return inbox.ConversationDecision{}, err
+	}
+	if !applied && !retraction {
+		st, err := inboxState(ctx, tx, peerID, audience, string(federation.ActivityAAShare))
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		if st == "pending" {
+			return waiting("awaiting_grant", audience), nil
+		}
+	}
+	if !applied {
+		return refused(federation.InboxStatusAudienceRefused, "aa:audience names no applied grant of this peer"), nil
+	}
+	if g.kind != string(federation.ShareObjectKindPost) {
+		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not a grant of a post"), nil
+	}
+	peerWideComment := g.target == nil && g.scope.Covers(federation.ShareScopeComment)
+	if !retraction {
+		if !g.live {
+			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), nil
+		}
+		if !peerWideComment {
+			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not peer-wide at comment scope"), nil
+		}
+	}
+	// That grant's received post, the only post its comments are on.
+	var postID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM federation_received_posts
+		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3 FOR SHARE`,
+		peerID, audience, g.objectURI).Scan(&postID)
+	hasPost := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return inbox.ConversationDecision{}, err
+	}
+	// The comment identity, then the comment.
+	if err := lockCommentIdentity(ctx, tx, peerID, env.Object); err != nil {
+		return inbox.ConversationDecision{}, err
+	}
+	c, found, err := lockReceivedComment(ctx, tx, peerID, env.Object)
+	if err != nil {
+		return inbox.ConversationDecision{}, err
+	}
+	if found && (c.actor != env.Actor || c.grant != audience || !hasPost || c.postID != postID) {
+		return refused(federation.InboxStatusConversationInvalid, "the follow-up names a comment of another actor, grant or post"), nil
+	}
+	if retraction {
+		return applyRetraction(ctx, tx, peerID, env, audience, g, peerWideComment, c, found)
+	}
+	return applyEdit(ctx, tx, peerID, env, audience, c, found)
+}
+
+func applyEdit(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, audience string, c receivedComment, found bool) (inbox.ConversationDecision, error) {
+	var content string
+	if err := jsonString(env.Extra[federation.MemberContent], &content); err != nil {
+		return refused(federation.InboxStatusConversationInvalid, "content is not a string"), nil
+	}
+	if !found {
+		gone, err := tombstoned(ctx, tx, peerID, env.Object, env.Actor, audience)
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		if gone {
+			return refused(federation.InboxStatusConversationInvalid, "the edited comment was retracted"), nil
+		}
+		st, err := inboxState(ctx, tx, peerID, env.Object, string(federation.ActivityCreate))
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		if st == "rejected" || st == "failed" {
+			return refused(federation.InboxStatusConversationInvalid, "the edited comment was refused"), nil
+		}
+		return waiting("awaiting_original", env.Object), nil
+	}
+	if c.deleted {
+		return refused(federation.InboxStatusConversationInvalid, "the edited comment was retracted"), nil
+	}
+	seconds, nanos := env.Published.Unix(), int32(env.Published.Nanosecond())
+	if !editAfter(c, seconds, nanos, env.ID) {
+		return inbox.ConversationDecision{Applied: true}, nil // an older or equal edit changes nothing
+	}
+	if _, err := tx.Exec(ctx, `UPDATE federation_received_post_comments
+		 SET content = $3, revision_published_seconds = $4, revision_published_nanos = $5, revision_activity_uri = $6
+		 WHERE peer_id = $1 AND activity_uri = $2 AND deleted_at IS NULL`,
+		peerID, env.Object, content, seconds, nanos, env.ID); err != nil {
+		return inbox.ConversationDecision{}, fmt.Errorf("apply received comment edit: %w", err)
+	}
+	return inbox.ConversationDecision{Applied: true}, nil
+}
+
+func applyRetraction(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, audience string, g grantRow, peerWideComment bool, c receivedComment, found bool) (inbox.ConversationDecision, error) {
+	if found {
+		if c.deleted {
+			return inbox.ConversationDecision{Applied: true}, nil // final already
+		}
+		if _, err := tx.Exec(ctx, `UPDATE federation_received_post_comments
+			 SET content = '', deleted_at = now(), deleted_activity_uri = $3
+			 WHERE peer_id = $1 AND activity_uri = $2 AND deleted_at IS NULL`,
+			peerID, env.Object, env.ID); err != nil {
+			return inbox.ConversationDecision{}, fmt.Errorf("apply received comment retraction: %w", err)
+		}
+		return inbox.ConversationDecision{Applied: true}, nil
+	}
+	// Not arrived yet (§16.8: a Delete waits for nothing): recorded under
+	// an applied, live, peer-wide comment grant of a post, whether or not
+	// that grant's snapshot is stored yet; the snapshot is a Create's
+	// prerequisite, not a retraction's. Under a grant that ended, a
+	// retraction removes only a comment this receiver already accepted.
+	if !g.live || !peerWideComment {
+		return refused(federation.InboxStatusAudienceRefused, "a retraction of a comment not received is recorded only under a live grant of a post"), nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO federation_received_post_comment_tombstones
+		 (peer_id, original_activity_uri, actor_uri, grant_activity_uri, delete_activity_uri)
+		 VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
+		peerID, env.Object, env.Actor, audience, env.ID); err != nil {
+		return inbox.ConversationDecision{}, fmt.Errorf("record received comment tombstone: %w", err)
 	}
 	return inbox.ConversationDecision{Applied: true}, nil
 }

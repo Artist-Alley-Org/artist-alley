@@ -219,6 +219,27 @@ func validateConversationCreate(env *Envelope, mc MemberContext) error {
 	return nil
 }
 
+// validateConversationFollowUp checks an Update or a Delete of a comment
+// carrying aa:audience (§16.8): the profile in effect, actor and id on the
+// sender's origin, and aa:audience an activity URI on the sender's origin
+// other than the activity's own id or its object. The comment members (the
+// object the comment's Create id on the actor's origin, object_type
+// "Note", an edit's content) were checked by the §7.5.5 rule before this.
+func validateConversationFollowUp(env *Envelope, mc MemberContext) error {
+	if !ConversationInEffect(mc.Negotiated) {
+		return fmt.Errorf("%w: %s needs %s and %s", ErrProfileNotNegotiated, MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
+	}
+	origin := originOf(env.Actor)
+	if !conversationURI(env.Actor, origin, actorPathRE) || !IsActivityURIOn(env.ID, origin) || !IsActivityURIOn(env.Object, origin) {
+		return fmt.Errorf("%w: actor, id and the comment's Create must be on the sender origin", ErrConversationInvalid)
+	}
+	audience, err := memberString(env.Extra[MemberAudience], MemberAudience)
+	if err != nil || !IsActivityURIOn(audience, origin) || audience == env.ID || audience == env.Object {
+		return fmt.Errorf("%w: %s must be an aa:Share activity URI on the sender origin", ErrConversationInvalid, MemberAudience)
+	}
+	return nil
+}
+
 // ConversationAudience returns a delivery's aa:audience, or "" when it
 // carries none.
 func ConversationAudience(env *Envelope) string {
@@ -241,10 +262,30 @@ func IsBootstrapShare(env *Envelope) bool {
 }
 
 // IsConversationActivity reports whether env is an activity of this
-// profile's first slice: a bootstrap aa:Share or a conversation Create.
-// A repeat of one is verified in full and compared (§16.8 Repeated id).
+// profile that the receiver applies: a bootstrap aa:Share, a conversation
+// Create, or an edit or retraction of such a comment. A repeat of one is
+// verified in full and compared (§16.8 Repeated id).
 func IsConversationActivity(env *Envelope) bool {
-	return IsBootstrapShare(env) || IsConversationCreate(env)
+	return IsBootstrapShare(env) || IsConversationCreate(env) || IsConversationCommentFollowUp(env)
+}
+
+// IsConversationCommentFollowUp reports whether env is a conversation-1
+// edit or retraction of a comment: an Update or a Delete with
+// object_type "Note" carrying aa:audience. Its object is the comment's
+// Create id.
+func IsConversationCommentFollowUp(env *Envelope) bool {
+	if env.Type != ActivityUpdate && env.Type != ActivityDelete {
+		return false
+	}
+	if _, ok := env.Extra[MemberAudience]; !ok {
+		return false
+	}
+	raw, ok := env.Extra[MemberObjectType]
+	if !ok {
+		return false
+	}
+	ot, err := memberString(raw, MemberObjectType)
+	return err == nil && ot == CommentObjectType
 }
 
 // IsConversationCreate reports whether env is a conversation-1 comment

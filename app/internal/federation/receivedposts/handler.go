@@ -122,6 +122,7 @@ func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPo
 			rows, err := tx.Query(ctx, `SELECT activity_uri, actor_uri, content, parent_activity_uri, published_at
 				 FROM federation_received_post_comments
 				 WHERE received_post_id = $1 AND peer_id = $2 AND grant_activity_uri = $3
+				   AND deleted_at IS NULL
 				 ORDER BY published_at, activity_uri`, p.id, p.peerID, p.grantURI)
 			if err != nil {
 				return err

@@ -178,3 +178,85 @@ func TestConversationLogicalDigest(t *testing.T) {
 		t.Fatal("other addressing kept the logical digest")
 	}
 }
+
+// commentFollowUp is an edit (content set) or a retraction of the comment
+// convCreate delivered, under aa:audience.
+func commentFollowUp(t *testing.T, typ ActivityType, audience string) *Envelope {
+	env := &Envelope{Context: ContextV1, Type: typ, ID: convOrigin + "/activities/5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c",
+		Actor: convAlice, Published: time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC), Object: convCreate,
+		Extra: map[string]json.RawMessage{MemberObjectType: rawJSON(t, "Note"), MemberAudience: rawJSON(t, audience)}}
+	if typ == ActivityUpdate {
+		env.Extra[MemberContent] = rawJSON(t, "Nice lighting, and the shadows.")
+	}
+	return env
+}
+
+func TestValidateMembers_ConversationCommentFollowUp(t *testing.T) {
+	both := convMC(ProfileShareLifecycle1, ProfileConversation1)
+	for _, typ := range []ActivityType{ActivityUpdate, ActivityDelete} {
+		env := commentFollowUp(t, typ, convShare)
+		if !IsConversationCommentFollowUp(env) || !IsConversationActivity(env) {
+			t.Fatalf("%s with aa:audience is not classified as a conversation follow-up", typ)
+		}
+		if err := ValidateMembers(env, both); err != nil {
+			t.Fatalf("%s refused under the profile: %v", typ, err)
+		}
+		if err := ValidateMembers(commentFollowUp(t, typ, convShare), convMC(ProfileShareLifecycle1)); !errors.Is(err, ErrProfileNotNegotiated) {
+			t.Fatalf("%s without conversation-1: %v", typ, err)
+		}
+		if err := ValidateMembers(commentFollowUp(t, typ, "https://studio-c.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"), both); !errors.Is(err, ErrConversationInvalid) {
+			t.Fatalf("%s with aa:audience off the sender origin: %v", typ, err)
+		}
+		if err := ValidateMembers(commentFollowUp(t, typ, convCreate), both); !errors.Is(err, ErrConversationInvalid) {
+			t.Fatalf("%s whose aa:audience is its own object: %v", typ, err)
+		}
+		plain := commentFollowUp(t, typ, convShare)
+		delete(plain.Extra, MemberAudience)
+		if IsConversationCommentFollowUp(plain) || IsConversationActivity(plain) {
+			t.Fatalf("a v1 %s is classified as a conversation follow-up", typ)
+		}
+		if err := ValidateMembers(plain, convMC(ProfileShareLifecycle1)); err != nil {
+			t.Fatalf("a v1 %s of a comment changed: %v", typ, err)
+		}
+	}
+	// An edit still needs its content, under the profile too.
+	noContent := commentFollowUp(t, ActivityUpdate, convShare)
+	delete(noContent.Extra, MemberContent)
+	if err := ValidateMembers(noContent, both); err == nil {
+		t.Fatal("an edit without content was admitted")
+	}
+}
+
+func TestWireMembers_ConversationCommentFollowUp(t *testing.T) {
+	has := func(tokens ...string) func(string) bool {
+		return func(tok string) bool {
+			for _, x := range tokens {
+				if x == tok {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	for _, typ := range []ActivityType{ActivityUpdate, ActivityDelete} {
+		local := map[string]any{"object_type": "Note", "target_post_id": "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+			"create_activity_uri": convCreate, MemberAudience: convShare}
+		if typ == ActivityUpdate {
+			local["content"] = "Nice lighting, and the shadows."
+		}
+		out, err := WireMembers(typ, "comment", rawJSON(t, local), has(ProfileShareLifecycle1, ProfileConversation1))
+		if err != nil || string(out[MemberAudience]) != `"`+convShare+`"` || string(out[MemberObjectType]) != `"Note"` {
+			t.Fatalf("%s: aa:audience not projected under the profile: %v %v", typ, out, err)
+		}
+		if _, leaked := out["target_post_id"]; leaked {
+			t.Fatalf("%s: a local payload key went on the wire: %v", typ, out)
+		}
+		if _, err := WireMembers(typ, "comment", rawJSON(t, local), has(ProfileShareLifecycle1)); !errors.Is(err, ErrNotFederated) {
+			t.Fatalf("%s: aa:audience without the profile must be refused, never stripped: %v", typ, err)
+		}
+		delete(local, MemberAudience)
+		if out, err := WireMembers(typ, "comment", rawJSON(t, local), has(ProfileShareLifecycle1)); err != nil || out[MemberAudience] != nil {
+			t.Fatalf("a v1 %s changed: %v %v", typ, out, err)
+		}
+	}
+}

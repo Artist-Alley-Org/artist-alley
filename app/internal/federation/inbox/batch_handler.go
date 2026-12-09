@@ -309,7 +309,7 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	}
 
 	// INSERT (idempotent via UNIQUE on activity_uri).
-	if federation.IsConversationCreate(env) {
+	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) {
 		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
 			if rej.status == federation.InboxStatusError {
 				return batchResult{}, fmt.Errorf("admit %s: %s", activityURI, rej.message)

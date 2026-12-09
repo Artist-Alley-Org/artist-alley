@@ -327,6 +327,11 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 		if isAssetWithdrawal(env) {
 			return d.assetWithdrawal(ctx, env, peerID)
 		}
+		// #1608, §16.8: the retraction of a conversation comment, applied
+		// to that comment's grant association only, never locally.
+		if federation.IsConversationCommentFollowUp(env) {
+			return d.conversationComment(ctx, env, peerID, row)
+		}
 		if d.social == nil {
 			return OutcomeFailed, "", uuid.UUID{}, errors.New("DeleteHandler: SocialPoster not wired")
 		}
@@ -367,6 +372,11 @@ func UpdateHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 		if isAssetFlagUpdate(env) {
 			return d.assetFlagUpdate(ctx, env, peerID)
+		}
+		// #1608, §16.8: the edit of a conversation comment, applied to
+		// that comment's grant association only, never locally.
+		if federation.IsConversationCommentFollowUp(env) {
+			return d.conversationComment(ctx, env, peerID, row)
 		}
 		if d.social == nil {
 			return OutcomeFailed, "", uuid.UUID{}, errors.New("UpdateHandler: SocialPoster not wired")

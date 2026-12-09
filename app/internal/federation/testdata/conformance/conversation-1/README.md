@@ -9,7 +9,8 @@ and not frozen (v1.md *Implementation status* S5).
 implementation gate must show. Nothing in `conformance_test.go` or any
 other test reads this directory. The reference implementation has an
 unreleased first slice (v1.md *Implementation status* S5) whose own tests
-cover the bootstrap, comments and replies, but not through these files.
+cover the bootstrap, comments and replies, and the edit and retraction of a
+comment, but not through these files.
 
 All hosts are synthetic. `studio-a.example` is the post's origin and the
 sender. `studio-b.example` is the receiver. Envelopes are the logical
@@ -38,7 +39,8 @@ to verify under v1.md §5. Every delivery is signed separately, because
 - `snapshots`: the `aa:post` snapshots held, each with its `post` and the
   `grant` it is associated with.
 - `stored_activities`: activities already stored, each with `id`, `type`,
-  `object`, `associations` (the grant ids) and `logical_digest`.
+  `object`, `associations` (the grant ids) and `logical_digest`, and the
+  signed `actor` where a retraction depends on it.
 
 `expected` holds:
 
@@ -69,3 +71,6 @@ encryption wrapper removed.
 | `reject_invalid_audience.json` | an `aa:audience` off the sender's origin |
 | `reject_unadmitted_share.json` | an `aa:audience` naming no admitted `aa:Share`, refused as a singleton and as a batch entry |
 | `reject_conflicting_duplicate.json` | a repeated `id` with different logical content, which changes nothing stored |
+| `accept_comment_edit.json` | an `Update` of a comment, under the grant the comment was accepted under, applied to that association only |
+| `accept_comment_retraction_after_revoke.json` | the exact `Delete` of an accepted comment after its grant was revoked, admitted by the Retraction rule |
+| `reject_retraction_other_audience.json` | a `Delete` of an accepted comment whose `aa:audience` is another, ended grant, refused as a singleton and as a batch entry |
