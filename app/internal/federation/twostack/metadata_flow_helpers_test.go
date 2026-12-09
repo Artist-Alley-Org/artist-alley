@@ -23,10 +23,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
-	apphttp "github.com/Artist-Alley-Org/artist-alley/app/internal/http"
 )
 
 // flowGate is one direction of the gate: a is the SOURCE and b the
@@ -101,25 +99,15 @@ func newFlowGate(t *testing.T, dir string) *flowGate {
 	return g
 }
 
-// workers is one Server.Run of an instance, stopped by stop (cancel and
-// a bounded wait). stop is idempotent and registered as a cleanup, so it
-// runs before the cluster removes its peers.
+// workers is one Server.Run of an instance (cluster.start), stopped by
+// stop (cancel and a bounded wait). stop is idempotent and registered as a
+// cleanup, so it runs before the cluster removes its peers.
 type workers struct {
 	t      *testing.T
 	in     *instance
 	cancel context.CancelFunc
 	done   chan struct{}
 	once   sync.Once
-}
-
-func (g *flowGate) start(in *instance) *workers {
-	g.t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	w := &workers{t: g.t, in: in, cancel: cancel, done: make(chan struct{})}
-	srv := in.srv
-	go func() { _ = srv.Run(ctx); close(w.done) }()
-	g.t.Cleanup(w.stop)
-	return w
 }
 
 func (w *workers) stop() {
@@ -131,29 +119,6 @@ func (w *workers) stop() {
 			w.t.Errorf("%s: workers did not stop", w.in.name)
 		}
 	})
-}
-
-// rebuild replaces in's stopped server with a fresh, NOT running one on
-// the same database, storage root, URL (the same TLS endpoint) and so
-// the same identity. Server.Run is not restartable once shut down.
-func (g *flowGate) rebuild(in *instance) {
-	g.t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for in.pool.Stat().AcquiredConns() != 0 {
-		if time.Now().After(deadline) {
-			g.t.Fatalf("%s: %d connections still held after the workers stopped", in.name, in.pool.Stat().AcquiredConns())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	in.srv.Close()
-	s, err := apphttp.New(config.Config{StorageBackend: "fs", StorageFSRoot: in.root, HTTPAddr: "127.0.0.1:0"}, g.logger, in.pool, "twostack")
-	if err != nil {
-		g.t.Fatalf("%s: New: %v", in.name, err)
-	}
-	g.t.Cleanup(s.Close)
-	in.srv = s
-	h := s.Handler()
-	in.handler.Store(&h)
 }
 
 // srcAPI calls the source's real API as its admin, requiring want.

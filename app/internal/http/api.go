@@ -85,6 +85,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/p2p"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedposts"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/remote"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/shares"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/userkeys"
@@ -204,6 +205,7 @@ type apiServer struct {
 	casFetch          *casfetch.Client        // #72 receiver; authorised by inboundGrants (#1571)
 	assetIngest       *assetingest.Worker     // #1574 receiver: aa:AssetVersion from the inbox, imports in the background
 	receivedAssets    *receivedassets.Handler // #1574 view: received records, grant-gated, never local assets
+	receivedPosts     *receivedposts.Handler  // #1608 view: received post snapshots and conversation, grant-gated
 	inboundGrants     *inboundgrants.Store    // #1571 receiver grant record
 	inboxDispatcher   *inbox.Dispatcher
 	outboxDispatcher  *outbox.Dispatcher
@@ -1598,6 +1600,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// with archival-1 and original-transfer-1, which no production peer
 	// has yet.
 	s.outboxDelivery.SetAssetVersionMember(assetsend.Source{Pool: pool}.Member)
+	// #1608 (proposed conversation-1, not advertised): aa:post on a post's
+	// aa:Share and aa:audience on a routed comment, built at send.
+	s.outboxDelivery.SetConversationMembers(outbox.ConversationSource{Pool: pool, Sensitivity: outboxSensitivityLookup(pool)}.Members)
 	// #1575: an asset Delete's aa:tombstone, likewise, from its last sealed
 	// version, after the peer's announcement was delivered.
 	s.outboxDelivery.SetAssetWithdrawalMember(assetsend.Source{Pool: pool}.Tombstone)
@@ -1681,6 +1686,11 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// page), never as a local asset; the original only under a grant that
 	// carries the original-file permission (receivedassets rule.go).
 	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg)}
+	// #1608 (proposed conversation-1, not advertised): received post
+	// snapshots and their conversation, each bound to its exact grant,
+	// read only under that live grant.
+	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool}}
+	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool})
 	// Phase 1.22.I-e per-recipient encryption hooks. A delivery
 	// is encrypted when the peer negotiated E2E (e2e-encrypted +
 	// nacl-box + x25519, all in KnownCapabilities since I-f) and
@@ -2251,6 +2261,8 @@ func newOutboxDispatcher(pool *pgxpool.Pool, cacheReg *cache.Registry, peers *pe
 		func(ctx context.Context, peerID uuid.UUID, reason outbox.SkippedReason, verb string) {
 			auditRec.FederationEmissionSkippedForPeer(ctx, peerID.String(), string(reason), verb)
 		})
+	// #1608: the commented post's tier for the conversation-1 branch.
+	resolver.SetConversationSensitivity(outboxSensitivityLookup(pool))
 	d := outbox.NewDispatcher(outbox.DefaultDispatcherConfig(), pool, resolver, logger)
 	d.SetSkippedAudit(auditRec.EmissionSkipped)
 	d.SetVisibilityLookup(outboxVisibilityLookup(pool))
@@ -3568,6 +3580,15 @@ func (s *apiServer) ListFederationTransferEvents(ctx context.Context, req openap
 
 func (s *apiServer) ListAdminReceivedAssets(ctx context.Context, req openapi.ListAdminReceivedAssetsRequestObject) (openapi.ListAdminReceivedAssetsResponseObject, error) {
 	return s.receivedAssets.ListAdminReceivedAssets(ctx, req)
+}
+
+// #1608 received posts (federation/receivedposts, proposed conversation-1).
+func (s *apiServer) ListReceivedPosts(ctx context.Context, req openapi.ListReceivedPostsRequestObject) (openapi.ListReceivedPostsResponseObject, error) {
+	return s.receivedPosts.ListReceivedPosts(ctx, req)
+}
+
+func (s *apiServer) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPostRequestObject) (openapi.GetReceivedPostResponseObject, error) {
+	return s.receivedPosts.GetReceivedPost(ctx, req)
 }
 
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {

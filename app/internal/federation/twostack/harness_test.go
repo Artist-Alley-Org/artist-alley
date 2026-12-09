@@ -187,6 +187,43 @@ func (in *instance) setInboxFront(f func(http.ResponseWriter, *http.Request, htt
 	in.inboxFront.Store(&f)
 }
 
+// start runs in's production workers (one Server.Run) until stopped or
+// the test ends.
+func (c *cluster) start(in *instance) *workers {
+	c.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &workers{t: c.t, in: in, cancel: cancel, done: make(chan struct{})}
+	srv := in.srv
+	go func() { _ = srv.Run(ctx); close(w.done) }()
+	c.t.Cleanup(w.stop)
+	return w
+}
+
+// rebuild replaces in's stopped server with a fresh, NOT running one on
+// the same database, storage root, URL (the same TLS endpoint) and so
+// the same identity, with the production wiring of boot: a process
+// restart. Server.Run is not restartable once shut down (its Shutdown
+// leaves the http.Server closed).
+func (c *cluster) rebuild(in *instance) {
+	c.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for in.pool.Stat().AcquiredConns() != 0 {
+		if time.Now().After(deadline) {
+			c.t.Fatalf("%s: %d connections still held after the workers stopped", in.name, in.pool.Stat().AcquiredConns())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	in.srv.Close()
+	s, err := apphttp.New(config.Config{StorageBackend: "fs", StorageFSRoot: in.root, HTTPAddr: "127.0.0.1:0"}, c.logger, in.pool, "twostack")
+	if err != nil {
+		c.t.Fatalf("%s: New: %v", in.name, err)
+	}
+	c.t.Cleanup(s.Close)
+	in.srv = s
+	h := s.Handler()
+	in.handler.Store(&h)
+}
+
 func (in *instance) setFront(f func(http.ResponseWriter, *http.Request, http.Handler)) {
 	if f == nil {
 		in.front.Store(nil)

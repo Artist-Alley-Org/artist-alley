@@ -158,6 +158,21 @@ func ShareHandler(d *Dispatcher) HandlerFn {
 			return OutcomeFailed, "", uuid.UUID{}, err
 		}
 		d.logShare(ctx, "inbox.share.applied", env, res)
+		// #1608, §16.8: the bootstrap snapshot is bound to the grant this
+		// aa:Share established, and only once that grant is applied and
+		// live (the receiver checks; repeating it changes nothing).
+		if _, ok := env.Extra[federation.MemberPost]; ok && d.conversation != nil {
+			if err := d.conversation.StoreSnapshot(ctx, peerID, env); err != nil {
+				return OutcomeFailed, "", uuid.UUID{}, err
+			}
+		}
+		// #1608: a conversation activity waiting for this grant or its
+		// snapshot is looked at again now, and so is one delivered under
+		// the grant this one supersedes, which has just ended.
+		d.wakeWaiting(ctx, peerID, env.ID)
+		if m.supersedes != "" {
+			d.wakeWaiting(ctx, peerID, m.supersedes)
+		}
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }
@@ -192,6 +207,9 @@ func UnshareHandler(d *Dispatcher) HandlerFn {
 			return OutcomeFailed, "", uuid.UUID{}, err
 		}
 		d.logShare(ctx, "inbox.unshare.applied", env, res)
+		// #1608: a conversation activity waiting under the grant this
+		// ends is looked at again now, and refused.
+		d.wakeWaiting(ctx, peerID, m.revokes)
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	}
 }

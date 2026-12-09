@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Kenneth Blossom
+
+package federation
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	convOrigin = "https://studio-a.example"
+	convPost   = convOrigin + "/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	convShare  = convOrigin + "/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+	convCreate = convOrigin + "/activities/3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a"
+	convAlice  = convOrigin + "/users/alice"
+)
+
+func convSnapshot() map[string]any {
+	return map[string]any{"id": convPost, "attributedTo": convAlice, "published": "2026-12-08T09:00:00Z",
+		"updated": "2026-12-08T09:00:00Z", "title": "Harbour", "description": "Lighting pass.",
+		"sensitivity": "public", "commentsEnabled": true}
+}
+
+func rawJSON(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func convMC(tokens ...string) MemberContext {
+	return MemberContext{
+		Negotiated: func(tok string) bool {
+			for _, x := range tokens {
+				if x == tok {
+					return true
+				}
+			}
+			return false
+		},
+		Applied:     func(ActivityType) bool { return true },
+		LocalOrigin: "https://studio-b.example",
+	}
+}
+
+func bootstrapShare(t *testing.T, snap map[string]any) *Envelope {
+	return &Envelope{Context: ContextV1, Type: ActivityAAShare, ID: convShare, Actor: convAlice,
+		Published: time.Date(2026, 12, 8, 9, 30, 0, 0, time.UTC), Object: convPost,
+		Extra: map[string]json.RawMessage{
+			MemberObjectKind: rawJSON(t, "post"), MemberTargetPeer: rawJSON(t, "https://studio-b.example"),
+			MemberScope: rawJSON(t, "comment"), MemberPost: rawJSON(t, snap),
+		}}
+}
+
+func conversationCreate(t *testing.T, audience string) *Envelope {
+	return &Envelope{Context: ContextV1, Type: ActivityCreate, ID: convCreate, Actor: convAlice,
+		Published: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC), Object: convPost,
+		Extra: map[string]json.RawMessage{
+			MemberObjectType: rawJSON(t, "Note"), MemberContent: rawJSON(t, "Nice lighting."),
+			MemberAudience: rawJSON(t, audience),
+		}}
+}
+
+func TestParsePostSnapshot(t *testing.T) {
+	if _, err := ParsePostSnapshot(rawJSON(t, convSnapshot()), convPost, convOrigin); err != nil {
+		t.Fatalf("valid snapshot refused: %v", err)
+	}
+	bad := map[string]func(map[string]any){
+		"extra key":           func(m map[string]any) { m["extra"] = 1 },
+		"missing key":         func(m map[string]any) { delete(m, "updated") },
+		"id is not object":    func(m map[string]any) { m["id"] = convOrigin + "/posts/00000000-0000-4000-8000-000000000000" },
+		"author off origin":   func(m map[string]any) { m["attributedTo"] = "https://studio-c.example/users/eve" },
+		"updated before":      func(m map[string]any) { m["updated"] = "2026-12-07T09:00:00Z" },
+		"not UTC":             func(m map[string]any) { m["published"] = "2026-12-08T09:00:00+01:00" },
+		"title too long":      func(m map[string]any) { m["title"] = strings.Repeat("x", PostSnapshotTitleMaxRunes+1) },
+		"unknown sensitivity": func(m map[string]any) { m["sensitivity"] = "embargo" },
+		"comments not bool":   func(m map[string]any) { m["commentsEnabled"] = "yes" },
+		"comments as number":  func(m map[string]any) { m["commentsEnabled"] = 1 },
+		"title as number":     func(m map[string]any) { m["title"] = 7 },
+		"description as bool": func(m map[string]any) { m["description"] = false },
+		"sensitivity as list": func(m map[string]any) { m["sensitivity"] = []string{"public"} },
+	}
+	// JSON null for every required scalar: Go's decoder would read it as
+	// "" or false, so each is refused by its exact JSON type.
+	for _, k := range []string{"id", "attributedTo", "published", "updated", "title", "description", "sensitivity", "commentsEnabled"} {
+		bad["null "+k] = func(m map[string]any) { m[k] = nil }
+	}
+	for name, mutate := range bad {
+		m := convSnapshot()
+		mutate(m)
+		if _, err := ParsePostSnapshot(rawJSON(t, m), convPost, convOrigin); !errors.Is(err, ErrConversationInvalid) {
+			t.Errorf("%s: got %v, want conversation_invalid", name, err)
+		}
+	}
+}
+
+func TestValidateMembers_Conversation(t *testing.T) {
+	both := convMC(ProfileShareLifecycle1, ProfileConversation1)
+	if err := ValidateMembers(bootstrapShare(t, convSnapshot()), both); err != nil {
+		t.Fatalf("bootstrap refused under the profile: %v", err)
+	}
+	if err := ValidateMembers(bootstrapShare(t, convSnapshot()), convMC(ProfileShareLifecycle1)); !errors.Is(err, ErrProfileNotNegotiated) {
+		t.Fatalf("bootstrap without conversation-1: %v", err)
+	}
+	withAudience := bootstrapShare(t, convSnapshot())
+	withAudience.Extra[MemberAudience] = rawJSON(t, convShare)
+	if err := ValidateMembers(withAudience, both); !errors.Is(err, ErrConversationInvalid) {
+		t.Fatalf("a bootstrap carrying aa:audience: %v", err)
+	}
+	if err := ValidateMembers(conversationCreate(t, convShare), both); err != nil {
+		t.Fatalf("comment refused under the profile: %v", err)
+	}
+	if err := ValidateMembers(conversationCreate(t, convShare), convMC(ProfileShareLifecycle1)); !errors.Is(err, ErrProfileNotNegotiated) {
+		t.Fatalf("comment without conversation-1: %v", err)
+	}
+	if err := ValidateMembers(conversationCreate(t, "https://studio-c.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"), both); !errors.Is(err, ErrConversationInvalid) {
+		t.Fatalf("aa:audience off the sender origin: %v", err)
+	}
+	reply := conversationCreate(t, convShare)
+	reply.ID = convOrigin + "/activities/4e5f6a7b-8c9d-4e0f-9a1b-2c3d4e5f6a7b"
+	reply.Extra[MemberInReplyTo] = rawJSON(t, convOrigin+"/comments/abc")
+	if err := ValidateMembers(reply, both); !errors.Is(err, ErrConversationInvalid) {
+		t.Fatalf("inReplyTo that is not a Create id: %v", err)
+	}
+}
+
+func TestWireMembers_ConversationNeverStripped(t *testing.T) {
+	payload := rawJSON(t, map[string]any{"object_type": "Note", "content": "Nice lighting.", "target_uri": convPost,
+		MemberAudience: convShare})
+	has := func(tokens ...string) func(string) bool {
+		return func(tok string) bool {
+			for _, x := range tokens {
+				if x == tok {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	out, err := WireMembers(ActivityCreate, "comment", payload, has(ProfileShareLifecycle1, ProfileConversation1))
+	if err != nil || string(out[MemberAudience]) != `"`+convShare+`"` {
+		t.Fatalf("aa:audience not projected under the profile: %v %v", out, err)
+	}
+	if _, err := WireMembers(ActivityCreate, "comment", payload, has(ProfileShareLifecycle1)); !errors.Is(err, ErrNotFederated) {
+		t.Fatalf("aa:audience without the profile must be refused, never stripped: %v", err)
+	}
+	plain := rawJSON(t, map[string]any{"object_type": "Note", "content": "Nice lighting.", "target_uri": convPost})
+	if out, err := WireMembers(ActivityCreate, "comment", plain, has(ProfileShareLifecycle1)); err != nil || out[MemberAudience] != nil {
+		t.Fatalf("a v1 comment changed: %v %v", out, err)
+	}
+}
+
+func TestConversationLogicalDigest(t *testing.T) {
+	base := conversationCreate(t, convShare)
+	d0, err := ConversationLogicalDigest(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := conversationCreate(t, convOrigin+"/activities/2c8e7a1f-4d3b-4e6a-9f0c-1a2b3c4d5e6f")
+	other.Signature = &Signature{Type: SignatureAlgEd25519, PublicKey: convAlice + "#main-key", Value: "AAAA"}
+	if d, _ := ConversationLogicalDigest(other); d != d0 {
+		t.Fatal("aa:audience or the signature changed the logical digest")
+	}
+	changed := conversationCreate(t, convShare)
+	changed.Extra[MemberContent] = rawJSON(t, "Altered.")
+	if d, _ := ConversationLogicalDigest(changed); d == d0 {
+		t.Fatal("other content kept the logical digest")
+	}
+	addressed := conversationCreate(t, convShare)
+	addressed.To = []string{"https://studio-b.example/users/bob"}
+	if d, _ := ConversationLogicalDigest(addressed); d == d0 {
+		t.Fatal("other addressing kept the logical digest")
+	}
+}

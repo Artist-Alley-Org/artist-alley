@@ -380,7 +380,16 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 	// rejection if it was refused as unsupported — whatever
 	// handlers exist now. With nothing stored, fall through and
 	// treat this as a first delivery.
-	if h.answerStored(w, r, activityURI) {
+	// #1608, §16.8: a repeat of a stored conversation-1 Create is verified
+	// in full and compared below, never answered from the row alone.
+	conv, cerr := h.storedConversation(ctx, activityURI)
+	if cerr != nil {
+		h.logErr(ctx, "inbox.duplicate.lookup.error", cerr)
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "stored delivery lookup failed", http.StatusServiceUnavailable)
+		return
+	}
+	if !conv && h.answerStored(w, r, activityURI) {
 		return
 	}
 
@@ -526,6 +535,13 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if federation.IsConversationCreate(env) {
+		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
+			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+			writeRejection(w, r, h.logger, *rej)
+			return
+		}
+	}
 	row, err := h.pool.InsertInbox(ctx, InsertInboxParams{
 		ActivityUri:  activityURI,
 		PeerID:       pgtype.UUID{Bytes: peer.ID, Valid: true},
@@ -540,6 +556,15 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		VerifiedSigningKey:  verified.PublicKey,
 	})
 	if err != nil {
+		if isUniqueViolation(err) && federation.IsConversationActivity(env) {
+			if rej := h.conversationReplay(ctx, peer.ID, env); rej != nil {
+				h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+				writeRejection(w, r, h.logger, *rej)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if isUniqueViolation(err) {
 			// Replay caught by the DB. Answer from the stored
 			// row: 200 OK no-op if it was accepted, the same
@@ -972,7 +997,8 @@ func isShareVerb(t federation.ActivityType) bool {
 // the sender's origin, and all are stored without a local reference.
 func (h *Handler) objectRefFor(ctx context.Context, env *federation.Envelope) (*string, pgtype.UUID, error) {
 	if isShareVerb(env.Type) || env.Type == federation.ActivityUndo || env.Type == federation.ActivityDelete ||
-		env.Type == federation.ActivityUpdate || env.Type == federation.ActivityAAAssetVersion {
+		env.Type == federation.ActivityUpdate || env.Type == federation.ActivityAAAssetVersion ||
+		federation.IsConversationCreate(env) {
 		return nil, pgtype.UUID{}, nil
 	}
 	return h.extractObjectRef(ctx, env)
@@ -998,6 +1024,10 @@ func MemberReason(err error) (federation.InboxStatus, int) {
 		return federation.InboxStatusMetadataInvalid, http.StatusBadRequest
 	case errors.Is(err, federation.ErrUnsupportedActivity):
 		return federation.InboxStatusUnsupportedActivity, http.StatusUnprocessableEntity
+	case errors.Is(err, federation.ErrConversationInvalid):
+		return federation.InboxStatusConversationInvalid, http.StatusBadRequest
+	case errors.Is(err, federation.ErrAudienceRefused):
+		return federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity
 	case errors.Is(err, federation.ErrUnknownField):
 		return federation.InboxStatusUnknownField, http.StatusBadRequest
 	}

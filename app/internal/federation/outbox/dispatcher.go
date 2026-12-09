@@ -469,7 +469,12 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 				targetURLPtr = &u
 			}
 			rowSensitivity := sensitivityPtr
-			if rec.Sensitivity != "" {
+			if rec.Conversation != nil {
+				// #1608: the commented post's tier, decided by the
+				// resolver; the comment row has no tier of its own.
+				st := string(rec.Sensitivity)
+				rowSensitivity = &st
+			} else if rec.Sensitivity != "" {
 				// A tier the recipient must be sent at no less strictly
 				// than (an Undo keeps its Like's tier, #1572).
 				st := string(stricterSensitivity(sen, rec.Sensitivity))
@@ -486,6 +491,23 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				d.logErr(ctx, "outbox.dispatcher.insert.error", err)
 				return 0, 0, 0
+			}
+			if rec.Conversation != nil {
+				// #1608: the exact share this row is sent under, in the
+				// same transaction as the row itself.
+				var parent *string
+				if rec.Conversation.ParentActivity != "" {
+					p := rec.Conversation.ParentActivity
+					parent = &p
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO federation_conversation_deliveries
+					 (activity_id, peer_id, share_id, audience_activity_uri, parent_activity_uri)
+					 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (activity_id, peer_id) DO NOTHING`,
+					row.ID, pgtype.UUID{Bytes: rec.PeerID, Valid: true}, rec.Conversation.ShareID,
+					rec.Conversation.AudienceURI, parent); err != nil {
+					d.logErr(ctx, "outbox.dispatcher.conversation_route.error", err)
+					return 0, 0, 0
+				}
 			}
 			enqueued++
 		}

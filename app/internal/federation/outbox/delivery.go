@@ -181,6 +181,9 @@ type Worker struct {
 	// assetsend.Source.MetadataUpdateMembers). Unwired, no metadata
 	// Update is sent.
 	assetMetadataUpdateMembers AssetMetadataUpdateMembersFunc
+	// conversationMembers builds the conversation-1 members of one
+	// delivery (#1608, §16.8). nil sends every activity as before.
+	conversationMembers ConversationMembersFunc
 
 	// wake is signalled by the LISTEN goroutine on every
 	// federation_outbox_pending notification. Buffered=1 so the
@@ -262,6 +265,14 @@ type AssetMetadataUpdateMembersFunc func(ctx context.Context, activityID, peerID
 func (w *Worker) SetAssetMetadataUpdateMembers(f AssetMetadataUpdateMembersFunc) {
 	w.assetMetadataUpdateMembers = f
 }
+
+// ConversationMembersFunc returns a delivery's payload with its
+// conversation-1 members (#1608), or unchanged. Boot wires
+// ConversationSource.Members.
+type ConversationMembersFunc func(ctx context.Context, activityID, peerID uuid.UUID, t federation.ActivityType, objectKind, objectURI string, payload []byte) ([]byte, error)
+
+// SetConversationMembers wires the conversation-1 member source (#1608).
+func (w *Worker) SetConversationMembers(f ConversationMembersFunc) { w.conversationMembers = f }
 
 // SetAudit wires the audit recorder for federation.emission.encrypted
 // + federation.emission.skipped(reason=recipient_key_unfetchable).
@@ -1135,6 +1146,27 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			return nil, err
 		}
 	}
+	// #1608, §16.8: the conversation-1 members of this one delivery, built
+	// now from the database (aa:post on a post's aa:Share, aa:audience on a
+	// routed comment), or the payload unchanged.
+	// A conversation comment's tier is its post's, rechecked below at send
+	// against the post (a comment row has no tier of its own).
+	tierKind, tierID := objectKind, objectLocalID
+	if w.conversationMembers != nil {
+		p, err := w.conversationMembers(ctx, activityID, peerID, federation.ActivityType(activityType), kind, env.Object, payload)
+		if err != nil {
+			return nil, err
+		}
+		payload = p
+		var routed struct {
+			Audience string `json:"aa:audience"`
+			PostID   string `json:"target_post_id"`
+		}
+		if json.Unmarshal(payload, &routed) == nil && routed.Audience != "" && routed.PostID != "" {
+			postKind, postID := "post", routed.PostID
+			tierKind, tierID = &postKind, &postID
+		}
+	}
 	wire, err := federation.WireMembers(federation.ActivityType(activityType), kind, payload,
 		func(token string) bool { return slices.Contains(peerCaps, token) })
 	if err != nil {
@@ -1194,7 +1226,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	//   EmissionRefused   — env DOES NOT dispatch; we return
 	//                       policy.ErrEmissionRefused so the
 	//                       caller marks the row refused + audits.
-	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal, objectKind, objectLocalID)
+	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal, tierKind, tierID)
 	if err := w.tryEncryptFor(ctx, env, outboxID, peerID, recipientActorURI,
 		tier, encKeyVersion, encKeyPrivateEnc); err != nil {
 		return nil, err

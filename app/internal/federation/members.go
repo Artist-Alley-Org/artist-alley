@@ -228,6 +228,14 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 		allowed[MemberObjectType], allowed[MemberContent], allowed[MemberInReplyTo] = true, true, true
+		// #1608, §16.8: a comment on a post of the sender's origin, under
+		// conversation-1 only.
+		if _, ok := env.Extra[MemberAudience]; ok {
+			if err := validateConversationCreate(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberAudience] = true
+		}
 	case ActivityUndo:
 		if err := validateRetraction(env, UndoObjectTypeLike); err != nil {
 			return err
@@ -282,6 +290,13 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			allowed[MemberScope], allowed[MemberExpiresAt] = true, true
 			allowed[MemberSupersedes], allowed[MemberOriginalTransfer] = true, true
 			allowed[MemberAccessTransfer] = true
+			// #1608, §16.8: the bootstrap snapshot, under conversation-1.
+			if _, ok := env.Extra[MemberPost]; ok {
+				if err := validateConversationShare(env, mc); err != nil {
+					return err
+				}
+				allowed[MemberPost] = true
+			}
 		} else {
 			allowed[MemberRevokes] = true
 		}
@@ -1119,6 +1134,17 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		if err := copyAs("in_reply_to_uri", MemberInReplyTo, false); err != nil {
 			return nil, err
 		}
+		// #1608, §16.8: aa:audience, built by the delivery worker for one
+		// recipient, is sent only under conversation-1 and never stripped.
+		if _, ok := local[MemberAudience]; ok {
+			if !ConversationInEffect(has) {
+				return nil, fmt.Errorf("%w: %w: %s is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated,
+					MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
+			}
+			if err := copyAs(MemberAudience, MemberAudience, true); err != nil {
+				return nil, err
+			}
+		}
 	case ActivityAAShare, ActivityAAUnshare:
 		if err := copyAs("object_kind", MemberObjectKind, true); err != nil {
 			return nil, err
@@ -1158,6 +1184,18 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 				json.Unmarshal(local["object_kind"], &kind) == nil &&
 				(ShareObjectKind(kind) == ShareObjectKindAsset || ShareObjectKind(kind) == ShareObjectKindCollection) {
 				out[MemberAccessTransfer] = json.RawMessage("true")
+			}
+			// #1608, §16.8: the bootstrap snapshot the delivery worker
+			// built for one recipient, sent only under conversation-1 and
+			// never stripped to fit a peer without it.
+			if _, ok := local[MemberPost]; ok {
+				if !ConversationInEffect(has) {
+					return nil, fmt.Errorf("%w: %w: %s is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated,
+						MemberPost, ProfileConversation1, ProfileShareLifecycle1)
+				}
+				if err := copyAs(MemberPost, MemberPost, true); err != nil {
+					return nil, err
+				}
 			}
 		} else {
 			// aa:revokes is REQUIRED: an Unshare that cannot name the

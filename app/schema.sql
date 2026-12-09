@@ -4690,6 +4690,165 @@ ALTER TABLE ONLY public.federation_received_access_work
 
 
 --
+-- Name: federation_conversation_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_conversation_deliveries (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    share_id uuid NOT NULL,
+    audience_activity_uri text NOT NULL,
+    parent_activity_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_conversation_deliveries_pkey PRIMARY KEY (activity_id, peer_id),
+    CONSTRAINT federation_conversation_deliveries_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_share_id_fkey FOREIGN KEY (share_id) REFERENCES public.federation_shares(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_audience_check CHECK ((audience_activity_uri ~ '^https://'::text))
+);
+
+
+--
+-- Name: TABLE federation_conversation_deliveries; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_conversation_deliveries IS 'conversation-1 sender (#1608, spec v1 §16.8): the exact share, and its aa:Share id (aa:audience), one queued conversation activity is sent under to one peer.';
+
+
+--
+-- Name: federation_received_posts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_posts (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    object_uri text NOT NULL,
+    author_actor_uri text NOT NULL,
+    title text NOT NULL,
+    description text NOT NULL,
+    sensitivity text NOT NULL,
+    comments_enabled boolean NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    logical_digest text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_posts_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_posts_grant_key UNIQUE (peer_id, grant_activity_uri),
+    CONSTRAINT federation_received_posts_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_posts_sensitivity_check CHECK ((sensitivity = ANY (ARRAY['public'::text, 'team'::text]))),
+    CONSTRAINT federation_received_posts_dates_check CHECK ((updated_at >= published_at))
+);
+
+
+--
+-- Name: federation_received_posts_object_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_posts_object_idx ON public.federation_received_posts USING btree (peer_id, object_uri);
+
+
+--
+-- Name: federation_received_posts_recent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_posts_recent_idx ON public.federation_received_posts USING btree (received_at DESC, id);
+
+
+--
+-- Name: TABLE federation_received_posts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_posts IS 'conversation-1 receiver (#1608, spec v1 §16.8): a peer''s aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender''s untrusted claims.';
+
+
+--
+-- Name: federation_received_post_comments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_comments (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    received_post_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    content text NOT NULL,
+    parent_activity_uri text,
+    published_at timestamp with time zone NOT NULL,
+    logical_digest text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_post_comments_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_post_comments_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_received_post_comments_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_post_comments_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_post_comments_parent_check CHECK (((parent_activity_uri IS NULL) OR (parent_activity_uri <> activity_uri)))
+);
+
+
+--
+-- Name: federation_received_post_comments_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_post_comments_post_idx ON public.federation_received_post_comments USING btree (received_post_id, published_at);
+
+
+--
+-- Name: TABLE federation_received_post_comments; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_comments IS 'conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.';
+
+
+--
+-- Name: federation_conversation_waits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_conversation_waits (
+    inbox_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    reason text NOT NULL,
+    waiting_for text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    not_before timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_conversation_waits_pkey PRIMARY KEY (inbox_id),
+    CONSTRAINT federation_conversation_waits_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_waits_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_waits_reason_check CHECK ((reason = ANY (ARRAY['awaiting_grant'::text, 'awaiting_post'::text, 'awaiting_parent'::text])))
+);
+
+
+--
+-- Name: federation_conversation_waits_dependency_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_conversation_waits_dependency_idx ON public.federation_conversation_waits USING btree (peer_id, waiting_for);
+
+
+--
+-- Name: federation_conversation_waits_grant_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_conversation_waits_grant_idx ON public.federation_conversation_waits USING btree (peer_id, grant_activity_uri);
+
+
+--
+-- Name: TABLE federation_conversation_waits; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_conversation_waits IS 'conversation-1 receiver (#1608, spec v1 §16.8): a stored, admitted conversation activity waiting for its exact in-profile dependency (awaiting_grant, awaiting_post, awaiting_parent), bounded by expires_at (24 hours from receipt). The inbox dispatcher skips its inbox row until not_before, without counting an attempt.';
+
+
+--
+-- Name: federation_inbound_grants_successor_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbound_grants_successor_idx ON public.federation_inbound_grants USING btree (peer_id, supersedes_activity_uri) WHERE (supersedes_activity_uri IS NOT NULL);
+
+
+--
 -- Name: federation_received_asset_metadata; Type: TABLE; Schema: public; Owner: -
 --
 

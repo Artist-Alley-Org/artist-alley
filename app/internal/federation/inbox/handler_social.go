@@ -406,6 +406,11 @@ func UpdateHandler(d *Dispatcher) HandlerFn {
 // notification twice.
 func CommentHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		// #1608, §16.8: a comment on a post of the sender's origin, under
+		// conversation-1, is applied to a received post, never locally.
+		if federation.IsConversationCreate(env) {
+			return d.conversationComment(ctx, env, peerID, row)
+		}
 		if d.social == nil {
 			return OutcomeFailed, "", uuid.UUID{}, errors.New("CommentHandler: SocialPoster not wired")
 		}
