@@ -83,6 +83,11 @@ const (
 	// dispatch_attempts exceeds MaxAttempts; then it terminal-
 	// fails and waits for the admin re-queue button.
 	OutcomeFailed
+	// OutcomeDeferred — a conversation-1 activity waiting for its exact
+	// in-profile dependency (#1608). The row stays pending without
+	// counting an attempt; its federation_conversation_waits row bounds
+	// the wait and says when to look again.
+	OutcomeDeferred
 )
 
 // HandlerFn is the contract every per-verb handler implements.
@@ -195,6 +200,8 @@ type Dispatcher struct {
 	// #1574: the asset receiver aa:AssetVersion is scheduled on. See
 	// handler_asset.go.
 	assetScheduler AssetScheduler
+	// conversation applies conversation-1 activities (#1608). nil refuses them.
+	conversation ConversationReceiver
 	// assetWithdrawer applies asset Deletes with aa:tombstone (#1575).
 	assetWithdrawer AssetWithdrawer
 	// assetFlagUpdater applies asset Updates with aa:asset (#1575).
@@ -406,6 +413,8 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed i
 			rejected++
 		case OutcomeFailed:
 			failed++
+		case OutcomeDeferred:
+			// waiting for a dependency: not a failure, not progress
 		}
 	}
 	if d.logger != nil && (processed+rejected+failed) > 0 {
@@ -595,6 +604,15 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 		})
 		return OutcomeRejected
 
+	case OutcomeDeferred:
+		// The handler recorded the wait; only the row's note changes.
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		_, _ = d.pool.db.Exec(ctx, `UPDATE federation_inbox SET last_error = $2, last_attempt_at = now(), updated_at = now()
+			 WHERE id = $1 AND status = 'pending'`, row.ID, msg)
+		return OutcomeDeferred
 	default: // OutcomeFailed
 		errMsg := ""
 		if err != nil {

@@ -452,13 +452,17 @@ SELECT id, activity_uri, peer_id, actor_uri, activity_type,
        verified_key_lifetime, verified_signing_key
 FROM federation_inbox
 WHERE status = 'pending'
+  AND NOT EXISTS (SELECT 1 FROM federation_conversation_waits w
+                   WHERE w.inbox_id = federation_inbox.id AND w.not_before > now())
 ORDER BY received_at
 LIMIT $1
 `
 
 // Background worker fetches the next batch ordered by receipt
 // time (FIFO). Caller passes a chunk size; partial index
-// federation_inbox_pending_idx keeps this O(log N).
+// federation_inbox_pending_idx keeps this O(log N). A conversation-1
+// row waiting for its dependency (#1608, federation_conversation_waits)
+// is left out until its not_before time; no other row has a wait.
 func (q *Queries) ListPendingInbox(ctx context.Context, limit int32) ([]FederationInbox, error) {
 	rows, err := q.db.Query(ctx, listPendingInbox, limit)
 	if err != nil {

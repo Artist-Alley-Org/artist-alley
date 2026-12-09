@@ -536,6 +536,28 @@ type FederationCasFetchLease struct {
 	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
+// conversation-1 sender (#1608, spec v1 §16.8): the exact share, and its aa:Share id (aa:audience), one queued conversation activity is sent under to one peer.
+type FederationConversationDelivery struct {
+	ActivityID          pgtype.UUID        `json:"activity_id"`
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	ShareID             pgtype.UUID        `json:"share_id"`
+	AudienceActivityUri string             `json:"audience_activity_uri"`
+	ParentActivityUri   *string            `json:"parent_activity_uri"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a stored, admitted conversation activity waiting for its exact in-profile dependency (awaiting_grant, awaiting_post, awaiting_parent), bounded by expires_at (24 hours from receipt). The inbox dispatcher skips its inbox row until not_before, without counting an attempt.
+type FederationConversationWait struct {
+	InboxID          pgtype.UUID        `json:"inbox_id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	Reason           string             `json:"reason"`
+	WaitingFor       string             `json:"waiting_for"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	NotBefore        pgtype.Timestamptz `json:"not_before"`
+	ExpiresAt        pgtype.Timestamptz `json:"expires_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
 type FederationDirectory struct {
 	ID                    pgtype.UUID        `json:"id"`
 	DirectoryUrl          string             `json:"directory_url"`
@@ -839,6 +861,38 @@ type FederationReceivedAssetRevision struct {
 	AiProvenance   *string            `json:"ai_provenance"`
 	Record         []byte             `json:"record"`
 	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
+type FederationReceivedPost struct {
+	ID               pgtype.UUID        `json:"id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	ObjectUri        string             `json:"object_uri"`
+	AuthorActorUri   string             `json:"author_actor_uri"`
+	Title            string             `json:"title"`
+	Description      string             `json:"description"`
+	Sensitivity      string             `json:"sensitivity"`
+	CommentsEnabled  bool               `json:"comments_enabled"`
+	PublishedAt      pgtype.Timestamptz `json:"published_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	LogicalDigest    string             `json:"logical_digest"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.
+type FederationReceivedPostComment struct {
+	ID                pgtype.UUID        `json:"id"`
+	ReceivedPostID    pgtype.UUID        `json:"received_post_id"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ActivityUri       string             `json:"activity_uri"`
+	GrantActivityUri  string             `json:"grant_activity_uri"`
+	ActorUri          string             `json:"actor_uri"`
+	Content           string             `json:"content"`
+	ParentActivityUri *string            `json:"parent_activity_uri"`
+	PublishedAt       pgtype.Timestamptz `json:"published_at"`
+	LogicalDigest     string             `json:"logical_digest"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
 }
 
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.

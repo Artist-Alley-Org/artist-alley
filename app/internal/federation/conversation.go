@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Kenneth Blossom
+
+// Profile conversation-1 (#1608, spec v1 §16.8, ADR 0108; a proposed
+// draft, not advertised). This file holds the wire pieces both sides
+// share: the token, the two members, the strict post snapshot, the
+// receiver's member checks and the logical digest of a delivery.
+//
+// The first slice implements only: the bootstrap aa:Share of a post
+// carrying aa:post (no aa:audience), and a Create of a comment or reply
+// on that post carrying aa:audience, between peers that negotiated both
+// conversation-1 and share-lifecycle-1. Every other conversation-1
+// activity (post Update and Delete, comment Update and Delete, Like,
+// Undo) is not built by the sender and stays unsupported at the
+// receiver until its own gate.
+
+package federation
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// ProfileConversation1 is the conversation-1 profile token. It is in
+	// effect only together with share-lifecycle-1 (§16.8).
+	ProfileConversation1 = "conversation-1"
+
+	// MemberPost is the post snapshot on a bootstrap aa:Share of a post.
+	MemberPost = "aa:post"
+	// MemberAudience names the aa:Share a conversation delivery is sent
+	// under. The bootstrap aa:Share carries none.
+	MemberAudience = "aa:audience"
+
+	// PostSnapshotTitleMaxRunes and PostSnapshotDescriptionMaxRunes bound
+	// the snapshot (§16.8).
+	PostSnapshotTitleMaxRunes       = 500
+	PostSnapshotDescriptionMaxRunes = 10000
+
+	// InboxStatusConversationInvalid and InboxStatusAudienceRefused are
+	// the two reasons §12.1 proposes for this profile.
+	InboxStatusConversationInvalid InboxStatus = "conversation_invalid"
+	InboxStatusAudienceRefused     InboxStatus = "audience_refused"
+)
+
+var (
+	// ErrConversationInvalid: a conversation-1 member, activity or
+	// identity does not match §16.8, or a repeated id carries different
+	// logical content.
+	ErrConversationInvalid = errors.New("federation: conversation_invalid")
+	// ErrAudienceRefused: aa:audience names no admitted aa:Share of the
+	// sending peer for the post, or a grant that is not live or does not
+	// cover the activity.
+	ErrAudienceRefused = errors.New("federation: audience_refused")
+)
+
+// ConversationInEffect reports whether conversation-1 is in effect with a
+// peer: it and share-lifecycle-1 are both in the stored intersection.
+func ConversationInEffect(negotiated func(token string) bool) bool {
+	return negotiated != nil && negotiated(ProfileConversation1) && negotiated(ProfileShareLifecycle1)
+}
+
+// PostSnapshot is the aa:post member (§16.8). Every key is required and
+// no other is allowed.
+type PostSnapshot struct {
+	ID              string `json:"id"`
+	AttributedTo    string `json:"attributedTo"`
+	Published       string `json:"published"`
+	Updated         string `json:"updated"`
+	Title           string `json:"title"`
+	Description     string `json:"description"`
+	Sensitivity     string `json:"sensitivity"`
+	CommentsEnabled bool   `json:"commentsEnabled"`
+}
+
+var (
+	postPathRE     = regexp.MustCompile(`^/posts/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	activityPathRE = regexp.MustCompile(`^/activities/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	actorPathRE    = regexp.MustCompile(`^/users/[^/?#]+$`)
+	snapshotKeys   = []string{"id", "attributedTo", "published", "updated", "title", "description", "sensitivity", "commentsEnabled"}
+)
+
+// conversationURI reports whether s is an absolute https URI on origin
+// whose path matches re, with no user info, query or fragment.
+func conversationURI(s, origin string, re *regexp.Regexp) bool {
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return false
+	}
+	return originOf(s) == origin && origin != "" && re.MatchString(u.EscapedPath())
+}
+
+// IsPostURI reports whether s is a post object URI (§8.2) on origin.
+func IsPostURI(s, origin string) bool { return conversationURI(s, origin, postPathRE) }
+
+// IsActivityURIOn reports whether s is an activity URI (§8.1) on origin.
+func IsActivityURIOn(s, origin string) bool { return conversationURI(s, origin, activityPathRE) }
+
+func snapshotTime(s string) (time.Time, bool) {
+	if !strings.HasSuffix(s, "Z") {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	return t, err == nil
+}
+
+// ParsePostSnapshot parses and checks an aa:post member for a post object
+// on the sender origin: exactly the eight keys, the id equal to object,
+// the author on the same origin, UTC timestamps in order, bounded text,
+// a known sensitivity. Any failure is ErrConversationInvalid.
+func ParsePostSnapshot(raw json.RawMessage, object, origin string) (PostSnapshot, error) {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil || keys == nil {
+		return PostSnapshot{}, fmt.Errorf("%w: %s is not an object", ErrConversationInvalid, MemberPost)
+	}
+	if len(keys) != len(snapshotKeys) {
+		return PostSnapshot{}, fmt.Errorf("%w: %s must have exactly %d keys", ErrConversationInvalid, MemberPost, len(snapshotKeys))
+	}
+	for _, k := range snapshotKeys {
+		v, ok := keys[k]
+		if !ok {
+			return PostSnapshot{}, fmt.Errorf("%w: %s lacks %s", ErrConversationInvalid, MemberPost, k)
+		}
+		// The exact JSON type, never null: Go's decoder would read a null
+		// into a zero string or false.
+		t := bytes.TrimSpace(v)
+		if k == "commentsEnabled" {
+			if !bytes.Equal(t, []byte("true")) && !bytes.Equal(t, []byte("false")) {
+				return PostSnapshot{}, fmt.Errorf("%w: %s %s must be a boolean", ErrConversationInvalid, MemberPost, k)
+			}
+		} else if len(t) == 0 || t[0] != '"' {
+			return PostSnapshot{}, fmt.Errorf("%w: %s %s must be a string", ErrConversationInvalid, MemberPost, k)
+		}
+	}
+	var s PostSnapshot
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
+		return PostSnapshot{}, fmt.Errorf("%w: %s: %v", ErrConversationInvalid, MemberPost, err)
+	}
+	if s.ID != object || !IsPostURI(s.ID, origin) {
+		return PostSnapshot{}, fmt.Errorf("%w: %s id must be the envelope object, a post on the sender origin", ErrConversationInvalid, MemberPost)
+	}
+	if !conversationURI(s.AttributedTo, origin, actorPathRE) {
+		return PostSnapshot{}, fmt.Errorf("%w: %s attributedTo must be an actor on the sender origin", ErrConversationInvalid, MemberPost)
+	}
+	pub, ok1 := snapshotTime(s.Published)
+	upd, ok2 := snapshotTime(s.Updated)
+	if !ok1 || !ok2 || upd.Before(pub) {
+		return PostSnapshot{}, fmt.Errorf("%w: %s timestamps must be UTC and updated not before published", ErrConversationInvalid, MemberPost)
+	}
+	if !utf8.ValidString(s.Title) || utf8.RuneCountInString(s.Title) > PostSnapshotTitleMaxRunes ||
+		!utf8.ValidString(s.Description) || utf8.RuneCountInString(s.Description) > PostSnapshotDescriptionMaxRunes {
+		return PostSnapshot{}, fmt.Errorf("%w: %s title or description out of bounds", ErrConversationInvalid, MemberPost)
+	}
+	if s.Sensitivity != "public" && s.Sensitivity != "team" {
+		return PostSnapshot{}, fmt.Errorf("%w: %s sensitivity must be public or team", ErrConversationInvalid, MemberPost)
+	}
+	return s, nil
+}
+
+// validateConversationShare checks aa:post on an aa:Share (§16.8): the
+// profile in effect, a post share on the sender's origin, no aa:audience
+// on the bootstrap, and a valid snapshot naming the share's object.
+func validateConversationShare(env *Envelope, mc MemberContext) error {
+	if !ConversationInEffect(mc.Negotiated) {
+		return fmt.Errorf("%w: %s needs %s and %s", ErrProfileNotNegotiated, MemberPost, ProfileConversation1, ProfileShareLifecycle1)
+	}
+	if _, ok := env.Extra[MemberAudience]; ok {
+		return fmt.Errorf("%w: a bootstrap aa:Share carries no %s", ErrConversationInvalid, MemberAudience)
+	}
+	kind, err := memberString(env.Extra[MemberObjectKind], MemberObjectKind)
+	if err != nil || kind != string(ShareObjectKindPost) {
+		return fmt.Errorf("%w: %s is only on a post share", ErrConversationInvalid, MemberPost)
+	}
+	origin := originOf(env.Actor)
+	if !IsPostURI(env.Object, origin) {
+		return fmt.Errorf("%w: the shared post must be a post on the sender origin", ErrConversationInvalid)
+	}
+	_, err = ParsePostSnapshot(env.Extra[MemberPost], env.Object, origin)
+	return err
+}
+
+// validateConversationCreate checks a comment Create carrying
+// aa:audience (§16.8): the profile in effect, the object a post on the
+// sender's origin, aa:audience and any inReplyTo activity URIs on the
+// sender's origin. The comment members themselves were checked by
+// validateCommentCreate.
+func validateConversationCreate(env *Envelope, mc MemberContext) error {
+	if !ConversationInEffect(mc.Negotiated) {
+		return fmt.Errorf("%w: %s needs %s and %s", ErrProfileNotNegotiated, MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
+	}
+	origin := originOf(env.Actor)
+	if !conversationURI(env.Actor, origin, actorPathRE) || !IsActivityURIOn(env.ID, origin) {
+		return fmt.Errorf("%w: actor and id must be on the sender origin", ErrConversationInvalid)
+	}
+	audience, err := memberString(env.Extra[MemberAudience], MemberAudience)
+	if err != nil || !IsActivityURIOn(audience, origin) || audience == env.ID {
+		return fmt.Errorf("%w: %s must be an aa:Share activity URI on the sender origin", ErrConversationInvalid, MemberAudience)
+	}
+	if !IsPostURI(env.Object, origin) {
+		return fmt.Errorf("%w: the commented post must be a post on the sender origin", ErrConversationInvalid)
+	}
+	if raw, ok := env.Extra[MemberInReplyTo]; ok {
+		parent, err := memberString(raw, MemberInReplyTo)
+		if err != nil || !IsActivityURIOn(parent, origin) || parent == env.ID {
+			return fmt.Errorf("%w: %s must be a Create activity URI on the sender origin", ErrConversationInvalid, MemberInReplyTo)
+		}
+	}
+	return nil
+}
+
+// ConversationAudience returns a delivery's aa:audience, or "" when it
+// carries none.
+func ConversationAudience(env *Envelope) string {
+	raw, ok := env.Extra[MemberAudience]
+	if !ok {
+		return ""
+	}
+	s, err := memberString(raw, MemberAudience)
+	if err != nil {
+		return ""
+	}
+	return s
+}
+
+// IsBootstrapShare reports whether env is a conversation-1 bootstrap: an
+// aa:Share carrying aa:post.
+func IsBootstrapShare(env *Envelope) bool {
+	_, ok := env.Extra[MemberPost]
+	return env.Type == ActivityAAShare && ok
+}
+
+// IsConversationActivity reports whether env is an activity of this
+// profile's first slice: a bootstrap aa:Share or a conversation Create.
+// A repeat of one is verified in full and compared (§16.8 Repeated id).
+func IsConversationActivity(env *Envelope) bool {
+	return IsBootstrapShare(env) || IsConversationCreate(env)
+}
+
+// IsConversationCreate reports whether env is a conversation-1 comment
+// Create (a Create carrying aa:audience).
+func IsConversationCreate(env *Envelope) bool {
+	_, ok := env.Extra[MemberAudience]
+	return env.Type == ActivityCreate && ok
+}
+
+// ConversationLogicalDigest is the §16.8 logical digest of a delivery:
+// SHA-256, lowercase hex, over the RFC 8785 form of the envelope as
+// authenticated after any decryption, with exactly aa:audience and
+// signature removed. An envelope still carrying its encryption block
+// has no logical form yet and is refused.
+func ConversationLogicalDigest(env *Envelope) (string, error) {
+	if env.Encryption != nil || env.Encrypted != nil {
+		return "", fmt.Errorf("%w: the logical digest is taken after decryption", ErrConversationInvalid)
+	}
+	clone := *env
+	clone.Signature = nil
+	clone.Extra = make(map[string]json.RawMessage, len(env.Extra))
+	for k, v := range env.Extra {
+		if k != MemberAudience {
+			clone.Extra[k] = v
+		}
+	}
+	raw, err := clone.Marshal()
+	if err != nil {
+		return "", err
+	}
+	canonical, err := Canonicalize(raw)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(canonical)
+	return hex.EncodeToString(sum[:]), nil
+}

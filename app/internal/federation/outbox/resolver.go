@@ -115,6 +115,10 @@ type Recipient struct {
 	// queued at for that recipient (#1572). The dispatcher stamps the
 	// stricter of it and the activity's own tier.
 	Sensitivity Sensitivity
+	// Conversation, when set, routes this recipient under conversation-1
+	// (#1608, §16.8): the exact share it is sent under. Its row is
+	// stamped with Sensitivity exactly (the commented post's tier).
+	Conversation *ConversationRoute
 }
 
 // Result is the resolver's typed return.
@@ -287,6 +291,10 @@ type Resolver struct {
 	// from peerID covers actorURI's use of objectURI at view scope
 	// (#1611). nil refuses every Like of another instance's object.
 	receivedGrant ReceivedGrantLookup
+
+	// conversationSensitivity is the commented post's tier for the
+	// conversation-1 branch (#1608). nil refuses every such recipient.
+	conversationSensitivity SensitivityLookup
 }
 
 // Querier is the read surface priorRecipients needs: a pool or a
@@ -350,6 +358,14 @@ func (r *Resolver) InvalidateFollowsByActor(ctx context.Context, actorRef int64)
 
 // Resolve returns the recipient set for an activity per §3.2.
 func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
+	// conversation-1 (#1608, §16.8): a comment or reply authored here on a
+	// post of this instance goes to the exact qualifying share rows of
+	// that post, at the post's own tier (a comment row has none). Before
+	// #1608 such a comment had no recipient, and without the profile, or
+	// for any post that does not qualify, it still has none.
+	if in.Verb == string(federation.ActivityCreate) && in.TargetKind == "comment" && isLocalCommentTarget(in) {
+		return r.conversationRecipients(ctx, in)
+	}
 	// §3.9 sender-side emission refusal: restricted / embargo
 	// (and unresolved, #1525) objects require encrypted delivery.
 	// When this instance cannot encrypt at all we refuse to

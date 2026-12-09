@@ -878,6 +878,73 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /federation/received-posts:
+    get:
+      operationId: listReceivedPosts
+      summary: Posts other studios shared with me under conversation-1 (#1608, proposed)
+      description: |
+        Received post snapshots (#1608, proposed profile conversation-1,
+        spec v1 §16.8; not advertised) this caller may read. A received
+        post is never a local post: it is not in browse, search or feeds.
+        A snapshot is listed only while ALL of these hold, on every
+        request: the caller is signed in; the sending peer is enabled and
+        connected; and the exact grant the snapshot arrived under, or a
+        successor that names it through `aa:supersedes` in the same tuple,
+        is live, unexpired, at `view` scope or above, and names no
+        recipient or names the caller. Every answer is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The received posts the caller may read, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedPostList" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-posts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getReceivedPost
+      summary: One received post and its received conversation (#1608, proposed)
+      description: |
+        The snapshot under the rule of `listReceivedPosts`, and the
+        comments and replies the peer sent under that same grant. The
+        conversation is returned only while the effective grant is at
+        `comment` scope or above: after a downgrade to `view` it is empty
+        and `conversation_visible` is false. Anything the caller may not
+        read is the same 404. Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The received post and its conversation.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedPostDetail" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /federation/received-assets:
     get:
       operationId: listReceivedAssets
@@ -23734,6 +23801,45 @@ components:
           type: integer
           minimum: 1
           maximum: 65535
+    ReceivedPost:
+      type: object
+      description: A post snapshot a peer sent under conversation-1 (#1608, proposed). The text values are the sender's claims.
+      required: [id, peer_id, object_uri, author_actor_uri, title, description, comments_enabled, published_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        peer_id: { type: string, format: uuid }
+        object_uri: { type: string, description: The post's id on its origin. }
+        author_actor_uri: { type: string }
+        title: { type: string }
+        description: { type: string }
+        comments_enabled: { type: boolean }
+        published_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ReceivedPostList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ReceivedPost" }
+    ReceivedPostComment:
+      type: object
+      required: [activity_uri, actor_uri, content, published_at]
+      properties:
+        activity_uri: { type: string, description: The Create id that delivered the comment. }
+        actor_uri: { type: string }
+        content: { type: string }
+        in_reply_to: { type: string, description: "The parent's Create id, for a reply." }
+        published_at: { type: string, format: date-time }
+    ReceivedPostDetail:
+      type: object
+      required: [post, conversation_visible, comments]
+      properties:
+        post: { $ref: "#/components/schemas/ReceivedPost" }
+        conversation_visible: { type: boolean }
+        comments:
+          type: array
+          items: { $ref: "#/components/schemas/ReceivedPostComment" }
     ReceivedAssetList:
       type: object
       required: [items]

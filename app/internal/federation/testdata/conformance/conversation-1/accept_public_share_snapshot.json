@@ -1,0 +1,71 @@
+{
+  "description": "The bootstrap: a peer-wide comment-scope aa:Share of a public, published post carrying aa:post and no aa:audience. It is admitted with no earlier evidence. Its audience is its own id and tuple, and the snapshot becomes readable only after the grant is applied and live.",
+  "spec": "v1.md §16.8 (Members, Admission at receipt, Audience and reading), §16.6",
+  "stage": "receipt+dispatch",
+  "negotiated": [
+    "share-lifecycle-1",
+    "conversation-1"
+  ],
+  "state": {
+    "admitted_shares": [],
+    "stored_activities": []
+  },
+  "deliveries": [
+    {
+      "ingress": "singleton",
+      "envelope": {
+        "@context": "https://artist-alley.org/protocol/v1",
+        "type": "aa:Share",
+        "id": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+        "actor": "https://studio-a.example/users/alice",
+        "published": "2026-12-08T09:30:00Z",
+        "object_kind": "post",
+        "object": "https://studio-a.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+        "target_peer": "https://studio-b.example",
+        "scope": "comment",
+        "aa:post": {
+          "id": "https://studio-a.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+          "attributedTo": "https://studio-a.example/users/alice",
+          "published": "2026-12-08T09:00:00Z",
+          "updated": "2026-12-08T09:00:00Z",
+          "title": "Harbour at dusk",
+          "description": "Lighting pass for the harbour set.",
+          "sensitivity": "public",
+          "commentsEnabled": true
+        }
+      }
+    }
+  ],
+  "expected": {
+    "receipt": [
+      {
+        "ingress": "singleton",
+        "outcome": "accepted",
+        "status": 202,
+        "reason": ""
+      }
+    ],
+    "dispatch": {
+      "state": "applied",
+      "grant": {
+        "id": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+        "applied": true,
+        "live": true,
+        "scope": "comment",
+        "target_user": null
+      },
+      "associations": [
+        {
+          "activity": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+          "grant": "https://studio-a.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed"
+        }
+      ],
+      "readable_by": "any signed-in user of studio-b.example (peer-wide grant), only once the grant is applied and live"
+    }
+  },
+  "enforcement": {
+    "now": null,
+    "pending": "#1608",
+    "note": "Proposed contract (v1.md §16.8, S5). No harness runs this vector yet."
+  }
+}

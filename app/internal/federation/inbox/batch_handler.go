@@ -209,8 +209,16 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	// stage 7: "replayed" if accepted, the original rejection if
 	// refused as unsupported, a whole-batch 503 if the read fails.
 	// Nothing stored: continue as a first delivery.
-	if res, answered, err := h.storedBatchResult(ctx, activityURI); err != nil || answered {
-		return res, err
+	// #1608, §16.8: a repeat of a stored conversation-1 Create is verified
+	// in full and compared below, never answered from the row alone.
+	conv, cerr := h.storedConversation(ctx, activityURI)
+	if cerr != nil {
+		return batchResult{}, fmt.Errorf("stored lookup %s: %w", activityURI, cerr)
+	}
+	if !conv {
+		if res, answered, err := h.storedBatchResult(ctx, activityURI); err != nil || answered {
+			return res, err
+		}
 	}
 
 	// Strict-parse envelope.
@@ -301,6 +309,15 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	}
 
 	// INSERT (idempotent via UNIQUE on activity_uri).
+	if federation.IsConversationCreate(env) {
+		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
+			if rej.status == federation.InboxStatusError {
+				return batchResult{}, fmt.Errorf("admit %s: %s", activityURI, rej.message)
+			}
+			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+			return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
+		}
+	}
 	_, err = h.pool.InsertInbox(ctx, InsertInboxParams{
 		ActivityUri:  activityURI,
 		PeerID:       pgtype.UUID{Bytes: peer.ID, Valid: true},
@@ -315,6 +332,16 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 		VerifiedSigningKey:  verified.PublicKey,
 	})
 	if err != nil {
+		if isUniqueViolation(err) && federation.IsConversationActivity(env) {
+			if rej := h.conversationReplay(ctx, peer.ID, env); rej != nil {
+				if rej.status == federation.InboxStatusError {
+					return batchResult{}, fmt.Errorf("replay %s: %s", activityURI, rej.message)
+				}
+				h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+				return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
+			}
+			return batchResult{ActivityURI: activityURI, Status: "replayed"}, nil
+		}
 		if isUniqueViolation(err) {
 			// Answer from the stored row (#1569), as PostInbox does.
 			res, answered, lerr := h.storedBatchResult(ctx, activityURI)

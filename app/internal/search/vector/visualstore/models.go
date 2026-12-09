@@ -536,6 +536,28 @@ type FederationCasFetchLease struct {
 	CreatedAt  pgtype.Timestamptz
 }
 
+// conversation-1 sender (#1608, spec v1 §16.8): the exact share, and its aa:Share id (aa:audience), one queued conversation activity is sent under to one peer.
+type FederationConversationDelivery struct {
+	ActivityID          pgtype.UUID
+	PeerID              pgtype.UUID
+	ShareID             pgtype.UUID
+	AudienceActivityUri string
+	ParentActivityUri   *string
+	CreatedAt           pgtype.Timestamptz
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a stored, admitted conversation activity waiting for its exact in-profile dependency (awaiting_grant, awaiting_post, awaiting_parent), bounded by expires_at (24 hours from receipt). The inbox dispatcher skips its inbox row until not_before, without counting an attempt.
+type FederationConversationWait struct {
+	InboxID          pgtype.UUID
+	PeerID           pgtype.UUID
+	Reason           string
+	WaitingFor       string
+	GrantActivityUri string
+	NotBefore        pgtype.Timestamptz
+	ExpiresAt        pgtype.Timestamptz
+	CreatedAt        pgtype.Timestamptz
+}
+
 type FederationDirectory struct {
 	ID                    pgtype.UUID
 	DirectoryUrl          string
@@ -839,6 +861,38 @@ type FederationReceivedAssetRevision struct {
 	AiProvenance   *string
 	Record         []byte
 	ReceivedAt     pgtype.Timestamptz
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
+type FederationReceivedPost struct {
+	ID               pgtype.UUID
+	PeerID           pgtype.UUID
+	GrantActivityUri string
+	ObjectUri        string
+	AuthorActorUri   string
+	Title            string
+	Description      string
+	Sensitivity      string
+	CommentsEnabled  bool
+	PublishedAt      pgtype.Timestamptz
+	UpdatedAt        pgtype.Timestamptz
+	LogicalDigest    string
+	ReceivedAt       pgtype.Timestamptz
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.
+type FederationReceivedPostComment struct {
+	ID                pgtype.UUID
+	ReceivedPostID    pgtype.UUID
+	PeerID            pgtype.UUID
+	ActivityUri       string
+	GrantActivityUri  string
+	ActorUri          string
+	Content           string
+	ParentActivityUri *string
+	PublishedAt       pgtype.Timestamptz
+	LogicalDigest     string
+	ReceivedAt        pgtype.Timestamptz
 }
 
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.
