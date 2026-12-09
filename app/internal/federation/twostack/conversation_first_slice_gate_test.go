@@ -14,10 +14,15 @@
 // tried before the grant is applied: they wait durably, without counting
 // an attempt, and apply once it is. B's signed-in user reads the post and
 // the conversation through B's received-post API (no-store; an anonymous
-// caller gets 401). A replayed comment or bootstrap aa:Share changes
-// nothing, a replay with other content is refused, a revoke hides
+// caller gets 401). A second, ordinary (non-admin) user of B, with an API
+// token of their own, reads the same post and conversation under the same
+// peer-wide grant, byte for byte. A replayed comment or bootstrap aa:Share
+// changes nothing, a replay with other content is refused, a revoke hides
 // everything, and a view-scope regrant (a successor at a lower scope)
-// shows the post again without the conversation.
+// shows the post again without the conversation. While the post is
+// hidden, a grant of the same post to one named user of B does not show
+// it to another user of B: their answer is the same generic 404 as for an
+// id that does not exist, with no part of the post in it.
 //
 // TestTwoStack_ConversationReplyWaitsForParent: B's inbox front holds a
 // parent comment's delivery after answering A, so A sends the reply first.
@@ -56,6 +61,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
@@ -220,6 +226,43 @@ func detailOnB(t *testing.T, c *cluster, id uuid.UUID) (int, receivedDetail) {
 	return st, out
 }
 
+// readerOnB adds an ordinary, approved user of B, with no capability
+// grant, and an API token of their own, as the harness does for each
+// instance's admin; it returns the user's actor URI and token.
+func readerOnB(t *testing.T, c *cluster, name string) (uri, token string) {
+	t.Helper()
+	username := name + "-" + uuid.NewString()[:6]
+	var ref int64
+	if err := c.b.pool.QueryRow(context.Background(),
+		`INSERT INTO "user" (username, fullname, approved) VALUES ($1, $2, 1) RETURNING ref`, username, name).Scan(&ref); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := auth.NewAPIToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.b.pool.Exec(context.Background(),
+		`INSERT INTO api_tokens (user_ref, name, token_hash) VALUES ($1, 'twostack reader', $2)`, ref, auth.HashAPIToken(tok)); err != nil {
+		t.Fatal(err)
+	}
+	return c.b.url + "/users/" + username, tok
+}
+
+// getOnBAs is one GET of B's API with token: status, exact body and
+// Cache-Control.
+func getOnBAs(t *testing.T, c *cluster, token, path string) (int, []byte, string) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, c.b.url+"/api/v1"+path, nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := (&http.Client{Transport: c.tr, Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, raw, resp.Header.Get("Cache-Control")
+}
+
 // eventually retries cond for up to 90 seconds.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -351,6 +394,24 @@ func TestTwoStack_ConversationFirstSlice(t *testing.T) {
 		if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Cache-Control") != "no-store" {
 			t.Fatalf("anonymous detail: %d %q", resp.StatusCode, resp.Header.Get("Cache-Control"))
 		}
+
+		// A second, ordinary user of B, signed in with a token of their
+		// own, reads the same post and conversation under the same
+		// peer-wide grant: the same list and the same detail, byte for byte.
+		_, readerToken := readerOnB(t, c, "reader")
+		for _, path := range []string{"/federation/received-posts", "/federation/received-posts/" + received.String()} {
+			adminSt, adminRaw, _ := getOnBAs(t, c, c.b.token, path)
+			st, raw, cc := getOnBAs(t, c, readerToken, path)
+			if st != http.StatusOK || adminSt != http.StatusOK || cc != "no-store" || !bytes.Equal(raw, adminRaw) {
+				t.Fatalf("second reader %s: %d %q %s; the admin read %d %s", path, st, cc, raw, adminSt, adminRaw)
+			}
+		}
+		var rd receivedDetail
+		_, raw, _ := getOnBAs(t, c, readerToken, "/federation/received-posts/"+received.String())
+		if json.Unmarshal(raw, &rd) != nil || rd.Post.ID != received || !rd.ConversationVisible || len(rd.Comments) != 2 ||
+			rd.Comments[0].ActivityURI != create1 || rd.Comments[1].ActivityURI != create2 {
+			t.Fatalf("second reader's detail: %s", raw)
+		}
 	})
 
 	t.Run("a replay changes nothing; a replay with other content is refused", func(t *testing.T) {
@@ -413,6 +474,43 @@ func TestTwoStack_ConversationFirstSlice(t *testing.T) {
 		if st, _ := detailOnB(t, c, received); st != http.StatusNotFound {
 			t.Fatalf("detail after the revoke: %d", st)
 		}
+
+		// While the post is hidden, A grants it at comment scope to one
+		// named user of B only (an actor-specific grant, through A's admin
+		// API). Another user of B, outside that grant, still cannot read
+		// it: the same generic 404 as for an id that does not exist, with
+		// nothing of the post in the answer, and an empty list.
+		namedURI, _ := readerOnB(t, c, "named")
+		_, outsiderToken := readerOnB(t, c, "outsider")
+		var named struct {
+			ID uuid.UUID `json:"id"`
+		}
+		if st := c.api(c.a, http.MethodPost, "/admin/federation/shares", map[string]any{"object_kind": "post", "object_id": post,
+			"peer_id": peerBonA, "scope": "comment", "target_user_url": namedURI}, &named); st != http.StatusCreated {
+			t.Fatalf("named share: %d", st)
+		}
+		eventually(t, "B applies the grant to the named user", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND state = 'live'
+				AND target_user_uri = $2 AND object_uri = $3`, peerAonB, namedURI, postURI) == 1
+		})
+		st, raw, cc := getOnBAs(t, c, outsiderToken, "/federation/received-posts/"+received.String())
+		missingSt, missingRaw, missingCC := getOnBAs(t, c, outsiderToken, "/federation/received-posts/"+uuid.NewString())
+		if st != http.StatusNotFound || cc != "no-store" || missingSt != http.StatusNotFound || missingCC != "no-store" || !bytes.Equal(raw, missingRaw) {
+			t.Fatalf("outsider: %d %q %s; an unknown id: %d %q %s", st, cc, raw, missingSt, missingCC, missingRaw)
+		}
+		if strings.TrimSpace(string(raw)) != `{"error":"received post not found"}` {
+			t.Fatalf("outsider's 404 body: %s", raw)
+		}
+		for _, leak := range []string{"Harbour", "Lighting", "Nice lighting", received.String(), post.String(), c.a.url, namedURI, shareActivity} {
+			if strings.Contains(string(raw), leak) {
+				t.Fatalf("the outsider's 404 carries %q: %s", leak, raw)
+			}
+		}
+		if st, raw, cc := getOnBAs(t, c, outsiderToken, "/federation/received-posts"); st != http.StatusOK || cc != "no-store" ||
+			strings.TrimSpace(string(raw)) != `{"items":[]}` {
+			t.Fatalf("outsider's list: %d %q %s", st, cc, raw)
+		}
+
 		shareOnA(t, c, post, peerBonA, "view")
 		eventually(t, "B applies the view regrant and shows the post again", func() bool {
 			return len(listOnB(t, c)) == 1
