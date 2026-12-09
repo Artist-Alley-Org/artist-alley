@@ -9,6 +9,11 @@ package directory
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -36,6 +41,12 @@ type AdminHandler struct {
 	// list/subscribe/unsubscribe/poll working.
 	identity      *identity.Manager
 	instanceURLFn func(ctx context.Context) string
+
+	// suggestedURL is the operator-configured directory the list
+	// offers an admin as a one-click subscription (#1520), already
+	// normalized. Empty means none. Holding it contacts nothing; only
+	// an admin's subscribe request reaches the directory.
+	suggestedURL string
 }
 
 // NewAdminHandler wires the admin surface.
@@ -48,6 +59,101 @@ func NewAdminHandler(r *Registry, c *Client) *AdminHandler {
 func (h *AdminHandler) SetPublishDeps(id *identity.Manager, instanceURL func(ctx context.Context) string) {
 	h.identity = id
 	h.instanceURLFn = instanceURL
+}
+
+// SetSuggestedURL sets the directory offered as a suggestion
+// (AA_FEDERATION_DIRECTORY_SUGGESTED_URL). An empty value offers none.
+// A non-empty value must be an absolute https origin (see
+// suggestedDirectoryOrigin); otherwise an error wrapping ErrInvalidURL
+// is returned and no suggestion is offered. It makes no request: the
+// suggestion is local configuration until an admin subscribes.
+func (h *AdminHandler) SetSuggestedURL(raw string) error {
+	h.suggestedURL = ""
+	if raw == "" {
+		return nil
+	}
+	u, err := suggestedDirectoryOrigin(raw)
+	if err != nil {
+		return err
+	}
+	h.suggestedURL = u
+	return nil
+}
+
+// suggestedDirectoryOrigin checks the operator's suggested directory more
+// strictly than a custom subscription URL (#1520). The page presents it
+// as the operator's suggestion and submits it with one click, so after
+// the subscription rule (normalizeDirectoryURL: https, no path, trailing
+// slash removed) it must also parse as an absolute https origin: a
+// well-formed host name or IP literal, an optional numeric port, and no
+// credentials, query or fragment. Custom URLs typed by an admin keep the
+// existing subscription rule unchanged.
+func suggestedDirectoryOrigin(raw string) (string, error) {
+	norm, err := normalizeDirectoryURL(raw)
+	if err != nil {
+		return "", err
+	}
+	invalid := func(why string) (string, error) {
+		return "", fmt.Errorf("%w: the suggested directory must be an https origin: %s", ErrInvalidURL, why)
+	}
+	u, err := url.Parse(norm)
+	if err != nil {
+		return invalid("it does not parse")
+	}
+	switch {
+	case u.Scheme != "https" || u.Opaque != "":
+		return invalid("not an absolute https URL")
+	case u.User != nil:
+		return invalid("it carries credentials")
+	case u.RawQuery != "" || u.ForceQuery:
+		return invalid("it carries a query")
+	case u.Fragment != "" || u.RawFragment != "" || strings.Contains(norm, "#"):
+		return invalid("it carries a fragment")
+	case u.Path != "" || u.RawPath != "":
+		return invalid("it carries a path")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return invalid("it has no host")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return invalid("its port is not a number from 1 to 65535")
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return invalid("its port is empty")
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		if net.ParseIP(host) == nil || !strings.Contains(host, ":") {
+			return invalid("its host is not a valid IP literal")
+		}
+	} else if net.ParseIP(host) == nil && !validDNSName(host) {
+		return invalid("its host is not a valid host name")
+	}
+	return norm, nil
+}
+
+// validDNSName reports whether s is a syntactically valid DNS host name:
+// at most 253 characters, dot-separated labels of 1 to 63 letters,
+// digits or hyphens, no label starting or ending with a hyphen.
+func validDNSName(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ListFederationDirectories — GET /admin/federation/directories.
@@ -71,10 +177,20 @@ func (h *AdminHandler) ListFederationDirectories(
 		return nil, err
 	}
 	items := make([]openapi.FederationDirectory, len(dirs))
+	subscribed := make(map[string]bool, len(dirs))
 	for i, d := range dirs {
 		items[i] = directoryToAPI(d)
+		subscribed[d.URL] = true
 	}
-	return openapi.ListFederationDirectories200JSONResponse(openapi.FederationDirectoryList{Items: items}), nil
+	out := openapi.FederationDirectoryList{Items: items}
+	// The suggestion is an action only an admin can take, and it is
+	// never offered again once that URL is subscribed. Reading it
+	// sends nothing to the suggested directory.
+	if h.suggestedURL != "" && id.Can(capAdmin) && !subscribed[h.suggestedURL] {
+		u := h.suggestedURL
+		out.SuggestedDirectoryUrl = &u
+	}
+	return openapi.ListFederationDirectories200JSONResponse(out), nil
 }
 
 // SubscribeFederationDirectory — POST /admin/federation/directories.

@@ -1725,6 +1725,16 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// installs still work; only the publish endpoints fail with a
 	// clear 503 when identity/base-URL aren't configured.
 	s.directoriesAdmin.SetPublishDeps(s.fedIdentity, sysconfigBaseURLFn(sysCfg))
+	// #1520: the operator's suggested directory, offered to admins on the
+	// directories page. Local configuration only: nothing contacts it until
+	// an admin subscribes. A value that fails the subscription URL rule is
+	// logged and no suggestion is offered.
+	if err := s.directoriesAdmin.SetSuggestedURL(cfg.DirectorySuggestedURL); err != nil {
+		logger.LogAttrs(context.Background(), slog.LevelWarn, "directory.suggestion.invalid",
+			slog.String("var", "AA_FEDERATION_DIRECTORY_SUGGESTED_URL"),
+			slog.String("err", err.Error()),
+		)
+	}
 	s.directoryPoller = directory.NewPoller(s.directories, dirClient, logger, 5*time.Minute)
 	// UsernameResolver: the username-by-ref lookup federation
 	// emitters use to build actor URIs. *users.Handler already

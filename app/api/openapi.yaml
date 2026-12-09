@@ -641,7 +641,10 @@ paths:
       description: |
         All directories we've subscribed to, newest-first. Each
         row carries the pinned operator pubkey + the last poll
-        status. Gated on `system.admin`.
+        status. Gated on `system.admin`. For an admin, the list also
+        names the operator's suggested directory while it is not
+        subscribed (`suggested_directory_url`); nothing is sent to it
+        until an admin subscribes.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -24851,6 +24854,17 @@ components:
         items:
           type: array
           items: { $ref: "#/components/schemas/FederationDirectory" }
+        suggested_directory_url:
+          type: string
+          description: |
+            The directory this server's operator suggests subscribing to
+            (AA_FEDERATION_DIRECTORY_SUGGESTED_URL), normalized like a
+            subscription URL. Present only for a caller with
+            `system.admin`, only when one is configured, and only while no
+            subscription to that URL exists. It is local configuration:
+            reading it contacts nothing. Subscribing to it is the ordinary
+            POST /admin/federation/directories, which is the first request
+            to that directory.
 
     FederationDirectorySubscribe:
       type: object

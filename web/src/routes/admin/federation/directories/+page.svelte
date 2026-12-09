@@ -18,6 +18,10 @@
   //     discovered peers
   //   - Verifies the signed listing on every poll against the
   //     pinned operator key
+  //
+  // #1520: the list can also name the operator's suggested directory
+  // (admins only, while not subscribed). Showing it sends nothing; its
+  // Subscribe button is the same subscription request as the form below.
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
@@ -84,6 +88,10 @@
   let subscribeError = $state<string | null>(null);
   let subscribing = $state(false);
 
+  // Suggested directory (#1520): local configuration from the list read.
+  let suggestedURL = $state<string | null>(null);
+  let suggestionError = $state<string | null>(null);
+
   // Publish modal state (1.22.B-c-bis).
   let publishDir = $state<Directory | null>(null);
   let publishDisplayName = $state('');
@@ -107,6 +115,7 @@
         return;
       }
       directories = (r.data?.items ?? []) as Directory[];
+      suggestedURL = r.data?.suggested_directory_url ?? null;
     } finally {
       loading = false;
     }
@@ -120,24 +129,37 @@
     if (!r.error) entries = (r.data?.items ?? []) as Entry[];
   }
 
-  async function submitSubscribe(): Promise<void> {
-    subscribeError = null;
+  // subscribe is the one subscription request, used by the form and by
+  // the suggested directory. It returns the error to show, or null.
+  async function subscribe(directoryURL: string, notes: string): Promise<string | null> {
     subscribing = true;
     try {
-      const body: Record<string, string> = { directory_url: subscribeURL.trim() };
-      if (subscribeNotes.trim()) body.notes = subscribeNotes.trim();
+      const body: Record<string, string> = { directory_url: directoryURL };
+      if (notes) body.notes = notes;
       const r = await api.POST('/admin/federation/directories', { body: body as never });
       if (r.error) {
-        subscribeError = (r.error as { error?: string } | undefined)?.error ?? t('admin.federation.dir_subscribe_error');
-        return;
+        return (r.error as { error?: string } | undefined)?.error ?? t('admin.federation.dir_subscribe_error');
       }
-      subscribeURL = '';
-      subscribeNotes = '';
-      showSubscribe = false;
       await loadDirectories();
+      return null;
     } finally {
       subscribing = false;
     }
+  }
+
+  async function submitSubscribe(): Promise<void> {
+    subscribeError = null;
+    subscribeError = await subscribe(subscribeURL.trim(), subscribeNotes.trim());
+    if (subscribeError) return;
+    subscribeURL = '';
+    subscribeNotes = '';
+    showSubscribe = false;
+  }
+
+  async function subscribeSuggested(): Promise<void> {
+    if (!suggestedURL) return;
+    suggestionError = null;
+    suggestionError = await subscribe(suggestedURL, '');
   }
 
   async function pollNow(dir: Directory): Promise<void> {
@@ -313,6 +335,27 @@
       >{subscribing ? t('common.loading') : t('admin.federation.dir_subscribe_submit')}</button>
     </div>
   </form>
+{/if}
+
+{#if !loading && !error && suggestedURL}
+  <section class="mb-6 rounded-lg border border-border bg-surface p-3" aria-labelledby="dir-suggested-title">
+    <div class="flex items-start justify-between gap-3">
+      <div class="min-w-0 flex-1">
+        <h4 id="dir-suggested-title" class="text-sm font-semibold">{t('admin.federation.dir_suggested_title')}</h4>
+        <div class="font-mono text-xs text-fg-muted">{suggestedURL}</div>
+        <p class="mt-1 text-xs text-fg-muted">{t('admin.federation.dir_suggested_help')}</p>
+      </div>
+      <button
+        type="button"
+        class="flex-shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90 disabled:opacity-50"
+        disabled={subscribing}
+        onclick={subscribeSuggested}
+      >{subscribing ? t('common.loading') : t('admin.federation.dir_subscribe_submit')}</button>
+    </div>
+    {#if suggestionError}
+      <p role="alert" class="mt-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">{suggestionError}</p>
+    {/if}
+  </section>
 {/if}
 
 {#if loading}
