@@ -65,15 +65,32 @@ ARG BUILD_VERSION=dev
 # Build-time C toolchain + libwebp headers for chai2010/webp. The
 # go-build stage is pinned to $BUILDPLATFORM (host amd64) for speed
 # — Go itself cross-compiles fine — but cgo shells out to `cc`,
-# which must match TARGETARCH. So we add-architecture the target
-# and install the cross-gcc + arch-scoped libwebp-dev.
+# which must match TARGETARCH. A native build installs only native
+# packages. The amd64 -> arm64 cross build then adds the arm64
+# architecture and installs the cross-gcc + arch-scoped libwebp-dev.
+#
+# libc6 is Multi-Arch: same, so libc6:arm64 must be exactly the native
+# libc6 version. APT's own candidate for it can differ from the native
+# one while Debian publishes the two architectures at different times
+# (a security update reaching one first), and then nothing installs.
+# So the native install runs first, under the normal sources, and
+# libc6:arm64 is requested at the version it left; never a downgrade.
 #
 # pkg-config is what chai2010/webp uses to resolve the lib at link
 # time. `PKG_CONFIG_PATH` picks the right per-arch lib pkgconfig dir.
-RUN dpkg --add-architecture arm64 \
- && apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc libc6-dev pkg-config libwebp-dev \
-        gcc-aarch64-linux-gnu libc6-dev-arm64-cross libwebp-dev:arm64 \
+ && host="$(dpkg --print-architecture)" \
+ && if [ "${TARGETARCH}" != "${host}" ]; then \
+      [ "${host}/${TARGETARCH}" = amd64/arm64 ] \
+        || { echo "unsupported cross build ${host} -> ${TARGETARCH}" >&2; exit 1; } \
+      && libc="$(dpkg-query -W -f='${Version}' libc6)" \
+      && dpkg --add-architecture arm64 \
+      && apt-get update \
+      && apt-get install -y --no-install-recommends \
+           gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+           "libc6:arm64=${libc}" libwebp-dev:arm64; \
+    fi \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src/app
