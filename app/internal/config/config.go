@@ -147,6 +147,15 @@ type Config struct {
 	// boot: a mistyped kill switch must still be a kill switch.
 	UpdateCheckLocked bool
 
+	// DirectorySuggestedURL mirrors AA_FEDERATION_DIRECTORY_SUGGESTED_URL
+	// (#1520, #74): the directory the admin directories page offers as a
+	// one-click subscription. Empty (the default) offers none. Setting it
+	// contacts nothing: the URL is only shown to an admin, and the server
+	// talks to that directory only when an admin subscribes to it. It is
+	// checked with the directory package's subscription URL rule at boot;
+	// a value that fails it is logged and nothing is suggested.
+	DirectorySuggestedURL string
+
 	// Setup-wizard prefills. Pre-populating these via env makes it
 	// possible to script a deployment (Helm chart, Terraform, CI
 	// install test) without anyone typing into the browser form. None
@@ -206,6 +215,8 @@ func Load() (Config, error) {
 		FederationEventRetentionDays: envInt("AA_FEDERATION_EVENT_RETENTION_DAYS", 365),
 
 		UpdateCheckLocked: updateCheckLocked(os.LookupEnv("AA_UPDATE_CHECK")),
+
+		DirectorySuggestedURL: strings.TrimSpace(envStr("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", "")),
 
 		StorageBackend:        envStr("AA_STORAGE_BACKEND", "fs"),
 		StorageFSRoot:         envStr("AA_STORAGE_FS_ROOT", "/var/lib/artist-alley/storage"),

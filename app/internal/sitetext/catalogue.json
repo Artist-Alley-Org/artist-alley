@@ -1417,6 +1417,8 @@
       "dir_notes": "Notes (private to you)",
       "dir_load_error": "Couldn't load directories.",
       "dir_subscribe_error": "Couldn't subscribe.",
+      "dir_suggested_title": "Suggested directory",
+      "dir_suggested_help": "Set by this server's operator. Nothing is sent to it until you subscribe.",
       "dir_empty": "No directories subscribed yet. Subscribe to one above to discover peers.",
       "dir_fingerprint": "Fingerprint",
       "dir_last_poll": "Last polled",

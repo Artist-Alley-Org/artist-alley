@@ -65,3 +65,28 @@ func TestLoad_UpdateCheckLocked(t *testing.T) {
 		t.Fatal("AA_UPDATE_CHECK=on: UpdateCheckLocked = true, want false")
 	}
 }
+
+// TestLoad_DirectorySuggestedURL pins AA_FEDERATION_DIRECTORY_SUGGESTED_URL
+// (#1520): unset means no suggested directory, and a set value is read as
+// the one place the suggestion comes from, trimmed of surrounding space.
+func TestLoad_DirectorySuggestedURL(t *testing.T) {
+	t.Setenv("AA_DB_PASSWORD", "test-only")
+	t.Setenv("AA_SCRAMBLE_KEY", "test-only")
+
+	c, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.DirectorySuggestedURL != "" {
+		t.Fatalf("unset: DirectorySuggestedURL = %q, want empty (no suggestion by default)", c.DirectorySuggestedURL)
+	}
+
+	t.Setenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", "  https://directory.example  ")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.DirectorySuggestedURL != "https://directory.example" {
+		t.Fatalf("set: DirectorySuggestedURL = %q, want %q", c.DirectorySuggestedURL, "https://directory.example")
+	}
+}
