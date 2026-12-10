@@ -5,12 +5,30 @@ These fixtures document the proposed `conversation-1` contract in
 ADR 0108). The contract is a draft. It is not implemented, not advertised
 and not frozen (v1.md *Implementation status* S5).
 
-**No harness runs these vectors yet.** They state what the future
-implementation gate must show. Nothing in `conformance_test.go` or any
-other test reads this directory. The reference implementation has an
-unreleased first slice (v1.md *Implementation status* S5) whose own tests
-cover the bootstrap, comments and replies, and the edit and retraction of a
-comment, but not through these files.
+**A harness runs only the member stage and one digest.**
+`TestConformance_Conversation1` (`../../../conversation_conformance_test.go`)
+reads every vector and runs, for each delivery, `federation.Unmarshal` and
+the production member check `federation.ValidateMembers` with the inbox's
+member context (`inbox.MemberContext` with `inbox.Applies` for the vector's
+`negotiated`, receiver origin `https://studio-b.example`), and
+`inbox.MemberReason` for a refusal. That is stage 10a of `PostInbox` and
+`PostInboxBatch`, before admission:
+
+- the two vectors whose `enforcement.now` is `federation.ValidateMembers`
+  (`reject_profile_not_negotiated`, `reject_invalid_audience`) are refused
+  at that stage with exactly their expected reason and status;
+- every other vector's deliveries pass that stage, which says nothing
+  about their receipt answer;
+- `reject_conflicting_duplicate`'s `delivery_logical_digest` is checked with
+  `federation.ConversationLogicalDigest`. Its stored digest is not
+  recomputed: the vector carries no stored envelope.
+
+**Receipt admission, the repeated-`id` answer and dispatch are not run by
+any harness yet** (#1608: they need the database). No harness sends a
+request through `PostInbox` or `PostInboxBatch`. The reference
+implementation has an unreleased first slice (v1.md *Implementation status*
+S5) whose own tests cover the bootstrap, comments and replies, and the edit
+and retraction of a comment, but not through these files.
 
 All hosts are synthetic. `studio-a.example` is the post's origin and the
 sender. `studio-b.example` is the receiver. Envelopes are the logical
@@ -29,7 +47,7 @@ to verify under v1.md §5. Every delivery is signed separately, because
 | `state` | what the receiver holds before the deliveries (below) |
 | `deliveries` | the deliveries, in order, each `{ingress, envelope}`. `ingress` is `singleton` (`PostInbox`) or `batch` (one entry of `PostInboxBatch`) |
 | `expected` | the expected answers (below) |
-| `enforcement` | `now` is `null` (no harness), `pending` is `#1608` |
+| `enforcement` | `now` names the pure check that decides the vector (`federation.ValidateMembers` for a member-stage refusal), or is `null` when the vector's outcome is decided after the member stage; `pending` is `#1608` |
 
 `state` holds:
 
