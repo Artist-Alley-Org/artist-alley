@@ -5,7 +5,8 @@ These fixtures document the proposed `conversation-1` contract in
 ADR 0108). The contract is a draft. It is not implemented, not advertised
 and not frozen (v1.md *Implementation status* S5).
 
-**A harness runs only the member stage and one digest.**
+**Harnesses run the member stage and one digest for every vector, and
+the receipt of one vector.**
 `TestConformance_Conversation1` (`../../../conversation_conformance_test.go`)
 reads every vector and runs, for each delivery, `federation.Unmarshal` and
 the production member check `federation.ValidateMembers` with the inbox's
@@ -23,9 +24,20 @@ member context (`inbox.MemberContext` with `inbox.Applies` for the vector's
   `federation.ConversationLogicalDigest`. Its stored digest is not
   recomputed: the vector carries no stored envelope.
 
-**Receipt admission, the repeated-`id` answer and dispatch are not run by
-any harness yet** (#1608: they need the database). No harness sends a
-request through `PostInbox` or `PostInboxBatch`. The reference
+`TestConformance_Conversation1Receipt_RejectUnadmittedShare`
+(`../../../inbox/conversation_receipt_conformance_test.go`) runs
+`reject_unadmitted_share` on a database. It receives and applies the
+vector's admitted share through the production inbox and dispatcher, then
+sends each delivery, signed at send time, through the production
+`PostInbox` and `PostInboxBatch`. It checks the expected receipts
+(`audience_refused`: `422`, and the batch entry `rejected`), one audit
+entry for the delivery, that nothing is stored, applied or waiting, and
+that the admitted grant is unchanged. That vector's `enforcement.now`
+stays `null`, because `now` names only the pure check above.
+
+**Receipt admission for every other vector, the repeated-`id` answer and
+dispatch are not run by any harness yet** (#1608: they need the
+database). The reference
 implementation has an unreleased first slice (v1.md *Implementation status*
 S5) whose own tests cover the bootstrap, comments and replies, and the edit
 and retraction of a comment, but not through these files.
