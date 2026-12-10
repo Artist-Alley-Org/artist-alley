@@ -948,6 +948,81 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /federation/received-posts/{id}/comments:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: createReceivedPostComment
+      summary: Comment on a received post; the comment goes to the post's own studio (#1608, proposed)
+      description: |
+        A top-level comment by the caller on a post another studio shared
+        here. Nothing is stored as a local post or comment: the comment is
+        recorded as the caller's activity, a federation v1 comment
+        `Create` (spec v1 §7.5.5) whose `object` is the post's own URI and
+        whose `to` is its author, bound to the peer the post came from.
+        Delivery is asynchronous, after this answer: the outbox addresses
+        it to that peer alone, and only while that peer is enabled,
+        connected and the post's origin; it is never sent to another peer,
+        including another of the same origin. That studio decides, from
+        its own shares, whether it accepts it (#1570). Replies, edits and
+        retractions of such a comment are not part of this operation.
+
+        Everything that names the comment's target is taken from the
+        received record and the session, never from the request: the
+        actor is the caller, the peer is the one the snapshot came from,
+        and the target and its author are the snapshot's.
+
+        Decided in one transaction that holds the peer, every grant
+        received for the post from that peer and the received post, and
+        records the activity only when, at that point:
+
+        - the post is readable under the rule of `getReceivedPost` (else
+          the same 404 as `getReceivedPost`);
+        - its conversation is readable, which is when the grant the
+          snapshot arrived under and the current one both cover `comment`
+          scope and the current one has not expired (else 403); and
+        - the snapshot says the post accepts comments (else 409 with
+          `comments_disabled`).
+
+        Requires the `posts.comment` capability (Base default);
+        `system.admin` also passes that check and no other. Every answer,
+        refusals included, is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReceivedPostCommentCreate" }
+      responses:
+        "201":
+          description: The comment is recorded as the caller's activity. Nothing has been sent or queued for delivery yet; the outbox addresses it to the post's own peer asynchronously.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedPostCommentCreated" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The received post does not accept comments. `error` is `comments_disabled`. Nothing was recorded.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /federation/received-assets:
     get:
       operationId: listReceivedAssets
@@ -23843,6 +23918,21 @@ components:
         comments:
           type: array
           items: { $ref: "#/components/schemas/ReceivedPostComment" }
+    ReceivedPostCommentCreate:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 10000
+    ReceivedPostCommentCreated:
+      type: object
+      required: [received_post_id, activity_uri, content]
+      properties:
+        received_post_id: { type: string, format: uuid }
+        activity_uri: { type: string, description: "The id of the comment's Create, the comment's identity on the wire." }
+        content: { type: string }
     ReceivedAssetList:
       type: object
       required: [items]

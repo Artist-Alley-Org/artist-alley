@@ -1335,6 +1335,11 @@ func (*PanicShim) GetReceivedPost(context.Context, openapi.GetReceivedPostReques
 	panic("PanicShim: GetReceivedPost called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// CreateReceivedPostComment panics by default; test shims override.
+func (*PanicShim) CreateReceivedPostComment(context.Context, openapi.CreateReceivedPostCommentRequestObject) (openapi.CreateReceivedPostCommentResponseObject, error) {
+	panic("PanicShim: CreateReceivedPostComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListFields panics by default; test shims override.
 func (*PanicShim) ListFields(context.Context, openapi.ListFieldsRequestObject) (openapi.ListFieldsResponseObject, error) {
 	panic("PanicShim: ListFields called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

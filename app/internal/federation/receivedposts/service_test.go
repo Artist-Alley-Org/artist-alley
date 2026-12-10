@@ -615,3 +615,191 @@ func TestApplyCommentFollowUp_FirstEditOrderedAfterCreate(t *testing.T) {
 		t.Fatalf("a newer edit did not apply to a legacy row: %q", content)
 	}
 }
+
+// commenter is a local user of the fixture's receiver; AuthorizeComment
+// runs for it in its own transaction.
+func (f *convFx) commenter() int64 {
+	f.t.Helper()
+	var ref int64
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'commenter', 1) RETURNING ref`,
+		"rc-"+uuid.NewString()[:8]).Scan(&ref); err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() {
+		if _, err := f.pool.Exec(context.Background(), `DELETE FROM "user" WHERE ref = $1`, ref); err != nil {
+			f.t.Errorf("cleanup commenter: %v", err)
+		}
+	})
+	return ref
+}
+
+func (f *convFx) receivedID() uuid.UUID {
+	f.t.Helper()
+	var id uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `SELECT id FROM federation_received_posts WHERE peer_id = $1 AND grant_activity_uri = $2`,
+		f.peerID, f.grant).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+func (f *convFx) authorizeComment(caller int64, id uuid.UUID) (receivedposts.CommentTarget, receivedposts.CommentDecision, error) {
+	var target receivedposts.CommentTarget
+	var dec receivedposts.CommentDecision
+	err := pgx.BeginFunc(context.Background(), f.pool, func(tx pgx.Tx) error {
+		var err error
+		target, dec, err = f.svc.AuthorizeComment(context.Background(), tx, caller, id)
+		return err
+	})
+	return target, dec, err
+}
+
+func (f *convFx) exec(sql string, args ...any) {
+	f.t.Helper()
+	if _, err := f.pool.Exec(context.Background(), sql, args...); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A comment on a received post (#1608) needs what reading its
+// conversation needs, and the snapshot's comments_enabled; the target is
+// the received record's.
+func TestAuthorizeComment_ScopeSnapshotGrantAndPeerDecide(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	caller, id := f.commenter(), f.receivedID()
+	decide := func(what string, want receivedposts.CommentDecision) receivedposts.CommentTarget {
+		t.Helper()
+		target, dec, err := f.authorizeComment(caller, id)
+		if err != nil || dec != want {
+			t.Fatalf("%s: decision %d (%v), want %d", what, dec, err, want)
+		}
+		return target
+	}
+	target := decide("live peer-wide comment grant", receivedposts.CommentAllowed)
+	if target.ReceivedID != id || target.PeerID != f.peerID || target.ObjectURI != f.post || target.AuthorURI != f.origin+"/users/alice" || target.Title != "Harbour" {
+		t.Fatalf("target %+v", target)
+	}
+	if _, dec, err := f.authorizeComment(caller, uuid.New()); err != nil || dec != receivedposts.CommentNotFound {
+		t.Fatalf("unknown id: %d (%v)", dec, err)
+	}
+	if _, dec, err := f.authorizeComment(0, id); err != nil || dec != receivedposts.CommentNotFound {
+		t.Fatalf("no caller: %d (%v)", dec, err)
+	}
+
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'view' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	decide("view scope", receivedposts.CommentOutOfScope)
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'comment' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+
+	f.exec(`UPDATE federation_received_posts SET comments_enabled = FALSE WHERE id = $1`, id)
+	decide("comments disabled", receivedposts.CommentsDisabled)
+	f.exec(`UPDATE federation_received_posts SET comments_enabled = TRUE WHERE id = $1`, id)
+
+	f.exec(`UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, f.peerID)
+	decide("peer disabled", receivedposts.CommentNotFound)
+	f.exec(`UPDATE federation_peers SET enabled = TRUE WHERE id = $1`, f.peerID)
+
+	f.exec(`UPDATE federation_received_posts SET author_actor_uri = 'https://elsewhere.example/users/alice' WHERE id = $1`, id)
+	decide("author on another origin", receivedposts.CommentNotFound)
+	f.exec(`UPDATE federation_received_posts SET author_actor_uri = $2 WHERE id = $1`, id, f.origin+"/users/alice")
+
+	f.exec(`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	decide("revoked", receivedposts.CommentNotFound)
+}
+
+// authorizeBlocked runs AuthorizeComment while another transaction holds
+// the grant row FOR UPDATE, waits until it is observed blocked on that
+// row, runs change in the holder (which then commits) once ready allows,
+// and returns the decision.
+func (f *convFx) authorizeBlocked(caller int64, id uuid.UUID, ready func() bool, change string) (receivedposts.CommentDecision, time.Time) {
+	f.t.Helper()
+	ctx := context.Background()
+	holder, err := f.pool.Begin(ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer holder.Rollback(ctx)
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2 FOR UPDATE`,
+		f.peerID, f.grant); err != nil {
+		f.t.Fatal(err)
+	}
+	type result struct {
+		dec receivedposts.CommentDecision
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, dec, err := f.authorizeComment(caller, id)
+		done <- result{dec, err}
+	}()
+	var started time.Time
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := f.pool.QueryRow(ctx, `SELECT xact_start FROM pg_stat_activity
+			 WHERE datname = current_database() AND wait_event_type = 'Lock'
+			   AND query LIKE '%FROM federation_inbound_grants%object_uri = $3%FOR SHARE%'`).Scan(&started)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, pgx.ErrNoRows) || time.Now().After(deadline) {
+			f.t.Fatalf("AuthorizeComment never blocked on the grant rows: %v", err)
+		}
+		select {
+		case r := <-done:
+			f.t.Fatalf("AuthorizeComment returned without waiting for the grant rows: %+v", r)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	for !ready() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if change != "" {
+		if _, err := holder.Exec(ctx, change, f.peerID, f.grant); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if err := holder.Commit(ctx); err != nil {
+		f.t.Fatal(err)
+	}
+	r := <-done
+	if r.err != nil {
+		f.t.Fatal(r.err)
+	}
+	return r.dec, started
+}
+
+// A revoke committed while AuthorizeComment waits for the grant rows is
+// seen by its second read: nothing is authorised.
+func TestAuthorizeComment_RevokeDuringLockWaitIsSeen(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	dec, _ := f.authorizeBlocked(f.commenter(), f.receivedID(), func() bool { return true },
+		`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1 AND grant_activity_uri = $2`)
+	if dec != receivedposts.CommentNotFound {
+		t.Fatalf("a grant revoked during the lock wait: decision %d, want not found", dec)
+	}
+}
+
+// A grant that expires while AuthorizeComment waits for the grant rows is
+// judged by the database clock after the wait, not by the transaction's
+// start time (which the read rule's now() is): nothing is authorised.
+func TestAuthorizeComment_GrantExpiringDuringLockWaitIsRefused(t *testing.T) {
+	f := newConvFx(t, "clock_timestamp() + interval '3 seconds'")
+	var expires time.Time
+	if err := f.pool.QueryRow(context.Background(), `SELECT expires_at FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2`,
+		f.peerID, f.grant).Scan(&expires); err != nil {
+		t.Fatal(err)
+	}
+	past := func() bool {
+		var p bool
+		if err := f.pool.QueryRow(context.Background(), `SELECT clock_timestamp() > $1`, expires).Scan(&p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	dec, started := f.authorizeBlocked(f.commenter(), f.receivedID(), past, "")
+	if !started.Before(expires) {
+		t.Fatalf("fixture not established: the waiting transaction started at %s, not before the expiry %s", started, expires)
+	}
+	if dec != receivedposts.CommentNotFound {
+		t.Fatalf("a grant that expired during the lock wait: decision %d, want not found", dec)
+	}
+}

@@ -6,22 +6,35 @@ package receivedposts
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
-// Handler serves GET /federation/received-posts and
-// GET /federation/received-posts/{id} (#1608, proposed). Every answer,
-// refusals included, is Cache-Control: no-store: each is decided on its
-// request, a cached refusal would hide a later regrant and a cached
-// answer would outlive its grant.
+// Handler serves GET /federation/received-posts,
+// GET /federation/received-posts/{id} and
+// POST /federation/received-posts/{id}/comments (#1608, proposed). Every
+// answer, refusals included, is Cache-Control: no-store: each is decided
+// on its request, a cached refusal would hide a later regrant and a
+// cached answer would outlive its grant.
 type Handler struct {
 	Service Service
+	// Activities records a comment's Create in the transaction that
+	// authorises it (the writer every social handler uses). BaseURL is
+	// this instance's public origin, which the caller's actor and the
+	// activity id are minted under. A comment is refused (500) while
+	// either is unset.
+	Activities *activities.Writer
+	BaseURL    func(context.Context) string
 }
 
 func callerRef(ctx context.Context) int64 {
@@ -149,6 +162,122 @@ func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPo
 		return getResponse{http.StatusNotFound, notFound}, nil
 	}
 	return getResponse{http.StatusOK, *out}, nil
+}
+
+type createCommentResponse struct {
+	status int
+	body   any
+}
+
+func (r createCommentResponse) VisitCreateReceivedPostCommentResponse(w http.ResponseWriter) error {
+	return noStoreJSON(w, r.status, r.body)
+}
+
+// The capabilities social.CapPostsComment and social.CapSystemAdmin name,
+// checked as CreatePostComment checks them.
+const (
+	capPostsComment = "posts.comment"
+	capSystemAdmin  = "system.admin"
+)
+
+// maxCommentRunes is CommentCreate's and ReceivedPostCommentCreate's
+// maxLength.
+const maxCommentRunes = 10000
+
+// commentsDisabled is the stable error value CreatePostComment answers a
+// post that takes no comments with.
+const commentsDisabled = "comments_disabled"
+
+// errCommentRefused rolls the comment transaction back before anything is
+// recorded; the decision it carries becomes the response.
+var errCommentRefused = errors.New("receivedposts: comment refused")
+
+// CreateReceivedPostComment records the caller's top-level comment on a
+// received post and leaves it to the outbox to send to the post's own
+// peer (#1608).
+//
+// The gate order is CreatePostComment's: 401 anonymous, 403 no
+// capability, 400 empty body, then, in the recording transaction,
+// AuthorizeComment: 404 not readable (the read's own answer), 403 below
+// comment scope, 409 comments disabled. Nothing about the comment's
+// target comes from the request: the actor is the session's user and the
+// peer, the target and its author are the received record's.
+//
+// The comment is the federation v1 comment Create the comment gate
+// (#1604) sends, built by the same emitter and recorded by the same
+// writer: `object` is the post's URI on its peer and `to` its author
+// there. It is recorded with the authorised peer's id as target_peer_id,
+// so the outbox, asynchronously after the 201, addresses it to exactly
+// that peer while it is enabled, connected and the post's origin
+// (Resolver.commentRecipient), and that peer decides from its own shares
+// (#1570). It is not a conversation-1 delivery and adds nothing to that
+// profile. No notification fires here: the post's author is on the peer.
+func (h *Handler) CreateReceivedPostComment(ctx context.Context, req openapi.CreateReceivedPostCommentRequestObject) (openapi.CreateReceivedPostCommentResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return createCommentResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	if !caller.Can(capPostsComment) && !caller.Can(capSystemAdmin) {
+		return createCommentResponse{http.StatusForbidden, openapi.ForbiddenJSONResponse{Error: "posts.comment capability required"}}, nil
+	}
+	if req.Body == nil {
+		return createCommentResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "missing body"}}, nil
+	}
+	body := strings.TrimSpace(req.Body.Body)
+	if body == "" {
+		return createCommentResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "body is required"}}, nil
+	}
+	if utf8.RuneCountInString(body) > maxCommentRunes {
+		return createCommentResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "body is too long"}}, nil
+	}
+	if h.Activities == nil || h.BaseURL == nil {
+		return nil, errors.New("receivedposts: comment recording is not wired")
+	}
+	base := h.BaseURL(ctx)
+	if base == "" {
+		return nil, errors.New("receivedposts: no public base URL to mint the comment under")
+	}
+	id := uuid.UUID(req.Id)
+	var decision CommentDecision
+	var created openapi.ReceivedPostCommentCreated
+	err := h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		target, d, err := h.Service.AuthorizeComment(ctx, tx, caller.UserRef, id)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if d != CommentAllowed {
+			decision = d
+			return activities.EmissionInput{}, errCommentRefused
+		}
+		em := emit.CreateComment(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base}, emit.CommentRef{
+			ID:            uuid.NewString(),
+			PostID:        target.ReceivedID.String(),
+			PostTitle:     target.Title,
+			PostAuthorURI: target.AuthorURI,
+			Body:          body,
+			TargetURI:     target.ObjectURI,
+		})
+		// Bound to the peer the post came from, as AuthorizeComment
+		// authorised it: the internal target_peer_id the dispatcher reads
+		// (as for a Like, #1611), never a wire member.
+		em.Activity.Payload["target_peer_id"] = target.PeerID.String()
+		created = openapi.ReceivedPostCommentCreated{ReceivedPostId: target.ReceivedID, ActivityUri: em.Activity.ActivityURI, Content: body}
+		return activities.EmissionInput{Activity: em.Activity}, nil
+	})
+	if errors.Is(err, errCommentRefused) {
+		switch decision {
+		case CommentOutOfScope:
+			return createCommentResponse{http.StatusForbidden, openapi.ForbiddenJSONResponse{Error: "commenting on this received post is not allowed"}}, nil
+		case CommentsDisabled:
+			return createCommentResponse{http.StatusConflict, openapi.Error{Error: commentsDisabled}}, nil
+		default:
+			return createCommentResponse{http.StatusNotFound, notFound}, nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return createCommentResponse{http.StatusCreated, created}, nil
 }
 
 func jsonString(raw json.RawMessage, out *string) error {
