@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -16,8 +18,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedposts"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
@@ -809,4 +813,181 @@ func TestAuthorizeComment_GrantExpiringDuringLockWaitIsRefused(t *testing.T) {
 	if dec != receivedposts.CommentNotFound {
 		t.Fatalf("a grant that expired during the lock wait: decision %d, want not found", dec)
 	}
+}
+
+// listedIDs is the received-post list the handler answers caller, in order.
+func (f *convFx) listedIDs(caller int64) []uuid.UUID {
+	f.t.Helper()
+	h := &receivedposts.Handler{Service: f.svc}
+	ctx := auth.WithIdentity(context.Background(), &auth.Identity{UserRef: caller})
+	resp, err := h.ListReceivedPosts(ctx, openapi.ListReceivedPostsRequestObject{})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if err := resp.VisitListReceivedPostsResponse(w); err != nil || w.Code != http.StatusOK {
+		f.t.Fatalf("list: %d (%v) %s", w.Code, err, w.Body.String())
+	}
+	var out struct {
+		Items []struct {
+			ID uuid.UUID `json:"id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		f.t.Fatal(err)
+	}
+	var ids []uuid.UUID
+	for _, it := range out.Items {
+		ids = append(ids, it.ID)
+	}
+	return ids
+}
+
+// readable is the handler's answer to a read of received post id by
+// caller: the status and whether the conversation is visible.
+func (f *convFx) readable(caller int64, id uuid.UUID) (int, bool) {
+	f.t.Helper()
+	h := &receivedposts.Handler{Service: f.svc}
+	ctx := auth.WithIdentity(context.Background(), &auth.Identity{UserRef: caller})
+	resp, err := h.GetReceivedPost(ctx, openapi.GetReceivedPostRequestObject{Id: id})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if err := resp.VisitGetReceivedPostResponse(w); err != nil {
+		f.t.Fatal(err)
+	}
+	var out struct {
+		ConversationVisible bool `json:"conversation_visible"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out.ConversationVisible
+}
+
+// successor ends the grant prev and adds a live peer-wide grant of the
+// fixture's post that supersedes it in the same tuple, at scope; with
+// snapshot it also stores that grant's own received post, whose id it
+// returns.
+func (f *convFx) successor(prev, scope string, snapshot bool) (string, uuid.UUID) {
+	f.t.Helper()
+	f.exec(`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'superseded', ended_at = now() WHERE peer_id = $1 AND grant_activity_uri = $2`,
+		f.peerID, prev)
+	next := f.origin + "/activities/" + uuid.NewString()
+	f.exec(`INSERT INTO federation_inbound_grants
+		 (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state, supersedes_activity_uri)
+		 VALUES ($1, $2, $3, 'post', $4, $5, 'live', $6)`, f.peerID, next, f.origin+"/users/alice", f.post, scope, prev)
+	if !snapshot {
+		return next, uuid.Nil
+	}
+	var id uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO federation_received_posts
+		 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
+		  comments_enabled, published_at, updated_at, logical_digest)
+		 VALUES ($1, $2, $3, $4, 'Harbour, revised', 'Lighting pass.', 'public', TRUE, now(), now(), 'fixture') RETURNING id`,
+		f.peerID, next, f.post, f.origin+"/users/alice").Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	return next, id
+}
+
+// The list shows a post once per live grant: an earlier record read through
+// a successor is left out once that successor's own snapshot is held, and
+// listed while it is not. A read by id is unchanged, each record keeping
+// its own scope, and an independent grant tuple is never merged.
+func TestListReceivedPosts_PrefersTheCurrentGrantsOwnSnapshot(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	caller, original := f.commenter(), f.receivedID()
+	want := func(what string, ids ...uuid.UUID) {
+		t.Helper()
+		if got := f.listedIDs(caller); len(got) != len(ids) || (len(ids) > 0 && !sameIDs(got, ids)) {
+			t.Fatalf("%s: listed %v, want %v", what, got, ids)
+		}
+	}
+	read := func(what string, id uuid.UUID, conversation bool) {
+		t.Helper()
+		if st, conv := f.readable(caller, id); st != http.StatusOK || conv != conversation {
+			t.Fatalf("%s: %d conversation %v, want 200 %v", what, st, conv, conversation)
+		}
+	}
+	want("one comment grant", original)
+
+	// A view successor with no snapshot of its own: the original is listed,
+	// read through it, view only.
+	view, _ := f.successor(f.grant, "view", false)
+	want("successor without a snapshot", original)
+	read("the original through the view successor", original, false)
+
+	// Its own snapshot arrives: listed instead; the original stays readable
+	// by its id, view only.
+	if _, err := f.pool.Exec(context.Background(), `INSERT INTO federation_received_posts
+		 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
+		  comments_enabled, published_at, updated_at, logical_digest)
+		 VALUES ($1, $2, $3, $4, 'Harbour, revised', 'Lighting pass.', 'public', TRUE, now(), now(), 'fixture')`,
+		f.peerID, view, f.post, f.origin+"/users/alice"); err != nil {
+		t.Fatal(err)
+	}
+	var current uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `SELECT id FROM federation_received_posts WHERE peer_id = $1 AND grant_activity_uri = $2`,
+		f.peerID, view).Scan(&current); err != nil {
+		t.Fatal(err)
+	}
+	want("the successor's own snapshot is held", current)
+	read("the original by its id", original, false)
+	read("the current snapshot", current, false)
+
+	// An independent tuple (a grant for this user only) is its own entry.
+	named := f.origin + "/activities/" + uuid.NewString()
+	f.exec(`INSERT INTO federation_inbound_grants
+		 (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state, target_user_uri, recipient_user_ref)
+		 VALUES ($1, $2, $3, 'post', $4, 'comment', 'live', 'https://receiver.example/users/c', $5)`, f.peerID, named, f.origin+"/users/alice", f.post, caller)
+	var namedID uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO federation_received_posts
+		 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
+		  comments_enabled, published_at, updated_at, logical_digest)
+		 VALUES ($1, $2, $3, $4, 'Harbour', 'Lighting pass.', 'public', TRUE, now(), now(), 'fixture') RETURNING id`,
+		f.peerID, named, f.post, f.origin+"/users/alice").Scan(&namedID); err != nil {
+		t.Fatal(err)
+	}
+	want("an independent tuple", namedID, current)
+
+	// Another user sees neither the named grant nor more than one entry.
+	other := f.commenter()
+	if got := f.listedIDs(other); len(got) != 1 || got[0] != current {
+		t.Fatalf("another user lists %v, want only %s", got, current)
+	}
+}
+
+// The other direction: a view grant's record is left out of the list once
+// a comment successor's own snapshot is held, and keeps its own view scope
+// when read by its id, while the successor's shows the conversation.
+func TestListReceivedPosts_ViewThenCommentSuccessor(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'view' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	caller, original := f.commenter(), f.receivedID()
+	_, current := f.successor(f.grant, "comment", true)
+	if got := f.listedIDs(caller); len(got) != 1 || got[0] != current {
+		t.Fatalf("listed %v, want only the comment successor's %s", got, current)
+	}
+	if st, conv := f.readable(caller, original); st != http.StatusOK || conv {
+		t.Fatalf("the view record by its id: %d conversation %v, want 200 and none", st, conv)
+	}
+	if st, conv := f.readable(caller, current); st != http.StatusOK || !conv {
+		t.Fatalf("the comment successor's record: %d conversation %v, want 200 and visible", st, conv)
+	}
+}
+
+func sameIDs(a, b []uuid.UUID) bool {
+	seen := map[uuid.UUID]int{}
+	for _, x := range a {
+		seen[x]++
+	}
+	for _, x := range b {
+		seen[x]--
+	}
+	for _, n := range seen {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
 }

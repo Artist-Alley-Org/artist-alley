@@ -22,7 +22,14 @@
 // change nothing; a second account's own Like; a re-Like after a
 // withdrawal, with a new id; after the share is revoked, a Like refused
 // with the bytes of an unknown id while a withdrawal still reaches A;
-// then a view-scope regrant under which a Like is authorised and applied.
+// then a view-scope regrant under which a Like is authorised and applied;
+// and a new post whose first and only share is peer-wide at view scope,
+// whose bootstrap carries its own snapshot bound to that grant: B shows
+// it without its conversation and refuses a comment, A sends its own
+// comment to nobody under that grant, and B's Like is applied on A once;
+// and a view regrant of a grant that was sent with no snapshot (the post
+// took no comments then), which carries the snapshot the chain never had
+// and is listed once.
 //
 // Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
 // conversation-1 (received posts exist only under it, and production does
@@ -34,6 +41,7 @@ package twostack_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -345,6 +353,194 @@ func TestTwoStack_ReceivedPostLike(t *testing.T) {
 		likedState(t, "bob's state under view: his Like from before the revoke", bobTok, true)
 		if l, u, _ := recorded(); l != 4 || u != 2 {
 			t.Fatalf("B recorded %d Likes and %d Undos in all, want 4 and 2", l, u)
+		}
+	})
+
+	// A new post whose first and only share is peer-wide at view scope: no
+	// earlier comment-scope share, snapshot or regrant. The bootstrap
+	// aa:Share carries its own aa:post, bound to that grant; B shows the
+	// post without its conversation, refuses a comment, applies a Like on A,
+	// and A sends its own comment on the post to nobody under that grant.
+	t.Run("a fresh view-only share carries its own snapshot: shown, liked once, no conversation", func(t *testing.T) {
+		fresh := publicPostOnA(t, c)
+		freshURI := c.a.url + "/posts/" + fresh.String()
+		if n := c.countRows(c.a, `SELECT count(*) FROM federation_shares WHERE object_kind = 'post' AND object_id = $1`, fresh); n != 0 {
+			t.Fatalf("%d shares of the new post before its view share", n)
+		}
+		share := shareOnA(t, c, fresh, peerBonA, "view")
+		var grantURI string
+		if err := c.a.pool.QueryRow(ctx, `SELECT a.activity_uri FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id
+			 WHERE s.id = $1 AND s.scope = 'view' AND s.target_user_url IS NULL AND s.revoked_at IS NULL`, share).Scan(&grantURI); err != nil {
+			t.Fatalf("A's peer-wide view share: %v", err)
+		}
+		if n := c.countRows(c.a, `SELECT count(*) FROM federation_shares WHERE object_kind = 'post' AND object_id = $1`, fresh); n != 1 {
+			t.Fatalf("%d shares of the new post, want only its view share", n)
+		}
+
+		// The snapshot is B's received post of exactly that grant, a live
+		// peer-wide view grant.
+		id := receivedPostOnB(t, c, peerAonB, freshURI)
+		var bound, scope, state string
+		var target *string
+		if err := c.b.pool.QueryRow(ctx, `SELECT rp.grant_activity_uri, g.scope, g.state, g.target_user_uri
+			 FROM federation_received_posts rp
+			 JOIN federation_inbound_grants g ON g.peer_id = rp.peer_id AND g.grant_activity_uri = rp.grant_activity_uri
+			 WHERE rp.id = $1`, id).Scan(&bound, &scope, &state, &target); err != nil {
+			t.Fatal(err)
+		}
+		if bound != grantURI || scope != "view" || state != "live" || target != nil {
+			t.Fatalf("B's snapshot bound to %s (%s, %s, target %v), want A's view grant %s, live, peer-wide", bound, scope, state, target, grantURI)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_received_posts WHERE peer_id = $1 AND object_uri = $2`, peerAonB, freshURI); n != 1 {
+			t.Fatalf("B holds %d snapshots of the new post, want 1", n)
+		}
+
+		// The holder reads the post, without its conversation.
+		st, raw, cc := onBAs(t, c, bobTok, http.MethodGet, "/federation/received-posts/"+id.String(), nil)
+		var detail struct {
+			Post struct {
+				ObjectURI string `json:"object_uri"`
+			} `json:"post"`
+			ConversationVisible bool              `json:"conversation_visible"`
+			Comments            []json.RawMessage `json:"comments"`
+		}
+		if st != http.StatusOK || cc != "no-store" || json.Unmarshal(raw, &detail) != nil {
+			t.Fatalf("read: %d (Cache-Control %q) %s", st, cc, raw)
+		}
+		if detail.Post.ObjectURI != freshURI || detail.ConversationVisible || len(detail.Comments) != 0 {
+			t.Fatalf("B shows %+v", detail)
+		}
+
+		// Commenting through the endpoint is refused: view scope.
+		creates := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Create'`, bob)
+		if st, raw, _ := onBAs(t, c, bobTok, http.MethodPost, "/federation/received-posts/"+id.String()+"/comments", map[string]any{"body": "under view"}); st != http.StatusForbidden {
+			t.Fatalf("comment under view: %d %s, want 403", st, raw)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Create'`, bob); n != creates {
+			t.Fatalf("a refused comment recorded %d Creates", n-creates)
+		}
+
+		// A's own comment on the post is not sent under the view grant.
+		_, create := commentOnA(t, c, fresh, nil, "Origin comment under a view share")
+		var reason string
+		eventually(t, "A resolves its comment", func() bool {
+			return c.a.pool.QueryRow(ctx, `SELECT e.metadata->>'reason' FROM audit_events e
+				JOIN activities a ON a.id::text = e.metadata->>'activity_id'
+				WHERE e.event_type = 'federation.emission.skipped' AND a.activity_uri = $1`, create).Scan(&reason) == nil
+		})
+		if reason != "recipient_set_empty" {
+			t.Fatalf("A's comment: skipped %q, want recipient_set_empty", reason)
+		}
+		if n := c.countRows(c.a, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1`, create); n != 0 {
+			t.Fatalf("A queued %d deliveries of its comment", n)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_inbox WHERE activity_uri = $1`, create); n != 0 {
+			t.Fatalf("B received A's comment (%d)", n)
+		}
+
+		// The holder's Like reaches A once, from B, by bob.
+		freshLike := "/federation/received-posts/" + id.String() + "/like"
+		call(t, "bob's Like of the new post", bobTok, http.MethodPost, freshLike, http.StatusNoContent)
+		like := newest(t, bob, "Like")
+		var object, boundPeer string
+		if err := c.b.pool.QueryRow(ctx, `SELECT object_uri, payload->>'target_peer_id' FROM activities WHERE activity_uri = $1`, like).Scan(&object, &boundPeer); err != nil {
+			t.Fatal(err)
+		}
+		if object != freshURI || boundPeer != peerAonB.String() {
+			t.Fatalf("bob's Like: object %s peer %s, want %s and %s", object, boundPeer, freshURI, peerAonB)
+		}
+		sentToAOnly(t, like)
+		if got := settledOnA(t, c, like); got != "processed" {
+			t.Fatalf("A: %s", got)
+		}
+		var fromPeer uuid.UUID
+		if err := c.a.pool.QueryRow(ctx, `SELECT peer_id FROM federation_inbox WHERE activity_uri = $1`, like).Scan(&fromPeer); err != nil || fromPeer != peerBonA {
+			t.Fatalf("A received the Like from %s (%v), want B %s", fromPeer, err, peerBonA)
+		}
+		rows := c.countRows(c.a, `SELECT count(*) FROM likes WHERE target_kind = 'post' AND target_id = $1 AND peer_id = $2 AND actor_uri = $3`, fresh, peerBonA, bobURI)
+		count := c.countRows(c.a, `SELECT like_count FROM posts WHERE id = $1`, fresh)
+		notes := c.countRows(c.a, `SELECT count(*) FROM notifications WHERE verb = 'post.like' AND target_id = $1`, fresh.String())
+		if rows != 1 || count != 1 || notes != 1 {
+			t.Fatalf("A holds %d like rows, like_count %d, %d notifications for the new post; want 1, 1, 1", rows, count, notes)
+		}
+		if st, raw, _ := onBAs(t, c, bobTok, http.MethodGet, freshLike, nil); st != http.StatusOK || strings.TrimSpace(string(raw)) != `{"liked":true}` {
+			t.Fatalf("bob's state of the new post: %d %s", st, raw)
+		}
+	})
+
+	// A grant sent without a snapshot (the post took no comments then, so
+	// it was not eligible) is followed by a view regrant of the eligible
+	// post: the regrant supersedes it and carries the snapshot the chain
+	// never had, and B lists the post once, as that snapshot.
+	t.Run("a view regrant of a grant that had no snapshot carries one, listed once", func(t *testing.T) {
+		later := publicPostOnA(t, c)
+		laterURI := c.a.url + "/posts/" + later.String()
+		if st := c.api(c.a, http.MethodPatch, "/posts/"+later.String(), map[string]any{"comments_enabled": false}, nil); st != http.StatusOK {
+			t.Fatalf("turn comments off: %d", st)
+		}
+		first := shareOnA(t, c, later, peerBonA, "comment")
+		var firstActivity string
+		if err := c.a.pool.QueryRow(ctx, `SELECT a.activity_uri FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id WHERE s.id = $1`,
+			first).Scan(&firstActivity); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "B applies the first grant", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2 AND state = 'live'`,
+				peerAonB, firstActivity) == 1
+		})
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_received_posts WHERE peer_id = $1 AND object_uri = $2`, peerAonB, laterURI); n != 0 {
+			t.Fatalf("B holds %d snapshots of a post shared while it took no comments", n)
+		}
+		// A allows one live share per tuple: the first is revoked, then the
+		// post takes comments again and is regranted at view scope.
+		if st := c.api(c.a, http.MethodDelete, "/admin/federation/shares/"+first.String(), nil, nil); st != http.StatusNoContent {
+			t.Fatalf("revoke the first share: %d", st)
+		}
+		eventually(t, "B ends the first grant", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2 AND state = 'ended'`,
+				peerAonB, firstActivity) == 1
+		})
+		if st := c.api(c.a, http.MethodPatch, "/posts/"+later.String(), map[string]any{"comments_enabled": true}, nil); st != http.StatusOK {
+			t.Fatalf("turn comments on: %d", st)
+		}
+		regrant := shareOnA(t, c, later, peerBonA, "view")
+		var regrantActivity string
+		if err := c.a.pool.QueryRow(ctx, `SELECT a.activity_uri FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id WHERE s.id = $1`,
+			regrant).Scan(&regrantActivity); err != nil {
+			t.Fatal(err)
+		}
+		var id uuid.UUID
+		eventually(t, "B stores the view regrant's own snapshot", func() bool {
+			return c.b.pool.QueryRow(ctx, `SELECT rp.id FROM federation_received_posts rp
+				 JOIN federation_inbound_grants g ON g.peer_id = rp.peer_id AND g.grant_activity_uri = rp.grant_activity_uri
+				 WHERE rp.peer_id = $1 AND rp.grant_activity_uri = $2 AND g.state = 'live' AND g.scope = 'view'
+				   AND g.supersedes_activity_uri = $3`, peerAonB, regrantActivity, firstActivity).Scan(&id) == nil
+		})
+		st, raw, _ := onBAs(t, c, bobTok, http.MethodGet, "/federation/received-posts", nil)
+		var list struct {
+			Items []struct {
+				ID        uuid.UUID `json:"id"`
+				ObjectURI string    `json:"object_uri"`
+			} `json:"items"`
+		}
+		if st != http.StatusOK || json.Unmarshal(raw, &list) != nil {
+			t.Fatalf("list: %d %s", st, raw)
+		}
+		var listed []uuid.UUID
+		for _, it := range list.Items {
+			if it.ObjectURI == laterURI {
+				listed = append(listed, it.ID)
+			}
+		}
+		if len(listed) != 1 || listed[0] != id {
+			t.Fatalf("B lists %v for the post, want only %s", listed, id)
+		}
+		st, raw, _ = onBAs(t, c, bobTok, http.MethodGet, "/federation/received-posts/"+id.String(), nil)
+		var detail struct {
+			ConversationVisible bool `json:"conversation_visible"`
+		}
+		if st != http.StatusOK || json.Unmarshal(raw, &detail) != nil || detail.ConversationVisible {
+			t.Fatalf("detail: %d %s", st, raw)
 		}
 	})
 }
