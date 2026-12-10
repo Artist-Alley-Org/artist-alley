@@ -332,7 +332,17 @@
       "no_permission": "Votre compte ne peut pas commenter les publications.",
       "conversation_withheld": "La conversation est masquée jusqu'à ce que cette publication soit vérifiée à nouveau.",
       "refused_forbidden": "Vous ne pouvez plus commenter cette publication.",
-      "check_again": "Vérifier à nouveau"
+      "check_again": "Vérifier à nouveau",
+      "like_heading": "Votre j'aime",
+      "like_submit": "J'aime",
+      "unlike_submit": "Retirer mon j'aime",
+      "like_sending": "Enregistrement…",
+      "like_recorded": "Votre j'aime est enregistré ici et sera envoyé en arrière-plan au studio qui a partagé cette publication. Cette page ne peut pas savoir s'il est arrivé, et elle n'affiche aucun nombre de j'aime.",
+      "like_withdrawn": "Votre j'aime est retiré ici, et ce retrait sera envoyé en arrière-plan au studio qui a partagé cette publication. Cette page ne peut pas savoir s'il est arrivé.",
+      "like_failed": "Votre j'aime n'a pas pu être modifié. Son état actuel a été vérifié à nouveau.",
+      "like_refused": "Votre compte ne peut pas aimer de publications.",
+      "like_state_failed": "Votre j'aime pour cette publication n'a pas pu être chargé.",
+      "like_retry": "Réessayer"
     },
     "items": {
       "received-posts": {

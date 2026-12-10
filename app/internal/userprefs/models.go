@@ -915,6 +915,19 @@ type FederationReceivedPostCommentTombstone struct {
 	RecordedAt          pgtype.Timestamptz
 }
 
+// #1608: a local user's Like of a received post, by the peer and the post's URI there (never a snapshot id), with the Like's activity id and author kept for its Undo. At most one not withdrawn per user, peer and post. The user's own state only: never a count or the owner's ledger.
+type FederationReceivedPostLike struct {
+	ID              pgtype.UUID
+	ActorUserRef    int64
+	PeerID          pgtype.UUID
+	ObjectUri       string
+	AuthorUri       string
+	LikeActivityUri string
+	LikedAt         pgtype.Timestamptz
+	WithdrawnAt     pgtype.Timestamptz
+	UndoActivityUri *string
+}
+
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.
 type FederationReceivedTombstone struct {
 	ID             pgtype.UUID

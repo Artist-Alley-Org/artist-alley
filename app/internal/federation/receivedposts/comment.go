@@ -42,8 +42,9 @@ const (
 	CommentsDisabled
 )
 
-// AuthorizeComment decides, inside tx (the transaction that records the
-// comment), whether caller may comment on received post id now (#1608).
+// lockAuthorized reads received post id for caller inside tx (the
+// transaction that records what the caller does with it) and returns it
+// only when it is readable now and its current grant has not expired.
 //
 // It reads the post under the read rule (authorizedSQL), then takes, in
 // the order ApplyComment takes them, the peer, every grant received from
@@ -52,57 +53,67 @@ const (
 // of a grant (each updates the row it locks) is then either committed
 // before the second read, which sees it, or waits for this transaction.
 // The current grant's expiry is judged by clock_timestamp() in its own
-// statement once those locks are held, as lockGrant judges it.
-//
-// Commenting needs exactly what reading the conversation needs (the grant
-// the snapshot arrived under and the current one both at comment scope or
-// above, the peer enabled and connected) and the snapshot's
-// comments_enabled. The post's own origin, its author's and the peer's
-// must agree (validated at receipt; checked again here, failing closed).
-func (s Service) AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (CommentTarget, CommentDecision, error) {
+// statement once those locks are held, as lockGrant judges it. The post's
+// own origin, its author's and the peer's must agree (validated at
+// receipt; checked again here, failing closed).
+func (s Service) lockAuthorized(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (authorizedPost, bool, error) {
 	before, err := s.Authorized(ctx, tx, caller, &id, 1)
-	if err != nil {
-		return CommentTarget{}, 0, err
-	}
-	if len(before) == 0 {
-		return CommentTarget{}, CommentNotFound, nil
+	if err != nil || len(before) == 0 {
+		return authorizedPost{}, false, err
 	}
 	p := before[0]
 	var instanceURL string
 	err = tx.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1 FOR SHARE`, p.peerID).Scan(&instanceURL)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CommentTarget{}, CommentNotFound, nil
+		return authorizedPost{}, false, nil
 	}
 	if err != nil {
-		return CommentTarget{}, 0, fmt.Errorf("receivedposts: lock peer for comment: %w", err)
+		return authorizedPost{}, false, fmt.Errorf("receivedposts: lock peer: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM federation_inbound_grants
 		 WHERE peer_id = $1 AND object_kind = $2 AND object_uri = $3
 		 ORDER BY grant_activity_uri FOR SHARE`, p.peerID, string(federation.ShareObjectKindPost), p.objectURI); err != nil {
-		return CommentTarget{}, 0, fmt.Errorf("receivedposts: lock grants for comment: %w", err)
+		return authorizedPost{}, false, fmt.Errorf("receivedposts: lock grants: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM federation_received_posts WHERE id = $1 FOR SHARE`, p.id); err != nil {
-		return CommentTarget{}, 0, fmt.Errorf("receivedposts: lock received post for comment: %w", err)
+		return authorizedPost{}, false, fmt.Errorf("receivedposts: lock received post: %w", err)
 	}
 	after, err := s.Authorized(ctx, tx, caller, &id, 1)
-	if err != nil {
-		return CommentTarget{}, 0, err
-	}
-	if len(after) == 0 {
-		return CommentTarget{}, CommentNotFound, nil
+	if err != nil || len(after) == 0 {
+		return authorizedPost{}, false, err
 	}
 	p = after[0]
 	var live bool
 	err = tx.QueryRow(ctx, `SELECT state = 'live' AND (expires_at IS NULL OR expires_at > clock_timestamp())
 		 FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2`, p.peerID, p.effectiveGrant).Scan(&live)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CommentTarget{}, CommentNotFound, nil
+		return authorizedPost{}, false, nil
 	}
 	if err != nil {
-		return CommentTarget{}, 0, fmt.Errorf("receivedposts: grant clock for comment: %w", err)
+		return authorizedPost{}, false, fmt.Errorf("receivedposts: grant clock: %w", err)
 	}
 	origin := federation.OriginOf(instanceURL)
 	if !live || origin == "" || federation.OriginOf(p.objectURI) != origin || federation.OriginOf(p.author) != origin {
+		return authorizedPost{}, false, nil
+	}
+	return p, true, nil
+}
+
+// AuthorizeComment decides, inside tx (the transaction that records the
+// comment), whether caller may comment on received post id now (#1608).
+//
+// The post must be readable now under lockAuthorized, which takes the
+// peer, the post's grants and the received post in ApplyComment's order.
+// Commenting needs exactly what reading the conversation needs (the grant
+// the snapshot arrived under and the current one both at comment scope or
+// above, the peer enabled and connected) and the snapshot's
+// comments_enabled.
+func (s Service) AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (CommentTarget, CommentDecision, error) {
+	p, ok, err := s.lockAuthorized(ctx, tx, caller, id)
+	if err != nil {
+		return CommentTarget{}, 0, err
+	}
+	if !ok {
 		return CommentTarget{}, CommentNotFound, nil
 	}
 	if !p.conversation {

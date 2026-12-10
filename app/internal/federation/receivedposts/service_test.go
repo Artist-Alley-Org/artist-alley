@@ -706,11 +706,26 @@ func TestAuthorizeComment_ScopeSnapshotGrantAndPeerDecide(t *testing.T) {
 	decide("revoked", receivedposts.CommentNotFound)
 }
 
-// authorizeBlocked runs AuthorizeComment while another transaction holds
-// the grant row FOR UPDATE, waits until it is observed blocked on that
-// row, runs change in the holder (which then commits) once ready allows,
-// and returns the decision.
+// authorizeBlocked runs AuthorizeComment under blockedOnGrants and
+// returns the decision.
 func (f *convFx) authorizeBlocked(caller int64, id uuid.UUID, ready func() bool, change string) (receivedposts.CommentDecision, time.Time) {
+	f.t.Helper()
+	var dec receivedposts.CommentDecision
+	started := f.blockedOnGrants("AuthorizeComment", func() error {
+		var err error
+		_, dec, err = f.authorizeComment(caller, id)
+		return err
+	}, ready, change)
+	return dec, started
+}
+
+// blockedOnGrants runs authorize (an authorisation that takes the post's
+// grant rows FOR SHARE, as lockAuthorized does) while another transaction
+// holds the grant row FOR UPDATE, waits until it is observed blocked on
+// that row, runs change in the holder (which then commits) once ready
+// allows, waits for authorize to return and returns when its transaction
+// started.
+func (f *convFx) blockedOnGrants(what string, authorize func() error, ready func() bool, change string) time.Time {
 	f.t.Helper()
 	ctx := context.Background()
 	holder, err := f.pool.Begin(ctx)
@@ -722,15 +737,8 @@ func (f *convFx) authorizeBlocked(caller int64, id uuid.UUID, ready func() bool,
 		f.peerID, f.grant); err != nil {
 		f.t.Fatal(err)
 	}
-	type result struct {
-		dec receivedposts.CommentDecision
-		err error
-	}
-	done := make(chan result, 1)
-	go func() {
-		_, dec, err := f.authorizeComment(caller, id)
-		done <- result{dec, err}
-	}()
+	done := make(chan error, 1)
+	go func() { done <- authorize() }()
 	var started time.Time
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -741,11 +749,11 @@ func (f *convFx) authorizeBlocked(caller int64, id uuid.UUID, ready func() bool,
 			break
 		}
 		if !errors.Is(err, pgx.ErrNoRows) || time.Now().After(deadline) {
-			f.t.Fatalf("AuthorizeComment never blocked on the grant rows: %v", err)
+			f.t.Fatalf("%s never blocked on the grant rows: %v", what, err)
 		}
 		select {
-		case r := <-done:
-			f.t.Fatalf("AuthorizeComment returned without waiting for the grant rows: %+v", r)
+		case err := <-done:
+			f.t.Fatalf("%s returned without waiting for the grant rows: %v", what, err)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
@@ -760,11 +768,10 @@ func (f *convFx) authorizeBlocked(caller int64, id uuid.UUID, ready func() bool,
 	if err := holder.Commit(ctx); err != nil {
 		f.t.Fatal(err)
 	}
-	r := <-done
-	if r.err != nil {
-		f.t.Fatal(r.err)
+	if err := <-done; err != nil {
+		f.t.Fatal(err)
 	}
-	return r.dec, started
+	return started
 }
 
 // A revoke committed while AuthorizeComment waits for the grant rows is

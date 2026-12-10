@@ -762,7 +762,17 @@
       "no_permission": "Your account can't comment on posts.",
       "conversation_withheld": "The conversation is hidden until this post is checked again.",
       "refused_forbidden": "You can't comment on this post anymore.",
-      "check_again": "Check again"
+      "check_again": "Check again",
+      "like_heading": "Your like",
+      "like_submit": "Like",
+      "unlike_submit": "Withdraw like",
+      "like_sending": "Saving…",
+      "like_recorded": "Your like is saved here and will be sent to the studio that shared this post in the background. This page can't tell whether it has arrived, and it shows no like count.",
+      "like_withdrawn": "Your like is withdrawn here, and the withdrawal will be sent to the studio that shared this post in the background. This page can't tell whether it has arrived.",
+      "like_failed": "Your like couldn't be changed. Its current state was checked again.",
+      "like_refused": "Your account can't like posts.",
+      "like_state_failed": "Your like for this post couldn't be loaded.",
+      "like_retry": "Try again"
     },
     "trash": {
       "title": "Trash",

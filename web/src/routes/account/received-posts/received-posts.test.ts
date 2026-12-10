@@ -26,7 +26,14 @@
 //   - a change of id or of signed-in account clears what was shown at
 //     once, a submit for an account no longer signed in is not sent even
 //     before any effect runs, and a late read or a late submission result
-//     for the earlier id or account never writes.
+//     for the earlier id or account never writes;
+//   - the caller's own Like state is read from GET .../like after the post
+//     and shown without any count; "Like" (POST .../like) needs posts.like
+//     and works on a view-only post; a recorded Like can be withdrawn
+//     (DELETE .../like) without posts.like; the new state shows only after
+//     the 204, one action at a time; 404 and 401 clear the post, 403 closes
+//     the Like action and reads the state again; a change of id or account
+//     drops a late Like result or state.
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -90,12 +97,25 @@ const state = vi.hoisted(() => ({
   // Queue of POST answers; each POST takes the next.
   post: [] as unknown[],
   posted: [] as { path: string; id: string | undefined; body: unknown }[],
+  // id -> queue of GET .../like answers; none means {liked: false}.
+  like: new Map<string, unknown[]>(),
+  likeAsked: [] as string[],
+  // Queue of POST and DELETE .../like answers, and the calls made.
+  likeAnswers: [] as unknown[],
+  likeCalls: [] as { method: string; path: string; id: string | undefined }[],
   page: { params: { id: '7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c' }, url: new URL('http://x/account/received-posts') },
 }));
 
 vi.mock('$api/client', () => ({
   api: {
     GET: async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+      if (path === '/federation/received-posts/{id}/like') {
+        const id = opts?.params?.path?.id ?? '';
+        state.likeAsked.push(id);
+        const q = state.like.get(id);
+        if (!q || q.length === 0) return { data: { liked: false }, error: undefined, response: { status: 200 } };
+        return await (q.length > 1 ? q.shift() : q[0]);
+      }
       if (path === '/federation/received-posts') {
         state.listAsked++;
         const next = state.list.length > 1 ? state.list.shift() : state.list[0];
@@ -109,8 +129,16 @@ vi.mock('$api/client', () => ({
       return await next;
     },
     POST: async (path: string, opts?: { params?: { path?: { id?: string } }; body?: unknown }) => {
+      if (path === '/federation/received-posts/{id}/like') {
+        state.likeCalls.push({ method: 'POST', path, id: opts?.params?.path?.id });
+        return await state.likeAnswers.shift();
+      }
       state.posted.push({ path, id: opts?.params?.path?.id, body: opts?.body });
       return await state.post.shift();
+    },
+    DELETE: async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+      state.likeCalls.push({ method: 'DELETE', path, id: opts?.params?.path?.id });
+      return await state.likeAnswers.shift();
     },
   },
 }));
@@ -146,6 +174,10 @@ beforeEach(() => {
   state.detailAsked = [];
   state.post = [];
   state.posted = [];
+  state.like = new Map();
+  state.likeAsked = [];
+  state.likeAnswers = [];
+  state.likeCalls = [];
   state.page.params = { id: ID };
   signIn(bob);
 });
@@ -225,7 +257,8 @@ describe('/account/received-posts/[id] (rendered)', () => {
     expect(comments[0].textContent).toContain('Nice <b>light</b>');
     expect(comments[1].getAttribute('data-reply')).toBe('true');
     expect(screen.getByTestId('received-post-comment-form')).toBeTruthy();
-    // No link to the sending studio, and no reply, edit, delete or like action.
+    // No link to the sending studio, and no reply, edit or delete action; no
+    // Like action either, for an account without posts.like and no Like.
     expect([...container.querySelectorAll('a')].length).toBe(0);
     expect([...container.querySelectorAll('button')].map((b) => b.getAttribute('data-testid'))).toEqual(['received-post-comment-submit']);
   });
@@ -496,5 +529,334 @@ describe('/account/received-posts/[id] (rendered)', () => {
     signIn(null, []);
     await waitFor(() => expect(screen.getByTestId('received-post-signed-out')).toBeTruthy());
     expect(container.textContent).not.toContain('Seen by carol');
+  });
+});
+
+describe('/account/received-posts/[id] Like (rendered)', () => {
+  const LIKE = '/federation/received-posts/{id}/like';
+  const liking = ['posts.comment', 'posts.like'];
+  const noContent = (): Answer => ({ data: undefined, error: undefined, response: { status: 204 } });
+  /** The Like action the page offers: it is how the page shows the caller's state. */
+  const action = (c: HTMLElement): 'like' | 'withdraw' | null =>
+    c.querySelector('[data-testid="received-post-unlike"]') ? 'withdraw' : c.querySelector('[data-testid="received-post-like-submit"]') ? 'like' : null;
+
+  /** Render the view and wait until the Like section is shown. */
+  async function shown(): Promise<HTMLElement> {
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(container.querySelector('[data-testid="received-post-like"]')).not.toBeNull());
+    return container;
+  }
+
+  it('reads the caller state from GET .../like after the post and shows it without any count', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [ok({ liked: true })]);
+    const c = await shown();
+    expect(state.detailAsked).toEqual([ID]);
+    expect(state.likeAsked).toEqual([ID]);
+    // The action offered is the state: one control, no separate sentence.
+    expect(action(c)).toBe('withdraw');
+    expect(screen.getByTestId('received-post-unlike').textContent).toContain('account.received_posts.unlike_submit');
+    expect(c.querySelector('[data-testid="received-post-like-submit"]')).toBeNull();
+    expect(screen.getByTestId('received-post-like').querySelectorAll('p').length).toBe(0);
+    expect(screen.getByTestId('received-post-like').textContent).not.toMatch(/\d/);
+    expect(state.likeCalls).toEqual([]);
+  });
+
+  it('a view-only post offers Like; it is sent once, to POST .../like, and shown only after the 204', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk', { conversation_visible: false, comments: [] }))]);
+    const answer = deferred();
+    state.likeAnswers = [answer.promise];
+    const c = await shown();
+    expect(c.querySelector('[data-testid="received-post-commenting"]')).toBeNull();
+    expect(action(c)).toBe('like');
+    const button = screen.getByTestId('received-post-like-submit') as HTMLButtonElement;
+    await fireEvent.click(button);
+    await fireEvent.click(button);
+    await settle();
+    expect(state.likeCalls).toEqual([{ method: 'POST', path: LIKE, id: ID }]);
+    expect(button.disabled).toBe(true);
+    expect(screen.getByTestId('received-post-like').getAttribute('aria-busy')).toBe('true');
+    expect(button.textContent).toContain('account.received_posts.like_sending');
+    expect(action(c)).toBe('like');
+    expect(c.querySelector('[data-testid="received-post-like-notice"]')).toBeNull();
+    answer.resolve(noContent());
+    await waitFor(() => expect(action(c)).toBe('withdraw'));
+    expect(screen.getByTestId('received-post-like-notice').getAttribute('data-notice')).toBe('liked');
+    expect(screen.getByTestId('received-post-like-notice').getAttribute('role')).toBe('status');
+    expect(screen.getByTestId('received-post-like-notice').textContent).toContain('account.received_posts.like_recorded');
+    expect(screen.getByTestId('received-post-unlike')).toBeTruthy();
+    expect(state.likeCalls.length).toBe(1);
+  });
+
+  it('a recorded Like is withdrawn with DELETE .../like even without posts.like', async () => {
+    signIn(bob, ['posts.comment']);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [ok({ liked: true })]);
+    state.likeAnswers = [noContent()];
+    const c = await shown();
+    await fireEvent.click(screen.getByTestId('received-post-unlike'));
+    await waitFor(() => expect(screen.getByTestId('received-post-like-notice').getAttribute('data-notice')).toBe('withdrawn'));
+    expect(state.likeCalls).toEqual([{ method: 'DELETE', path: LIKE, id: ID }]);
+    // Without posts.like there is nothing to like again.
+    expect(c.querySelector('[data-testid="received-post-like-submit"]')).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-unlike"]')).toBeNull();
+  });
+
+  it('without posts.like and with no Like, or with rights unknown, no Like action is offered', async () => {
+    signIn(bob, ['posts.comment']);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    const first = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(state.likeAsked).toEqual([ID]));
+    await settle();
+    expect(first.container.querySelector('[data-testid="received-post-like"]')).toBeNull();
+    first.unmount();
+    signIn(bob, liking);
+    auth.capsStatus = 'unavailable';
+    const second = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(state.likeAsked).toEqual([ID, ID]));
+    await settle();
+    expect(second.container.querySelector('[data-testid="received-post-like-submit"]')).toBeNull();
+  });
+
+  it('a 403 on Like closes the action and reads the state again', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.likeAnswers = [refused(403, 'posts.like capability required')];
+    const c = await shown();
+    await fireEvent.click(screen.getByTestId('received-post-like-submit'));
+    await waitFor(() => expect(screen.getByTestId('received-post-like-refused')).toBeTruthy());
+    await waitFor(() => expect(state.likeAsked).toEqual([ID, ID]));
+    expect(action(c)).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-like-notice"]')).toBeNull();
+    // The post itself stays: liking was refused, not reading.
+    expect(screen.getByTestId('received-post-title').textContent).toContain('Harbour at dusk');
+  });
+
+  it('a failed Like reads the state again and shows what the server says', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [ok({ liked: false }), ok({ liked: true })]);
+    state.likeAnswers = [refused(500, 'boom')];
+    const c = await shown();
+    await fireEvent.click(screen.getByTestId('received-post-like-submit'));
+    await waitFor(() => expect(action(c)).toBe('withdraw'));
+    expect(state.likeAsked).toEqual([ID, ID]);
+    expect(screen.getByTestId('received-post-like-error')).toBeTruthy();
+    expect(c.querySelector('[data-testid="received-post-like-notice"]')).toBeNull();
+  });
+
+  it.each([
+    ['Like', 404, 'received-post-missing', false],
+    ['Like', 401, 'received-post-signed-out', false],
+    ['withdrawal', 404, 'received-post-missing', true],
+    ['withdrawal', 401, 'received-post-signed-out', true],
+  ])('a %s answered %i clears the post and reads nothing again', async (_what, status, testid, wasLiked) => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [ok({ liked: wasLiked })]);
+    state.likeAnswers = [refused(status, 'no')];
+    const c = await shown();
+    await fireEvent.click(screen.getByTestId(wasLiked ? 'received-post-unlike' : 'received-post-like-submit'));
+    await waitFor(() => expect(screen.getByTestId(testid)).toBeTruthy());
+    expect(c.querySelector('[data-testid="received-post"]')).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-like"]')).toBeNull();
+    expect(c.textContent).not.toContain('Harbour at dusk');
+    await settle();
+    expect(state.detailAsked).toEqual([ID]);
+    expect(state.likeAsked).toEqual([ID]);
+  });
+
+  it.each([
+    [404, 'received-post-missing'],
+    [401, 'received-post-signed-out'],
+  ])('a Like state answered %i clears the post', async (status, testid) => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [refused(status, 'no')]);
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId(testid)).toBeTruthy());
+    expect(container.querySelector('[data-testid="received-post"]')).toBeNull();
+    expect(container.textContent).not.toContain('Harbour at dusk');
+  });
+
+  it('a Like state that fails to load offers no Like action', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [refused(500, 'boom')]);
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-post-like-unknown')).toBeTruthy());
+    expect(container.querySelector('[data-testid="received-post-like-submit"]')).toBeNull();
+    expect(container.querySelector('[data-testid="received-post-unlike"]')).toBeNull();
+    expect(screen.getByTestId('received-post-title').textContent).toContain('Harbour at dusk');
+    expect(screen.getByTestId('received-post-like-retry').textContent).toContain('account.received_posts.like_retry');
+  });
+
+  it('a Like state retry reads only the Like state and keeps the comment draft and the conversation', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [refused(500, 'boom'), ok({ liked: true })]);
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-post-like-retry')).toBeTruthy());
+    await fireEvent.input(screen.getByTestId('received-post-comment-body'), { target: { value: 'keep this draft' } });
+    await fireEvent.click(screen.getByTestId('received-post-like-retry'));
+    await waitFor(() => expect(action(container)).toBe('withdraw'));
+    expect(state.likeAsked).toEqual([ID, ID]);
+    // The post was not opened again, and nothing of the comment state changed.
+    expect(state.detailAsked).toEqual([ID]);
+    expect((screen.getByTestId('received-post-comment-body') as HTMLTextAreaElement).value).toBe('keep this draft');
+    expect(container.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(2);
+    expect(container.querySelector('[data-testid="received-post-like-unknown"]')).toBeNull();
+    expect(state.posted).toEqual([]);
+  });
+
+  it('a second retry while one runs is not sent', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    const pending = deferred();
+    state.like.set(ID, [refused(500, 'boom'), pending.promise, ok({ liked: false })]);
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-post-like-retry')).toBeTruthy());
+    const retry = screen.getByTestId('received-post-like-retry') as HTMLButtonElement;
+    await fireEvent.click(retry);
+    retry.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await fireEvent.click(retry);
+    await settle();
+    expect(state.likeAsked).toEqual([ID, ID]);
+    expect(retry.disabled).toBe(true);
+    expect(retry.getAttribute('aria-busy')).toBe('true');
+    pending.resolve(ok({ liked: false }));
+    await waitFor(() => expect(action(container)).toBe('like'));
+    expect(state.likeAsked).toEqual([ID, ID]);
+  });
+
+  it.each([
+    [404, 'received-post-missing'],
+    [401, 'received-post-signed-out'],
+  ])('a Like state retry answered %i clears the post and the draft', async (status, testid) => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.like.set(ID, [refused(500, 'boom'), refused(status, 'no')]);
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-post-like-retry')).toBeTruthy());
+    await fireEvent.input(screen.getByTestId('received-post-comment-body'), { target: { value: 'a draft' } });
+    await fireEvent.click(screen.getByTestId('received-post-like-retry'));
+    await waitFor(() => expect(screen.getByTestId(testid)).toBeTruthy());
+    expect(container.querySelector('[data-testid="received-post"]')).toBeNull();
+    expect(container.querySelector('textarea')).toBeNull();
+    expect(container.textContent).not.toContain('Harbour at dusk');
+    expect(state.detailAsked).toEqual([ID]);
+  });
+
+  it('a Like state retry still running after a navigation or an account change is dropped', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'First post')), ok(detailOf(ID, 'First post again')), ok(detailOf(ID, 'First post, for carol'))]);
+    state.detail.set(ID2, [ok(detailOf(ID2, 'Second post'))]);
+    const late = deferred();
+    const late2 = deferred();
+    // The last answer repeats: carol's own read is not liked.
+    state.like.set(ID, [refused(500, 'boom'), late.promise, refused(500, 'boom'), late2.promise, ok({ liked: false })]);
+    const { container, rerender } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-post-like-retry')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('received-post-like-retry'));
+    await waitFor(() => expect(state.likeAsked).toEqual([ID, ID]));
+    await rerender({ id: ID2 });
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('Second post'));
+    await waitFor(() => expect(action(container)).toBe('like'));
+    late.resolve(ok({ liked: true }));
+    await settle();
+    expect(action(container)).toBe('like');
+    // Back on the first post, a retry is dropped when the account changes.
+    await rerender({ id: ID });
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('First post again'));
+    await waitFor(() => expect(screen.getByTestId('received-post-like-retry')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('received-post-like-retry'));
+    await waitFor(() => expect(state.likeAsked.length).toBe(5));
+    signIn(carol, liking);
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('First post, for carol'));
+    await waitFor(() => expect(action(container)).toBe('like'));
+    late2.resolve(ok({ liked: true }));
+    await settle();
+    expect(container.querySelector('[data-testid="received-post-unlike"]')).toBeNull();
+  });
+
+  it('a navigation during a Like drops its late result', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'First post'))]);
+    state.detail.set(ID2, [ok(detailOf(ID2, 'Second post'))]);
+    const answer = deferred();
+    state.likeAnswers = [answer.promise];
+    const { container, rerender } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(container.querySelector('[data-testid="received-post-like-submit"]')).not.toBeNull());
+    await fireEvent.click(screen.getByTestId('received-post-like-submit'));
+    await settle();
+    expect(state.likeCalls).toEqual([{ method: 'POST', path: LIKE, id: ID }]);
+    await rerender({ id: ID2 });
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('Second post'));
+    await waitFor(() => expect(action(container)).toBe('like'));
+    answer.resolve(noContent());
+    await settle();
+    expect(action(container)).toBe('like');
+    expect(container.querySelector('[data-testid="received-post-like-notice"]')).toBeNull();
+    expect((screen.getByTestId('received-post-like-submit') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('a change of account clears the Like state, drops a late Like result and reads the new account state', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Seen by bob')), ok(detailOf(ID, 'Seen by carol'))]);
+    state.like.set(ID, [ok({ liked: false }), ok({ liked: false })]);
+    const answer = deferred();
+    state.likeAnswers = [answer.promise];
+    const c = await shown();
+    await fireEvent.click(screen.getByTestId('received-post-like-submit'));
+    await settle();
+    signIn(carol, liking);
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('Seen by carol'));
+    await waitFor(() => expect(state.likeAsked).toEqual([ID, ID]));
+    answer.resolve(noContent());
+    await settle();
+    expect(action(c)).toBe('like');
+    expect(c.querySelector('[data-testid="received-post-like-notice"]')).toBeNull();
+    expect(state.likeCalls.length).toBe(1);
+  });
+
+  it('a late Like state for the earlier account is dropped', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Seen by bob')), ok(detailOf(ID, 'Seen by carol'))]);
+    const first = deferred();
+    state.like.set(ID, [first.promise, ok({ liked: false })]);
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(state.likeAsked).toEqual([ID]));
+    signIn(carol, liking);
+    await waitFor(() => expect(action(container)).toBe('like'));
+    first.resolve(ok({ liked: true }));
+    await settle();
+    expect(action(container)).toBe('like');
+    expect(container.querySelector('[data-testid="received-post-unlike"]')).toBeNull();
+  });
+
+  it('a Like click for an account no longer signed in is not sent, before any effect runs', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Seen by bob'))]);
+    await shown();
+    const button = screen.getByTestId('received-post-like-submit') as HTMLButtonElement;
+    auth.user = carol;
+    button.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(state.likeCalls).toEqual([]);
+  });
+
+  it('a comment refusal (403) leaves the Like state as it was', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk')), ok(detailOf(ID, 'Harbour at dusk', { conversation_visible: false, comments: [] }))]);
+    state.like.set(ID, [ok({ liked: true })]);
+    state.post = [refused(403, 'commenting on this received post is not allowed')];
+    const c = await shown();
+    await fireEvent.input(screen.getByTestId('received-post-comment-body'), { target: { value: 'hello' } });
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-conversation-hidden')).toBeTruthy());
+    expect(action(c)).toBe('withdraw');
+    expect(state.likeAsked).toEqual([ID]);
   });
 });
