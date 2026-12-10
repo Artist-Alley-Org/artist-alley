@@ -7,8 +7,10 @@
 //   - The bootstrap: an aa:Share of a post, already addressed by its share
 //     row, gains aa:post when it is built for a peer that negotiated
 //     conversation-1 and share-lifecycle-1, the share is live, peer-wide
-//     and at comment scope or above, and the post is public, published
-//     and not deleted. Otherwise the aa:Share is sent exactly as before.
+//     and at view scope or above (the snapshot's scope in §16.8, so a
+//     view-only share carries its own snapshot), and the post is public,
+//     published and not deleted. Otherwise the aa:Share is sent exactly as
+//     before.
 //   - A comment or reply authored here on a post of this instance is
 //     addressed to the exact live share rows of that post that qualify
 //     (conversationRecipients), one per peer, and gains aa:audience (the
@@ -402,9 +404,12 @@ func (s ConversationSource) postEligible(ctx context.Context, postID uuid.UUID) 
 }
 
 // bootstrap adds aa:post to an aa:Share of a post when the share is live,
-// peer-wide and at comment scope or above, the peer negotiated both
-// profiles, and the post passes the target decision. Otherwise the share
-// is sent as before, with no snapshot.
+// peer-wide and at view scope or above (§16.8: the snapshot needs view;
+// conversation content still needs comment, conversationRecipients), the
+// peer negotiated both profiles, and the post passes the target decision.
+// A successor share carries its own snapshot too: an earlier grant of the
+// tuple may have been sent without one. Otherwise the share is sent as
+// before, with no snapshot.
 func (s ConversationSource) bootstrap(ctx context.Context, peerID uuid.UUID, baseObject string, payload []byte) ([]byte, error) {
 	local := map[string]json.RawMessage{}
 	if err := json.Unmarshal(payload, &local); err != nil {
@@ -420,12 +425,13 @@ func (s ConversationSource) bootstrap(ctx context.Context, peerID uuid.UUID, bas
 	}
 	var postID uuid.UUID
 	var live bool
+	var scope string
 	err = s.Pool.QueryRow(ctx, `SELECT s.object_id,
 		       s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
-		       AND s.target_user_url IS NULL AND s.scope IN ('comment', 'annotate', 'remix')
+		       AND s.target_user_url IS NULL, s.scope
 		  FROM federation_shares s WHERE s.id = $1 AND s.peer_id = $2 AND s.object_kind = 'post'`,
-		shareID, peerID).Scan(&postID, &live)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !live) {
+		shareID, peerID).Scan(&postID, &live, &scope)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (!live || !federation.ShareScope(scope).Covers(federation.ShareScopeView))) {
 		return payload, nil
 	}
 	if err != nil {

@@ -511,13 +511,41 @@ func TestTwoStack_ConversationFirstSlice(t *testing.T) {
 			t.Fatalf("outsider's list: %d %q %s", st, cc, raw)
 		}
 
-		shareOnA(t, c, post, peerBonA, "view")
-		eventually(t, "B applies the view regrant and shows the post again", func() bool {
-			return len(listOnB(t, c)) == 1
+		// The view regrant supersedes the revoked comment grant and carries
+		// its own snapshot (the view-scope bootstrap). Once that exact
+		// snapshot is stored, the list shows the post once, as the current
+		// grant's own snapshot, with no conversation; the earlier record
+		// stays readable by its id, through the same view grant.
+		regrant := shareOnA(t, c, post, peerBonA, "view")
+		var regrantActivity string
+		if err := c.a.pool.QueryRow(ctx, `SELECT a.activity_uri FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id
+			 WHERE s.id = $1 AND s.scope = 'view' AND s.target_user_url IS NULL`, regrant).Scan(&regrantActivity); err != nil {
+			t.Fatal(err)
+		}
+		var current uuid.UUID
+		eventually(t, "B stores the view regrant's own snapshot", func() bool {
+			return c.b.pool.QueryRow(ctx, `SELECT rp.id FROM federation_received_posts rp
+				 JOIN federation_inbound_grants g ON g.peer_id = rp.peer_id AND g.grant_activity_uri = rp.grant_activity_uri
+				 WHERE rp.peer_id = $1 AND rp.grant_activity_uri = $2 AND g.state = 'live' AND g.scope = 'view'
+				   AND g.supersedes_activity_uri = $3`, peerAonB, regrantActivity, shareActivity).Scan(&current) == nil
 		})
-		st, d := detailOnB(t, c, received)
-		if st != http.StatusOK || d.ConversationVisible || len(d.Comments) != 0 {
-			t.Fatalf("after the view regrant: %d %+v", st, d)
+		if current == received {
+			t.Fatalf("the view regrant's snapshot is the original record %s", received)
+		}
+		var listed []uuid.UUID
+		for _, it := range listOnB(t, c) {
+			if it.ID == current || it.ID == received {
+				listed = append(listed, it.ID)
+			}
+		}
+		if len(listed) != 1 || listed[0] != current {
+			t.Fatalf("B lists %v for the post, want only the current grant's own snapshot %s (not the original %s)", listed, current, received)
+		}
+		for _, id := range []uuid.UUID{current, received} {
+			st, d := detailOnB(t, c, id)
+			if st != http.StatusOK || d.ConversationVisible || len(d.Comments) != 0 {
+				t.Fatalf("after the view regrant, %s: %d %+v", id, st, d)
+			}
 		}
 	})
 }

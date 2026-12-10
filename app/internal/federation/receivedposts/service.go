@@ -599,6 +599,13 @@ type authorizedPost struct {
 // limit applies to the rows kept. A successor never adds anything og did
 // not have: the conversation is readable only while og and eg both cover
 // comment scope.
+//
+// The list (no id) shows a post once per live grant: a row read through a
+// successor (eg is not its own grant) is left out when that successor's own
+// snapshot is held, the same peer and post under exactly eg's
+// (peer_id, grant_activity_uri) key, which is then read on its own grant.
+// While the successor has no snapshot, the earlier row is listed. A read
+// by id is unchanged, so an earlier row's own link keeps its own scope.
 const authorizedSQL = `
 SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_uri, rp.title, rp.description,
        rp.comments_enabled, rp.published_at, rp.updated_at,
@@ -629,6 +636,10 @@ SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_
      LIMIT 1
   ) eg
  WHERE rp.sensitivity = 'public' AND ($2::uuid IS NULL OR rp.id = $2::uuid)
+   AND ($2::uuid IS NOT NULL OR eg.grant_activity_uri = rp.grant_activity_uri OR NOT EXISTS (
+        SELECT 1 FROM federation_received_posts cur
+         WHERE cur.peer_id = rp.peer_id AND cur.grant_activity_uri = eg.grant_activity_uri
+           AND cur.object_uri = rp.object_uri AND cur.sensitivity = 'public'))
  ORDER BY rp.received_at DESC, rp.id
  LIMIT $3`
 
