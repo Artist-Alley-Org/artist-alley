@@ -47,8 +47,8 @@
     "dispatch": null
   },
   "enforcement": {
-    "now": null,
+    "now": "federation.ValidateMembers",
     "pending": "#1608",
-    "note": "Proposed contract (v1.md §16.8, S5). No harness runs this vector yet."
+    "note": "Proposed contract (v1.md §16.8, S5). Refused at the member stage: TestConformance_Conversation1 runs federation.ValidateMembers with the inbox member context and inbox.MemberReason. The request path (PostInbox, PostInboxBatch) is not run."
   }
 }
