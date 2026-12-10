@@ -301,6 +301,44 @@
       "search_clear": "Effacer la recherche",
       "search_empty": "Aucune ressource reçue ne correspond à « {q} ».",
       "search_hint": "La recherche porte sur le nom de fichier de chaque ressource et sur son titre actuel."
+    },
+    "received_posts": {
+      "title": "Publications partagées avec vous",
+      "intro": "Publications qu'un autre studio a partagées avec cette instance pour en discuter, telles que ce studio les a envoyées. Ce ne sont pas des publications de cette instance, et elles n'apparaissent jamais dans l'exploration ni dans la recherche. Une publication à laquelle vous n'avez plus accès disparaît de cette liste au prochain chargement.",
+      "empty": "Aucun studio n'a encore partagé de publication avec vous.",
+      "empty_hint": "Quand un studio associé partage une publication pour en discuter, elle apparaît ici.",
+      "signed_out": "Connectez-vous pour voir les publications partagées avec vous.",
+      "untitled": "Publication sans titre",
+      "from": "De",
+      "published": "Publiée",
+      "updated": "Mise à jour",
+      "back": "Retour aux publications partagées",
+      "not_found": "Cette publication ne vous est pas accessible.",
+      "author": "Auteur",
+      "source": "Publication d'origine",
+      "no_description": "Aucune description.",
+      "conversation": "Conversation",
+      "conversation_hidden": "Le partage de cette publication n'inclut pas sa conversation : les commentaires ne sont pas affichés ici et on ne peut pas en ajouter.",
+      "no_comments": "Aucun commentaire n'a encore été partagé.",
+      "reply": "Réponse",
+      "comment_heading": "Ajouter un commentaire",
+      "comment_label": "Votre commentaire",
+      "comment_note": "Votre commentaire est envoyé au studio qui a partagé cette publication, qui décide de l'ajouter ou non.",
+      "comment_submit": "Publier le commentaire",
+      "comment_sending": "Publication…",
+      "comment_recorded": "Votre commentaire a été enregistré et sera envoyé au studio qui a partagé cette publication. Cette page ne peut pas savoir s'il est arrivé, et il n'est pas ajouté à la conversation affichée ici.",
+      "comment_failed": "Votre commentaire n'a pas pu être publié. Réessayez.",
+      "comments_off": "Le studio qui a partagé cette publication a désactivé les commentaires.",
+      "no_permission": "Votre compte ne peut pas commenter les publications.",
+      "conversation_withheld": "La conversation est masquée jusqu'à ce que cette publication soit vérifiée à nouveau.",
+      "refused_forbidden": "Vous ne pouvez plus commenter cette publication.",
+      "check_again": "Vérifier à nouveau"
+    },
+    "items": {
+      "received-posts": {
+        "title": "Publications partagées avec vous",
+        "blurb": "Publications qu'un autre studio a partagées avec cette instance pour en discuter, avec les commentaires que vous pouvez lire."
+      }
     }
   },
   "common": {

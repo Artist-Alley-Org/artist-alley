@@ -71,6 +71,10 @@ export const ACCOUNT_ITEMS: AccountItem[] = [
   // #1574: assets another studio shared with this instance, held and
   // verified here. Like `shared`, they never appear in browse or search.
   { slug: 'received',      group: 'workspace', status: 'live', href: '/account/received' },
+  // #1608: posts another studio shared with this instance for
+  // conversation, read and commented on through this instance's own
+  // API. Like `received`, they never appear in browse or search.
+  { slug: 'received-posts', group: 'workspace', status: 'live', href: '/account/received-posts' },
   // Sits next to `shared` on purpose: one tile is access someone gave
   // you, the other is access you asked for. The page (Phase 1.17.E)
   // shipped without a nav entry, so nothing linked to it until #600.

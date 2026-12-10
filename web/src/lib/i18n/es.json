@@ -35,6 +35,38 @@
       "search_empty": "Nada de lo recibido coincide con «{q}».",
       "search_hint": "La búsqueda mira el nombre de archivo de cada recurso y su título actual."
     },
+    "received_posts": {
+      "title": "Publicaciones compartidas contigo",
+      "intro": "Publicaciones que otro estudio compartió con esta instancia para conversar, tal como ese estudio las envió. No son publicaciones de esta instancia y nunca aparecen al explorar ni en las búsquedas. Una publicación a la que ya no tienes acceso desaparece de esta lista la próxima vez que se cargue.",
+      "empty": "Ningún estudio ha compartido todavía una publicación contigo.",
+      "empty_hint": "Cuando un estudio vinculado comparta una publicación para conversar, aparecerá aquí.",
+      "signed_out": "Inicia sesión para ver las publicaciones compartidas contigo.",
+      "untitled": "Publicación sin título",
+      "from": "De",
+      "published": "Publicada",
+      "updated": "Actualizada",
+      "back": "Volver a las publicaciones compartidas",
+      "not_found": "Esta publicación no está disponible para ti.",
+      "author": "Autor",
+      "source": "Publicación original",
+      "no_description": "Sin descripción.",
+      "conversation": "Conversación",
+      "conversation_hidden": "Lo compartido de esta publicación no incluye su conversación, así que aquí no se muestran comentarios ni se pueden añadir.",
+      "no_comments": "Todavía no se ha compartido ningún comentario.",
+      "reply": "Respuesta",
+      "comment_heading": "Añadir un comentario",
+      "comment_label": "Tu comentario",
+      "comment_note": "Tu comentario se envía al estudio que compartió esta publicación, que decide si lo añade allí.",
+      "comment_submit": "Publicar comentario",
+      "comment_sending": "Publicando…",
+      "comment_recorded": "Tu comentario quedó registrado y se enviará al estudio que compartió esta publicación. Esta página no puede saber si ha llegado, y no se añade a la conversación que se muestra aquí.",
+      "comment_failed": "No se pudo publicar tu comentario. Inténtalo de nuevo.",
+      "comments_off": "El estudio que compartió esta publicación desactivó los comentarios.",
+      "no_permission": "Tu cuenta no puede comentar publicaciones.",
+      "conversation_withheld": "La conversación queda oculta hasta que se vuelva a comprobar esta publicación.",
+      "refused_forbidden": "Ya no puedes comentar en esta publicación.",
+      "check_again": "Comprobar de nuevo"
+    },
     "sections": {
       "profile": "Perfil",
       "preferences": "Preferencias",
@@ -42,6 +74,12 @@
       "password": "Contraseña",
       "tokens": "Tokens de API",
       "messages": "Mensajes"
+    },
+    "items": {
+      "received-posts": {
+        "title": "Publicaciones compartidas contigo",
+        "blurb": "Publicaciones que otro estudio compartió con esta instancia para conversar, con los comentarios que puedes leer."
+      }
     }
   },
   "admin": {
