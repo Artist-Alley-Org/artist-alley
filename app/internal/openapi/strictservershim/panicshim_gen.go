@@ -1340,6 +1340,21 @@ func (*PanicShim) CreateReceivedPostComment(context.Context, openapi.CreateRecei
 	panic("PanicShim: CreateReceivedPostComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// UnlikeReceivedPost panics by default; test shims override.
+func (*PanicShim) UnlikeReceivedPost(context.Context, openapi.UnlikeReceivedPostRequestObject) (openapi.UnlikeReceivedPostResponseObject, error) {
+	panic("PanicShim: UnlikeReceivedPost called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetReceivedPostLike panics by default; test shims override.
+func (*PanicShim) GetReceivedPostLike(context.Context, openapi.GetReceivedPostLikeRequestObject) (openapi.GetReceivedPostLikeResponseObject, error) {
+	panic("PanicShim: GetReceivedPostLike called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// LikeReceivedPost panics by default; test shims override.
+func (*PanicShim) LikeReceivedPost(context.Context, openapi.LikeReceivedPostRequestObject) (openapi.LikeReceivedPostResponseObject, error) {
+	panic("PanicShim: LikeReceivedPost called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListFields panics by default; test shims override.
 func (*PanicShim) ListFields(context.Context, openapi.ListFieldsRequestObject) (openapi.ListFieldsResponseObject, error) {
 	panic("PanicShim: ListFields called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

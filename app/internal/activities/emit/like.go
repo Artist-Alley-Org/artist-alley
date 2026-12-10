@@ -105,12 +105,21 @@ func Like(actor ActorContext, post PostRef) Emission {
 // on the post's instance. post is the same reference the Like was built
 // from; only its ID and AuthorURI are used.
 //
+// A post.ID that is empty names no local post (the Undo of a Like of a
+// received post, #1608): the payload then carries no target_post_id.
+//
 // No notification — undoing a Like is silent.
 func UndoLike(actor ActorContext, likeActivityURI string, post PostRef) Emission {
 	actorRef := actor.UserRef
 	var to []string
 	if post.AuthorURI != "" {
 		to = []string{post.AuthorURI}
+	}
+	payload := map[string]any{"target_type": "Like"}
+	if post.ID != "" {
+		// Carry the original post ID so consumers don't have to
+		// dereference the Undo's object to know what was un-liked.
+		payload["target_post_id"] = post.ID
 	}
 	return Emission{
 		Activity: activities.Input{
@@ -123,14 +132,8 @@ func UndoLike(actor ActorContext, likeActivityURI string, post PostRef) Emission
 				Kind:    activities.ObjectKindActivity,
 				LocalID: likeActivityURI,
 			},
-			To: to,
-			Payload: map[string]any{
-				// Carry the original post ID so consumers don't
-				// have to dereference the Undo's object to know
-				// what was un-liked.
-				"target_post_id": post.ID,
-				"target_type":    "Like",
-			},
+			To:      to,
+			Payload: payload,
 		},
 	}
 }

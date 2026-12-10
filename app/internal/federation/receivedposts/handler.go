@@ -21,18 +21,19 @@ import (
 )
 
 // Handler serves GET /federation/received-posts,
-// GET /federation/received-posts/{id} and
-// POST /federation/received-posts/{id}/comments (#1608, proposed). Every
+// GET /federation/received-posts/{id},
+// POST /federation/received-posts/{id}/comments and
+// GET, POST and DELETE /federation/received-posts/{id}/like (#1608, proposed). Every
 // answer, refusals included, is Cache-Control: no-store: each is decided
 // on its request, a cached refusal would hide a later regrant and a
 // cached answer would outlive its grant.
 type Handler struct {
 	Service Service
-	// Activities records a comment's Create in the transaction that
-	// authorises it (the writer every social handler uses). BaseURL is
-	// this instance's public origin, which the caller's actor and the
-	// activity id are minted under. A comment is refused (500) while
-	// either is unset.
+	// Activities records a comment's Create, a Like or its Undo in the
+	// transaction that authorises it (the writer every social handler
+	// uses). BaseURL is this instance's public origin, which the caller's
+	// actor and the activity id are minted under. Each is refused (500)
+	// while either is unset.
 	Activities *activities.Writer
 	BaseURL    func(context.Context) string
 }
@@ -278,6 +279,193 @@ func (h *Handler) CreateReceivedPostComment(ctx context.Context, req openapi.Cre
 		return nil, err
 	}
 	return createCommentResponse{http.StatusCreated, created}, nil
+}
+
+type likeResponse struct {
+	status int
+	body   any
+}
+
+func (r likeResponse) VisitLikeReceivedPostResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+func (r likeResponse) VisitUnlikeReceivedPostResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+func (r likeResponse) write(w http.ResponseWriter) error {
+	if r.body == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(r.status)
+		return nil
+	}
+	return noStoreJSON(w, r.status, r.body)
+}
+
+func (r likeResponse) VisitGetReceivedPostLikeResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+// GetReceivedPostLike answers whether the caller has a Like that is not
+// withdrawn of the post received record id is a copy of (#1608): 401
+// anonymous; otherwise, in one read-only transaction, the read rule first
+// (404, the read's own answer, when the post is not readable now) and only
+// then the caller's own Like state. It needs no capability, never names
+// another user's Like and carries no count.
+func (h *Handler) GetReceivedPostLike(ctx context.Context, req openapi.GetReceivedPostLikeRequestObject) (openapi.GetReceivedPostLikeResponseObject, error) {
+	caller := callerRef(ctx)
+	if caller <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	id := uuid.UUID(req.Id)
+	var liked, readable bool
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		liked, readable, err = h.Service.LikeState(ctx, tx, caller, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !readable {
+		return likeResponse{http.StatusNotFound, notFound}, nil
+	}
+	return likeResponse{http.StatusOK, openapi.PostLikeState{Liked: liked}}, nil
+}
+
+// capPostsLike is the capability social.CapPostsLike names, checked as
+// LikePost checks it.
+const capPostsLike = "posts.like"
+
+// errLikeUnchanged rolls a Like or withdrawal transaction back before
+// anything is recorded: there was nothing to do (or, with likeNotFound
+// set, the post is not readable).
+var errLikeUnchanged = errors.New("receivedposts: like unchanged")
+
+// recorderBase is the public origin a Like or its withdrawal is minted
+// under, or an error while the recorder is not wired.
+func (h *Handler) recorderBase(ctx context.Context) (string, error) {
+	if h.Activities == nil || h.BaseURL == nil {
+		return "", errors.New("receivedposts: like recording is not wired")
+	}
+	base := h.BaseURL(ctx)
+	if base == "" {
+		return "", errors.New("receivedposts: no public base URL to mint the like under")
+	}
+	return base, nil
+}
+
+// LikeReceivedPost records the caller's Like of a received post and
+// leaves it to the outbox to send to the post's own peer (#1608).
+//
+// The gate order is LikePost's: 401 anonymous, 403 no capability, then,
+// in the recording transaction, AuthorizeLike: 404 not readable now (the
+// read's own answer, whatever the reason). Nothing about the Like's
+// target comes from the request: the actor is the session's user and the
+// peer, the target and its author are the received record's.
+//
+// The Like is the federation v1 Like of another instance's post (#1611),
+// built by the same emitter and recorded by the same writer: `object` is
+// the post's URI on its peer, `to` its author there, and target_peer_id
+// the authorised peer, so the outbox addresses it to exactly that peer
+// while it is enabled, connected, the post's origin and a live grant from
+// it covers the caller (Resolver.likeRecipient). The caller's own Like
+// state is recorded in the same transaction (RecordLike), keyed by that
+// peer and URI: while it is not withdrawn a repeat answers 204 and records
+// nothing. No local like, count or notification is touched here; the
+// post's owner keeps the count and notifies on receipt.
+func (h *Handler) LikeReceivedPost(ctx context.Context, req openapi.LikeReceivedPostRequestObject) (openapi.LikeReceivedPostResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	if !caller.Can(capPostsLike) && !caller.Can(capSystemAdmin) {
+		return likeResponse{http.StatusForbidden, openapi.ForbiddenJSONResponse{Error: "posts.like capability required"}}, nil
+	}
+	base, err := h.recorderBase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	id := uuid.UUID(req.Id)
+	var notReadable bool
+	err = h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		target, ok, err := h.Service.AuthorizeLike(ctx, tx, caller.UserRef, id)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if !ok {
+			notReadable = true
+			return activities.EmissionInput{}, errLikeUnchanged
+		}
+		em := emit.Like(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base}, emit.PostRef{
+			Title:       target.Title,
+			AuthorURI:   target.AuthorURI,
+			TargetURI:   target.ObjectURI,
+			OwnerPeerID: target.PeerID.String(),
+		})
+		recorded, err := RecordLike(ctx, tx, caller.UserRef, target, em.Activity.ActivityURI)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if !recorded {
+			return activities.EmissionInput{}, errLikeUnchanged
+		}
+		return activities.EmissionInput{Activity: em.Activity}, nil
+	})
+	if errors.Is(err, errLikeUnchanged) {
+		if notReadable {
+			return likeResponse{http.StatusNotFound, notFound}, nil
+		}
+		return likeResponse{status: http.StatusNoContent}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return likeResponse{status: http.StatusNoContent}, nil
+}
+
+// UnlikeReceivedPost withdraws the caller's own Like of the post received
+// record id is a copy of, if one is not withdrawn (#1608).
+//
+// The withdrawal is the federation v1 Undo of that Like (#1572), built by
+// the same emitter: its object is the Like's activity id and its `to` the
+// author the Like was addressed to, both as recorded with the Like, and it
+// names no local post. It is recorded in the transaction that marks the
+// Like withdrawn; the outbox sends it to exactly the recipients the Like
+// was queued for (Resolver.priorRecipients), with no grant needed, so it
+// works after the share has ended. 401 anonymous; otherwise 204 whether a
+// Like was withdrawn now or there was none, so the answer says nothing
+// about the record. No capability is needed to withdraw one's own Like.
+func (h *Handler) UnlikeReceivedPost(ctx context.Context, req openapi.UnlikeReceivedPostRequestObject) (openapi.UnlikeReceivedPostResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	base, err := h.recorderBase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	id := uuid.UUID(req.Id)
+	err = h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		like, ok, err := h.Service.LockActiveLike(ctx, tx, caller.UserRef, id)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if !ok {
+			return activities.EmissionInput{}, errLikeUnchanged
+		}
+		em := emit.UndoLike(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base},
+			like.LikeActivityURI, emit.PostRef{AuthorURI: like.AuthorURI})
+		if err := WithdrawLike(ctx, tx, like, em.Activity.ActivityURI); err != nil {
+			return activities.EmissionInput{}, err
+		}
+		return activities.EmissionInput{Activity: em.Activity}, nil
+	})
+	if err != nil && !errors.Is(err, errLikeUnchanged) {
+		return nil, err
+	}
+	return likeResponse{status: http.StatusNoContent}, nil
 }
 
 func jsonString(raw json.RawMessage, out *string) error {

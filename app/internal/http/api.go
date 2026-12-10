@@ -1688,8 +1688,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg)}
 	// #1608 (proposed conversation-1, not advertised): received post
 	// snapshots and their conversation, each bound to its exact grant,
-	// read only under that live grant. A signed-in user's comment on one
-	// is recorded by the activities writer and sent to the post's own peer.
+	// read only under that live grant. A signed-in user's comment on one,
+	// and a Like of one or its withdrawal, is recorded by the activities
+	// writer and sent to the post's own peer.
 	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool},
 		Activities: s.activities, BaseURL: sysconfigBaseURLFn(sysCfg)}
 	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool})
@@ -3605,6 +3606,18 @@ func (s *apiServer) GetReceivedPost(ctx context.Context, req openapi.GetReceived
 
 func (s *apiServer) CreateReceivedPostComment(ctx context.Context, req openapi.CreateReceivedPostCommentRequestObject) (openapi.CreateReceivedPostCommentResponseObject, error) {
 	return s.receivedPosts.CreateReceivedPostComment(ctx, req)
+}
+
+func (s *apiServer) GetReceivedPostLike(ctx context.Context, req openapi.GetReceivedPostLikeRequestObject) (openapi.GetReceivedPostLikeResponseObject, error) {
+	return s.receivedPosts.GetReceivedPostLike(ctx, req)
+}
+
+func (s *apiServer) LikeReceivedPost(ctx context.Context, req openapi.LikeReceivedPostRequestObject) (openapi.LikeReceivedPostResponseObject, error) {
+	return s.receivedPosts.LikeReceivedPost(ctx, req)
+}
+
+func (s *apiServer) UnlikeReceivedPost(ctx context.Context, req openapi.UnlikeReceivedPostRequestObject) (openapi.UnlikeReceivedPostResponseObject, error) {
+	return s.receivedPosts.UnlikeReceivedPost(ctx, req)
 }
 
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {

@@ -44,6 +44,23 @@
   // clears the view and reads the post afresh. Nothing is retried in the
   // background.
   //
+  // The caller's own Like (GET, POST and DELETE
+  // /federation/received-posts/{id}/like) is read after the post, for the
+  // same id and account, and only while the post is readable: the server
+  // reads the Like state only once the post's read rule allows it. It is
+  // the caller's own state, with no count of anyone's Likes, and is shown
+  // by the action it offers: "Like" to an account holding `posts.like`, and
+  // "Withdraw like" for a recorded Like whatever the account's
+  // capabilities, while the post is shown. Neither depends on the
+  // conversation being visible. A state read that fails offers only a
+  // retry of that read, for the post shown: it leaves the post, the
+  // conversation and a comment draft as they are.
+  // The page shows the new state only after the 204, and says the Like or
+  // its withdrawal is RECORDED here for asynchronous delivery, not that it
+  // arrived. One Like action at a time; a 404 or 401 clears the post as
+  // for a comment; a 403 closes the Like action and reads the state again;
+  // any other failure reads the state again, since the outcome is unknown.
+  //
   // Every read and every submission is bound to the route id and the
   // signed-in account it started for, and the form only submits for the
   // id and account the shown post was loaded for. Both are compared with
@@ -60,6 +77,7 @@
   import { t } from '$stores/lang.svelte';
 
   type ReceivedPostDetail = components['schemas']['ReceivedPostDetail'];
+  type LikeState = components['schemas']['PostLikeState'];
   type CommentCreated = components['schemas']['ReceivedPostCommentCreated'];
   type Refusal = 'forbidden' | 'disabled';
 
@@ -80,6 +98,24 @@
   // the conversation already on the page is not shown meanwhile.
   let withheld = $state(false);
 
+  // The caller's own Like state for the shown post: known only after its
+  // read answered 200 for this id and account.
+  let liked = $state(false);
+  let likeLoaded = $state(false);
+  let likeLoadFailed = $state(false);
+  let likeBusy = $state(false);
+  let likeNotice = $state<'liked' | 'withdrawn' | null>(null);
+  let likeError = $state<string | null>(null);
+  // Set by a 403 on Like: the account can no longer like, so the action
+  // stays closed until the post is read afresh.
+  let likeRefused = $state(false);
+  // Set synchronously when a Like action starts.
+  let likeInFlight = false;
+  // A retry of a failed Like state read is running (shown on its button);
+  // set synchronously with likeReading, so a second retry is not started.
+  let likeRetrying = $state(false);
+  let likeReading = false;
+
   // The route id and account the shown post was read for.
   let loadedId: string | null = null;
   let loadedViewer: number | null = null;
@@ -98,6 +134,11 @@
   /** Whether an answer for view `mine`, id `want` and account `who` may still write. */
   function isCurrent(mine: number, want: string, who: number | null): boolean {
     return mine === seq && want === id && who === currentViewer();
+  }
+
+  /** isCurrent, and the post it was for is still the one shown. */
+  function stillShown(mine: number, want: string, who: number | null): boolean {
+    return isCurrent(mine, want, who) && loadedId === want && loadedViewer === who;
   }
 
   const viewer = $derived(auth.user?.ref ?? null);
@@ -127,6 +168,11 @@
     refusal = null;
     submitError = null;
     withheld = false;
+    clearLike();
+    likeBusy = false;
+    likeInFlight = false;
+    likeRetrying = false;
+    likeReading = false;
     loading = true;
     if (who === null) {
       signedOut = true;
@@ -136,8 +182,19 @@
     await read(want, who, mine, false);
   }
 
-  /** Keep nothing of the post, its conversation or a comment in progress. */
+  /** Keep nothing of the caller's Like state for the post. */
+  function clearLike(): void {
+    liked = false;
+    likeLoaded = false;
+    likeLoadFailed = false;
+    likeNotice = null;
+    likeError = null;
+    likeRefused = false;
+  }
+
+  /** Keep nothing of the post, its conversation, the Like state or a comment in progress. */
   function clearPost(): void {
+    clearLike();
     detail = null;
     loadedId = null;
     loadedViewer = null;
@@ -190,6 +247,7 @@
       loadedId = want;
       loadedViewer = who;
       withheld = false;
+      if (!quiet) void loadLike(want, who, mine);
     } catch (e) {
       if (!isCurrent(mine, want, who)) return;
       if (!quiet) error = e instanceof Error ? e.message : t('common.failed_to_load');
@@ -197,6 +255,125 @@
       if (!quiet && isCurrent(mine, want, who)) loading = false;
     }
   }
+
+  /**
+   * Read the caller's own Like state for the shown post. A 404 or 401
+   * clears the post; any other failure leaves the state unknown, with no
+   * Like action offered.
+   */
+  async function loadLike(want: string, who: number, mine: number): Promise<void> {
+    try {
+      const r = await api.GET('/federation/received-posts/{id}/like', {
+        params: { path: { id: want } },
+      });
+      if (!stillShown(mine, want, who)) return;
+      const status = r.response?.status;
+      if (status === 404) {
+        forget();
+        return;
+      }
+      if (status === 401) {
+        signOutView();
+        return;
+      }
+      if (status !== 200 || !r.data) {
+        likeUnknown();
+        return;
+      }
+      liked = (r.data as LikeState).liked === true;
+      likeLoaded = true;
+      likeLoadFailed = false;
+    } catch {
+      if (stillShown(mine, want, who)) likeUnknown();
+    }
+  }
+
+  /** The caller's Like state could not be read: offer no Like action. */
+  function likeUnknown(): void {
+    liked = false;
+    likeLoaded = false;
+    likeLoadFailed = true;
+  }
+
+  /**
+   * Read the caller's Like state again after a failed read, for the post
+   * shown, as read for this id and this account. Nothing else is cleared
+   * or read: the post, its conversation and a comment draft stay. A second
+   * retry while one runs does nothing.
+   */
+  async function retryLike(): Promise<void> {
+    if (likeReading || likeInFlight) return;
+    const want = id;
+    const who = currentViewer();
+    if (who === null || detail === null || loadedId !== want || loadedViewer !== who) return;
+    const mine = seq;
+    likeReading = true;
+    likeRetrying = true;
+    try {
+      await loadLike(want, who, mine);
+    } finally {
+      if (isCurrent(mine, want, who)) {
+        likeReading = false;
+        likeRetrying = false;
+      }
+    }
+  }
+
+  const canLike = $derived(auth.user !== null && auth.can('posts.like') && !likeRefused);
+
+  /** Like the shown post, or withdraw the caller's recorded Like of it. */
+  async function toggleLike(): Promise<void> {
+    if (likeInFlight || !likeLoaded) return;
+    const want = id;
+    const who = currentViewer();
+    // Only for the post shown, as read for this id and this account.
+    if (who === null || detail === null || loadedId !== want || loadedViewer !== who) return;
+    const withdraw = liked;
+    if (!withdraw && !canLike) return;
+    likeInFlight = true;
+    likeBusy = true;
+    likeNotice = null;
+    likeError = null;
+    const mine = seq;
+    const params = { params: { path: { id: want } } };
+    try {
+      const r = withdraw
+        ? await api.DELETE('/federation/received-posts/{id}/like', params)
+        : await api.POST('/federation/received-posts/{id}/like', params);
+      if (!stillShown(mine, want, who)) return;
+      const status = r.response?.status;
+      if (status === 204) {
+        liked = !withdraw;
+        likeNotice = withdraw ? 'withdrawn' : 'liked';
+        return;
+      }
+      if (status === 404) {
+        forget();
+        return;
+      }
+      if (status === 401) {
+        signOutView();
+        return;
+      }
+      if (status === 403) {
+        likeRefused = true;
+      } else {
+        likeError = t('account.received_posts.like_failed');
+      }
+      await loadLike(want, who, mine);
+    } catch {
+      if (!stillShown(mine, want, who)) return;
+      likeError = t('account.received_posts.like_failed');
+      await loadLike(want, who, mine);
+    } finally {
+      if (isCurrent(mine, want, who)) {
+        likeInFlight = false;
+        likeBusy = false;
+      }
+    }
+  }
+
+  const likeShown = $derived(likeLoadFailed || (likeLoaded && (liked || canLike || likeRefused || likeNotice !== null)));
 
   const canComment = $derived(
     auth.user !== null &&
@@ -309,6 +486,63 @@
       <dd>{new Date(post.updated_at).toLocaleString()}</dd>
     </dl>
   </article>
+
+  {#if likeShown}
+    <section class="mb-8" aria-labelledby="received-post-like-heading" aria-busy={likeBusy} data-testid="received-post-like">
+      <h3 id="received-post-like-heading" class="mb-2 text-lg font-semibold">{t('account.received_posts.like_heading')}</h3>
+      {#if likeLoadFailed}
+        <p role="alert" class="mb-2 text-sm text-fg-muted" data-testid="received-post-like-unknown">
+          {t('account.received_posts.like_state_failed')}
+        </p>
+        <button
+          type="button"
+          class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50"
+          disabled={likeRetrying}
+          aria-busy={likeRetrying}
+          onclick={retryLike}
+          data-testid="received-post-like-retry"
+        >
+          {likeRetrying ? t('common.loading') : t('account.received_posts.like_retry')}
+        </button>
+      {:else}
+        {#if liked}
+          <button
+            type="button"
+            class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
+            disabled={likeBusy}
+            onclick={toggleLike}
+            data-testid="received-post-unlike"
+          >
+            {likeBusy ? t('account.received_posts.like_sending') : t('account.received_posts.unlike_submit')}
+          </button>
+        {:else if canLike}
+          <button
+            type="button"
+            class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
+            disabled={likeBusy}
+            onclick={toggleLike}
+            data-testid="received-post-like-submit"
+          >
+            {likeBusy ? t('account.received_posts.like_sending') : t('account.received_posts.like_submit')}
+          </button>
+        {:else if likeRefused}
+          <p role="status" class="text-sm text-fg-muted" data-testid="received-post-like-refused">
+            {t('account.received_posts.like_refused')}
+          </p>
+        {/if}
+        {#if likeNotice}
+          <p role="status" class="mt-3 rounded border border-border px-3 py-2 text-sm" data-testid="received-post-like-notice" data-notice={likeNotice}>
+            {likeNotice === 'liked' ? t('account.received_posts.like_recorded') : t('account.received_posts.like_withdrawn')}
+          </p>
+        {/if}
+        {#if likeError}
+          <p role="alert" class="mt-3 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger" data-testid="received-post-like-error">
+            {likeError}
+          </p>
+        {/if}
+      {/if}
+    </section>
+  {/if}
 
   <section class="mb-8" aria-labelledby="received-post-conversation-heading" data-testid="received-post-conversation">
     <h3 id="received-post-conversation-heading" class="mb-2 text-lg font-semibold">{t('account.received_posts.conversation')}</h3>

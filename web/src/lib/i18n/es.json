@@ -65,7 +65,17 @@
       "no_permission": "Tu cuenta no puede comentar publicaciones.",
       "conversation_withheld": "La conversación queda oculta hasta que se vuelva a comprobar esta publicación.",
       "refused_forbidden": "Ya no puedes comentar en esta publicación.",
-      "check_again": "Comprobar de nuevo"
+      "check_again": "Comprobar de nuevo",
+      "like_heading": "Tu me gusta",
+      "like_submit": "Me gusta",
+      "unlike_submit": "Retirar me gusta",
+      "like_sending": "Guardando…",
+      "like_recorded": "Tu me gusta quedó guardado aquí y se enviará en segundo plano al estudio que compartió esta publicación. Esta página no puede saber si ha llegado y no muestra ningún recuento de me gusta.",
+      "like_withdrawn": "Tu me gusta quedó retirado aquí, y la retirada se enviará en segundo plano al estudio que compartió esta publicación. Esta página no puede saber si ha llegado.",
+      "like_failed": "No se pudo cambiar tu me gusta. Se volvió a comprobar su estado actual.",
+      "like_refused": "Tu cuenta no puede marcar publicaciones con me gusta.",
+      "like_state_failed": "No se pudo cargar tu me gusta de esta publicación.",
+      "like_retry": "Reintentar"
     },
     "sections": {
       "profile": "Perfil",
