@@ -145,4 +145,14 @@ describe('account section registry', () => {
     expect(requests?.href).toBe('/account/requests');
     expect(requests?.status).toBe('live');
   });
+
+  it('links the received-posts page next to received assets (#1608)', () => {
+    const posts = itemBySlug('received-posts');
+    expect(posts).toBeDefined();
+    expect(posts?.href).toBe('/account/received-posts');
+    expect(posts?.status).toBe('live');
+    expect(posts?.group).toBe('workspace');
+    const workspace = itemsByGroup('workspace').map((i) => i.slug);
+    expect(workspace.indexOf('received-posts')).toBe(workspace.indexOf('received') + 1);
+  });
 });

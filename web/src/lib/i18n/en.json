@@ -579,6 +579,10 @@
         "title": "Received from other studios",
         "blurb": "Assets another studio shared with this instance, verified here."
       },
+      "received-posts": {
+        "title": "Posts shared with you",
+        "blurb": "Posts another studio shared with this instance for conversation, with the comments you can read."
+      },
       "requests": {
         "title": "Access requests",
         "blurb": "Access you've asked for, and what approvers decided."
@@ -727,6 +731,38 @@
         "original_activity": "Original activity",
         "original_actor": "Original actor"
       }
+    },
+    "received_posts": {
+      "title": "Posts shared with you",
+      "intro": "Posts another studio shared with this instance for conversation, as that studio sent them. They aren't posts of this instance and never appear in browse or search. A post you can no longer access leaves this list the next time it loads.",
+      "empty": "No studio has shared a post with you yet.",
+      "empty_hint": "When a paired studio shares a post for conversation, it appears here.",
+      "signed_out": "Sign in to see posts shared with you.",
+      "untitled": "Untitled post",
+      "from": "From",
+      "published": "Published",
+      "updated": "Updated",
+      "back": "Back to shared posts",
+      "not_found": "This post is not available to you.",
+      "author": "Author",
+      "source": "Original post",
+      "no_description": "No description.",
+      "conversation": "Conversation",
+      "conversation_hidden": "The share for this post doesn't include its conversation, so comments aren't shown here and can't be added.",
+      "no_comments": "No comments have been shared yet.",
+      "reply": "Reply",
+      "comment_heading": "Add a comment",
+      "comment_label": "Your comment",
+      "comment_note": "Your comment is sent to the studio that shared this post, which decides whether to add it there.",
+      "comment_submit": "Post comment",
+      "comment_sending": "Posting…",
+      "comment_recorded": "Your comment was recorded and will be sent to the studio that shared this post. This page can't tell whether it has arrived, and it isn't added to the conversation shown here.",
+      "comment_failed": "Your comment couldn't be posted. Try again.",
+      "comments_off": "The studio that shared this post has turned comments off.",
+      "no_permission": "Your account can't comment on posts.",
+      "conversation_withheld": "The conversation is hidden until this post is checked again.",
+      "refused_forbidden": "You can't comment on this post anymore.",
+      "check_again": "Check again"
     },
     "trash": {
       "title": "Trash",
