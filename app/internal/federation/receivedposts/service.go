@@ -583,6 +583,9 @@ type authorizedPost struct {
 	commentsEnabled                bool
 	published, updated             time.Time
 	conversation                   bool
+	// effectiveGrant is the grant that authorises the read now: the
+	// original one or its newest live successor (eg in authorizedSQL).
+	effectiveGrant string
 }
 
 // authorizedSQL is the read rule, one statement. $1 caller, $2 one post id
@@ -599,7 +602,8 @@ type authorizedPost struct {
 const authorizedSQL = `
 SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_uri, rp.title, rp.description,
        rp.comments_enabled, rp.published_at, rp.updated_at,
-       og.scope IN ('comment', 'annotate', 'remix') AND eg.scope IN ('comment', 'annotate', 'remix') AS conversation
+       og.scope IN ('comment', 'annotate', 'remix') AND eg.scope IN ('comment', 'annotate', 'remix') AS conversation,
+       eg.grant_activity_uri
   FROM federation_received_posts rp
   JOIN federation_peers p ON p.id = rp.peer_id AND p.enabled = TRUE AND p.status = 'connected'
   JOIN federation_inbound_grants og ON og.peer_id = rp.peer_id AND og.grant_activity_uri = rp.grant_activity_uri
@@ -616,7 +620,7 @@ SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_
            AND n.recipient_user_ref IS NOT DISTINCT FROM og.recipient_user_ref
          WHERE c.depth < 32
     )
-    SELECT g.scope
+    SELECT g.scope, g.grant_activity_uri
       FROM chain c
       JOIN federation_inbound_grants g ON g.peer_id = og.peer_id AND g.grant_activity_uri = c.uri
      WHERE g.state = 'live' AND (g.expires_at IS NULL OR g.expires_at > now())
@@ -644,7 +648,7 @@ func (s Service) Authorized(ctx context.Context, q pgx.Tx, caller int64, id *uui
 	for rows.Next() {
 		var p authorizedPost
 		if err := rows.Scan(&p.id, &p.peerID, &p.grantURI, &p.objectURI, &p.author, &p.title, &p.desc,
-			&p.commentsEnabled, &p.published, &p.updated, &p.conversation); err != nil {
+			&p.commentsEnabled, &p.published, &p.updated, &p.conversation, &p.effectiveGrant); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

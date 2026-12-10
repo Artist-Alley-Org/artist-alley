@@ -201,10 +201,11 @@ type Input struct {
 	// TargetURI is a comment Create's or a Like's target_uri, the
 	// object on the instance that holds it, and RecipientActor the
 	// activity's first `to` (the target's author there). A comment is
-	// addressed to exactly the target's origin peer (#1604); a Like to
-	// exactly TargetPeerID, the owning peer its emitter named, under a
-	// live received grant (#1611). Either on a local object has no other
-	// instance to go to.
+	// addressed to exactly the target's origin peer (#1604), or, when its
+	// emitter named one (a comment on a received post, #1608), to exactly
+	// TargetPeerID; a Like to exactly TargetPeerID, the owning peer its
+	// emitter named, under a live received grant (#1611). Either on a
+	// local object has no other instance to go to.
 	TargetURI      string
 	TargetPeerID   uuid.UUID
 	RecipientActor string
@@ -640,10 +641,41 @@ func (r *Resolver) assetWithdrawalRecipient(ctx context.Context, in Input) (Resu
 // visibility tier of its own). The receiver decides, from its own
 // shares, whether the comment is admitted (#1570). A target on this
 // instance, or on no paired peer, has nobody to send to.
+//
+// A comment whose emitter named its peer (target_peer_id: a comment on a
+// received post is bound to the peer that sent the post, #1608) goes to
+// exactly that peer, and only while it is enabled, connected and the
+// target's origin. Otherwise it goes to nobody: a named peer that is
+// missing, unusable or of another origin never falls back to the origin
+// match below, so another peer of the same origin is never sent it.
 func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, error) {
 	target := federation.OriginOf(in.TargetURI)
 	if target == "" {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if in.TargetPeerID != (uuid.UUID{}) {
+		var instanceURL, enc string
+		var usable bool
+		err := r.pool.QueryRow(ctx, `SELECT instance_url, encryption_policy, (enabled AND status = 'connected')
+			FROM federation_peers WHERE id = $1`, in.TargetPeerID).Scan(&instanceURL, &enc, &usable)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		}
+		if err != nil {
+			return Result{}, fmt.Errorf("resolve comment recipient: %w", err)
+		}
+		if !usable || federation.OriginOf(instanceURL) != target {
+			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		}
+		rec := Recipient{PeerID: in.TargetPeerID, EncryptionTier: enc}
+		if federation.OriginOf(in.RecipientActor) == target {
+			rec.TargetUserURL = in.RecipientActor
+		}
+		out := r.applyCapabilityGate(ctx, in, []Recipient{rec})
+		if len(out) == 0 {
+			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		}
+		return Result{Recipients: out}, nil
 	}
 	rows, err := r.pool.Query(ctx, `SELECT id, instance_url, encryption_policy FROM federation_peers
 		WHERE enabled = TRUE AND status = 'connected'`)

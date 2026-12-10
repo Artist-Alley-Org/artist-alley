@@ -1688,8 +1688,10 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg)}
 	// #1608 (proposed conversation-1, not advertised): received post
 	// snapshots and their conversation, each bound to its exact grant,
-	// read only under that live grant.
-	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool}}
+	// read only under that live grant. A signed-in user's comment on one
+	// is recorded by the activities writer and sent to the post's own peer.
+	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool},
+		Activities: s.activities, BaseURL: sysconfigBaseURLFn(sysCfg)}
 	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool})
 	// Phase 1.22.I-e per-recipient encryption hooks. A delivery
 	// is encrypted when the peer negotiated E2E (e2e-encrypted +
@@ -3599,6 +3601,10 @@ func (s *apiServer) ListReceivedPosts(ctx context.Context, req openapi.ListRecei
 
 func (s *apiServer) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPostRequestObject) (openapi.GetReceivedPostResponseObject, error) {
 	return s.receivedPosts.GetReceivedPost(ctx, req)
+}
+
+func (s *apiServer) CreateReceivedPostComment(ctx context.Context, req openapi.CreateReceivedPostCommentRequestObject) (openapi.CreateReceivedPostCommentResponseObject, error) {
+	return s.receivedPosts.CreateReceivedPostComment(ctx, req)
 }
 
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {

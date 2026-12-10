@@ -714,3 +714,79 @@ func TestResolver_TwoProcesses_AgreeOnGrantAndRevokeWithoutRestart(t *testing.T)
 		noRecipients(t, "after revoke, process "+strconv.Itoa(i+1), f.resolveWith(t, r, "public"))
 	}
 }
+
+// A comment Create on another instance's object goes, unbound, to every
+// enabled and connected peer of the target's origin (#1604, unchanged).
+// Bound by its emitter to a peer (target_peer_id: a comment on a received
+// post is bound to the peer that sent the post, #1608) it goes to exactly
+// that peer, and to nobody when that peer is unknown, disabled, not
+// connected or of another origin: never to another peer of the same
+// origin.
+func TestResolver_CommentRecipient_BoundPeerOrOrigin(t *testing.T) {
+	r, pool, _, _, ref := newResolverFixture(t, false)
+	ctx := context.Background()
+	host := "https://comments-" + randHex(4) + ".example"
+	seed := func(instanceURL string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+			    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+			 VALUES ($1, 'Comment Peer', '', 'connected', 'plaintext', TRUE, 'connected', $2)
+			 RETURNING id`, instanceURL, ref).Scan(&id); err != nil {
+			t.Fatalf("seed peer %s: %v", instanceURL, err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, id) })
+		return id
+	}
+	first := seed(host)
+	second := seed(host + "/") // another row of the same origin
+	elsewhere := seed("https://elsewhere-" + randHex(4) + ".example")
+	author := host + "/users/alice"
+	resolve := func(bound uuid.UUID) outbox.Result {
+		t.Helper()
+		got, err := r.Resolve(ctx, outbox.Input{
+			Verb: string(federation.ActivityCreate), TargetKind: "comment",
+			TargetURI: host + "/posts/" + uuid.NewString(), TargetPeerID: bound, RecipientActor: author,
+			AuthorRef: ref, AuthorURI: "https://resolver-test.example/users/bob",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	peers := func(got outbox.Result) []uuid.UUID {
+		var out []uuid.UUID
+		for _, rec := range got.Recipients {
+			if rec.TargetUserURL != author {
+				t.Fatalf("recipient %v target user %q, want %q", rec.PeerID, rec.TargetUserURL, author)
+			}
+			out = append(out, rec.PeerID)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+		return out
+	}
+	both := []uuid.UUID{first, second}
+	sort.Slice(both, func(i, j int) bool { return both[i].String() < both[j].String() })
+
+	if got := peers(resolve(uuid.UUID{})); !slices.Equal(got, both) {
+		t.Fatalf("unbound: %v, want both peers of the origin %v", got, both)
+	}
+	onlyPeer(t, "bound to the first", resolve(first), first)
+	onlyPeer(t, "bound to the second", resolve(second), second)
+	peers(resolve(first))
+	noRecipients(t, "bound to a peer of another origin", resolve(elsewhere))
+	noRecipients(t, "bound to an unknown peer", resolve(uuid.New()))
+
+	if _, err := pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, first); err != nil {
+		t.Fatal(err)
+	}
+	noRecipients(t, "bound to a disabled peer", resolve(first))
+	if got := peers(resolve(uuid.UUID{})); !slices.Equal(got, []uuid.UUID{second}) {
+		t.Fatalf("unbound with the first disabled: %v, want only %v", got, second)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE federation_peers SET enabled = TRUE, status = 'pending_outbound' WHERE id = $1`, first); err != nil {
+		t.Fatal(err)
+	}
+	noRecipients(t, "bound to a peer that is not connected", resolve(first))
+}
