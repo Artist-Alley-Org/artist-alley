@@ -69,6 +69,6 @@
   "enforcement": {
     "now": null,
     "pending": "#1608",
-    "note": "Proposed contract (v1.md §16.8, S5). No harness runs this vector yet."
+    "note": "Proposed contract (v1.md §16.8, S5). Its receipt, singleton and batch, is run on a database by inbox TestConformance_Conversation1Receipt_RejectUnadmittedShare. now stays null: the pure harness only checks that its deliveries pass the member stage."
   }
 }
