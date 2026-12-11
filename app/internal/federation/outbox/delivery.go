@@ -468,6 +468,9 @@ func (w *Worker) RunOnce(ctx context.Context) (sent, failed, deferred int) {
 				failed++
 			case deliveryOutcomeFailedTransient:
 				deferred++
+			case deliveryOutcomeSettled:
+				// Already settled before this acknowledgement: counted
+				// by the attempt that settled it.
 			case deliveryOutcomeRefused:
 				// Phase 1.22.I-g policy refusal — already
 				// audited + status='refused' on the row. Track
@@ -596,12 +599,14 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 	// arrives.
 	envelopes := make([]json.RawMessage, 0, len(rows))
 	uriToRow := make(map[string]FederationOutbox, len(rows))
+	// #1608: the ids whose envelope, in this request, carries aa:post.
+	uriProjected := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		recipientActorURI := ""
 		if row.TargetUserUrl != nil {
 			recipientActorURI = *row.TargetUserUrl
 		}
-		env, err := w.buildEnvelope(ctx,
+		env, projected, err := w.buildEnvelope(ctx,
 			uuid.UUID(row.ActivityID.Bytes),
 			uuid.UUID(row.ID.Bytes),
 			uuid.UUID(row.PeerID.Bytes),
@@ -635,19 +640,35 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 		// the longer note.
 		b, err := env.Marshal()
 		if err != nil {
+			if projected {
+				w.snapshotNotStored(ctx, row) // #1608: never sent
+			}
 			w.markAttemptFailed(ctx, row, fmt.Errorf("marshal envelope: %w", err))
 			deferred++
 			continue
 		}
 		envelopes = append(envelopes, b)
 		uriToRow[env.ID] = row
+		if projected {
+			uriProjected[env.ID] = true
+		}
 	}
 	if len(envelopes) == 0 {
 		return
 	}
 
+	// #1608: the request below is never sent on these errors, so no
+	// snapshot an envelope of it carries was stored.
+	unsent := func() {
+		for uri, row := range uriToRow {
+			if uriProjected[uri] {
+				w.snapshotNotStored(ctx, row)
+			}
+		}
+	}
 	batchBody, err := json.Marshal(map[string]any{"envelopes": envelopes})
 	if err != nil {
+		unsent()
 		for _, row := range uriToRow {
 			w.markAttemptFailed(ctx, row, fmt.Errorf("marshal batch: %w", err))
 			deferred++
@@ -658,6 +679,7 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 	endpoint := strings.TrimRight(peer.InstanceURL, "/") + "/federation/inbox/batch"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(batchBody))
 	if err != nil {
+		unsent()
 		for _, row := range uriToRow {
 			w.markAttemptFailed(ctx, row, fmt.Errorf("build request: %w", err))
 			deferred++
@@ -666,6 +688,7 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if err := w.signer.Sign(req, batchBody); err != nil {
+		unsent()
 		for _, row := range uriToRow {
 			w.markAttemptFailed(ctx, row, fmt.Errorf("sign: %w", err))
 			deferred++
@@ -688,7 +711,12 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 	if resp.StatusCode != 200 {
 		errMsg := fmt.Sprintf("HTTP %d from %s", resp.StatusCode, endpoint)
 		terminal := resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429
-		for _, row := range uriToRow {
+		for uri, row := range uriToRow {
+			// #1608: a whole batch refused with a 4xx (a 429 included:
+			// no entry of it was stored) stored no snapshot it carried.
+			if uriProjected[uri] && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				w.snapshotNotStored(ctx, row)
+			}
 			if terminal {
 				_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 					ID:        row.ID,
@@ -721,38 +749,60 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 		return
 	}
 
-	seen := make(map[string]bool, len(parsed.Results))
+	// #1608: exactly one result per entry, correlated by its own id. An
+	// entry answered more than once, or not at all, is not settled by this
+	// answer: it is retried, and a snapshot it carried is neither affirmed
+	// nor counted down. A result for an id this request did not carry is
+	// ignored.
+	byURI := make(map[string][]string, len(parsed.Results))
+	reasons := make(map[string]string, len(parsed.Results))
 	for _, res := range parsed.Results {
-		seen[res.ActivityURI] = true
-		row, ok := uriToRow[res.ActivityURI]
-		if !ok {
+		if _, ok := uriToRow[res.ActivityURI]; !ok {
 			continue
 		}
-		switch res.Status {
+		byURI[res.ActivityURI] = append(byURI[res.ActivityURI], res.Status)
+		reasons[res.ActivityURI] = res.Reason
+	}
+	for uri, row := range uriToRow {
+		statuses := byURI[uri]
+		switch {
+		case len(statuses) == 0:
+			w.markAttemptFailed(ctx, row, errors.New("receiver omitted activity from batch response"))
+			deferred++
+			continue
+		case len(statuses) > 1:
+			w.markAttemptFailed(ctx, row, fmt.Errorf("receiver answered the activity %d times in one batch response (%v)", len(statuses), statuses))
+			deferred++
+			continue
+		}
+		switch statuses[0] {
 		case "accepted", "replayed":
-			if n, err := w.q.MarkOutboxSent(ctx, MarkOutboxSentParams{
-				ID:                 row.ID,
-				DeliveredWithKeyID: ptrStr(w.signer.KeyID()),
-			}); err == nil && n == 1 && sentRows != nil {
-				*sentRows = append(*sentRows, row.ID)
+			// The row moves to sent, and a snapshot this entry carried is
+			// marked delivered, in one transaction that locks the row; a
+			// failed write leaves the row queued for another attempt.
+			transitioned, err := w.markSent(ctx, row, uriProjected[uri])
+			switch {
+			case err != nil:
+				w.logErr(ctx, "outbox.delivery.mark_sent.error", err)
+				deferred++
+			case transitioned:
+				if sentRows != nil {
+					*sentRows = append(*sentRows, row.ID)
+				}
+				sent++
 			}
-			sent++
 		case "rejected":
+			if uriProjected[uri] {
+				w.snapshotNotStored(ctx, row)
+			}
 			// Terminal — the receiver gave a typed §12.1 reason.
 			_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 				ID:        row.ID,
-				LastError: "receiver rejected: " + res.Reason,
+				LastError: "receiver rejected: " + reasons[uri],
 			})
 			failed++
 		default:
-			w.markAttemptFailed(ctx, row, fmt.Errorf("unknown batch status %q", res.Status))
-			deferred++
-		}
-	}
-	// Rows the receiver didn't acknowledge → transient retry.
-	for uri, row := range uriToRow {
-		if !seen[uri] {
-			w.markAttemptFailed(ctx, row, errors.New("receiver omitted activity from batch response"))
+			w.markAttemptFailed(ctx, row, fmt.Errorf("unknown batch status %q", statuses[0]))
 			deferred++
 		}
 	}
@@ -765,6 +815,13 @@ const (
 	deliveryOutcomeSent deliveryOutcome = iota
 	deliveryOutcomeFailedTransient
 	deliveryOutcomeFailedTerminal
+
+	// deliveryOutcomeSettled: #1608, the receiver acknowledged this
+	// attempt, but the outbox row had already settled (sent by an earlier
+	// attempt, or terminal) before it was recorded. The row is left as it
+	// is: no second transition; a snapshot the attempt carried is still
+	// recorded as delivered (markSent).
+	deliveryOutcomeSettled
 
 	// deliveryOutcomeRefused — Phase 1.22.I-g sender-refusal
 	// policy decision. The row was NOT POSTed; tryEncryptFor
@@ -788,7 +845,7 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 	if row.TargetUserUrl != nil {
 		recipientActorURI = *row.TargetUserUrl
 	}
-	envelope, err := w.buildEnvelope(ctx,
+	envelope, projected, err := w.buildEnvelope(ctx,
 		uuid.UUID(row.ActivityID.Bytes),
 		uuid.UUID(row.ID.Bytes),
 		uuid.UUID(row.PeerID.Bytes),
@@ -817,14 +874,24 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 	}
 
 	// Resolve peer + check still connected.
+	// #1608: nothing below this point and before the request is sent
+	// reaches the peer, so a snapshot this attempt would have carried was
+	// not stored by it.
+	unsent := func() {
+		if projected {
+			w.snapshotNotStored(ctx, row)
+		}
+	}
 	peer, err := w.lookupPeer(ctx, uuid.UUID(row.PeerID.Bytes))
 	if err != nil {
+		unsent()
 		w.markAttemptFailed(ctx, row, fmt.Errorf("peer lookup: %w", err))
 		return deliveryOutcomeFailedTransient
 	}
 	if !peer.Enabled || !peer.Connected {
 		// Peer disabled or in defederation cascade — mark
 		// cancelled so we don't burn retries.
+		unsent()
 		_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 			ID:        row.ID,
 			LastError: "peer disabled or not connected at delivery time",
@@ -841,6 +908,7 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 	// peer.
 	body, err := envelope.Marshal()
 	if err != nil {
+		unsent()
 		w.markAttemptFailed(ctx, row, fmt.Errorf("marshal envelope: %w", err))
 		return deliveryOutcomeFailedTransient
 	}
@@ -848,6 +916,7 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 	endpoint := strings.TrimRight(peer.InstanceURL, "/") + "/federation/inbox"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
+		unsent()
 		w.markAttemptFailed(ctx, row, fmt.Errorf("build request: %w", err))
 		return deliveryOutcomeFailedTransient
 	}
@@ -856,6 +925,7 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 	// signs the canonical request line. Anchored on the
 	// instance Ed25519 key via the injected signer.
 	if err := w.signer.Sign(req, body); err != nil {
+		unsent()
 		w.markAttemptFailed(ctx, row, fmt.Errorf("sign: %w", err))
 		return deliveryOutcomeFailedTransient
 	}
@@ -872,14 +942,43 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300 && !positiveAnswer(resp.StatusCode) && namedShare(envelope):
+		// #1608: an aa:Share of a post is the named grant every
+		// conversation-1 delivery depends on (§16.8 sender prerequisite),
+		// recorded sent only on the answers that say it was stored: 202 or
+		// 200. Any other success says nothing about storage: the row stays
+		// queued and is retried (a repeat that was stored is answered 200),
+		// and a snapshot it carried stays unconfirmed.
+		w.markAttemptFailed(ctx, row, fmt.Errorf("HTTP %d from %s: not an answer that records an aa:Share of a post as stored (202 or 200)",
+			resp.StatusCode, endpoint))
+		return deliveryOutcomeFailedTransient
+
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		_, _ = w.q.MarkOutboxSent(ctx, MarkOutboxSentParams{
-			ID:                 row.ID,
-			DeliveredWithKeyID: ptrStr(w.signer.KeyID()),
-		})
+		// #1608: the row moves to sent, and a snapshot this attempt
+		// carried is marked delivered only on this profile's positive
+		// answers (202, 200), in one transaction that locks the row. A
+		// failed write leaves the row queued for another attempt.
+		transitioned, err := w.markSent(ctx, row, projected && positiveAnswer(resp.StatusCode))
+		if err != nil {
+			w.logErr(ctx, "outbox.delivery.mark_sent.error", err)
+			return deliveryOutcomeFailedTransient
+		}
+		if !transitioned {
+			return deliveryOutcomeSettled
+		}
 		return deliveryOutcomeSent
 
-	case resp.StatusCode == 429 || resp.StatusCode >= 500:
+	case resp.StatusCode == 429:
+		// Transient: retry per backoff. #1608: the receiver stored
+		// nothing (its pending bound), so a snapshot this attempt
+		// carried was not delivered by it.
+		if projected {
+			w.snapshotNotStored(ctx, row)
+		}
+		w.markAttemptFailed(ctx, row, fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint))
+		return deliveryOutcomeFailedTransient
+
+	case resp.StatusCode >= 500:
 		// Transient — retry per backoff.
 		w.markAttemptFailed(ctx, row, fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint))
 		return deliveryOutcomeFailedTransient
@@ -888,6 +987,10 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		// 4xx (non-429): the inbox rejected with a typed reason.
 		// Terminal — operator must investigate via admin UI.
 		errMsg := fmt.Sprintf("HTTP %d from %s — non-retryable", resp.StatusCode, endpoint)
+		if projected && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			// #1608: refused, so a snapshot it carried was not stored.
+			w.snapshotNotStored(ctx, row)
+		}
 		_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 			ID:        row.ID,
 			LastError: errMsg,
@@ -976,7 +1079,7 @@ func nextAttemptAt(n int16) time.Time {
 // [effectiveSensitivity] can recheck the object's current tier
 // before anything is POSTed. Both delivery paths (deliverOne and
 // the batch path) build every envelope here before their POST.
-func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID uuid.UUID, recipientActorURI string, sensitivityFromRow *string) (*federation.Envelope, error) {
+func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID uuid.UUID, recipientActorURI string, sensitivityFromRow *string) (*federation.Envelope, bool, error) {
 	var (
 		activityURI  string
 		activityType string
@@ -1014,7 +1117,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		&objectKind, &objectLocalID,
 	)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	env := &federation.Envelope{
@@ -1036,7 +1139,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		}
 		obj, err := federation.WireObject(federation.ActivityType(activityType), kind, env.Object, payload)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		env.Object = obj
 	}
@@ -1072,7 +1175,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	var peerCaps []string
 	if err := w.pool.QueryRow(ctx, `SELECT ARRAY(SELECT jsonb_array_elements_text(capabilities))
 		FROM federation_peers WHERE id = $1`, peerID).Scan(&peerCaps); err != nil {
-		return nil, fmt.Errorf("read recipient capabilities: %w", err)
+		return nil, false, fmt.Errorf("read recipient capabilities: %w", err)
 	}
 	isAssetVersion := federation.ActivityType(activityType) == federation.ActivityAAAssetVersion
 	isAssetWithdrawal := federation.ActivityType(activityType) == federation.ActivityDelete && kind == "asset"
@@ -1085,28 +1188,28 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		local := map[string]json.RawMessage{}
 		if len(payload) > 0 {
 			if err := json.Unmarshal(payload, &local); err != nil {
-				return nil, fmt.Errorf("%w: asset Update payload: %v", federation.ErrNotFederated, err)
+				return nil, false, fmt.Errorf("%w: asset Update payload: %v", federation.ErrNotFederated, err)
 			}
 		}
 		_, isMetadataUpdate = local[federation.MetadataCaptureKey]
 		for _, k := range []string{federation.AssetVersionMemberKey, federation.AssetMetadataMemberKey,
 			federation.MemberArchivalAsset, federation.MemberAssetMetadata} {
 			if _, ok := local[k]; ok && isMetadataUpdate {
-				return nil, fmt.Errorf("%w: metadata Update: the local record holds a built or wire member (%s)", federation.ErrNotFederated, k)
+				return nil, false, fmt.Errorf("%w: metadata Update: the local record holds a built or wire member (%s)", federation.ErrNotFederated, k)
 			}
 		}
 		if isMetadataUpdate {
 			if w.assetMetadataUpdateMembers == nil {
-				return nil, fmt.Errorf("%w: metadata Update: no member source wired", federation.ErrNotFederated)
+				return nil, false, fmt.Errorf("%w: metadata Update: no member source wired", federation.ErrNotFederated)
 			}
 			asset, metadata, err := w.assetMetadataUpdateMembers(ctx, activityID, peerID, env.Object, payload)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			local[federation.AssetVersionMemberKey] = asset
 			local[federation.AssetMetadataMemberKey] = metadata
 			if payload, err = json.Marshal(local); err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			isAssetFlagUpdate = false
 		}
@@ -1129,21 +1232,21 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			source, what = w.assetFlagUpdateMember, "asset Update"
 		}
 		if source == nil {
-			return nil, fmt.Errorf("%w: %s: no member source wired", federation.ErrNotFederated, what)
+			return nil, false, fmt.Errorf("%w: %s: no member source wired", federation.ErrNotFederated, what)
 		}
 		member, err := source(ctx, activityID, peerID, env.Object, payload)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		local := map[string]json.RawMessage{}
 		if len(payload) > 0 {
 			if err := json.Unmarshal(payload, &local); err != nil {
-				return nil, fmt.Errorf("%w: %s payload: %v", federation.ErrNotFederated, what, err)
+				return nil, false, fmt.Errorf("%w: %s payload: %v", federation.ErrNotFederated, what, err)
 			}
 		}
 		local[key] = member
 		if payload, err = json.Marshal(local); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	// #1608, §16.8: the conversation-1 members of this one delivery, built
@@ -1159,7 +1262,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	if w.conversationMembers != nil {
 		p, err := w.conversationMembers(ctx, activityID, peerID, federation.ActivityType(activityType), kind, env.Object, payload)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		payload = p
 		var routed struct {
@@ -1171,32 +1274,52 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			tierKind, tierID = &postKind, &postID
 			routedRetraction = federation.ActivityType(activityType) == federation.ActivityDelete
 		}
+		// #1608: a retraction of a post is sent at the tier recorded on
+		// its row (public), with no check of the post (§16.8).
+		if federation.ActivityType(activityType) == federation.ActivityDelete && kind == "post" {
+			routedRetraction = true
+		}
+	}
+	// #1608: an aa:Share of a post first sent without aa:post keeps that
+	// shape on every later attempt of the same id (firstAttemptShareOnly).
+	postShare := federation.ActivityType(activityType) == federation.ActivityAAShare && kind == "post"
+	if postShare {
+		shareOnly, err := w.firstAttemptShareOnly(ctx, activityID, peerID)
+		if err != nil {
+			return nil, false, err
+		}
+		if shareOnly {
+			if payload, err = stripSnapshot(payload); err != nil {
+				return nil, false, fmt.Errorf("%w: aa:Share payload: %v", federation.ErrNotFederated, err)
+			}
+		}
 	}
 	wire, err := federation.WireMembers(federation.ActivityType(activityType), kind, payload,
 		func(token string) bool { return slices.Contains(peerCaps, token) })
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(wire) > 0 {
 		env.Extra = wire
 	}
-	if federation.ActivityType(activityType) == federation.ActivityUpdate && kind == "post" {
-		// #1608: a revision of a post passes the receiver's own member
-		// checks (§16.8: actor, id, object, aa:audience and the snapshot
-		// naming this envelope's object and actor) on the plaintext
-		// envelope, before anything is sealed or signed.
+	if (federation.ActivityType(activityType) == federation.ActivityUpdate || federation.ActivityType(activityType) == federation.ActivityDelete) && kind == "post" {
+		// #1608: a revision or a retraction of a post passes the
+		// receiver's own member checks (§16.8: actor, id, object,
+		// aa:audience and, for a revision, the snapshot naming this
+		// envelope's object and actor) on the plaintext envelope, before
+		// anything is sealed or signed.
 		if err := federation.ValidateMembers(env, federation.MemberContext{
 			Negotiated: func(token string) bool { return slices.Contains(peerCaps, token) },
-			Applied:    func(t federation.ActivityType) bool { return t == federation.ActivityUpdate },
+			Applied:    func(t federation.ActivityType) bool { return t == federation.ActivityType(activityType) },
 		}); err != nil {
-			return nil, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
+			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
 	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate {
 		// The member names the envelope object and matches §17.2 (or
 		// §17.3), as the receiver will check (§17.1).
 		if err := federation.ValidateArchivalMembers(env, true); err != nil {
-			return nil, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
+			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
 	if isMetadataUpdate {
@@ -1206,7 +1329,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		if err := federation.ValidateAssetMetadataMembers(env, federation.MemberContext{
 			Negotiated: func(token string) bool { return slices.Contains(peerCaps, token) },
 		}); err != nil {
-			return nil, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
+			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
 
@@ -1243,10 +1366,14 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	//   EmissionRefused   — env DOES NOT dispatch; we return
 	//                       policy.ErrEmissionRefused so the
 	//                       caller marks the row refused + audits.
+	// #1608: whether this attempt, as built for this recipient before any
+	// sealing, carries a post snapshot (aa:post); recorded right before it
+	// is sent (recordSnapshotProjection, below).
+	projected := carriesSnapshot(env)
 	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal || routedRetraction, tierKind, tierID)
 	if err := w.tryEncryptFor(ctx, env, outboxID, peerID, recipientActorURI,
 		tier, encKeyVersion, encKeyPrivateEnc); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// #1526: sign the FINAL envelope for this recipient, after any
 	// encryption replaced its payload, so the signature covers the
@@ -1255,9 +1382,21 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	// before their POST; an envelope that cannot be signed is never
 	// sent (the caller records a failed attempt).
 	if err := w.signEnvelope(ctx, env, actorUserRef); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return env, nil
+	// #1608: the last step before the caller sends it. An attempt that
+	// carries aa:post is recorded as such, durably, while the post is
+	// still live, public and published (post_snapshot_delivery.go).
+	if projected {
+		if err := w.recordSnapshotProjection(ctx, activityID, peerID, federation.ActivityType(activityType), env, payload); err != nil {
+			return nil, false, err
+		}
+	} else if postShare {
+		if err := w.recordShareOnlyShape(ctx, activityID, peerID, env, payload); err != nil {
+			return nil, false, err
+		}
+	}
+	return env, projected, nil
 }
 
 // signEnvelope signs env with the emitting actor's Ed25519 key under

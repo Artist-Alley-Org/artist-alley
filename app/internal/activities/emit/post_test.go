@@ -88,3 +88,27 @@ func TestUpdatePost_RevisionOutOfBoundsNotCaptured(t *testing.T) {
 		t.Error("an actor with no username captured a revision")
 	}
 }
+
+// TestRetractPost (#1608): the retraction is a Delete of the post by its
+// author, with the route as its only local member, federated.
+func TestRetractPost(t *testing.T) {
+	author := ActorContext{UserRef: 7, Username: "alice", BaseURL: "https://studio-a.example"}
+	route := federation.PostRetractionRoute{PeerID: "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+		ShareID: "3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a", Audience: "https://studio-a.example/activities/2c8e7a1f-4d3b-4e6a-9f0c-1a2b3c4d5e6f"}
+	em := RetractPost(author, "6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", route)
+	a := em.Activity
+	if a.Type != federation.ActivityDelete || a.ActorURI != "https://studio-a.example/users/alice" || *a.ActorUserRef != 7 ||
+		a.Object == nil || a.Object.URI != "https://studio-a.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" || a.Object.Kind != "post" {
+		t.Fatalf("activity %+v", a)
+	}
+	if len(a.Payload) != 1 {
+		t.Fatalf("payload %v; want the route only", a.Payload)
+	}
+	raw, _ := json.Marshal(a.Payload)
+	if got, ok := federation.ParsePostRetractionRoute(raw); !ok || got != route || !federation.Federated(federation.ActivityDelete, "post", raw) {
+		t.Fatalf("route %+v (%v)", got, ok)
+	}
+	if len(em.Notifications) != 0 {
+		t.Fatal("a retraction notifies")
+	}
+}

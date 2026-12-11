@@ -546,6 +546,21 @@ type FederationConversationDelivery struct {
 	CreatedAt           pgtype.Timestamptz
 }
 
+// conversation-1 sender (#1608, spec v1 §16.8): one outbox delivery (activity, peer) of a bootstrap aa:Share of a post or a revision of it, with its association (share, aa:Share id), post and author. carried_snapshot: the first attempt carried aa:post (fixed for the delivery). delivered_at: an acknowledged attempt carried it; unconfirmed_attempts: attempts that carried it whose storage is unknown. Deleting or unpublishing the post retracts it under exactly the associations that carried one.
+type FederationConversationSnapshotDelivery struct {
+	ActivityID          pgtype.UUID
+	PeerID              pgtype.UUID
+	ShareID             pgtype.UUID
+	AudienceActivityUri string
+	PostID              pgtype.UUID
+	AuthorUserRef       int64
+	CarriedSnapshot     bool
+	UnconfirmedAttempts int32
+	FirstProjectedAt    pgtype.Timestamptz
+	LastProjectedAt     pgtype.Timestamptz
+	DeliveredAt         pgtype.Timestamptz
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): a stored, admitted conversation activity waiting for its exact in-profile dependency (awaiting_grant, awaiting_post, awaiting_parent), bounded by expires_at (24 hours from receipt). The inbox dispatcher skips its inbox row until not_before, without counting an attempt.
 type FederationConversationWait struct {
 	InboxID          pgtype.UUID

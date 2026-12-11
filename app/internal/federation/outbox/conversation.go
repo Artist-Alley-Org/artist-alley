@@ -29,9 +29,13 @@
 // to one qualifying peer-wide view-or-above share per peer and gains
 // aa:post (the capture) and aa:audience when it is built.
 //
-// Every other activity of the profile (post Delete, Like, Undo) is not
-// built here, and named and encrypted conversation deliveries are not in
-// this slice.
+// A retraction of a post (its deletion or unpublication, post_retraction.go)
+// goes to exactly the associations its snapshot was delivered, or may
+// have been delivered, under (post_snapshot_delivery.go), one Delete per
+// association, and gains aa:audience only.
+//
+// Every other activity of the profile (Like, Undo) is not built here, and
+// named and encrypted conversation deliveries are not in this slice.
 
 package outbox
 
@@ -377,6 +381,8 @@ func (s ConversationSource) Members(ctx context.Context, activityID, peerID uuid
 		return s.followUp(ctx, activityID, peerID, t == federation.ActivityUpdate, payload)
 	case t == federation.ActivityUpdate && objectKind == "post":
 		return s.postRevision(ctx, activityID, peerID, objectURI, payload)
+	case t == federation.ActivityDelete && objectKind == "post":
+		return s.postRetraction(ctx, activityID, peerID, objectURI, payload)
 	}
 	return payload, nil
 }
