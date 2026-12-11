@@ -1180,6 +1180,18 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	if len(wire) > 0 {
 		env.Extra = wire
 	}
+	if federation.ActivityType(activityType) == federation.ActivityUpdate && kind == "post" {
+		// #1608: a revision of a post passes the receiver's own member
+		// checks (§16.8: actor, id, object, aa:audience and the snapshot
+		// naming this envelope's object and actor) on the plaintext
+		// envelope, before anything is sealed or signed.
+		if err := federation.ValidateMembers(env, federation.MemberContext{
+			Negotiated: func(token string) bool { return slices.Contains(peerCaps, token) },
+			Applied:    func(t federation.ActivityType) bool { return t == federation.ActivityUpdate },
+		}); err != nil {
+			return nil, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
+		}
+	}
 	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate {
 		// The member names the envelope object and matches §17.2 (or
 		// §17.3), as the receiver will check (§17.1).

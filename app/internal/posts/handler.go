@@ -846,7 +846,7 @@ func (h *Handler) UpdatePost(
 		thumbPtr = pgtype.UUID{Bytes: thumbID, Valid: true}
 	}
 
-	if _, err := q.UpdatePost(ctx, UpdatePostParams{
+	updated, err := q.UpdatePost(ctx, UpdatePostParams{
 		ID:                    pgID,
 		Title:                 in.Title,
 		Description:           in.Description,
@@ -865,7 +865,8 @@ func (h *Handler) UpdatePost(
 		// as: the query COALESCEs a NULL to the stored value, so only a
 		// nil here means "not sent", and an explicit false is written.
 		CommentsEnabled: in.CommentsEnabled,
-	}); err != nil {
+	})
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return openapi.UpdatePost404JSONResponse{
 				NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "post not found"},
@@ -932,7 +933,11 @@ func (h *Handler) UpdatePost(
 			AuthorUserRef: current.AuthorUserRef,
 			AuthorURI:     actorCtx.URI(),
 		}
-		em := emit.UpdatePost(actorCtx, postRef, emit.PostVisibility(vis))
+		revision, err := postRevision(ctx, tx, caller.UserRef, updated)
+		if err != nil {
+			return nil, err
+		}
+		em := emit.UpdatePost(actorCtx, postRef, emit.PostVisibility(vis), revision)
 		if _, err := h.activities.RecordActivity(ctx, tx, em.Activity); err != nil {
 			return nil, fmt.Errorf("posts: emit Update activity: %w", err)
 		}
@@ -953,6 +958,36 @@ func (h *Handler) UpdatePost(
 		return nil, err
 	}
 	return openapi.UpdatePost200JSONResponse(*full), nil
+}
+
+// postRevision is the conversation-1 revision an edit captures (#1608,
+// spec v1 §16.8), or nil when it captures none. Only the post's own
+// author editing it captures one (an admin's edit stays the local record
+// it was), only of a public post, and only when the post's tier, read in
+// this transaction after its UPDATE (a cover change in the same PATCH
+// included), is public: a snapshot taken while the post was not public
+// never exists, so no later change can disclose it. The caller has
+// already settled that the post is published (not a draft). The
+// snapshot is the row the UPDATE returned, never read again later.
+func postRevision(ctx context.Context, tx pgx.Tx, editorRef int64, row UpdatePostRow) (*emit.PostRevision, error) {
+	if editorRef == 0 || editorRef != row.AuthorUserRef || row.Visibility != "public" ||
+		!row.PostedAt.Valid || !row.UpdatedAt.Valid {
+		return nil, nil
+	}
+	tier, err := visibility.PostSensitivity(ctx, tx, uuid.UUID(row.ID.Bytes))
+	if err != nil {
+		return nil, fmt.Errorf("posts: revision tier: %w", err)
+	}
+	if tier != "public" {
+		return nil, nil
+	}
+	return &emit.PostRevision{
+		Published:       row.PostedAt.Time,
+		Updated:         row.UpdatedAt.Time,
+		Title:           row.Title,
+		Description:     row.Description,
+		CommentsEnabled: row.CommentsEnabled,
+	}, nil
 }
 
 // ---------------------------------------------------------------------------

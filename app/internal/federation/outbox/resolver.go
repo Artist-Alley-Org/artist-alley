@@ -210,6 +210,10 @@ type Input struct {
 	TargetPeerID   uuid.UUID
 	RecipientActor string
 
+	// ObjectURI is the activity's own object URI: for a revision of a
+	// post (#1608), the post on this instance.
+	ObjectURI string
+
 	// PriorActivityURI is the id of the earlier activity a follow-up
 	// refers to, and PriorType that activity's type (#1572): for an Undo
 	// its object and payload target_type (a Like), for a Delete or an
@@ -373,6 +377,14 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	// takes the v1 path below.
 	if res, routed, err := r.conversationFollowUpRecipients(ctx, in); err != nil || routed {
 		return res, err
+	}
+	// conversation-1 (#1608, §16.8): a captured revision of a local post
+	// goes to the qualifying peer-wide view-or-above share rows of that
+	// post, one per peer. Before #1608 an Update of a post was never
+	// federated; without the capture, the profile or a qualifying share it
+	// still goes nowhere.
+	if isPostRevision(in) {
+		return r.postRevisionRecipients(ctx, in)
 	}
 	// §3.9 sender-side emission refusal: restricted / embargo
 	// (and unresolved, #1525) objects require encrypted delivery.
