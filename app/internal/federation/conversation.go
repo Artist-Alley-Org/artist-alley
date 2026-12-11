@@ -208,6 +208,50 @@ func PostRevisionCapture(payload []byte) (json.RawMessage, PostSnapshot, bool) {
 	return raw, snap, true
 }
 
+// PostRetractionKey is the local record key of a retraction of a post
+// (#1608, §16.8): the exact association its author's earlier snapshot was
+// delivered under, one per Delete activity (a peer holding two grants of
+// the post gets two Deletes with their own ids). It is recorded with the
+// post's deletion or unpublication (posts), only for an association with
+// durable evidence that its snapshot was delivered or may have been
+// (outbox, federation_conversation_snapshot_deliveries), and is never
+// projected by itself: the delivery worker builds aa:audience from the
+// route the dispatcher wrote for it.
+const PostRetractionKey = "post_retraction"
+
+// PostRetractionRoute is the association a retraction of a post is sent
+// under: the peer, the share row and that share's aa:Share id.
+type PostRetractionRoute struct {
+	PeerID   string `json:"peer_id"`
+	ShareID  string `json:"share_id"`
+	Audience string `json:"audience"`
+}
+
+// ParsePostRetractionRoute returns the route a Delete of a post's local
+// record holds (PostRetractionKey), and ok when it names a peer and a
+// share by uuid and an absolute https aa:Share id. A record without one,
+// such as the v1 Delete of a post (object_type "aa:Post"), stays local.
+func ParsePostRetractionRoute(payload []byte) (PostRetractionRoute, bool) {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return PostRetractionRoute{}, false
+	}
+	raw, ok := local[PostRetractionKey]
+	if !ok {
+		return PostRetractionRoute{}, false
+	}
+	var r PostRetractionRoute
+	if json.Unmarshal(raw, &r) != nil || !uuidRE.MatchString(r.PeerID) || !uuidRE.MatchString(r.ShareID) || !absoluteHTTPS(r.Audience) {
+		return PostRetractionRoute{}, false
+	}
+	if _, objectType := local[MemberObjectType]; objectType {
+		return PostRetractionRoute{}, false
+	}
+	return r, true
+}
+
+var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
 // validateConversationShare checks aa:post on an aa:Share (§16.8): the
 // profile in effect, a post share on the sender's origin, no aa:audience
 // on the bootstrap, and a valid snapshot naming the share's object.

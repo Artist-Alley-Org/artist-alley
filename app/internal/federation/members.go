@@ -963,6 +963,12 @@ func Federated(t ActivityType, objectKind string, payload []byte) bool {
 		return objectKind == "activity" && UndoneType(payload) == UndoObjectTypeLike
 	case ActivityDelete:
 		// #1575: an asset's Delete is its withdrawal (aa:tombstone).
+		// #1608: a Delete of a post is federated only as a retraction
+		// routed to one association its snapshot was delivered under.
+		if objectKind == "post" {
+			_, ok := ParsePostRetractionRoute(payload)
+			return ok
+		}
 		return objectKind == "asset" || (objectKind == "comment" && absoluteHTTPS(CommentCreateURI(payload)))
 	case ActivityUpdate:
 		// #1575: an Update of an asset carries its mature and aiProvenance
@@ -1101,9 +1107,13 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 			}
 		}
 	}
-	// #1608: only a post Update carries a revision capture.
+	// #1608: only a post Update carries a revision capture, and only a
+	// post Delete a retraction route.
 	if _, ok := local[PostRevisionCaptureKey]; ok && !(t == ActivityUpdate && objectKind == "post") {
 		return nil, fmt.Errorf("%w: %s of %q carries a post revision capture", ErrNotFederated, t, objectKind)
+	}
+	if _, ok := local[PostRetractionKey]; ok && !(t == ActivityDelete && objectKind == "post") {
+		return nil, fmt.Errorf("%w: %s of %q carries a post retraction route", ErrNotFederated, t, objectKind)
 	}
 	out := map[string]json.RawMessage{}
 	copyAs := func(from, to string, required bool) error {
@@ -1147,6 +1157,22 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 			// by the delivery worker from the last sealed version
 			// (AssetTombstoneMemberKey); the asset is the envelope object.
 			if err := copyAs(AssetTombstoneMemberKey, MemberArchivalTombstone, true); err != nil {
+				return nil, err
+			}
+			break
+		}
+		if objectKind == "post" {
+			// #1608, §16.8: the retraction of a post, sent under exactly
+			// the association its route names: aa:audience, built by the
+			// delivery worker, and nothing else (no object_type, no
+			// content). The post is the envelope object.
+			if _, ok := ParsePostRetractionRoute(payload); !ok {
+				return nil, fmt.Errorf("%w: a Delete of a post is sent only as a routed retraction", ErrNotFederated)
+			}
+			if _, ok := local[MemberAudience]; !ok {
+				return nil, fmt.Errorf("%w: a retraction of a post needs its built %s", ErrNotFederated, MemberAudience)
+			}
+			if err := copyConversationAudience(); err != nil {
 				return nil, err
 			}
 			break
@@ -1326,6 +1352,8 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 	case ActivityDelete:
 		if objectKind == "asset" {
 			_, err = ParseArchivalTombstone(out[MemberArchivalTombstone])
+		} else if objectKind == "post" {
+			err = checkHTTPSURI(out[MemberAudience], MemberAudience)
 		}
 	}
 	if err != nil {

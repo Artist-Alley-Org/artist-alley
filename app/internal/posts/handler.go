@@ -1044,11 +1044,16 @@ func (h *Handler) DeletePost(
 			// deleted_by_user_ref is what makes the delete undoable
 			// by the person who did it (#931) — see auth.CanRestoreDeleted.
 			deleter := caller.UserRef
-			return New(tx).SoftDeletePost(ctx, SoftDeletePostParams{
+			if err := New(tx).SoftDeletePost(ctx, SoftDeletePostParams{
 				ID:               pgID,
 				DeletedReason:    softDeleteReasonPtr(reason),
 				DeletedByUserRef: &deleter,
-			})
+			}); err != nil {
+				return err
+			}
+			// #1608: retract the post from every association its
+			// snapshot was delivered under, in this transaction.
+			return h.recordPostRetractions(ctx, tx, uuid.UUID(pgID.Bytes), cur.AuthorUserRef)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("posts: delete: %w", err)

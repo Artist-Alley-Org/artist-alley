@@ -210,9 +210,14 @@ type Input struct {
 	TargetPeerID   uuid.UUID
 	RecipientActor string
 
-	// ObjectURI is the activity's own object URI: for a revision of a
-	// post (#1608), the post on this instance.
+	// ObjectURI is the activity's own object URI: for a revision or a
+	// retraction of a post (#1608), the post on this instance.
 	ObjectURI string
+
+	// PostRetraction is a Delete of a post's recorded association
+	// (federation.PostRetractionKey, #1608): the one peer, share and
+	// aa:Share id it is sent under. Nil for every other activity.
+	PostRetraction *federation.PostRetractionRoute
 
 	// PriorActivityURI is the id of the earlier activity a follow-up
 	// refers to, and PriorType that activity's type (#1572): for an Undo
@@ -370,6 +375,13 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	// for any post that does not qualify, it still has none.
 	if in.Verb == string(federation.ActivityCreate) && in.TargetKind == "comment" && isLocalCommentTarget(in) {
 		return r.conversationRecipients(ctx, in)
+	}
+	// conversation-1 (#1608, §16.8): a retraction of a local post goes to
+	// exactly the one association its record names, where its snapshot
+	// was delivered or may have been. A Delete of a post without one (the
+	// v1 Delete) is never federated.
+	if isPostRetraction(in) {
+		return r.postRetractionRecipients(ctx, in)
 	}
 	// conversation-1 (#1608, §16.8): an edit or a retraction of a comment
 	// whose Create was routed under conversation-1 goes to exactly the

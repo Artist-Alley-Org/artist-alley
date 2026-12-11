@@ -15,6 +15,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
@@ -458,8 +459,16 @@ func (h *Handler) movePublicationAs(
 	err = h.activities.WithEmission(ctx, activities.EmissionInput{
 		Activity: em.Activity,
 	}, func(tx pgx.Tx) error {
-		return h.workflow.TransitionInTx(ctx, tx, workflow.KindPost, postID,
-			uuid.UUID(target.Bytes), caller, "")
+		if err := h.workflow.TransitionInTx(ctx, tx, workflow.KindPost, postID,
+			uuid.UUID(target.Bytes), caller, ""); err != nil {
+			return err
+		}
+		if publish {
+			return nil
+		}
+		// #1608: unpublishing retracts the post from every association
+		// its snapshot was delivered under, in this transaction.
+		return h.recordPostRetractions(ctx, tx, postID, cur.AuthorUserRef)
 	})
 	switch {
 	case err == nil:
@@ -495,4 +504,33 @@ func (h *Handler) movePublicationAs(
 	users.InvalidateProfile(ctx, h.registry, cur.AuthorUserRef)
 
 	return publicationResult{status: 200}, nil
+}
+
+// recordPostRetractions records, inside tx and after the write that
+// deletes or unpublishes the post (which holds the post row), one
+// retraction of the post (emit.RetractPost) per association its snapshot
+// was delivered, or may have been delivered, under (#1608, spec v1
+// §16.8; outbox.PostRetractionRoutes): each a Delete of the post by its
+// author, under exactly that peer, share and aa:Share id. Associations
+// already retracted are not retracted again. The retraction is the
+// author's whoever removes the post here (the author, a team member or
+// an administrator, as canMutatePost allows): the snapshot a peer holds
+// names the author, and a peer accepts its retraction from that author
+// only. Nothing is recorded when the snapshot was never sent.
+func (h *Handler) recordPostRetractions(ctx context.Context, tx pgx.Tx, postID uuid.UUID, authorRef int64) error {
+	routes, err := outbox.PostRetractionRoutes(ctx, tx, postID, authorRef)
+	if err != nil || len(routes) == 0 {
+		return err
+	}
+	var username string
+	if err := tx.QueryRow(ctx, `SELECT username FROM "user" WHERE ref = $1`, authorRef).Scan(&username); err != nil {
+		return fmt.Errorf("posts: retraction author: %w", err)
+	}
+	author := emit.ActorContext{UserRef: authorRef, Username: username, BaseURL: h.baseURLFn(ctx)}
+	for _, route := range routes {
+		if _, err := h.activities.RecordActivity(ctx, tx, emit.RetractPost(author, postID.String(), route).Activity); err != nil {
+			return fmt.Errorf("posts: record post retraction: %w", err)
+		}
+	}
+	return nil
 }

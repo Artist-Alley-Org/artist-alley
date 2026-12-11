@@ -4716,6 +4716,45 @@ COMMENT ON TABLE public.federation_conversation_deliveries IS 'conversation-1 se
 
 
 --
+-- Name: federation_conversation_snapshot_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_conversation_snapshot_deliveries (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    share_id uuid NOT NULL,
+    audience_activity_uri text NOT NULL,
+    post_id uuid NOT NULL,
+    author_user_ref bigint NOT NULL,
+    carried_snapshot boolean NOT NULL,
+    unconfirmed_attempts integer DEFAULT 0 NOT NULL,
+    first_projected_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_projected_at timestamp with time zone DEFAULT now() NOT NULL,
+    delivered_at timestamp with time zone,
+    CONSTRAINT federation_conversation_snapshot_deliveries_pkey PRIMARY KEY (activity_id, peer_id),
+    CONSTRAINT federation_conversation_snapshot_deliveries_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_snapshot_deliveries_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_snapshot_deliveries_audience_check CHECK ((audience_activity_uri ~ '^https://'::text)),
+    CONSTRAINT federation_conversation_snapshot_deliveries_attempts_check CHECK ((unconfirmed_attempts >= 0)),
+    CONSTRAINT federation_conversation_snapshot_deliveries_shape_check CHECK ((carried_snapshot OR ((delivered_at IS NULL) AND (unconfirmed_attempts = 0))))
+);
+
+
+--
+-- Name: federation_conversation_snapshot_deliveries_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_conversation_snapshot_deliveries_post_idx ON public.federation_conversation_snapshot_deliveries USING btree (post_id, author_user_ref);
+
+
+--
+-- Name: TABLE federation_conversation_snapshot_deliveries; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_conversation_snapshot_deliveries IS 'conversation-1 sender (#1608, spec v1 §16.8): one outbox delivery (activity, peer) of a bootstrap aa:Share of a post or a revision of it, with its association (share, aa:Share id), post and author. carried_snapshot: the first attempt carried aa:post (fixed for the delivery). delivered_at: an acknowledged attempt carried it; unconfirmed_attempts: attempts that carried it whose storage is unknown. Deleting or unpublishing the post retracts it under exactly the associations that carried one.';
+
+
+--
 -- Name: federation_received_posts; Type: TABLE; Schema: public; Owner: -
 --
 

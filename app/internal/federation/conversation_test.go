@@ -645,3 +645,51 @@ func TestBootstrapSnapshotAuthor(t *testing.T) {
 		}
 	}
 }
+
+// TestPostRetraction_FederatedAndWireMembers (#1608, sender): a Delete of a
+// post is federated only with a valid retraction route in its local
+// record, and projects to exactly aa:audience (the built one), under
+// conversation-1 only: no object_type, no route, no title. The v1 Delete
+// of a post stays local, and a route on any other activity is refused.
+func TestPostRetraction_FederatedAndWireMembers(t *testing.T) {
+	both := func(tok string) bool { return tok == ProfileConversation1 || tok == ProfileShareLifecycle1 }
+	route := map[string]any{"peer_id": "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed", "share_id": "3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a", "audience": convShare}
+	record := rawJSON(t, map[string]any{PostRetractionKey: route})
+	if !Federated(ActivityDelete, "post", record) {
+		t.Fatal("a routed retraction of a post is not federated")
+	}
+	for name, payload := range map[string]map[string]any{
+		"the v1 Delete of a post":   {"object_type": "aa:Post", "title": "Harbour"},
+		"a route with object_type":  {PostRetractionKey: route, "object_type": "aa:Post"},
+		"a route with a bad peer":   {PostRetractionKey: map[string]any{"peer_id": "x", "share_id": route["share_id"], "audience": convShare}},
+		"a route with http":         {PostRetractionKey: map[string]any{"peer_id": route["peer_id"], "share_id": route["share_id"], "audience": "http://studio-a.example/activities/1"}},
+		"a route without its share": {PostRetractionKey: map[string]any{"peer_id": route["peer_id"], "audience": convShare}},
+	} {
+		if Federated(ActivityDelete, "post", rawJSON(t, payload)) {
+			t.Errorf("%s is federated", name)
+		}
+	}
+	built := rawJSON(t, map[string]any{PostRetractionKey: route, MemberAudience: convShare})
+	wire, err := WireMembers(ActivityDelete, "post", built, both)
+	if err != nil || len(wire) != 1 || string(wire[MemberAudience]) != string(rawJSON(t, convShare)) {
+		t.Fatalf("WireMembers %v (%v); want exactly aa:audience", wire, err)
+	}
+	env := &Envelope{Context: ContextV1, Type: ActivityDelete, ID: convOrigin + "/activities/7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e",
+		Actor: convAlice, Object: convPost, Published: time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC), Extra: wire}
+	if !IsConversationPostRetraction(env) {
+		t.Fatal("the projection is not classified as a retraction of the post")
+	}
+	if err := ValidateMembers(env, convMC(ProfileShareLifecycle1, ProfileConversation1)); err != nil {
+		t.Fatalf("the projection fails the receiver's member checks: %v", err)
+	}
+	if _, err := WireMembers(ActivityDelete, "post", built, func(tok string) bool { return tok == ProfileShareLifecycle1 }); !errors.Is(err, ErrNotFederated) {
+		t.Fatalf("without conversation-1: %v", err)
+	}
+	if _, err := WireMembers(ActivityDelete, "post", record, both); !errors.Is(err, ErrNotFederated) {
+		t.Fatalf("the stored record projected by itself: %v", err)
+	}
+	if _, err := WireMembers(ActivityUpdate, "comment", rawJSON(t, map[string]any{PostRetractionKey: route,
+		"create_activity_uri": convCreate, "content": "x"}), both); !errors.Is(err, ErrNotFederated) {
+		t.Fatalf("a route on a comment edit: %v", err)
+	}
+}

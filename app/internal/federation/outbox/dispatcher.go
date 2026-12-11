@@ -379,6 +379,13 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 		if row.ObjectUri != nil {
 			objectURI = *row.ObjectUri
 		}
+		// #1608: a retraction of a post names its one association.
+		var postRetraction *federation.PostRetractionRoute
+		if federation.ActivityType(row.ActivityType) == federation.ActivityDelete && targetKind == "post" {
+			if route, ok := federation.ParsePostRetractionRoute(row.Payload); ok {
+				postRetraction = &route
+			}
+		}
 
 		result, err := d.resolver.Resolve(ctx, Input{
 			Verb:             row.ActivityType,
@@ -391,6 +398,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			RecipientActor:   recipientActor,
 			PriorActivityURI: priorURI,
 			PriorType:        priorType,
+			PostRetraction:   postRetraction,
 			Tx:               tx,
 			AuthorRef:        authorRef,
 			AuthorURI:        row.ActorUri,

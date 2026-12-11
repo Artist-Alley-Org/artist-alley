@@ -175,3 +175,39 @@ func DeletePost(actor ActorContext, postID, postTitle string) Emission {
 		},
 	}
 }
+
+// RetractPost builds the Emission for a retraction of a post under one
+// association (#1608, spec v1 §16.8): a Delete of the post by its author
+// (author is the post's author, whoever performed the deletion or
+// unpublication on this instance: the snapshot a peer holds names that
+// author, and a peer accepts a retraction only from it), carrying route,
+// the exact peer, share and aa:Share id its snapshot was delivered under,
+// in the local record (federation.PostRetractionKey). On the wire it
+// carries aa:audience only, built by the delivery worker: no object_type
+// and no content. The v1 Delete of the post (DeletePost) is recorded as
+// before, beside it, and stays local.
+//
+// No notification.
+func RetractPost(author ActorContext, postID string, route federation.PostRetractionRoute) Emission {
+	actorRef := author.UserRef
+	return Emission{
+		Activity: activities.Input{
+			Type:         federation.ActivityDelete,
+			ActivityURI:  author.MintActivityURI(),
+			ActorUserRef: &actorRef,
+			ActorURI:     author.URI(),
+			Object: &activities.ObjectRef{
+				URI:     author.ObjectURI(activities.ObjectKindPost, postID),
+				Kind:    activities.ObjectKindPost,
+				LocalID: postID,
+			},
+			Payload: map[string]any{
+				federation.PostRetractionKey: map[string]any{
+					"peer_id":  route.PeerID,
+					"share_id": route.ShareID,
+					"audience": route.Audience,
+				},
+			},
+		},
+	}
+}
