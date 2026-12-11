@@ -162,7 +162,8 @@ type MemberContext struct {
 //  3. A type the receiver does not apply is ErrUnsupportedActivity;
 //     so is a Create that is not a comment, an Undo that is not of a
 //     Like, and a Delete or an Update that is not of a comment or (with
-//     its archival-1 member) of an asset.
+//     its archival-1 member) of an asset, or (an Update with aa:post,
+//     conversation-1) of a post.
 //  4. An aa:metadata member (asset-metadata-1, #1577), on a plaintext
 //     envelope of an applied type, must pass ValidateAssetMetadataMembers
 //     before step 2 parses any companion: all three profiles negotiated
@@ -276,6 +277,15 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 				return err
 			}
 			allowed[MemberArchivalAsset] = true
+			break
+		}
+		// #1608, §16.8: a revision of a post sent under conversation-1,
+		// naming the grant it is sent under. No object_type.
+		if _, ok := env.Extra[MemberPost]; ok {
+			if err := validateConversationPostRevision(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberPost], allowed[MemberAudience] = true, true
 			break
 		}
 		// An edit of a comment (#1572, §7.5.5): object_type "Note" and

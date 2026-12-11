@@ -260,3 +260,114 @@ func TestWireMembers_ConversationCommentFollowUp(t *testing.T) {
 		}
 	}
 }
+
+// postRevision is a revision of convPost (an Update carrying aa:post and
+// aa:audience, §16.8), signed by its author.
+func postRevision(t *testing.T, audience string, snap map[string]any) *Envelope {
+	return &Envelope{Context: ContextV1, Type: ActivityUpdate, ID: convOrigin + "/activities/6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c9d",
+		Actor: convAlice, Published: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), Object: convPost,
+		Extra: map[string]json.RawMessage{MemberPost: rawJSON(t, snap), MemberAudience: rawJSON(t, audience)}}
+}
+
+func TestValidateMembers_ConversationPostRevision(t *testing.T) {
+	both := convMC(ProfileShareLifecycle1, ProfileConversation1)
+	revised := func() map[string]any {
+		s := convSnapshot()
+		s["updated"], s["title"] = "2026-12-08T11:59:00Z", "Harbour, revised"
+		return s
+	}
+	env := postRevision(t, convShare, revised())
+	if !IsConversationPostRevision(env) || !IsConversationActivity(env) || IsConversationCommentFollowUp(env) {
+		t.Fatal("an Update carrying aa:post is not classified as a revision of the post")
+	}
+	if err := ValidateMembers(env, both); err != nil {
+		t.Fatalf("a revision refused under the profile: %v", err)
+	}
+	if err := ValidateMembers(postRevision(t, convShare, revised()), convMC(ProfileShareLifecycle1)); !errors.Is(err, ErrProfileNotNegotiated) {
+		t.Fatalf("a revision without conversation-1: %v", err)
+	}
+	if err := ValidateMembers(postRevision(t, convShare, revised()), convMC(ProfileConversation1)); !errors.Is(err, ErrProfileNotNegotiated) {
+		t.Fatalf("a revision without share-lifecycle-1: %v", err)
+	}
+	invalid := map[string]func(e *Envelope){
+		"object_type":              func(e *Envelope) { e.Extra[MemberObjectType] = rawJSON(t, "Note") },
+		"no aa:audience":           func(e *Envelope) { delete(e.Extra, MemberAudience) },
+		"aa:audience not a string": func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, 7) },
+		"aa:audience its own id":   func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, e.ID) },
+		"aa:audience off the origin": func(e *Envelope) {
+			e.Extra[MemberAudience] = rawJSON(t, "https://studio-c.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed")
+		},
+		"aa:audience not an activity": func(e *Envelope) {
+			e.Extra[MemberAudience] = rawJSON(t, convPost)
+		},
+		"object not a post": func(e *Envelope) { e.Object = convOrigin + "/assets/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+		"object off the origin": func(e *Envelope) {
+			e.Object = "https://studio-c.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+		},
+		"snapshot of another post": func(e *Envelope) {
+			s := revised()
+			s["id"] = convOrigin + "/posts/7a2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e"
+			e.Extra[MemberPost] = rawJSON(t, s)
+		},
+		"snapshot with an extra key": func(e *Envelope) {
+			s := revised()
+			s["mature"] = false
+			e.Extra[MemberPost] = rawJSON(t, s)
+		},
+		"snapshot without a key": func(e *Envelope) {
+			s := revised()
+			delete(s, "commentsEnabled")
+			e.Extra[MemberPost] = rawJSON(t, s)
+		},
+		"snapshot updated before published": func(e *Envelope) {
+			s := revised()
+			s["updated"] = "2026-12-08T08:59:59Z"
+			e.Extra[MemberPost] = rawJSON(t, s)
+		},
+		"signed by another actor than the author": func(e *Envelope) { e.Actor = convOrigin + "/users/bob" },
+		"id off the origin": func(e *Envelope) {
+			e.ID = "https://studio-c.example/activities/6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c9d"
+		},
+	}
+	for name, mutate := range invalid {
+		e := postRevision(t, convShare, revised())
+		mutate(e)
+		if err := ValidateMembers(e, both); !errors.Is(err, ErrConversationInvalid) {
+			t.Errorf("%s: %v; want conversation_invalid", name, err)
+		}
+	}
+	// Archival and v1 comment Updates are unchanged.
+	plain := commentFollowUp(t, ActivityUpdate, convShare)
+	delete(plain.Extra, MemberAudience)
+	if IsConversationPostRevision(plain) {
+		t.Fatal("a v1 comment edit is classified as a revision of a post")
+	}
+	if err := ValidateMembers(plain, convMC(ProfileShareLifecycle1)); err != nil {
+		t.Fatalf("a v1 comment edit changed: %v", err)
+	}
+	// aa:post on another type is still undefined there.
+	create := conversationCreate(t, convShare)
+	create.Extra[MemberPost] = rawJSON(t, revised())
+	if IsConversationPostRevision(create) {
+		t.Fatal("a Create carrying aa:post is classified as a revision")
+	}
+	if err := ValidateMembers(create, both); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("aa:post on a Create: %v", err)
+	}
+}
+
+func TestConversationLogicalDigest_PostRevision(t *testing.T) {
+	d0, err := ConversationLogicalDigest(postRevision(t, convShare, convSnapshot()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := postRevision(t, convOrigin+"/activities/2c8e7a1f-4d3b-4e6a-9f0c-1a2b3c4d5e6f", convSnapshot())
+	if d, _ := ConversationLogicalDigest(other); d != d0 {
+		t.Fatal("aa:audience changed a revision's logical digest")
+	}
+	s := convSnapshot()
+	s["title"] = "Harbour, altered"
+	if d, _ := ConversationLogicalDigest(postRevision(t, convShare, s)); d == d0 {
+		t.Fatal("another snapshot kept a revision's logical digest")
+	}
+}

@@ -535,7 +535,8 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) {
+	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) ||
+		federation.IsConversationPostRevision(env) {
 		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
 			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
 			writeRejection(w, r, h.logger, *rej)

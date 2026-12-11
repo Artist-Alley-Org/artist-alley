@@ -10,7 +10,9 @@
 // post alone, and never into the local posts or comments tables:
 //
 //   - the aa:post snapshot of a bootstrap aa:Share, bound to the grant that
-//     aa:Share established (federation_received_posts);
+//     aa:Share established, or carried by an Update of the post (a
+//     revision) under the grant its aa:audience named, the latest in the
+//     signed (published, id) order shown (federation_received_posts);
 //   - a comment or reply the peer sent under the grant its aa:audience
 //     named (federation_received_post_comments), with the latest edit
 //     the peer sent for it and its final deletion, applied to that grant
@@ -112,6 +114,12 @@ func inboxState(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI, a
 // aa:Share established, when that grant is applied, live, peer-wide, of a
 // post and for exactly this post. Anything else stores nothing.
 // Repeating it changes nothing.
+//
+// The bootstrap is the first version of its grant's snapshot, at its own
+// signed (published, id). When a revision under that grant was applied
+// first, the bootstrap replaces it only when it comes after that revision
+// in that order and names the same author; a newer revision is never
+// overwritten.
 func (s Service) StoreSnapshot(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) error {
 	origin := federation.OriginOf(env.Actor)
 	snap, err := federation.ParsePostSnapshot(env.Extra[federation.MemberPost], env.Object, origin)
@@ -122,8 +130,6 @@ func (s Service) StoreSnapshot(ctx context.Context, peerID uuid.UUID, env *feder
 	if err != nil {
 		return nil
 	}
-	pub, _ := time.Parse(time.RFC3339Nano, snap.Published)
-	upd, _ := time.Parse(time.RFC3339Nano, snap.Updated)
 	return pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		g, ok, err := lockGrant(ctx, tx, peerID, env.ID)
 		if err != nil {
@@ -133,14 +139,21 @@ func (s Service) StoreSnapshot(ctx context.Context, peerID uuid.UUID, env *feder
 			g.objectURI != env.Object || !g.scope.Covers(federation.ShareScopeView) {
 			return nil
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO federation_received_posts
-			 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
-			  comments_enabled, published_at, updated_at, logical_digest)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-			 ON CONFLICT (peer_id, grant_activity_uri) DO NOTHING`,
-			peerID, env.ID, env.Object, snap.AttributedTo, snap.Title, snap.Description, snap.Sensitivity,
-			snap.CommentsEnabled, pub, upd, digest)
-		return err
+		if err := lockSnapshotIdentity(ctx, tx, peerID, env.ID); err != nil {
+			return err
+		}
+		cur, found, err := lockStoredSnapshot(ctx, tx, peerID, env.ID)
+		if err != nil {
+			return err
+		}
+		v := versionOf(env)
+		if !found {
+			return writeSnapshot(ctx, tx, peerID, env.ID, nil, snap, digest, v)
+		}
+		if cur.objectURI != env.Object || cur.author != snap.AttributedTo || !v.after(cur.version) {
+			return nil
+		}
+		return writeSnapshot(ctx, tx, peerID, env.ID, &cur, snap, digest, v)
 	})
 }
 
@@ -244,20 +257,19 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is for another object"), nil
 	}
 	// 4. The grant's own snapshot of this post, and its commentsEnabled.
+	// The grant passed 2 and 3 under its lock: applied, live, peer-wide,
+	// at comment scope, of this very post. With no snapshot yet (its
+	// bootstrap is not applied, or the grant predates the profile and
+	// waits for its first revision, §16.8 Compatibility) the comment waits
+	// for that grant's snapshot (awaiting_post), bounded like every wait;
+	// the revision that stores it, the grant's end and the bound wake it.
 	var postID uuid.UUID
 	var commentsEnabled bool
 	err = tx.QueryRow(ctx, `SELECT id, comments_enabled FROM federation_received_posts
 		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3 FOR SHARE`,
 		peerID, audience, env.Object).Scan(&postID, &commentsEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
-		st, err := inboxState(ctx, tx, peerID, audience, string(federation.ActivityAAShare))
-		if err != nil {
-			return inbox.ConversationDecision{}, err
-		}
-		if st == "pending" {
-			return waiting("awaiting_post", audience), nil
-		}
-		return refused(federation.InboxStatusConversationInvalid, "the grant carries no snapshot of this post"), nil
+		return waiting("awaiting_post", audience), nil
 	}
 	if err != nil {
 		return inbox.ConversationDecision{}, err
@@ -422,24 +434,18 @@ func tombstoned(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, createURI, act
 // row stored before that compares at the microsecond its published_at
 // keeps, the edit's time truncated to match.
 func editAfter(c receivedComment, seconds int64, nanos int32, id string) bool {
-	curSeconds, curNanos, curID := int64(0), int32(0), ""
+	var cur signedVersion
 	switch {
 	case c.revSeconds != nil && c.revNanos != nil && c.revActivity != nil:
-		curSeconds, curNanos, curID = *c.revSeconds, *c.revNanos, *c.revActivity
+		cur = signedVersion{seconds: *c.revSeconds, nanos: *c.revNanos, id: *c.revActivity}
 	case c.pubSeconds != nil && c.pubNanos != nil:
-		curSeconds, curNanos, curID = *c.pubSeconds, *c.pubNanos, c.createID
+		cur = signedVersion{seconds: *c.pubSeconds, nanos: *c.pubNanos, id: c.createID}
 	default:
 		pub := c.publishedAt.UTC()
-		curSeconds, curNanos, curID = pub.Unix(), int32(pub.Nanosecond()), c.createID
+		cur = signedVersion{seconds: pub.Unix(), nanos: int32(pub.Nanosecond()), id: c.createID}
 		nanos -= nanos % 1000
 	}
-	if seconds != curSeconds {
-		return seconds > curSeconds
-	}
-	if nanos != curNanos {
-		return nanos > curNanos
-	}
-	return id > curID
+	return signedVersion{seconds: seconds, nanos: nanos, id: id}.after(cur)
 }
 
 func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {

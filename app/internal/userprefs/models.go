@@ -865,19 +865,23 @@ type FederationReceivedAssetRevision struct {
 
 // conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
 type FederationReceivedPost struct {
-	ID               pgtype.UUID
-	PeerID           pgtype.UUID
-	GrantActivityUri string
-	ObjectUri        string
-	AuthorActorUri   string
-	Title            string
-	Description      string
-	Sensitivity      string
-	CommentsEnabled  bool
-	PublishedAt      pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
-	LogicalDigest    string
-	ReceivedAt       pgtype.Timestamptz
+	ID                      pgtype.UUID
+	PeerID                  pgtype.UUID
+	GrantActivityUri        string
+	ObjectUri               string
+	AuthorActorUri          string
+	Title                   string
+	Description             string
+	Sensitivity             string
+	CommentsEnabled         bool
+	PublishedAt             pgtype.Timestamptz
+	UpdatedAt               pgtype.Timestamptz
+	LogicalDigest           string
+	ReceivedAt              pgtype.Timestamptz
+	VersionPublishedSeconds *int64
+	VersionPublishedNanos   *int32
+	// conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.
+	VersionActivityUri *string
 }
 
 // conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.

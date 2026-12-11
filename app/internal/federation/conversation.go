@@ -6,13 +6,14 @@
 // share: the token, the two members, the strict post snapshot, the
 // receiver's member checks and the logical digest of a delivery.
 //
-// The first slice implements only: the bootstrap aa:Share of a post
-// carrying aa:post (no aa:audience), and a Create of a comment or reply
-// on that post carrying aa:audience, between peers that negotiated both
-// conversation-1 and share-lifecycle-1. Every other conversation-1
-// activity (post Update and Delete, comment Update and Delete, Like,
-// Undo) is not built by the sender and stays unsupported at the
-// receiver until its own gate.
+// The receiver implements, between peers that negotiated both
+// conversation-1 and share-lifecycle-1: the bootstrap aa:Share of a post
+// carrying aa:post (no aa:audience); a Create of a comment or reply on
+// that post, and an Update or a Delete of such a comment, carrying
+// aa:audience; and an Update of the post (a revision) carrying aa:post
+// and aa:audience and no object_type. Every other conversation-1 activity
+// (post Delete, Like, Undo) stays unsupported at the receiver until its
+// own gate.
 
 package federation
 
@@ -35,7 +36,8 @@ const (
 	// effect only together with share-lifecycle-1 (§16.8).
 	ProfileConversation1 = "conversation-1"
 
-	// MemberPost is the post snapshot on a bootstrap aa:Share of a post.
+	// MemberPost is the post snapshot on a bootstrap aa:Share of a post
+	// and on an Update of the post (a revision).
 	MemberPost = "aa:post"
 	// MemberAudience names the aa:Share a conversation delivery is sent
 	// under. The bootstrap aa:Share carries none.
@@ -240,6 +242,47 @@ func validateConversationFollowUp(env *Envelope, mc MemberContext) error {
 	return nil
 }
 
+// validateConversationPostRevision checks an Update of a post carrying
+// aa:post (§16.8, a revision): the profile in effect, no object_type,
+// actor and id on the sender's origin, aa:audience an activity URI on the
+// sender's origin other than the activity's own id, the object a post on
+// the sender's origin, and a valid snapshot naming that object. The
+// revision must be signed by the author its snapshot names (#1608): the
+// draft does not say which actor of the origin may revise a post, and
+// this receiver admits only its author, the one actor a retraction of the
+// post is accepted from.
+func validateConversationPostRevision(env *Envelope, mc MemberContext) error {
+	if !ConversationInEffect(mc.Negotiated) {
+		return fmt.Errorf("%w: %s needs %s and %s", ErrProfileNotNegotiated, MemberPost, ProfileConversation1, ProfileShareLifecycle1)
+	}
+	if _, ok := env.Extra[MemberObjectType]; ok {
+		return fmt.Errorf("%w: a revision of a post carries no %s", ErrConversationInvalid, MemberObjectType)
+	}
+	origin := originOf(env.Actor)
+	if !conversationURI(env.Actor, origin, actorPathRE) || !IsActivityURIOn(env.ID, origin) {
+		return fmt.Errorf("%w: actor and id must be on the sender origin", ErrConversationInvalid)
+	}
+	raw, ok := env.Extra[MemberAudience]
+	if !ok {
+		return fmt.Errorf("%w: a revision of a post requires %s", ErrConversationInvalid, MemberAudience)
+	}
+	audience, err := memberString(raw, MemberAudience)
+	if err != nil || !IsActivityURIOn(audience, origin) || audience == env.ID {
+		return fmt.Errorf("%w: %s must be an aa:Share activity URI on the sender origin", ErrConversationInvalid, MemberAudience)
+	}
+	if !IsPostURI(env.Object, origin) {
+		return fmt.Errorf("%w: the revised post must be a post on the sender origin", ErrConversationInvalid)
+	}
+	snap, err := ParsePostSnapshot(env.Extra[MemberPost], env.Object, origin)
+	if err != nil {
+		return err
+	}
+	if snap.AttributedTo != env.Actor {
+		return fmt.Errorf("%w: a revision of a post must be signed by the author its %s names", ErrConversationInvalid, MemberPost)
+	}
+	return nil
+}
+
 // ConversationAudience returns a delivery's aa:audience, or "" when it
 // carries none.
 func ConversationAudience(env *Envelope) string {
@@ -263,10 +306,19 @@ func IsBootstrapShare(env *Envelope) bool {
 
 // IsConversationActivity reports whether env is an activity of this
 // profile that the receiver applies: a bootstrap aa:Share, a conversation
-// Create, or an edit or retraction of such a comment. A repeat of one is
-// verified in full and compared (§16.8 Repeated id).
+// Create, an edit or retraction of such a comment, or a revision of the
+// post. A repeat of one is verified in full and compared (§16.8 Repeated
+// id).
 func IsConversationActivity(env *Envelope) bool {
-	return IsBootstrapShare(env) || IsConversationCreate(env) || IsConversationCommentFollowUp(env)
+	return IsBootstrapShare(env) || IsConversationCreate(env) || IsConversationCommentFollowUp(env) ||
+		IsConversationPostRevision(env)
+}
+
+// IsConversationPostRevision reports whether env is a conversation-1
+// revision of a post: an Update carrying aa:post. Its object is the post.
+func IsConversationPostRevision(env *Envelope) bool {
+	_, ok := env.Extra[MemberPost]
+	return env.Type == ActivityUpdate && ok
 }
 
 // IsConversationCommentFollowUp reports whether env is a conversation-1
