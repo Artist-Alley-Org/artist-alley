@@ -882,6 +882,9 @@ type FederationReceivedPost struct {
 	VersionPublishedNanos   *int32
 	// conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.
 	VersionActivityUri *string
+	RetractedAt        pgtype.Timestamptz
+	// conversation-1 (#1608, spec v1 §16.8): the author's Delete of the post that retracted this record, at retracted_at. The title and description are cleared and the record and its conversation are no longer read; a retraction is final for this grant association.
+	RetractedActivityUri *string
 }
 
 // conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.
@@ -930,6 +933,16 @@ type FederationReceivedPostLike struct {
 	LikedAt         pgtype.Timestamptz
 	WithdrawnAt     pgtype.Timestamptz
 	UndoActivityUri *string
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a post that arrived before its grant had a received post, for that peer, grant, post and signing actor. A snapshot arriving later under that grant from that author is stored retracted; one from another author is not affected.
+type FederationReceivedPostRetraction struct {
+	PeerID            pgtype.UUID
+	GrantActivityUri  string
+	ObjectUri         string
+	ActorUri          string
+	DeleteActivityUri string
+	RecordedAt        pgtype.Timestamptz
 }
 
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.

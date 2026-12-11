@@ -536,7 +536,7 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) ||
-		federation.IsConversationPostRevision(env) {
+		federation.IsConversationPostRevision(env) || federation.IsConversationPostRetraction(env) {
 		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
 			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
 			writeRejection(w, r, h.logger, *rej)

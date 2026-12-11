@@ -10,9 +10,15 @@
 // this receiver stored from the same peer for the same post, and, if that
 // grant is already applied, it is live, unexpired, peer-wide and at
 // comment scope or above for a Create, view scope or above for a
-// revision (audience_refused otherwise, terminal). A repeated id of a
+// revision (audience_refused otherwise, terminal). A retraction of the
+// post (a Delete carrying aa:audience and no object_type) is admitted
+// under the same aa:Share rule, and then only from the author the
+// receiver recorded for that grant's received post, or, before that
+// grant has one, under a pending aa:Share or a live, peer-wide grant at
+// view scope or above (admitPostRetraction). A repeated id of a
 // stored activity of this profile (a bootstrap aa:Share, a conversation
-// Create, an edit or retraction of such a comment, or a revision) is not
+// Create, an edit or retraction of such a comment, a revision or a
+// retraction of the post) is not
 // answered from its stored row: the delivery is verified in full, and its
 // logical digest and its audience must equal the stored ones
 // (conversation_invalid or audience_refused otherwise). A match is
@@ -20,8 +26,9 @@
 //
 // At dispatch, the bootstrap aa:Share's aa:post is stored against the
 // grant it established once that grant is applied and live, and a
-// conversation Create, a follow-up of such a comment and a revision are
-// applied by the ConversationReceiver. An activity whose exact
+// conversation Create, a follow-up of such a comment, a revision and a
+// retraction of the post are applied by the ConversationReceiver. A
+// retraction never waits. An activity whose exact
 // in-profile dependency is not applied yet waits durably
 // (federation_conversation_waits): its inbox row stays pending without
 // counting an attempt, is looked at again after a backoff, as soon as
@@ -53,9 +60,11 @@ const ConversationWaitBound = 24 * time.Hour
 type ConversationDecision struct {
 	// Applied: stored against its exact grant and received post.
 	Applied bool
-	// SnapshotWritten: a revision of the post established or updated its
-	// grant's snapshot (an older, equal or repeated one is Applied and
-	// writes nothing).
+	// SnapshotWritten: a revision or a retraction of the post wrote its
+	// grant's received post: established or revised it, or retracted it
+	// (an older, equal or repeated revision, and a repeated retraction,
+	// are Applied and write nothing). The waits under that grant are
+	// looked at again.
 	SnapshotWritten bool
 	// Wait is awaiting_grant, awaiting_post or awaiting_parent when the
 	// exact in-profile dependency WaitingFor (an activity id of the same
@@ -87,6 +96,12 @@ type ConversationReceiver interface {
 	// the grant its aa:audience names, in the signed (published, id)
 	// order.
 	ApplyPostRevision(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
+	// ApplyPostRetraction decides and, when it can, applies a retraction
+	// of a post (a Delete carrying aa:audience) to the received post of
+	// exactly the grant its aa:audience names, or records it as a
+	// tombstone for that peer, grant, post and actor when that grant has
+	// no received post yet. It never waits.
+	ApplyPostRetraction(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
 }
 
 // SetConversationReceiver wires the conversation-1 receiver (#1608). Nil
@@ -145,7 +160,9 @@ func (h *Handler) storedConversation(ctx context.Context, activityURI string) (b
 // needs none of that while the grant is live or not yet applied; under a
 // grant that is no longer live it is admitted only for the exact comment
 // this receiver accepted, from the same actor, under that very grant
-// (§16.8 Retraction).
+// (§16.8 Retraction). A retraction of the post names its post like a
+// revision; once its grant is applied it is decided by
+// admitPostRetraction.
 func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) *rejection {
 	refuse := func(msg string) *rejection {
 		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity, msg)
@@ -153,15 +170,17 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	followUp := federation.IsConversationCommentFollowUp(env)
 	retraction := followUp && env.Type == federation.ActivityDelete
 	revision := federation.IsConversationPostRevision(env)
+	postRetraction := federation.IsConversationPostRetraction(env)
 	need, activity := federation.ShareScopeComment, "a comment"
 	if revision {
 		need, activity = federation.ShareScopeView, "a revision"
 	}
 	audience := federation.ConversationAudience(env)
 	var shareObject string
-	err := h.pool.db.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', '') FROM federation_inbox
+	var shareEnvelope []byte
+	err := h.pool.db.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', ''), envelope_json FROM federation_inbox
 		 WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'aa:Share' AND status <> 'rejected'`,
-		peerID, audience).Scan(&shareObject)
+		peerID, audience).Scan(&shareObject, &shareEnvelope)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !followUp && shareObject != env.Object) {
 		return refuse("aa:audience names no admitted aa:Share of this peer for this post")
 	}
@@ -173,6 +192,13 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	// is decided before that answer.
 	if revision {
 		if rej := revisionSnapshotRefusal(env); rej != nil {
+			return rej
+		}
+	}
+	// A revision or a retraction of the post is signed by the post's known
+	// author, whether or not its grant is applied yet (knownAuthorRefusal).
+	if revision || postRetraction {
+		if rej := h.knownAuthorRefusal(ctx, peerID, env, audience, shareEnvelope); rej != nil {
 			return rej
 		}
 	}
@@ -189,6 +215,10 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 	}
 	live := state == "live" && (expires == nil || expires.After(time.Now()))
+	if postRetraction {
+		return h.admitPostRetraction(ctx, peerID, env, audience, live, target != nil || objectURI != env.Object,
+			federation.ShareScope(scope).Covers(federation.ShareScopeView))
+	}
 	if retraction {
 		if live {
 			return nil
@@ -214,6 +244,66 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 		return h.revisedRecordRefusal(ctx, peerID, audience)
 	}
 	return nil
+}
+
+// knownAuthorRefusal binds a revision or a retraction of the post to the
+// post's known author for the grant aa:audience names, at receipt: the
+// author its received post records when it has one, otherwise the author
+// named by the aa:post of that admitted bootstrap aa:Share (its stored
+// envelope, read with federation.BootstrapSnapshotAuthor), also while that
+// aa:Share is pending or its snapshot is not stored yet. A delivery signed
+// by another actor is conversation_invalid, so it can neither displace nor
+// retract the authentic author's snapshot. With no known author (a grant
+// made before the profile, with no snapshot yet), the signer is not
+// checked here; dispatch keys an early retraction to its signer.
+func (h *Handler) knownAuthorRefusal(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string, shareEnvelope []byte) *rejection {
+	var known string
+	err := h.pool.db.QueryRow(ctx, `SELECT author_actor_uri FROM federation_received_posts
+		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3`, peerID, audience, env.Object).Scan(&known)
+	if errors.Is(err, pgx.ErrNoRows) {
+		known = federation.BootstrapSnapshotAuthor(shareEnvelope, audience, env.Object)
+	} else if err != nil {
+		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+	}
+	if known != "" && known != env.Actor {
+		return convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest,
+			"a revision or a retraction of a post must be signed by the author of its grant's snapshot")
+	}
+	return nil
+}
+
+// admitPostRetraction is the §16.8 admission at receipt for a retraction
+// of the post under an applied grant (the aa:Share, its object and the
+// known author were checked by admitConversation; a grant not applied yet
+// is admitted there, and dispatch records a tombstone only while that
+// aa:Share is pending).
+//
+//   - A grant bound to one user is outside this public, peer-wide slice
+//     (audience_refused), as is a grant of another object.
+//   - When that grant has a received post of this post, the retraction is
+//     admitted, whether the grant is live or has ended (§16.8 Retraction);
+//     its signer is that record's author (knownAuthorRefusal).
+//   - With no received post yet, it is admitted only under a live grant
+//     at view scope or above, the only grant a later snapshot can arrive
+//     under (dispatch records a tombstone keyed to this actor). Under a
+//     grant that is no longer live it names nothing this receiver
+//     accepted (audience_refused).
+func (h *Handler) admitPostRetraction(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string,
+	live, outsideSlice, coversView bool) *rejection {
+	if outsideSlice {
+		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity,
+			"the grant aa:audience names is not a peer-wide grant of this post")
+	}
+	var stored bool
+	if err := h.pool.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_received_posts
+		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3)`, peerID, audience, env.Object).Scan(&stored); err != nil {
+		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+	}
+	if stored || (live && coversView) {
+		return nil
+	}
+	return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity,
+		"a retraction of a post under a grant that is not live must name a snapshot this receiver accepted under that grant")
 }
 
 // revisionSnapshotRefusal is the public-only scope of the revision slice
@@ -292,8 +382,9 @@ func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env 
 }
 
 // conversationComment dispatches a conversation Create, an edit or a
-// retraction of a conversation comment, or a revision of the post, to the
-// receiver and records its wait, if any. Only a plaintext delivery is in
+// retraction of a conversation comment, or a revision or a retraction of
+// the post, to the receiver and records its wait, if any (a retraction
+// never waits). Only a plaintext delivery is in
 // this slice.
 func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	clearWait := func() {
@@ -309,11 +400,14 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 			fmt.Errorf("%w: an encrypted conversation delivery is not supported yet", federation.ErrConversationInvalid)
 	}
 	apply := d.conversation.ApplyComment
+	postRecord := false // the activity writes its grant's received post
 	switch {
 	case federation.IsConversationCommentFollowUp(env):
 		apply = d.conversation.ApplyCommentFollowUp
 	case federation.IsConversationPostRevision(env):
-		apply = d.conversation.ApplyPostRevision
+		apply, postRecord = d.conversation.ApplyPostRevision, true
+	case federation.IsConversationPostRetraction(env):
+		apply, postRecord = d.conversation.ApplyPostRetraction, true
 	}
 	dec, err := apply(ctx, peerID, env)
 	if err != nil {
@@ -323,16 +417,20 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 	case dec.Applied:
 		clearWait()
 		switch {
+		case postRecord:
+			// A revision that wrote this grant's snapshot may let a
+			// comment waiting for it apply; a retraction settles the
+			// waits under this grant, which are now refused. Only this
+			// peer's waits for exactly this grant.
+			if dec.SnapshotWritten {
+				d.wakeWaiting(ctx, peerID, federation.ConversationAudience(env))
+			}
 		case env.Type == federation.ActivityCreate:
 			// A reply or an edit may be waiting for this comment.
 			d.wakeWaiting(ctx, peerID, env.ID)
 		case env.Type == federation.ActivityDelete:
 			// An edit waiting for the deleted comment is dropped now.
 			d.wakeWaiting(ctx, peerID, env.Object)
-		case federation.IsConversationPostRevision(env) && dec.SnapshotWritten:
-			// A comment waiting for this grant's snapshot may apply now:
-			// only this peer's waits for exactly this grant.
-			d.wakeWaiting(ctx, peerID, federation.ConversationAudience(env))
 		}
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	case dec.Refused != "":

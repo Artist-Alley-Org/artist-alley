@@ -4736,13 +4736,16 @@ CREATE TABLE public.federation_received_posts (
     version_published_seconds bigint,
     version_published_nanos integer,
     version_activity_uri text,
+    retracted_at timestamp with time zone,
+    retracted_activity_uri text,
     CONSTRAINT federation_received_posts_pkey PRIMARY KEY (id),
     CONSTRAINT federation_received_posts_grant_key UNIQUE (peer_id, grant_activity_uri),
     CONSTRAINT federation_received_posts_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_posts_sensitivity_check CHECK ((sensitivity = ANY (ARRAY['public'::text, 'team'::text]))),
     CONSTRAINT federation_received_posts_dates_check CHECK ((updated_at >= published_at)),
     CONSTRAINT federation_received_posts_version_check CHECK ((((version_published_seconds IS NULL) = (version_activity_uri IS NULL)) AND ((version_published_nanos IS NULL) = (version_activity_uri IS NULL)))),
-    CONSTRAINT federation_received_posts_version_nanos_check CHECK (((version_published_nanos >= 0) AND (version_published_nanos <= 999999999)))
+    CONSTRAINT federation_received_posts_version_nanos_check CHECK (((version_published_nanos >= 0) AND (version_published_nanos <= 999999999))),
+    CONSTRAINT federation_received_posts_retracted_check CHECK (((retracted_at IS NULL) = (retracted_activity_uri IS NULL)))
 );
 
 
@@ -4772,6 +4775,13 @@ COMMENT ON TABLE public.federation_received_posts IS 'conversation-1 receiver (#
 --
 
 COMMENT ON COLUMN public.federation_received_posts.version_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.';
+
+
+--
+-- Name: COLUMN federation_received_posts.retracted_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_posts.retracted_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the author''s Delete of the post that retracted this record, at retracted_at. The title and description are cleared and the record and its conversation are no longer read; a retraction is final for this grant association.';
 
 
 --
@@ -4902,6 +4912,29 @@ CREATE UNIQUE INDEX federation_received_post_likes_active_key ON public.federati
 --
 
 COMMENT ON TABLE public.federation_received_post_likes IS '#1608: a local user''s Like of a received post, by the peer and the post''s URI there (never a snapshot id), with the Like''s activity id and author kept for its Undo. At most one not withdrawn per user, peer and post. The user''s own state only: never a count or the owner''s ledger.';
+
+
+--
+-- Name: federation_received_post_retractions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_retractions (
+    peer_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    object_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    delete_activity_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_post_retractions_pkey PRIMARY KEY (peer_id, grant_activity_uri, object_uri, actor_uri),
+    CONSTRAINT federation_received_post_retractions_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_received_post_retractions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_retractions IS 'conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a post that arrived before its grant had a received post, for that peer, grant, post and signing actor. A snapshot arriving later under that grant from that author is stored retracted; one from another author is not affected.';
 
 
 --

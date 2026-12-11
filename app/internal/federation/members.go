@@ -162,8 +162,9 @@ type MemberContext struct {
 //  3. A type the receiver does not apply is ErrUnsupportedActivity;
 //     so is a Create that is not a comment, an Undo that is not of a
 //     Like, and a Delete or an Update that is not of a comment or (with
-//     its archival-1 member) of an asset, or (an Update with aa:post,
-//     conversation-1) of a post.
+//     its archival-1 member) of an asset, or (conversation-1: an Update
+//     with aa:post, or a Delete with aa:audience and no object_type) of a
+//     post.
 //  4. An aa:metadata member (asset-metadata-1, #1577), on a plaintext
 //     envelope of an applied type, must pass ValidateAssetMetadataMembers
 //     before step 2 parses any companion: all three profiles negotiated
@@ -252,6 +253,16 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 				return err
 			}
 			allowed[MemberArchivalTombstone] = true
+			break
+		}
+		// #1608, §16.8: a retraction of a post sent under conversation-1,
+		// naming the grant its snapshot was sent under. No object_type and
+		// no content: aa:audience is its only member.
+		if IsConversationPostRetraction(env) {
+			if err := validateConversationPostRetraction(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberAudience] = true
 			break
 		}
 		if err := validateRetraction(env, CommentObjectType); err != nil {
