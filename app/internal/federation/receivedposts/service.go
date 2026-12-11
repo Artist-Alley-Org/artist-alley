@@ -17,13 +17,23 @@
 //     named (federation_received_post_comments), with the latest edit
 //     the peer sent for it and its final deletion, applied to that grant
 //     association only, and a deletion that arrived before its comment
-//     (federation_received_post_comment_tombstones).
+//     (federation_received_post_comment_tombstones);
+//   - the author's retraction of the post (a Delete carrying aa:audience),
+//     final for the received post of exactly that grant: the record is
+//     kept, retracted, with no title or description, and neither it nor
+//     its conversation is read again; one that arrived before that
+//     grant's snapshot is a tombstone for that peer, grant, post and actor
+//     (federation_received_post_retractions), and a snapshot that arrives
+//     later from that author is stored already retracted.
 //
 // Both are written in one transaction that holds the peer, the exact
 // grant and the received post FOR SHARE, so a revoke or a downgrade (each
 // takes the grant row's lock) is either before the write, which then
 // refuses, or after it; expiry is judged by the database clock read after
-// that lock is held.
+// that lock is held. A grant not applied yet is read again, with its
+// aa:Share, under the per-peer lock every grant apply holds
+// (lockAudienceGrant), so a grant applied concurrently is never taken for
+// missing.
 //
 // Reading ([Service.Authorized]) is one statement per request, inside the
 // caller's read-only transaction: the caller signed in, the peer enabled
@@ -119,7 +129,10 @@ func inboxState(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI, a
 // signed (published, id). When a revision under that grant was applied
 // first, the bootstrap replaces it only when it comes after that revision
 // in that order and names the same author; a newer revision is never
-// overwritten.
+// overwritten. A retraction is final: a record its author retracted is
+// never replaced, and a bootstrap whose author's retraction of this post
+// under this grant arrived first (a tombstone) is stored already
+// retracted.
 func (s Service) StoreSnapshot(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) error {
 	origin := federation.OriginOf(env.Actor)
 	snap, err := federation.ParsePostSnapshot(env.Extra[federation.MemberPost], env.Object, origin)
@@ -148,12 +161,16 @@ func (s Service) StoreSnapshot(ctx context.Context, peerID uuid.UUID, env *feder
 		}
 		v := versionOf(env)
 		if !found {
-			return writeSnapshot(ctx, tx, peerID, env.ID, nil, snap, digest, v)
+			gone, err := postTombstone(ctx, tx, peerID, env.ID, env.Object, snap.AttributedTo)
+			if err != nil {
+				return err
+			}
+			return writeSnapshot(ctx, tx, peerID, env.ID, nil, snap, digest, v, gone)
 		}
-		if cur.objectURI != env.Object || cur.author != snap.AttributedTo || !v.after(cur.version) {
+		if cur.retracted || cur.objectURI != env.Object || cur.author != snap.AttributedTo || !v.after(cur.version) {
 			return nil
 		}
-		return writeSnapshot(ctx, tx, peerID, env.ID, &cur, snap, digest, v)
+		return writeSnapshot(ctx, tx, peerID, env.ID, &cur, snap, digest, v, nil)
 	})
 }
 
@@ -230,17 +247,14 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 		}
 		return *dec, nil
 	}
-	// 2. The exact grant aa:audience names.
+	// 2. The exact grant aa:audience names; when it is not applied, read
+	// again with its aa:Share under the per-peer lock (lockAudienceGrant).
 	audience := federation.ConversationAudience(env)
-	g, ok, err := lockGrant(ctx, tx, peerID, audience)
+	g, ok, st, err := lockAudienceGrant(ctx, tx, peerID, audience)
 	if err != nil {
 		return inbox.ConversationDecision{}, err
 	}
 	if !ok {
-		st, err := inboxState(ctx, tx, peerID, audience, string(federation.ActivityAAShare))
-		if err != nil {
-			return inbox.ConversationDecision{}, err
-		}
 		if st == "pending" {
 			return waiting("awaiting_grant", audience), nil
 		}
@@ -264,15 +278,20 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	// for that grant's snapshot (awaiting_post), bounded like every wait;
 	// the revision that stores it, the grant's end and the bound wake it.
 	var postID uuid.UUID
-	var commentsEnabled bool
-	err = tx.QueryRow(ctx, `SELECT id, comments_enabled FROM federation_received_posts
+	var commentsEnabled, retracted bool
+	err = tx.QueryRow(ctx, `SELECT id, comments_enabled, retracted_at IS NOT NULL FROM federation_received_posts
 		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3 FOR SHARE`,
-		peerID, audience, env.Object).Scan(&postID, &commentsEnabled)
+		peerID, audience, env.Object).Scan(&postID, &commentsEnabled, &retracted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return waiting("awaiting_post", audience), nil
 	}
 	if err != nil {
 		return inbox.ConversationDecision{}, err
+	}
+	// Its author retracted the post under this grant: final, so a comment
+	// waiting for it, or arriving after it, is refused, never kept waiting.
+	if retracted {
+		return refused(federation.InboxStatusConversationInvalid, "the received post was retracted by its author"), nil
 	}
 	if !commentsEnabled {
 		return refused(federation.InboxStatusConversationInvalid, "the received post does not take comments"), nil
@@ -457,20 +476,15 @@ func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uui
 		}
 		return *dec, nil
 	}
-	// The exact grant aa:audience names.
+	// The exact grant aa:audience names; when it is not applied, read
+	// again with its aa:Share under the per-peer lock (lockAudienceGrant).
 	audience := federation.ConversationAudience(env)
-	g, applied, err := lockGrant(ctx, tx, peerID, audience)
+	g, applied, st, err := lockAudienceGrant(ctx, tx, peerID, audience)
 	if err != nil {
 		return inbox.ConversationDecision{}, err
 	}
-	if !applied && !retraction {
-		st, err := inboxState(ctx, tx, peerID, audience, string(federation.ActivityAAShare))
-		if err != nil {
-			return inbox.ConversationDecision{}, err
-		}
-		if st == "pending" {
-			return waiting("awaiting_grant", audience), nil
-		}
+	if !applied && !retraction && st == "pending" {
+		return waiting("awaiting_grant", audience), nil
 	}
 	if !applied {
 		return refused(federation.InboxStatusAudienceRefused, "aa:audience names no applied grant of this peer"), nil
@@ -489,12 +503,19 @@ func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uui
 	}
 	// That grant's received post, the only post its comments are on.
 	var postID uuid.UUID
-	err = tx.QueryRow(ctx, `SELECT id FROM federation_received_posts
+	var postRetracted bool
+	err = tx.QueryRow(ctx, `SELECT id, retracted_at IS NOT NULL FROM federation_received_posts
 		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3 FOR SHARE`,
-		peerID, audience, g.objectURI).Scan(&postID)
+		peerID, audience, g.objectURI).Scan(&postID, &postRetracted)
 	hasPost := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return inbox.ConversationDecision{}, err
+	}
+	// An edit adds content to a conversation whose post its author
+	// retracted under this grant: refused (final), never kept waiting. A
+	// retraction of a comment still removes it.
+	if !retraction && postRetracted {
+		return refused(federation.InboxStatusConversationInvalid, "the received post was retracted by its author"), nil
 	}
 	// The comment identity, then the comment.
 	if err := lockCommentIdentity(ctx, tx, peerID, env.Object); err != nil {
@@ -612,6 +633,16 @@ type authorizedPost struct {
 // (peer_id, grant_activity_uri) key, which is then read on its own grant.
 // While the successor has no snapshot, the earlier row is listed. A read
 // by id is unchanged, so an earlier row's own link keeps its own scope.
+//
+// A retraction of the post by its author (00120) is final for its
+// association: a retracted row is never kept, so neither its snapshot nor
+// its conversation is read, and a row read through a successor is not
+// kept either, by id or in the list, once that author retracted the same
+// post under any later grant of its chain up to eg (a retracted row or a
+// tombstone of that grant, eg.retracted_since): the earlier snapshot never
+// stands in for one its author retracted. A retracted successor row still
+// counts as eg's own snapshot in the list rule above. A retraction by
+// another actor never hides the author's row.
 const authorizedSQL = `
 SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_uri, rp.title, rp.description,
        rp.comments_enabled, rp.published_at, rp.updated_at,
@@ -632,16 +663,29 @@ SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_
            AND n.target_user_uri IS NOT DISTINCT FROM og.target_user_uri
            AND n.recipient_user_ref IS NOT DISTINCT FROM og.recipient_user_ref
          WHERE c.depth < 32
-    )
-    SELECT g.scope, g.grant_activity_uri
+    ), cur AS (
+    SELECT g.scope, g.grant_activity_uri, c.depth
       FROM chain c
       JOIN federation_inbound_grants g ON g.peer_id = og.peer_id AND g.grant_activity_uri = c.uri
      WHERE g.state = 'live' AND (g.expires_at IS NULL OR g.expires_at > now())
        AND (g.target_user_uri IS NULL OR g.recipient_user_ref = $1)
      ORDER BY c.depth DESC
      LIMIT 1
+    )
+    SELECT cur.scope, cur.grant_activity_uri,
+           EXISTS (SELECT 1 FROM chain s
+                    WHERE s.depth > 0 AND s.depth <= cur.depth
+                      AND (EXISTS (SELECT 1 FROM federation_received_posts x
+                                    WHERE x.peer_id = og.peer_id AND x.grant_activity_uri = s.uri
+                                      AND x.object_uri = rp.object_uri AND x.author_actor_uri = rp.author_actor_uri
+                                      AND x.retracted_at IS NOT NULL)
+                        OR EXISTS (SELECT 1 FROM federation_received_post_retractions t
+                                    WHERE t.peer_id = og.peer_id AND t.grant_activity_uri = s.uri
+                                      AND t.object_uri = rp.object_uri AND t.actor_uri = rp.author_actor_uri))) AS retracted_since
+      FROM cur
   ) eg
- WHERE rp.sensitivity = 'public' AND ($2::uuid IS NULL OR rp.id = $2::uuid)
+ WHERE rp.sensitivity = 'public' AND rp.retracted_at IS NULL AND NOT eg.retracted_since
+   AND ($2::uuid IS NULL OR rp.id = $2::uuid)
    AND ($2::uuid IS NOT NULL OR eg.grant_activity_uri = rp.grant_activity_uri OR NOT EXISTS (
         SELECT 1 FROM federation_received_posts cur
          WHERE cur.peer_id = rp.peer_id AND cur.grant_activity_uri = eg.grant_activity_uri

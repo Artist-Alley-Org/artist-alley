@@ -321,7 +321,10 @@ func UndoHandler(d *Dispatcher) HandlerFn {
 //
 // A Delete carrying aa:tombstone is not a comment's: it is an origin's
 // withdrawal of an asset (#1575, spec v1 §17.3), handed to the asset
-// receiver (handler_asset.go).
+// receiver (handler_asset.go). A Delete carrying aa:audience is a
+// conversation-1 retraction (#1608, spec v1 §16.8), handed to the
+// conversation receiver: of a comment with object_type "Note", of the
+// post with none.
 func DeleteHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 		if isAssetWithdrawal(env) {
@@ -330,6 +333,12 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 		// #1608, §16.8: the retraction of a conversation comment, applied
 		// to that comment's grant association only, never locally.
 		if federation.IsConversationCommentFollowUp(env) {
+			return d.conversationComment(ctx, env, peerID, row)
+		}
+		// #1608, §16.8: the retraction of a post a peer shared under
+		// conversation-1, applied to the received post of exactly the grant
+		// its aa:audience names, never locally.
+		if federation.IsConversationPostRetraction(env) {
 			return d.conversationComment(ctx, env, peerID, row)
 		}
 		if d.social == nil {

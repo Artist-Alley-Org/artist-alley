@@ -505,3 +505,143 @@ func TestWireMembers_PostRevision(t *testing.T) {
 		t.Fatalf("a comment edit carrying a capture: %v", err)
 	}
 }
+
+// postRetraction is a retraction of convPost (a Delete carrying
+// aa:audience and no object_type, §16.8), signed by its author.
+func postRetraction(t *testing.T, audience string) *Envelope {
+	return &Envelope{Context: ContextV1, Type: ActivityDelete, ID: convOrigin + "/activities/7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e",
+		Actor: convAlice, Published: time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC), Object: convPost,
+		Extra: map[string]json.RawMessage{MemberAudience: rawJSON(t, audience)}}
+}
+
+// TestValidateMembers_ConversationPostRetraction: a Delete of a post
+// carrying aa:audience and nothing else is a retraction of the post under
+// both profiles only; every identity rule is conversation_invalid; a
+// comment's Delete, an asset's withdrawal and a v1 Delete are unchanged.
+func TestValidateMembers_ConversationPostRetraction(t *testing.T) {
+	both := convMC(ProfileShareLifecycle1, ProfileConversation1)
+	env := postRetraction(t, convShare)
+	if !IsConversationPostRetraction(env) || !IsConversationActivity(env) || IsConversationCommentFollowUp(env) ||
+		IsConversationPostRevision(env) || IsConversationCreate(env) {
+		t.Fatal("a Delete carrying aa:audience and no object_type is not classified as a retraction of the post")
+	}
+	if err := ValidateMembers(env, both); err != nil {
+		t.Fatalf("a retraction refused under the profile: %v", err)
+	}
+	for _, only := range []string{ProfileShareLifecycle1, ProfileConversation1} {
+		if err := ValidateMembers(postRetraction(t, convShare), convMC(only)); !errors.Is(err, ErrProfileNotNegotiated) {
+			t.Fatalf("a retraction with only %s: %v", only, err)
+		}
+	}
+	invalid := map[string]func(e *Envelope){
+		"content":                  func(e *Envelope) { e.Extra[MemberContent] = rawJSON(t, "Gone.") },
+		"aa:post":                  func(e *Envelope) { e.Extra[MemberPost] = rawJSON(t, convSnapshot()) },
+		"inReplyTo":                func(e *Envelope) { e.Extra[MemberInReplyTo] = rawJSON(t, convCreate) },
+		"aa:audience not a string": func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, 7) },
+		"aa:audience its own id":   func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, e.ID) },
+		"aa:audience off the origin": func(e *Envelope) {
+			e.Extra[MemberAudience] = rawJSON(t, "https://studio-c.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed")
+		},
+		"aa:audience not an activity": func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, convPost) },
+		"object not a post":           func(e *Envelope) { e.Object = convOrigin + "/assets/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+		"object an activity":          func(e *Envelope) { e.Object = convCreate },
+		"object off the origin": func(e *Envelope) {
+			e.Object = "https://studio-c.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+		},
+		"actor not an actor": func(e *Envelope) { e.Actor = convOrigin + "/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+		"id off the origin": func(e *Envelope) {
+			e.ID = "https://studio-c.example/activities/7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e"
+		},
+		"id not an activity": func(e *Envelope) { e.ID = convOrigin + "/posts/7b8c9d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e" },
+	}
+	for name, mutate := range invalid {
+		e := postRetraction(t, convShare)
+		mutate(e)
+		if err := ValidateMembers(e, both); !errors.Is(err, ErrConversationInvalid) {
+			t.Errorf("%s: %v; want conversation_invalid", name, err)
+		}
+	}
+	// Any other member is undefined on it.
+	extra := postRetraction(t, convShare)
+	extra.Extra[MemberScope] = rawJSON(t, "view")
+	if err := ValidateMembers(extra, both); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("a retraction with scope: %v", err)
+	}
+	// A comment's Delete (object_type "Note") is still a comment follow-up.
+	comment := commentFollowUp(t, ActivityDelete, convShare)
+	if IsConversationPostRetraction(comment) || !IsConversationCommentFollowUp(comment) {
+		t.Fatal("a comment's Delete is classified as a retraction of the post")
+	}
+	if err := ValidateMembers(comment, both); err != nil {
+		t.Fatalf("a comment's Delete changed: %v", err)
+	}
+	// An asset's withdrawal is never a retraction of the post.
+	withdrawal := postRetraction(t, convShare)
+	withdrawal.Extra[MemberArchivalTombstone] = rawJSON(t, map[string]any{"id": convPost})
+	if IsConversationPostRetraction(withdrawal) {
+		t.Fatal("a Delete carrying aa:tombstone is classified as a retraction of the post")
+	}
+	// A v1 Delete without aa:audience still needs its object_type.
+	plain := postRetraction(t, convShare)
+	delete(plain.Extra, MemberAudience)
+	if IsConversationPostRetraction(plain) || IsConversationActivity(plain) {
+		t.Fatal("a Delete without aa:audience is classified as a conversation activity")
+	}
+	if err := ValidateMembers(plain, both); !errors.Is(err, ErrInvalidMember) {
+		t.Fatalf("a v1 Delete without object_type: %v", err)
+	}
+}
+
+// TestConversationLogicalDigest_PostRetraction: the digest of a retraction
+// does not depend on aa:audience, and does on the post it names.
+func TestConversationLogicalDigest_PostRetraction(t *testing.T) {
+	d0, err := ConversationLogicalDigest(postRetraction(t, convShare))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := ConversationLogicalDigest(postRetraction(t, convOrigin+"/activities/2c8e7a1f-4d3b-4e6a-9f0c-1a2b3c4d5e6f")); d != d0 {
+		t.Fatal("aa:audience changed a retraction's logical digest")
+	}
+	other := postRetraction(t, convShare)
+	other.Object = convOrigin + "/posts/7a2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e"
+	if d, _ := ConversationLogicalDigest(other); d == d0 {
+		t.Fatal("another post kept a retraction's logical digest")
+	}
+}
+
+// TestBootstrapSnapshotAuthor: the author of a stored bootstrap aa:Share
+// is its validated aa:post's attributedTo, never its grantor, and only for
+// exactly that aa:Share and post; anything else names no author.
+func TestBootstrapSnapshotAuthor(t *testing.T) {
+	marshal := func(e *Envelope) []byte {
+		t.Helper()
+		b, err := e.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	share := bootstrapShare(t, convSnapshot())
+	share.Actor = convOrigin + "/users/bob" // the grantor
+	raw := marshal(share)
+	if got := BootstrapSnapshotAuthor(raw, convShare, convPost); got != convAlice {
+		t.Fatalf("author %q; want the snapshot's %s, not the grantor", got, convAlice)
+	}
+	legacy := bootstrapShare(t, convSnapshot())
+	delete(legacy.Extra, MemberPost)
+	bad := convSnapshot()
+	bad["mature"] = false
+	other := convOrigin + "/posts/7a2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e"
+	for name, got := range map[string]string{
+		"another aa:Share id":        BootstrapSnapshotAuthor(raw, convCreate, convPost),
+		"another post":               BootstrapSnapshotAuthor(raw, convShare, other),
+		"no aa:post":                 BootstrapSnapshotAuthor(marshal(legacy), convShare, convPost),
+		"a snapshot that is invalid": BootstrapSnapshotAuthor(marshal(bootstrapShare(t, bad)), convShare, convPost),
+		"not an aa:Share":            BootstrapSnapshotAuthor(marshal(postRevision(t, convShare, convSnapshot())), convShare, convPost),
+		"not an envelope":            BootstrapSnapshotAuthor([]byte("{"), convShare, convPost),
+	} {
+		if got != "" {
+			t.Errorf("%s: author %q; want none", name, got)
+		}
+	}
+}

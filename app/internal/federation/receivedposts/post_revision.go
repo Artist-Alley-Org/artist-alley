@@ -59,12 +59,14 @@ func lockSnapshotIdentity(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, gran
 	return err
 }
 
-// storedSnapshot is a grant's received post as a revision reads it,
-// locked FOR UPDATE.
+// storedSnapshot is a grant's received post as a revision or a retraction
+// reads it, locked FOR UPDATE.
 type storedSnapshot struct {
 	id                             uuid.UUID
 	objectURI, author, sensitivity string
 	version                        signedVersion
+	// retracted: its author retracted it (00120); final.
+	retracted bool
 }
 
 // lockStoredSnapshot reads the received post of exactly this grant FOR
@@ -80,9 +82,9 @@ func lockStoredSnapshot(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, grantU
 	var nanos *int32
 	var activity *string
 	err := tx.QueryRow(ctx, `SELECT id, object_uri, author_actor_uri, sensitivity,
-		        version_published_seconds, version_published_nanos, version_activity_uri
+		        version_published_seconds, version_published_nanos, version_activity_uri, retracted_at IS NOT NULL
 		 FROM federation_received_posts WHERE peer_id = $1 AND grant_activity_uri = $2 FOR UPDATE`,
-		peerID, grantURI).Scan(&s.id, &s.objectURI, &s.author, &s.sensitivity, &seconds, &nanos, &activity)
+		peerID, grantURI).Scan(&s.id, &s.objectURI, &s.author, &s.sensitivity, &seconds, &nanos, &activity, &s.retracted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return storedSnapshot{}, false, nil
 	}
@@ -111,29 +113,41 @@ func lockStoredSnapshot(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, grantU
 // writeSnapshot stores snap as the received post of the grant
 // (peer, grantURI) at version v: a new record when cur is nil, otherwise
 // cur's record updated in place, keeping its id, peer, grant, post and
-// receipt time.
+// receipt time. A new record whose post its author retracted first
+// (retractedBy, the tombstone's Delete id) is stored already retracted:
+// its author, post and version, with no title or description, never read.
+// A retracted record is never updated (callers check cur.retracted).
 func writeSnapshot(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, grantURI string, cur *storedSnapshot,
-	snap federation.PostSnapshot, digest string, v signedVersion) error {
+	snap federation.PostSnapshot, digest string, v signedVersion, retractedBy *string) error {
 	pub, err1 := time.Parse(time.RFC3339Nano, snap.Published)
 	upd, err2 := time.Parse(time.RFC3339Nano, snap.Updated)
 	if err := errors.Join(err1, err2); err != nil {
 		return fmt.Errorf("received post snapshot times: %w", err)
 	}
 	if cur == nil {
+		title, description := snap.Title, snap.Description
+		if retractedBy != nil {
+			title, description = "", ""
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO federation_received_posts
 			 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
 			  comments_enabled, published_at, updated_at, logical_digest,
-			  version_published_seconds, version_published_nanos, version_activity_uri)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-			peerID, grantURI, snap.ID, snap.AttributedTo, snap.Title, snap.Description, snap.Sensitivity,
-			snap.CommentsEnabled, pub, upd, digest, v.seconds, v.nanos, v.id)
+			  version_published_seconds, version_published_nanos, version_activity_uri,
+			  retracted_at, retracted_activity_uri)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+			         CASE WHEN $15::text IS NULL THEN NULL ELSE now() END, $15)`,
+			peerID, grantURI, snap.ID, snap.AttributedTo, title, description, snap.Sensitivity,
+			snap.CommentsEnabled, pub, upd, digest, v.seconds, v.nanos, v.id, retractedBy)
 		return err
+	}
+	if cur.retracted {
+		return errors.New("received post snapshot: a retracted record is never revised")
 	}
 	_, err := tx.Exec(ctx, `UPDATE federation_received_posts
 		 SET title = $2, description = $3, sensitivity = $4, comments_enabled = $5, published_at = $6,
 		     updated_at = $7, logical_digest = $8,
 		     version_published_seconds = $9, version_published_nanos = $10, version_activity_uri = $11
-		 WHERE id = $1`,
+		 WHERE id = $1 AND retracted_at IS NULL`,
 		cur.id, snap.Title, snap.Description, snap.Sensitivity, snap.CommentsEnabled, pub, upd, digest,
 		v.seconds, v.nanos, v.id)
 	return err
@@ -163,10 +177,17 @@ func writeSnapshot(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, grantURI st
 //     version the record shows; an older, equal or repeated one is
 //     processed and changes nothing.
 //   - It never replaces the author the record established: a revision
-//     naming another author is refused (conversation_invalid).
+//     naming another author is refused (conversation_invalid). Before the
+//     record exists, the author named by the grant's admitted bootstrap
+//     aa:Share, when it carries a snapshot, is that author already.
 //   - Public only: a revision whose snapshot is not public, or of a record
 //     stored with a snapshot that is not public, is refused
 //     (audience_refused), and that record is kept as it is.
+//   - A retraction is final (§16.8): a revision of a record its author
+//     retracted is refused (conversation_invalid) and changes nothing, and
+//     a revision that would establish the record of a grant under which
+//     its author's retraction arrived first (a tombstone for this peer,
+//     grant, post and author) stores it already retracted.
 func (s Service) ApplyPostRevision(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
 	var dec inbox.ConversationDecision
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -185,17 +206,14 @@ func (s Service) applyPostRevision(ctx context.Context, tx pgx.Tx, peerID uuid.U
 		}
 		return *dec, nil
 	}
-	// 2. The exact grant aa:audience names.
+	// 2. The exact grant aa:audience names; when it is not applied, read
+	// again with its aa:Share under the per-peer lock (lockAudienceGrant).
 	audience := federation.ConversationAudience(env)
-	g, ok, err := lockGrant(ctx, tx, peerID, audience)
+	g, ok, st, err := lockAudienceGrant(ctx, tx, peerID, audience)
 	if err != nil {
 		return inbox.ConversationDecision{}, err
 	}
 	if !ok {
-		st, err := inboxState(ctx, tx, peerID, audience, string(federation.ActivityAAShare))
-		if err != nil {
-			return inbox.ConversationDecision{}, err
-		}
 		if st == "pending" {
 			return waiting("awaiting_grant", audience), nil
 		}
@@ -239,13 +257,30 @@ func (s Service) applyPostRevision(ctx context.Context, tx pgx.Tx, peerID uuid.U
 	}
 	v := versionOf(env)
 	if !found {
-		if err := writeSnapshot(ctx, tx, peerID, audience, nil, snap, digest, v); err != nil {
+		// The admitted bootstrap's snapshot already names the author of
+		// this grant's first snapshot: a revision by anyone else never
+		// establishes the record ahead of it.
+		author, err := bootstrapAuthor(ctx, tx, peerID, audience, env.Object)
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		if author != "" && author != snap.AttributedTo {
+			return refused(federation.InboxStatusConversationInvalid, "a revision cannot name another author than its grant's bootstrap snapshot"), nil
+		}
+		gone, err := postTombstone(ctx, tx, peerID, audience, env.Object, snap.AttributedTo)
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		if err := writeSnapshot(ctx, tx, peerID, audience, nil, snap, digest, v, gone); err != nil {
 			return inbox.ConversationDecision{}, fmt.Errorf("store received post revision: %w", err)
 		}
 		return inbox.ConversationDecision{Applied: true, SnapshotWritten: true}, nil
 	}
 	if cur.objectURI != env.Object || cur.author != snap.AttributedTo {
 		return refused(federation.InboxStatusConversationInvalid, "a revision cannot change the received post's post or author"), nil
+	}
+	if cur.retracted {
+		return refused(federation.InboxStatusConversationInvalid, "the received post was retracted by its author"), nil
 	}
 	// A record stored with a snapshot that is not public (a bootstrap of a
 	// team post) stays as it is: a public revision never makes it readable.
@@ -255,7 +290,7 @@ func (s Service) applyPostRevision(ctx context.Context, tx pgx.Tx, peerID uuid.U
 	if !v.after(cur.version) {
 		return inbox.ConversationDecision{Applied: true}, nil // an older, equal or repeated revision changes nothing
 	}
-	if err := writeSnapshot(ctx, tx, peerID, audience, &cur, snap, digest, v); err != nil {
+	if err := writeSnapshot(ctx, tx, peerID, audience, &cur, snap, digest, v, nil); err != nil {
 		return inbox.ConversationDecision{}, fmt.Errorf("apply received post revision: %w", err)
 	}
 	return inbox.ConversationDecision{Applied: true, SnapshotWritten: true}, nil

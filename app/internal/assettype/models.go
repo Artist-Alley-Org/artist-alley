@@ -881,7 +881,10 @@ type FederationReceivedPost struct {
 	VersionPublishedSeconds *int64             `json:"version_published_seconds"`
 	VersionPublishedNanos   *int32             `json:"version_published_nanos"`
 	// conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.
-	VersionActivityUri *string `json:"version_activity_uri"`
+	VersionActivityUri *string            `json:"version_activity_uri"`
+	RetractedAt        pgtype.Timestamptz `json:"retracted_at"`
+	// conversation-1 (#1608, spec v1 §16.8): the author's Delete of the post that retracted this record, at retracted_at. The title and description are cleared and the record and its conversation are no longer read; a retraction is final for this grant association.
+	RetractedActivityUri *string `json:"retracted_activity_uri"`
 }
 
 // conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.
@@ -930,6 +933,16 @@ type FederationReceivedPostLike struct {
 	LikedAt         pgtype.Timestamptz `json:"liked_at"`
 	WithdrawnAt     pgtype.Timestamptz `json:"withdrawn_at"`
 	UndoActivityUri *string            `json:"undo_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a post that arrived before its grant had a received post, for that peer, grant, post and signing actor. A snapshot arriving later under that grant from that author is stored retracted; one from another author is not affected.
+type FederationReceivedPostRetraction struct {
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	GrantActivityUri  string             `json:"grant_activity_uri"`
+	ObjectUri         string             `json:"object_uri"`
+	ActorUri          string             `json:"actor_uri"`
+	DeleteActivityUri string             `json:"delete_activity_uri"`
+	RecordedAt        pgtype.Timestamptz `json:"recorded_at"`
 }
 
 // The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.

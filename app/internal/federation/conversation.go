@@ -10,10 +10,11 @@
 // conversation-1 and share-lifecycle-1: the bootstrap aa:Share of a post
 // carrying aa:post (no aa:audience); a Create of a comment or reply on
 // that post, and an Update or a Delete of such a comment, carrying
-// aa:audience; and an Update of the post (a revision) carrying aa:post
-// and aa:audience and no object_type. Every other conversation-1 activity
-// (post Delete, Like, Undo) stays unsupported at the receiver until its
-// own gate.
+// aa:audience; an Update of the post (a revision) carrying aa:post and
+// aa:audience and no object_type; and a Delete of the post (its
+// retraction) carrying aa:audience only. Every other conversation-1
+// activity (Like, Undo) stays unsupported at the receiver until its own
+// gate.
 
 package federation
 
@@ -320,6 +321,63 @@ func validateConversationPostRevision(env *Envelope, mc MemberContext) error {
 	return nil
 }
 
+// validateConversationPostRetraction checks a Delete of a post carrying
+// aa:audience (§16.8, a retraction of the post): the profile in effect,
+// actor and id on the sender's origin, aa:audience an activity URI on the
+// sender's origin other than the activity's own id, and the object a post
+// on the sender's origin. It carries no content: no object_type (it would
+// not be classified as this activity), no aa:post, content or inReplyTo.
+// Which actor may retract is decided at admission and again at dispatch,
+// against the author the receiver recorded for that grant's snapshot
+// (or, before any snapshot, the actor a tombstone is keyed to), never
+// against the peer alone.
+func validateConversationPostRetraction(env *Envelope, mc MemberContext) error {
+	if !ConversationInEffect(mc.Negotiated) {
+		return fmt.Errorf("%w: a Delete of a post with %s needs %s and %s", ErrProfileNotNegotiated, MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
+	}
+	for _, k := range []string{MemberPost, MemberContent, MemberInReplyTo} {
+		if _, ok := env.Extra[k]; ok {
+			return fmt.Errorf("%w: a Delete of a post carries no %s", ErrConversationInvalid, k)
+		}
+	}
+	origin := originOf(env.Actor)
+	if !conversationURI(env.Actor, origin, actorPathRE) || !IsActivityURIOn(env.ID, origin) {
+		return fmt.Errorf("%w: actor and id must be on the sender origin", ErrConversationInvalid)
+	}
+	audience, err := memberString(env.Extra[MemberAudience], MemberAudience)
+	if err != nil || !IsActivityURIOn(audience, origin) || audience == env.ID {
+		return fmt.Errorf("%w: %s must be an aa:Share activity URI on the sender origin", ErrConversationInvalid, MemberAudience)
+	}
+	if !IsPostURI(env.Object, origin) {
+		return fmt.Errorf("%w: the retracted post must be a post on the sender origin", ErrConversationInvalid)
+	}
+	return nil
+}
+
+// BootstrapSnapshotAuthor returns the author named by the aa:post of a
+// stored bootstrap aa:Share (its durable envelope, as authenticated at
+// receipt): the aa:Share whose id is grantURI, of the post objectURI,
+// carrying a snapshot that ParsePostSnapshot accepts on the sender's
+// origin. It is "" for any other envelope, one without aa:post (a share
+// made before the profile) or one whose snapshot does not parse. The
+// author is only ever the snapshot's attributedTo, never the grantor or
+// the peer.
+func BootstrapSnapshotAuthor(envelopeJSON []byte, grantURI, objectURI string) string {
+	env, err := Unmarshal(envelopeJSON)
+	if err != nil || env.Type != ActivityAAShare || env.ID != grantURI || env.Object != objectURI {
+		return ""
+	}
+	raw, ok := env.Extra[MemberPost]
+	if !ok {
+		return ""
+	}
+	snap, err := ParsePostSnapshot(raw, env.Object, originOf(env.Actor))
+	if err != nil {
+		return ""
+	}
+	return snap.AttributedTo
+}
+
 // ConversationAudience returns a delivery's aa:audience, or "" when it
 // carries none.
 func ConversationAudience(env *Envelope) string {
@@ -343,12 +401,26 @@ func IsBootstrapShare(env *Envelope) bool {
 
 // IsConversationActivity reports whether env is an activity of this
 // profile that the receiver applies: a bootstrap aa:Share, a conversation
-// Create, an edit or retraction of such a comment, or a revision of the
-// post. A repeat of one is verified in full and compared (§16.8 Repeated
-// id).
+// Create, an edit or retraction of such a comment, a revision of the post,
+// or a retraction of the post. A repeat of one is verified in full and
+// compared (§16.8 Repeated id).
 func IsConversationActivity(env *Envelope) bool {
 	return IsBootstrapShare(env) || IsConversationCreate(env) || IsConversationCommentFollowUp(env) ||
-		IsConversationPostRevision(env)
+		IsConversationPostRevision(env) || IsConversationPostRetraction(env)
+}
+
+// IsConversationPostRetraction reports whether env is a conversation-1
+// retraction of a post: a Delete carrying aa:audience, with no object_type
+// (a comment's Delete names "Note") and no aa:tombstone (an asset's
+// withdrawal, archival-1). Its object is the post.
+func IsConversationPostRetraction(env *Envelope) bool {
+	if env.Type != ActivityDelete {
+		return false
+	}
+	_, audience := env.Extra[MemberAudience]
+	_, objectType := env.Extra[MemberObjectType]
+	_, tombstone := env.Extra[MemberArchivalTombstone]
+	return audience && !objectType && !tombstone
 }
 
 // IsConversationPostRevision reports whether env is a conversation-1
