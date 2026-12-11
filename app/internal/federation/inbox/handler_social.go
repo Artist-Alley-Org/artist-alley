@@ -359,7 +359,9 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 // every other Update is unsupported_activity and never reaches this
 // handler, except an Update carrying aa:asset: an origin's Update of its
 // asset's flags (#1575, spec v1 §17.2.8), handed to the asset receiver
-// (handler_asset.go).
+// (handler_asset.go), and an Update carrying aa:post: a revision of a
+// post under conversation-1 (#1608, spec v1 §16.8), handed to the
+// conversation receiver.
 //
 // Bound like a Delete to the row's authenticated peer and the envelope's
 // verified actor, it edits only that actor's comment delivered by that
@@ -373,9 +375,9 @@ func UpdateHandler(d *Dispatcher) HandlerFn {
 		if isAssetFlagUpdate(env) {
 			return d.assetFlagUpdate(ctx, env, peerID)
 		}
-		// #1608, §16.8: the edit of a conversation comment, applied to
-		// that comment's grant association only, never locally.
-		if federation.IsConversationCommentFollowUp(env) {
+		// #1608, §16.8: the edit of a conversation comment, or a revision
+		// of a post, applied to its grant association only, never locally.
+		if federation.IsConversationCommentFollowUp(env) || federation.IsConversationPostRevision(env) {
 			return d.conversationComment(ctx, env, peerID, row)
 		}
 		if d.social == nil {

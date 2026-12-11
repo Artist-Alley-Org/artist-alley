@@ -4733,11 +4733,16 @@ CREATE TABLE public.federation_received_posts (
     updated_at timestamp with time zone NOT NULL,
     logical_digest text NOT NULL,
     received_at timestamp with time zone DEFAULT now() NOT NULL,
+    version_published_seconds bigint,
+    version_published_nanos integer,
+    version_activity_uri text,
     CONSTRAINT federation_received_posts_pkey PRIMARY KEY (id),
     CONSTRAINT federation_received_posts_grant_key UNIQUE (peer_id, grant_activity_uri),
     CONSTRAINT federation_received_posts_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_posts_sensitivity_check CHECK ((sensitivity = ANY (ARRAY['public'::text, 'team'::text]))),
-    CONSTRAINT federation_received_posts_dates_check CHECK ((updated_at >= published_at))
+    CONSTRAINT federation_received_posts_dates_check CHECK ((updated_at >= published_at)),
+    CONSTRAINT federation_received_posts_version_check CHECK ((((version_published_seconds IS NULL) = (version_activity_uri IS NULL)) AND ((version_published_nanos IS NULL) = (version_activity_uri IS NULL)))),
+    CONSTRAINT federation_received_posts_version_nanos_check CHECK (((version_published_nanos >= 0) AND (version_published_nanos <= 999999999)))
 );
 
 
@@ -4760,6 +4765,13 @@ CREATE INDEX federation_received_posts_recent_idx ON public.federation_received_
 --
 
 COMMENT ON TABLE public.federation_received_posts IS 'conversation-1 receiver (#1608, spec v1 §16.8): a peer''s aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender''s untrusted claims.';
+
+
+--
+-- Name: COLUMN federation_received_posts.version_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_posts.version_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.';
 
 
 --

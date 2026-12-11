@@ -4,22 +4,25 @@
 // conversation-1 receiver, first slice (#1608, spec v1 §16.8, ADR 0108;
 // the profile is not advertised).
 //
-// At receipt (PostInbox and PostInboxBatch alike), a comment Create
-// carrying aa:audience is admitted only when that aa:audience names an
-// aa:Share this receiver stored from the same peer for the same post,
-// and, if that grant is already applied, it is live, unexpired,
-// peer-wide and at comment scope or above (audience_refused otherwise,
-// terminal). A repeated id of a stored activity of this profile (a
-// bootstrap aa:Share or a conversation Create) is not answered from its
-// stored row: the delivery is verified in full, and its logical digest
-// and its audience must equal the stored ones (conversation_invalid or
-// audience_refused otherwise). A match is answered as a replay and
-// changes nothing.
+// At receipt (PostInbox and PostInboxBatch alike), a comment Create, and
+// a revision of the post (an Update carrying aa:post), carrying
+// aa:audience is admitted only when that aa:audience names an aa:Share
+// this receiver stored from the same peer for the same post, and, if that
+// grant is already applied, it is live, unexpired, peer-wide and at
+// comment scope or above for a Create, view scope or above for a
+// revision (audience_refused otherwise, terminal). A repeated id of a
+// stored activity of this profile (a bootstrap aa:Share, a conversation
+// Create, an edit or retraction of such a comment, or a revision) is not
+// answered from its stored row: the delivery is verified in full, and its
+// logical digest and its audience must equal the stored ones
+// (conversation_invalid or audience_refused otherwise). A match is
+// answered as a replay and changes nothing.
 //
 // At dispatch, the bootstrap aa:Share's aa:post is stored against the
 // grant it established once that grant is applied and live, and a
-// conversation Create is applied by the ConversationReceiver. A Create
-// whose exact in-profile dependency is not applied yet waits durably
+// conversation Create, a follow-up of such a comment and a revision are
+// applied by the ConversationReceiver. An activity whose exact
+// in-profile dependency is not applied yet waits durably
 // (federation_conversation_waits): its inbox row stays pending without
 // counting an attempt, is looked at again after a backoff, as soon as
 // that dependency arrives or its grant is revoked or superseded, and at
@@ -50,6 +53,10 @@ const ConversationWaitBound = 24 * time.Hour
 type ConversationDecision struct {
 	// Applied: stored against its exact grant and received post.
 	Applied bool
+	// SnapshotWritten: a revision of the post established or updated its
+	// grant's snapshot (an older, equal or repeated one is Applied and
+	// writes nothing).
+	SnapshotWritten bool
 	// Wait is awaiting_grant, awaiting_post or awaiting_parent when the
 	// exact in-profile dependency WaitingFor (an activity id of the same
 	// peer) is not applied yet.
@@ -75,6 +82,11 @@ type ConversationReceiver interface {
 	// Update) or a retraction (a Delete) of a conversation comment to that
 	// comment's exact grant association only.
 	ApplyCommentFollowUp(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
+	// ApplyPostRevision decides and, when it can, applies a revision of a
+	// post (an Update carrying aa:post) to the received post of exactly
+	// the grant its aa:audience names, in the signed (published, id)
+	// order.
+	ApplyPostRevision(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
 }
 
 // SetConversationReceiver wires the conversation-1 receiver (#1608). Nil
@@ -117,11 +129,16 @@ func (h *Handler) storedConversation(ctx context.Context, activityURI string) (b
 }
 
 // admitConversation is the §16.8 admission at receipt for a conversation
-// Create, and for an edit or a retraction of a conversation comment. It
-// returns nil to admit, or the terminal rejection.
+// Create, for an edit or a retraction of a conversation comment, and for
+// a revision of the post. It returns nil to admit, or the terminal
+// rejection.
 //
-// A Create's object is its post, which must be the post of the aa:Share
-// aa:audience names. An edit's or a retraction's object is the comment's
+// A Create's object, and a revision's, is its post, which must be the
+// post of the aa:Share aa:audience names. A revision adds content and
+// needs the named grant, once applied, live, peer-wide and at view scope
+// or above, of that post, and is public only: its own snapshot always
+// (revisionSnapshotRefusal), the record it would revise once the grant is
+// applied (revisedRecordRefusal). An edit's or a retraction's object is the comment's
 // Create, so only the admitted aa:Share is checked here; the comment it
 // names is bound at dispatch. An edit adds content and needs the named
 // grant live, peer-wide and at comment scope like a Create. A retraction
@@ -135,6 +152,11 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	}
 	followUp := federation.IsConversationCommentFollowUp(env)
 	retraction := followUp && env.Type == federation.ActivityDelete
+	revision := federation.IsConversationPostRevision(env)
+	need, activity := federation.ShareScopeComment, "a comment"
+	if revision {
+		need, activity = federation.ShareScopeView, "a revision"
+	}
 	audience := federation.ConversationAudience(env)
 	var shareObject string
 	err := h.pool.db.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', '') FROM federation_inbox
@@ -145,6 +167,14 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	}
 	if err != nil {
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+	}
+	// A revision's own snapshot must be public whether or not its grant is
+	// applied yet: a pending grant's revision is stored and waits, so this
+	// is decided before that answer.
+	if revision {
+		if rej := revisionSnapshotRefusal(env); rej != nil {
+			return rej
+		}
 	}
 	var state, scope, objectURI string
 	var target *string
@@ -177,8 +207,47 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	if !live {
 		return refuse("the grant aa:audience names is not live")
 	}
-	if target != nil || (!followUp && objectURI != env.Object) || !federation.ShareScope(scope).Covers(federation.ShareScopeComment) {
-		return refuse("the grant aa:audience names does not cover a comment on this post")
+	if target != nil || (!followUp && objectURI != env.Object) || !federation.ShareScope(scope).Covers(need) {
+		return refuse("the grant aa:audience names does not cover " + activity + " of this post")
+	}
+	if revision {
+		return h.revisedRecordRefusal(ctx, peerID, audience)
+	}
+	return nil
+}
+
+// revisionSnapshotRefusal is the public-only scope of the revision slice
+// for the revision's own snapshot, at receipt: one that is not public is
+// refused (audience_refused), also while its grant is not applied yet.
+// The snapshot shape allows team; this receiver does not apply it, and
+// dispatch checks it again.
+func revisionSnapshotRefusal(env *federation.Envelope) *rejection {
+	snap, err := federation.ParsePostSnapshot(env.Extra[federation.MemberPost], env.Object, federation.OriginOf(env.Actor))
+	if err != nil {
+		return convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest, err.Error())
+	}
+	if snap.Sensitivity != "public" {
+		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity,
+			"this receiver applies a revision only of a public post")
+	}
+	return nil
+}
+
+// revisedRecordRefusal is the public-only scope of the revision slice for
+// what the revision would change, at receipt: under an applied grant
+// whose received post was stored with a snapshot that is not public, a
+// revision is refused (audience_refused). A grant not applied yet has no
+// received post, so this runs only once the grant is applied; dispatch
+// checks it again under the record's lock.
+func (h *Handler) revisedRecordRefusal(ctx context.Context, peerID uuid.UUID, audience string) *rejection {
+	var hidden bool
+	if err := h.pool.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_received_posts
+		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND sensitivity <> 'public')`, peerID, audience).Scan(&hidden); err != nil {
+		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+	}
+	if hidden {
+		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity,
+			"the grant's received post is not public; this receiver does not revise it")
 	}
 	return nil
 }
@@ -222,9 +291,10 @@ func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env 
 	return nil
 }
 
-// conversationComment dispatches a conversation Create, or an edit or a
-// retraction of a conversation comment, to the receiver and records its
-// wait, if any. Only a plaintext delivery is in this slice.
+// conversationComment dispatches a conversation Create, an edit or a
+// retraction of a conversation comment, or a revision of the post, to the
+// receiver and records its wait, if any. Only a plaintext delivery is in
+// this slice.
 func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	clearWait := func() {
 		_, _ = d.pool.db.Exec(ctx, `DELETE FROM federation_conversation_waits WHERE inbox_id = $1`, row.ID)
@@ -239,8 +309,11 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 			fmt.Errorf("%w: an encrypted conversation delivery is not supported yet", federation.ErrConversationInvalid)
 	}
 	apply := d.conversation.ApplyComment
-	if federation.IsConversationCommentFollowUp(env) {
+	switch {
+	case federation.IsConversationCommentFollowUp(env):
 		apply = d.conversation.ApplyCommentFollowUp
+	case federation.IsConversationPostRevision(env):
+		apply = d.conversation.ApplyPostRevision
 	}
 	dec, err := apply(ctx, peerID, env)
 	if err != nil {
@@ -249,13 +322,17 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 	switch {
 	case dec.Applied:
 		clearWait()
-		switch env.Type {
-		case federation.ActivityCreate:
+		switch {
+		case env.Type == federation.ActivityCreate:
 			// A reply or an edit may be waiting for this comment.
 			d.wakeWaiting(ctx, peerID, env.ID)
-		case federation.ActivityDelete:
+		case env.Type == federation.ActivityDelete:
 			// An edit waiting for the deleted comment is dropped now.
 			d.wakeWaiting(ctx, peerID, env.Object)
+		case federation.IsConversationPostRevision(env) && dec.SnapshotWritten:
+			// A comment waiting for this grant's snapshot may apply now:
+			// only this peer's waits for exactly this grant.
+			d.wakeWaiting(ctx, peerID, federation.ConversationAudience(env))
 		}
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	case dec.Refused != "":
