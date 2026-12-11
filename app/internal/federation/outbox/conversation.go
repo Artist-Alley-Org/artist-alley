@@ -25,9 +25,13 @@
 // the post still passes the target decision; a retraction is sent under
 // the recorded grant with no check of the grant or the post.
 //
-// Every other activity of the profile (post Update and Delete, Like, Undo)
-// is not built here, and named, view-only and encrypted conversation
-// deliveries are not in this slice.
+// A revision of a post (an author's captured edit, post_revision.go) goes
+// to one qualifying peer-wide view-or-above share per peer and gains
+// aa:post (the capture) and aa:audience when it is built.
+//
+// Every other activity of the profile (post Delete, Like, Undo) is not
+// built here, and named and encrypted conversation deliveries are not in
+// this slice.
 
 package outbox
 
@@ -343,9 +347,10 @@ func containsString(list []string, s string) bool {
 
 // ConversationSource builds the conversation-1 members of one delivery
 // when the worker sends it, from the database, never from what was queued:
-// the bootstrap aa:post on an aa:Share of a post, and aa:audience (with a
+// the bootstrap aa:post on an aa:Share of a post, aa:audience (with a
 // reply's parent Create id) on a comment Create routed by
-// conversationRecipients. It checks the share, the peer's profiles and
+// conversationRecipients, and on a revision of a post its captured aa:post
+// and aa:audience. It checks the share, the peer's profiles and
 // the post again at send.
 type ConversationSource struct {
 	Pool        Pooler
@@ -370,6 +375,8 @@ func (s ConversationSource) Members(ctx context.Context, activityID, peerID uuid
 		return s.comment(ctx, activityID, peerID, payload)
 	case (t == federation.ActivityUpdate || t == federation.ActivityDelete) && objectKind == "comment":
 		return s.followUp(ctx, activityID, peerID, t == federation.ActivityUpdate, payload)
+	case t == federation.ActivityUpdate && objectKind == "post":
+		return s.postRevision(ctx, activityID, peerID, objectURI, payload)
 	}
 	return payload, nil
 }

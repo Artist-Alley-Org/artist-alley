@@ -170,6 +170,43 @@ func ParsePostSnapshot(raw json.RawMessage, object, origin string) (PostSnapshot
 	return s, nil
 }
 
+// PostRevisionCaptureKey is the local record key of a post revision's
+// captured snapshot (#1608, §16.8): the aa:post an author's edit of their
+// own published public post of public tier would carry, taken in the
+// transaction that recorded the edit (posts UpdatePost) and never
+// rebuilt from the post afterwards. It is local only, never projected by
+// itself: the delivery worker copies it into aa:post for one recipient
+// under its exact route, and WireMembers sends that copy only when it is
+// byte for byte the capture.
+const PostRevisionCaptureKey = "post_revision_capture"
+
+// PostRevisionCapture returns the captured snapshot a post Update's local
+// record holds (PostRevisionCaptureKey), exactly as recorded, and ok when
+// it is a valid public snapshot (ParsePostSnapshot on its own id's origin,
+// sensitivity public). A record without one, or with one that is not
+// valid, is not a revision (ok false): it stays a local record.
+func PostRevisionCapture(payload []byte) (json.RawMessage, PostSnapshot, bool) {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return nil, PostSnapshot{}, false
+	}
+	raw, ok := local[PostRevisionCaptureKey]
+	if !ok {
+		return nil, PostSnapshot{}, false
+	}
+	var head struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(raw, &head) != nil {
+		return nil, PostSnapshot{}, false
+	}
+	snap, err := ParsePostSnapshot(raw, head.ID, originOf(head.ID))
+	if err != nil || snap.Sensitivity != "public" {
+		return nil, PostSnapshot{}, false
+	}
+	return raw, snap, true
+}
+
 // validateConversationShare checks aa:post on an aa:Share (§16.8): the
 // profile in effect, a post share on the sender's origin, no aa:audience
 // on the bootstrap, and a valid snapshot naming the share's object.

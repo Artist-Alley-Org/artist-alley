@@ -935,9 +935,11 @@ func walkJSONValue(dec *json.Decoder) error {
 // names the comment's Create, create_activity_uri; a moderator's Delete,
 // or a Delete or an Update of anything else, stays local), an
 // aa:AssetVersion of an asset (#1574, federation/assetsend), and a Delete
-// (its withdrawal) or an Update (its flags) of an asset (#1575). Everything
-// else stays local until a receiver applies it (spec v1 §7.6, §12.3
-// activity_not_federated).
+// (its withdrawal) or an Update (its flags) of an asset (#1575), and an
+// Update of a post whose local record holds a valid public revision
+// capture (#1608, PostRevisionCapture; any other post Update stays local).
+// Everything else stays local until a receiver applies it (spec v1 §7.6,
+// §12.3 activity_not_federated).
 func Federated(t ActivityType, objectKind string, payload []byte) bool {
 	switch t {
 	case ActivityLike, ActivityAAShare, ActivityAAUnshare:
@@ -953,7 +955,12 @@ func Federated(t ActivityType, objectKind string, payload []byte) bool {
 		return objectKind == "asset" || (objectKind == "comment" && absoluteHTTPS(CommentCreateURI(payload)))
 	case ActivityUpdate:
 		// #1575: an Update of an asset carries its mature and aiProvenance
-		// flags (aa:asset, federation/assetsend).
+		// flags (aa:asset, federation/assetsend). #1608: an Update of a post
+		// is federated only as a captured revision.
+		if objectKind == "post" {
+			_, _, ok := PostRevisionCapture(payload)
+			return ok
+		}
 		return objectKind == "asset" || (objectKind == "comment" && absoluteHTTPS(CommentCreateURI(payload)))
 	}
 	return false
@@ -1038,8 +1045,11 @@ func WireObject(t ActivityType, objectKind, objectURI string, payload []byte) (s
 // aa:Share / aa:Unshare; aa:asset for an aa:AssetVersion (#1574: the
 // member the delivery worker built from the version's sealed rows,
 // AssetVersionMemberKey, sent only to a peer with archival-1 and
-// original-transfer-1). Every other payload member (operator notes,
-// local ids, titles kept for notifications) stays local. A type
+// original-transfer-1); aa:post and aa:audience for a revision of a post
+// (#1608: the aa:post the delivery worker copied from the record's
+// capture, only under conversation-1, never the capture key itself).
+// Every other payload member (operator notes, local ids, titles kept for
+// notifications) stays local. A type
 // Federated refuses, a payload missing a required member, or a member
 // whose shape §7.5 refuses (an empty target_peer, a boolean scope) is
 // ErrNotFederated, wrapping ErrInvalidMember for the last.
@@ -1079,6 +1089,10 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 				return nil, fmt.Errorf("%w: %s of %q carries a metadata capture", ErrNotFederated, t, objectKind)
 			}
 		}
+	}
+	// #1608: only a post Update carries a revision capture.
+	if _, ok := local[PostRevisionCaptureKey]; ok && !(t == ActivityUpdate && objectKind == "post") {
+		return nil, fmt.Errorf("%w: %s of %q carries a post revision capture", ErrNotFederated, t, objectKind)
 	}
 	out := map[string]json.RawMessage{}
 	copyAs := func(from, to string, required bool) error {
@@ -1156,6 +1170,27 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 						MemberAssetMetadata, ProfileAssetMetadata1, ProfileArchival1, ProfileOriginalTransfer1)
 				}
 				out[MemberAssetMetadata] = built
+			}
+			break
+		}
+		if objectKind == "post" {
+			// #1608, §16.8: a revision of a post, under conversation-1 only:
+			// aa:post, which the delivery worker copied from the capture for
+			// this recipient and which must be byte for byte that capture
+			// (never rebuilt from the post), and the exact aa:audience of its
+			// route. No object_type; the capture itself stays local.
+			if !ConversationInEffect(has) {
+				return nil, fmt.Errorf("%w: %w: a revision of a post is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated,
+					ProfileConversation1, ProfileShareLifecycle1)
+			}
+			capture, _, _ := PostRevisionCapture(payload)
+			built, ok := local[MemberPost]
+			if !ok || !bytes.Equal(built, capture) {
+				return nil, fmt.Errorf("%w: %s: %s is not the captured snapshot", ErrNotFederated, t, MemberPost)
+			}
+			out[MemberPost] = built
+			if err := copyAs(MemberAudience, MemberAudience, true); err != nil {
+				return nil, err
 			}
 			break
 		}
@@ -1260,6 +1295,8 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 			if metadata, ok := out[MemberAssetMetadata]; ok && err == nil {
 				err = checkMetadataUpdateMembers(out[MemberArchivalAsset], metadata)
 			}
+		} else if objectKind == "post" {
+			err = checkHTTPSURI(out[MemberAudience], MemberAudience)
 		} else {
 			err = checkCommentContent(out)
 		}

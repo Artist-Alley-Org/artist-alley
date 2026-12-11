@@ -371,3 +371,137 @@ func TestConversationLogicalDigest_PostRevision(t *testing.T) {
 		t.Fatal("another snapshot kept a revision's logical digest")
 	}
 }
+
+// postRevisionRecord is a post Update's local record as posts UpdatePost
+// stores it: the local members plus the captured snapshot.
+func postRevisionRecord(t *testing.T, snap map[string]any) []byte {
+	t.Helper()
+	return rawJSON(t, map[string]any{"object_type": "aa:Post", "title": "Harbour", "visibility": "public",
+		PostRevisionCaptureKey: snap})
+}
+
+// withBuilt is record as the delivery worker hands it to WireMembers: the
+// capture copied into aa:post, and the route's aa:audience.
+func withBuilt(t *testing.T, record []byte, audience string) []byte {
+	t.Helper()
+	var local map[string]json.RawMessage
+	if err := json.Unmarshal(record, &local); err != nil {
+		t.Fatal(err)
+	}
+	local[MemberPost] = local[PostRevisionCaptureKey]
+	local[MemberAudience] = rawJSON(t, audience)
+	return rawJSON(t, local)
+}
+
+// TestFederated_PostRevisionCapture: an Update of a post federates only
+// with a valid public capture; every other post Update stays local, and
+// the other Updates are decided as before.
+func TestFederated_PostRevisionCapture(t *testing.T) {
+	if !Federated(ActivityUpdate, "post", postRevisionRecord(t, convSnapshot())) {
+		t.Fatal("a captured public revision is not federated")
+	}
+	if _, snap, ok := PostRevisionCapture(postRevisionRecord(t, convSnapshot())); !ok || snap.ID != convPost || snap.AttributedTo != convAlice {
+		t.Fatalf("capture %+v (%v)", snap, ok)
+	}
+	local := []map[string]any{
+		{"object_type": "aa:Post", "title": "Harbour", "visibility": "public"},
+		nil,
+	}
+	for _, p := range local {
+		if Federated(ActivityUpdate, "post", rawJSON(t, p)) {
+			t.Fatalf("a post Update without a capture is federated: %v", p)
+		}
+	}
+	bad := map[string]func(s map[string]any){
+		"team":               func(s map[string]any) { s["sensitivity"] = "team" },
+		"restricted":         func(s map[string]any) { s["sensitivity"] = "restricted" },
+		"an extra key":       func(s map[string]any) { s["visibility"] = "public" },
+		"a missing key":      func(s map[string]any) { delete(s, "commentsEnabled") },
+		"author off origin":  func(s map[string]any) { s["attributedTo"] = "https://studio-c.example/users/alice" },
+		"not a post":         func(s map[string]any) { s["id"] = convOrigin + "/assets/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+		"not UTC":            func(s map[string]any) { s["updated"] = "2026-12-08T09:00:00+01:00" },
+		"title out of bound": func(s map[string]any) { s["title"] = strings.Repeat("x", PostSnapshotTitleMaxRunes+1) },
+	}
+	for name, mutate := range bad {
+		s := convSnapshot()
+		mutate(s)
+		if Federated(ActivityUpdate, "post", postRevisionRecord(t, s)) {
+			t.Errorf("%s: an invalid capture is federated", name)
+		}
+	}
+	if Federated(ActivityUpdate, "post", rawJSON(t, map[string]any{PostRevisionCaptureKey: "not an object"})) {
+		t.Error("a capture that is not an object is federated")
+	}
+	// Separation: a capture never makes another type or kind federate.
+	if Federated(ActivityCreate, "post", postRevisionRecord(t, convSnapshot())) ||
+		Federated(ActivityDelete, "post", postRevisionRecord(t, convSnapshot())) ||
+		Federated(ActivityUpdate, "collection", postRevisionRecord(t, convSnapshot())) {
+		t.Fatal("a capture federates another activity")
+	}
+}
+
+// TestWireMembers_PostRevision: a revision projects to exactly aa:post
+// (byte for byte the capture) and aa:audience, under conversation-1 only,
+// with no object_type and none of the local record; the stored record
+// alone, a built aa:post other than the capture, or a capture on another
+// type is refused. The projected envelope passes the receiver's checks.
+func TestWireMembers_PostRevision(t *testing.T) {
+	both := func(tok string) bool { return tok == ProfileConversation1 || tok == ProfileShareLifecycle1 }
+	record := postRevisionRecord(t, convSnapshot())
+	payload := withBuilt(t, record, convShare)
+	wire, err := WireMembers(ActivityUpdate, "post", payload, both)
+	if err != nil {
+		t.Fatalf("WireMembers: %v", err)
+	}
+	if len(wire) != 2 {
+		t.Fatalf("members %v, want exactly aa:post and aa:audience", wire)
+	}
+	capture, _, _ := PostRevisionCapture(payload)
+	if string(wire[MemberPost]) != string(capture) {
+		t.Fatalf("aa:post %s is not the capture %s", wire[MemberPost], capture)
+	}
+	var audience string
+	if json.Unmarshal(wire[MemberAudience], &audience) != nil || audience != convShare {
+		t.Fatalf("aa:audience %s", wire[MemberAudience])
+	}
+	env := &Envelope{Context: ContextV1, Type: ActivityUpdate, ID: convOrigin + "/activities/7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4e",
+		Actor: convAlice, Object: convPost, Published: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC), Extra: wire}
+	if err := ValidateMembers(env, convMC(ProfileShareLifecycle1, ProfileConversation1)); err != nil {
+		t.Fatalf("the projected revision fails the receiver's checks: %v", err)
+	}
+
+	for name, tc := range map[string]struct {
+		payload []byte
+		neg     func(string) bool
+		profile bool
+	}{
+		"the stored record alone": {record, both, false},
+		"no conversation-1":       {payload, func(tok string) bool { return tok == ProfileShareLifecycle1 }, true},
+		"no share-lifecycle-1":    {payload, func(tok string) bool { return tok == ProfileConversation1 }, true},
+		"no aa:audience": {func() []byte {
+			var m map[string]json.RawMessage
+			_ = json.Unmarshal(payload, &m)
+			delete(m, MemberAudience)
+			return rawJSON(t, m)
+		}(), both, false},
+		"aa:post rebuilt with other text": {func() []byte {
+			var m map[string]json.RawMessage
+			_ = json.Unmarshal(payload, &m)
+			s := convSnapshot()
+			s["title"] = "Later"
+			m[MemberPost] = rawJSON(t, s)
+			return rawJSON(t, m)
+		}(), both, false},
+	} {
+		_, err := WireMembers(ActivityUpdate, "post", tc.payload, tc.neg)
+		if !errors.Is(err, ErrNotFederated) || errors.Is(err, ErrProfileNotNegotiated) != tc.profile {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A capture on any other activity is refused, never projected.
+	comment := rawJSON(t, map[string]any{"create_activity_uri": convCreate, "content": "Edited.",
+		PostRevisionCaptureKey: convSnapshot()})
+	if _, err := WireMembers(ActivityUpdate, "comment", comment, both); !errors.Is(err, ErrNotFederated) {
+		t.Fatalf("a comment edit carrying a capture: %v", err)
+	}
+}

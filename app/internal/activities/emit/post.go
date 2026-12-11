@@ -4,6 +4,9 @@
 package emit
 
 import (
+	"encoding/json"
+	"time"
+
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
@@ -64,16 +67,37 @@ func CreatePost(actor ActorContext, post PostRef, visibility PostVisibility) Emi
 	return em
 }
 
+// PostRevision is what an author's edit of their own published, public
+// post of public tier captured for conversation-1 (#1608, spec v1 §16.8):
+// the post as the edit's own UPDATE left it, read in that transaction.
+// The caller decides eligibility (the editor is the author, the post is
+// published and public, its tier read in the same transaction is
+// public); UpdatePost only shapes it.
+type PostRevision struct {
+	Published       time.Time
+	Updated         time.Time
+	Title           string
+	Description     string
+	CommentsEnabled bool
+}
+
 // UpdatePost builds the Emission for an Update activity per AP
 // §6.3 / §7.3. The full post is the activity's object (S2S
 // Update is total replacement per spec); the payload carries the
 // post id for fast local lookup.
 //
+// With a revision (#1608), the payload also records the captured
+// snapshot under federation.PostRevisionCaptureKey: the exact aa:post a
+// revision of this post carries, its id this activity's object and its
+// attributedTo this activity's actor, fixed now and never rebuilt. A
+// revision the snapshot rules refuse (a title or a description out of
+// bounds) is not recorded, and the Update stays the local record it was.
+//
 // No notification — passive updates don't ping anyone.
-func UpdatePost(actor ActorContext, post PostRef, visibility PostVisibility) Emission {
+func UpdatePost(actor ActorContext, post PostRef, visibility PostVisibility, revision *PostRevision) Emission {
 	actorRef := actor.UserRef
 	objectURI := actor.ObjectURI(activities.ObjectKindPost, post.ID)
-	return Emission{
+	em := Emission{
 		Activity: activities.Input{
 			Type:         federation.ActivityUpdate,
 			ActivityURI:  actor.MintActivityURI(),
@@ -91,6 +115,36 @@ func UpdatePost(actor ActorContext, post PostRef, visibility PostVisibility) Emi
 			},
 		},
 	}
+	if capture, ok := postRevisionCapture(actor.URI(), objectURI, revision); ok {
+		em.Activity.Payload[federation.PostRevisionCaptureKey] = capture
+	}
+	return em
+}
+
+// postRevisionCapture shapes a revision as the aa:post snapshot of
+// objectURI by actorURI, public, its updated time never before its
+// published time (as the bootstrap snapshot), and checks it against the
+// snapshot rules. ok is false for no revision or one they refuse.
+func postRevisionCapture(actorURI, objectURI string, r *PostRevision) (json.RawMessage, bool) {
+	if r == nil {
+		return nil, false
+	}
+	pub, upd := r.Published.UTC(), r.Updated.UTC()
+	if upd.Before(pub) {
+		upd = pub
+	}
+	raw, err := json.Marshal(federation.PostSnapshot{
+		ID: objectURI, AttributedTo: actorURI,
+		Published: pub.Format(time.RFC3339Nano), Updated: upd.Format(time.RFC3339Nano),
+		Title: r.Title, Description: r.Description, Sensitivity: "public", CommentsEnabled: r.CommentsEnabled,
+	})
+	if err != nil {
+		return nil, false
+	}
+	if _, err := federation.ParsePostSnapshot(raw, objectURI, federation.OriginOf(objectURI)); err != nil {
+		return nil, false
+	}
+	return raw, true
 }
 
 // DeletePost builds the Emission for a Delete activity per AP

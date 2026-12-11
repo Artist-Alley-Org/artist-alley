@@ -375,10 +375,16 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			}
 		}
 
+		var objectURI string
+		if row.ObjectUri != nil {
+			objectURI = *row.ObjectUri
+		}
+
 		result, err := d.resolver.Resolve(ctx, Input{
 			Verb:             row.ActivityType,
 			TargetKind:       targetKind,
 			TargetID:         targetID,
+			ObjectURI:        objectURI,
 			ShareID:          shareID,
 			TargetURI:        targetURI,
 			TargetPeerID:     targetPeerID,

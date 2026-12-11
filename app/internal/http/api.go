@@ -2150,7 +2150,9 @@ var errSensitivityKindUnsupported = errors.New("sensitivity: object kind has no 
 //     members, its cover and its cover thumbnail (embargo >
 //     restricted > team > public). A post with none is public. An
 //     attached id with no assets row counts as restricted, so a
-//     dangling reference never lowers the tier.
+//     dangling reference never lowers the tier. The rule lives in
+//     visibility.PostSensitivity, which a post edit also reads
+//     inside its own transaction (#1608).
 //
 // Soft-deleted rows are included on purpose: the tier of
 // something already shared does not drop because it was deleted
@@ -2175,31 +2177,8 @@ func objectSensitivity(ctx context.Context, pool *pgxpool.Pool, kind string, id 
 		}
 		return tier, nil
 	case "post":
-		err := pool.QueryRow(ctx, `
-			SELECT CASE MAX(
-			         CASE
-			           WHEN m.asset_id IS NULL THEN 1
-			           WHEN a.id IS NULL THEN 3
-			           WHEN a.sensitivity = 'public' THEN 1
-			           WHEN a.sensitivity = 'team' THEN 2
-			           WHEN a.sensitivity = 'embargo' THEN 4
-			           ELSE 3
-			         END)
-			         WHEN 4 THEN 'embargo'
-			         WHEN 3 THEN 'restricted'
-			         WHEN 2 THEN 'team'
-			         ELSE 'public'
-			       END
-			  FROM posts p
-			  LEFT JOIN LATERAL (
-			         SELECT pa.asset_id FROM post_assets pa WHERE pa.post_id = p.id
-			         UNION SELECT p.cover_asset_id WHERE p.cover_asset_id IS NOT NULL
-			         UNION SELECT p.cover_thumbnail_asset_id WHERE p.cover_thumbnail_asset_id IS NOT NULL
-			       ) m ON TRUE
-			  LEFT JOIN assets a ON a.id = m.asset_id
-			 WHERE p.id = $1
-			 GROUP BY p.id`, id,
-		).Scan(&tier)
+		var err error
+		tier, err = visibility.PostSensitivity(ctx, pool, id)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return "", err
