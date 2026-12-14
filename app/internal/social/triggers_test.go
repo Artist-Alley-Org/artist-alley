@@ -283,7 +283,9 @@ func commentLikeCount(t *testing.T, ctx context.Context, tx pgx.Tx, id uuid.UUID
 	return v
 }
 
-func openPool(t *testing.T, pwd string) *pgxpool.Pool {
+// openPool opens a pool on the test database; maxConns, when given,
+// caps its connections.
+func openPool(t *testing.T, pwd string, maxConns ...int32) *pgxpool.Pool {
 	t.Helper()
 	host := envOr("AA_DB_HOST", "postgres")
 	port := envOr("AA_DB_PORT", "5432")
@@ -293,7 +295,14 @@ func openPool(t *testing.T, pwd string) *pgxpool.Pool {
 		" dbname=" + name + " sslmode=disable password=" + pwd
 	ctx := t.Context()
 
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("pool config: %v", err)
+	}
+	if len(maxConns) == 1 {
+		cfg.MaxConns = maxConns[0]
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}

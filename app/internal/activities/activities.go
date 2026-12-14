@@ -229,16 +229,33 @@ func actorOutboxKey(userRef int64) string { return strconv.FormatInt(userRef, 10
 //
 // After a successful insert, the per-actor outbox cache is
 // invalidated. The invalidation rides cache.Registry NOTIFY so
-// federated peers' in-process caches stay coherent.
+// federated peers' in-process caches stay coherent. That NOTIFY is
+// sent on a second pooled connection while tx is still open;
+// WithEmission and WithEmissionFn therefore write through
+// recordInTx and invalidate only after their own commit (#1608).
 //
 // nil-tx is rejected — callers MUST supply a real transaction.
 // We do not silently start one because that would defeat the
 // "domain write + activity write commit together" invariant.
 func (w *Writer) RecordActivity(ctx context.Context, tx pgx.Tx, in Input) (*Record, error) {
+	out, err := w.recordInTx(ctx, tx, &in)
+	if err != nil {
+		return nil, err
+	}
+	w.invalidateActorOutbox(ctx, in)
+	return out, nil
+}
+
+// recordInTx is RecordActivity's write: it validates and normalizes
+// *in (its Source defaults to local) and inserts the row through tx
+// only, acquiring no other connection. The caller invalidates the
+// actor's outbox cache (invalidateActorOutbox) with the normalized
+// input: RecordActivity at once, the emission wrapper after commit.
+func (w *Writer) recordInTx(ctx context.Context, tx pgx.Tx, in *Input) (*Record, error) {
 	if tx == nil {
 		return nil, errors.New("activities: RecordActivity requires a non-nil transaction (ADR 0044 invariant)")
 	}
-	if err := validateInput(&in); err != nil {
+	if err := validateInput(in); err != nil {
 		return nil, err
 	}
 	if in.Source == "" {
@@ -336,9 +353,16 @@ func (w *Writer) RecordActivity(ctx context.Context, tx pgx.Tx, in Input) (*Reco
 		CreatedAt:       row.CreatedAt,
 	})
 
-	// Cache invalidation: only invalidate when this was a local
-	// insert with an actor_user_ref. Peer-source rows don't show
-	// in the local actor's outbox (different actor URI namespace).
+	return out, nil
+}
+
+// invalidateActorOutbox drops the actor's outbox cache entry, here and
+// on every peer instance (cache.Registry NOTIFY, on a pooled
+// connection), for a normalized input: only a local insert with an
+// actor_user_ref. Peer-source rows don't show in the local actor's
+// outbox (different actor URI namespace). Best-effort: a failure is
+// logged.
+func (w *Writer) invalidateActorOutbox(ctx context.Context, in Input) {
 	if in.Source == SourceLocal && in.ActorUserRef != nil && w.outboxCache != nil {
 		if err := w.outboxCache.Invalidate(ctx, actorOutboxKey(*in.ActorUserRef)); err != nil && w.Logger != nil {
 			w.Logger.Warn("activities.cache.invalidate.error",
@@ -347,7 +371,6 @@ func (w *Writer) RecordActivity(ctx context.Context, tx pgx.Tx, in Input) (*Reco
 			)
 		}
 	}
-	return out, nil
 }
 
 // MintActivityURI generates a fresh cross-instance activity handle

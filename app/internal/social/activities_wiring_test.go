@@ -69,7 +69,9 @@ type activitiesFixture struct {
 	username string
 }
 
-func setupActivitiesFixture(t *testing.T) *activitiesFixture {
+// setupActivitiesFixture wires the production handler stack on the test
+// database; maxConns, when given, caps the stack's one pool.
+func setupActivitiesFixture(t *testing.T, maxConns ...int32) *activitiesFixture {
 	t.Helper()
 	pwd := os.Getenv("AA_DB_PASSWORD")
 	if pwd == "" {
@@ -77,7 +79,7 @@ func setupActivitiesFixture(t *testing.T) *activitiesFixture {
 	}
 	ctx := t.Context()
 
-	pool := openPool(t, pwd)
+	pool := openPool(t, pwd, maxConns...)
 	t.Cleanup(pool.Close)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

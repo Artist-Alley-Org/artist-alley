@@ -12,6 +12,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -191,6 +192,66 @@ func TestLikePost_ConcurrentRequestsRecordOneLike(t *testing.T) {
 	row := fx.likeRow(t, post)
 	if likes := fx.likes(t, post); len(likes) != 1 || likes[0][1] != row {
 		t.Fatalf("Likes %v; want exactly one, bound to %s", likes, row)
+	}
+}
+
+// Concurrent like requests on the production stack sharing a pool of
+// four connections (as on a small hosted runner) all complete well
+// inside an explicit deadline, with exactly one like row, one Like
+// bound to it and one like notification for the post's author: the
+// winning request never waits for a second connection (the cache
+// NOTIFY) while its transaction holds the row the other requests,
+// holding the remaining connections, wait on.
+func TestLikePost_ConcurrentRequestsOnAFourConnectionPool(t *testing.T) {
+	fx := setupActivitiesFixture(t, 4)
+	if got := fx.pool.Config().MaxConns; got != 4 {
+		t.Fatalf("pool MaxConns %d; want 4", got)
+	}
+	post := fx.likedPost(t)
+	var author int64
+	if err := fx.pool.QueryRow(fx.ctx, `SELECT author_user_ref FROM posts WHERE id = $1`, post).Scan(&author); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(fx.withIdentity(fx.ctx), 30*time.Second)
+	defer cancel()
+	errs := make([]error, 8)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			resp, err := fx.social.LikePost(ctx, openapi.LikePostRequestObject{Id: openapi_types.UUID(post)})
+			if _, ok := resp.(openapi.LikePost204Response); err == nil && !ok {
+				err = errUnexpected(resp)
+			}
+			errs[i] = err
+		}(i)
+	}
+	go func() { wg.Wait(); close(done) }()
+	start := time.Now()
+	select {
+	case <-done:
+	case <-time.After(40 * time.Second):
+		t.Fatal("concurrent like requests on a four-connection pool did not finish within 40s")
+	}
+	if d := time.Since(start); d > 15*time.Second {
+		t.Fatalf("concurrent like requests took %s on a four-connection pool", d)
+	}
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	row := fx.likeRow(t, post)
+	if likes := fx.likes(t, post); len(likes) != 1 || likes[0][1] != row {
+		t.Fatalf("Likes %v; want exactly one, bound to %s", likes, row)
+	}
+	var notified int
+	if err := fx.pool.QueryRow(fx.ctx, `SELECT count(*) FROM notifications
+		 WHERE recipient_user_ref = $1 AND actor_user_ref = $2 AND verb = 'like_on_my_post' AND target_id = $3`,
+		author, fx.userRef, post.String()).Scan(&notified); err != nil || notified != 1 {
+		t.Fatalf("like notifications to the author: %d (%v); want 1", notified, err)
 	}
 }
 
