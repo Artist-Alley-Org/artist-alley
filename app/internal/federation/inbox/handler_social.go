@@ -249,8 +249,17 @@ func (d *Dispatcher) SetRemoteActorUpserter(u RemoteActorUpserter) {
 // Returns OutcomeRejected with unknown_object if the inbox row
 // didn't classify a target object (rare — the inbox already
 // host-checked + URL-shaped it).
+//
+// A Like carrying aa:audience is a conversation-1 Like (#1608, spec v1
+// §16.8): the peer's like of the post it shared, never of a local object.
+// It is handed to the conversation receiver before anything here reads a
+// local target, and never reaches the SocialPoster, the local likes or
+// their notifications.
 func LikeHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		if federation.IsConversationLike(env) {
+			return d.conversationComment(ctx, env, peerID, row)
+		}
 		if d.social == nil {
 			return OutcomeFailed, "", uuid.UUID{}, errors.New("LikeHandler: SocialPoster not wired")
 		}
@@ -283,8 +292,16 @@ func LikeHandler(d *Dispatcher) HandlerFn {
 // (it withdraws the actor's earlier contribution, §7.1), and is
 // processed the same way whether or not the Like exists, was already
 // undone or belongs to someone else. A database error is retryable.
+//
+// An Undo carrying aa:audience undoes a conversation-1 Like (#1608, spec
+// v1 §16.8): it is handed to the conversation receiver, which applies it to
+// that Like's exact grant association only, and never reaches the
+// SocialPoster or a local Like.
 func UndoHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		if federation.IsConversationLikeUndo(env) {
+			return d.conversationComment(ctx, env, peerID, row)
+		}
 		if d.social == nil {
 			return OutcomeFailed, "", uuid.UUID{}, errors.New("UndoHandler: SocialPoster not wired")
 		}

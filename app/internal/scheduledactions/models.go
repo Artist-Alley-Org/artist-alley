@@ -878,6 +878,30 @@ type FederationReceivedAssetRevision struct {
 	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users' Likes of a received post (federation_received_post_likes) and from Likes of local objects.
+type FederationReceivedConversationLike struct {
+	ID               pgtype.UUID        `json:"id"`
+	ReceivedPostID   pgtype.UUID        `json:"received_post_id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	ActivityUri      string             `json:"activity_uri"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	ActorUri         string             `json:"actor_uri"`
+	LogicalDigest    string             `json:"logical_digest"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+	UndoneAt         pgtype.Timestamptz `json:"undone_at"`
+	UndoActivityUri  *string            `json:"undo_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.
+type FederationReceivedConversationLikeTombstone struct {
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	OriginalActivityUri string             `json:"original_activity_uri"`
+	ActorUri            string             `json:"actor_uri"`
+	GrantActivityUri    string             `json:"grant_activity_uri"`
+	UndoActivityUri     string             `json:"undo_activity_uri"`
+	RecordedAt          pgtype.Timestamptz `json:"recorded_at"`
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
 type FederationReceivedPost struct {
 	ID                      pgtype.UUID        `json:"id"`

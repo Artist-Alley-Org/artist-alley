@@ -5,7 +5,7 @@
 // conversation-1, first slice (#1608, spec v1 §16.8, ADR 0108; the profile
 // is not advertised).
 //
-// It stores two things a paired peer sends under conversation-1, each
+// It stores what a paired peer sends under conversation-1, each
 // bound to the exact grant it arrived under, never to the peer or the
 // post alone, and never into the local posts or comments tables:
 //
@@ -18,6 +18,11 @@
 //     the peer sent for it and its final deletion, applied to that grant
 //     association only, and a deletion that arrived before its comment
 //     (federation_received_post_comment_tombstones);
+//   - a Like the peer sent of the post it shared, under the grant its
+//     aa:audience named (federation_received_conversation_likes), and its
+//     final Undo by the same actor under the same grant, or an Undo that
+//     arrived before its Like (federation_received_conversation_like_tombstones),
+//     kept apart from the local users' own Likes of a received post;
 //   - the author's retraction of the post (a Delete carrying aa:audience),
 //     final for the received post of exactly that grant: the record is
 //     kept, retracted, with no title or description, and neither it nor
@@ -228,14 +233,15 @@ func lockPeerLive(ctx context.Context, tx pgx.Tx, peerID uuid.UUID) (*inbox.Conv
 	return nil, nil
 }
 
-// lockCommentIdentity serializes, inside tx, everything that decides one
-// comment of one peer: its Create, its edits and its retraction (a
-// transaction-scoped advisory lock on the peer and the Create id). Every
-// writer takes the locks in one order: peer, grant, received post, this
-// identity, then the comment row, so an original and an early retraction
-// can never both miss each other.
-func lockCommentIdentity(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, createURI string) error {
-	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text || ' ' || $2, 0))`, peerID, createURI)
+// lockActivityIdentity serializes, inside tx, everything that decides one
+// original activity of one peer and what retracts it: a comment's Create,
+// its edits and its retraction, or a conversation Like and its Undo (a
+// transaction-scoped advisory lock on the peer and the original's id).
+// Every writer takes the locks in one order: peer, grant, received post,
+// this identity, then the comment or Like row, so an original and an
+// early retraction can never both miss each other.
+func lockActivityIdentity(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, originalURI string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text || ' ' || $2, 0))`, peerID, originalURI)
 	return err
 }
 
@@ -340,7 +346,7 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	// it is never read and no edit applies to it. The identity lock makes
 	// that Delete either committed before this read or waiting for this
 	// transaction.
-	if err := lockCommentIdentity(ctx, tx, peerID, env.ID); err != nil {
+	if err := lockActivityIdentity(ctx, tx, peerID, env.ID); err != nil {
 		return inbox.ConversationDecision{}, err
 	}
 	var deletedBy *string
@@ -518,7 +524,7 @@ func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uui
 		return refused(federation.InboxStatusConversationInvalid, "the received post was retracted by its author"), nil
 	}
 	// The comment identity, then the comment.
-	if err := lockCommentIdentity(ctx, tx, peerID, env.Object); err != nil {
+	if err := lockActivityIdentity(ctx, tx, peerID, env.Object); err != nil {
 		return inbox.ConversationDecision{}, err
 	}
 	c, found, err := lockReceivedComment(ctx, tx, peerID, env.Object)

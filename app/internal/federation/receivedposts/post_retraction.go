@@ -90,20 +90,21 @@ func lockAudienceGrant(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, audienc
 }
 
 // pendingShareObject is the object of this peer's admitted aa:Share
-// activityURI while it is still pending, with whether it is a post shared
-// peer-wide (no target_user). ok is false when no such aa:Share is
-// pending.
-func pendingShareObject(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI string) (object string, peerWidePost, ok bool, err error) {
-	err = tx.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', ''),
+// activityURI while it is still pending, with its scope and whether it is
+// a post shared peer-wide (no target_user). ok is false when no such
+// aa:Share is pending.
+func pendingShareObject(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI string) (object string, scope federation.ShareScope, peerWidePost, ok bool, err error) {
+	var sc string
+	err = tx.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', ''), COALESCE(envelope_json->>$6::text, ''),
 	        COALESCE(envelope_json->>$3::text, '') = $4::text AND NOT envelope_json ? $5::text
 		 FROM federation_inbox
 		 WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'aa:Share' AND status = 'pending'`,
 		peerID, activityURI, federation.MemberObjectKind, string(federation.ShareObjectKindPost),
-		federation.MemberTargetUser).Scan(&object, &peerWidePost)
+		federation.MemberTargetUser, federation.MemberScope).Scan(&object, &sc, &peerWidePost)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, false, nil
+		return "", "", false, false, nil
 	}
-	return object, peerWidePost, err == nil, err
+	return object, federation.ShareScope(sc), peerWidePost, err == nil, err
 }
 
 // ApplyPostRetraction decides and applies a retraction of a post (a
@@ -188,7 +189,7 @@ func (s Service) applyPostRetraction(ctx context.Context, tx pgx.Tx, peerID uuid
 	} else {
 		// Not applied: only the exact admitted aa:Share, still pending, of
 		// this post, peer-wide. A Delete does not wait for it.
-		object, peerWidePost, pending, err := pendingShareObject(ctx, tx, peerID, audience)
+		object, _, peerWidePost, pending, err := pendingShareObject(ctx, tx, peerID, audience)
 		if err != nil {
 			return inbox.ConversationDecision{}, err
 		}

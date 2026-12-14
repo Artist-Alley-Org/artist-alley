@@ -878,6 +878,30 @@ type FederationReceivedAssetRevision struct {
 	ReceivedAt     pgtype.Timestamptz
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users' Likes of a received post (federation_received_post_likes) and from Likes of local objects.
+type FederationReceivedConversationLike struct {
+	ID               pgtype.UUID
+	ReceivedPostID   pgtype.UUID
+	PeerID           pgtype.UUID
+	ActivityUri      string
+	GrantActivityUri string
+	ActorUri         string
+	LogicalDigest    string
+	ReceivedAt       pgtype.Timestamptz
+	UndoneAt         pgtype.Timestamptz
+	UndoActivityUri  *string
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.
+type FederationReceivedConversationLikeTombstone struct {
+	PeerID              pgtype.UUID
+	OriginalActivityUri string
+	ActorUri            string
+	GrantActivityUri    string
+	UndoActivityUri     string
+	RecordedAt          pgtype.Timestamptz
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
 type FederationReceivedPost struct {
 	ID                      pgtype.UUID
