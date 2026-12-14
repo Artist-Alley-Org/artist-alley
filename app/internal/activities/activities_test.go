@@ -10,9 +10,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
@@ -25,7 +27,9 @@ import (
 // docker-compose Postgres (per project convention). They skip when
 // AA_DB_PASSWORD is not set (the dev workflow's signal).
 
-func openPool(t *testing.T, pwd string) *pgxpool.Pool {
+// openPool opens a pool on the test database; maxConns, when given,
+// caps its connections.
+func openPool(t *testing.T, pwd string, maxConns ...int32) *pgxpool.Pool {
 	t.Helper()
 	host := envOr("AA_DB_HOST", "postgres")
 	port := envOr("AA_DB_PORT", "5432")
@@ -35,7 +39,14 @@ func openPool(t *testing.T, pwd string) *pgxpool.Pool {
 		" dbname=" + name + " sslmode=disable password=" + pwd
 	ctx := t.Context()
 
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatalf("pool config: %v", err)
+	}
+	if len(maxConns) == 1 {
+		cfg.MaxConns = maxConns[0]
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatalf("pool: %v", err)
 	}
@@ -445,6 +456,91 @@ func TestRecordActivity_InvalidatesActorOutboxCache(t *testing.T) {
 	// wiring runs without crashing under a live registry. The
 	// per-actor outbox feed query itself is exercised by the
 	// 1.22.A-bis-3 admin UI tests when that lands.
+}
+
+// WithEmission and WithEmissionFn (#1608): the ledger row is written
+// through the emission's own transaction only, and the actor's outbox
+// cache is invalidated (locally and by the cache NOTIFY, which takes a
+// pooled connection) after that transaction commits. On a pool of ONE
+// connection the emission completes well inside its deadline: the
+// NOTIFY never waits for the connection the open transaction holds. A
+// peer instance, listening on its own connection, receives the
+// invalidation for exactly the committed actor, and when it arrives the
+// row is already visible there. An emission whose domain write fails
+// rolls back and sends no invalidation (the first one the listener sees
+// is the committed actor's).
+func TestWithEmission_InvalidatesAfterCommitOnOnePooledConnection(t *testing.T) {
+	pwd := os.Getenv("AA_DB_PASSWORD")
+	if pwd == "" {
+		t.Skip("AA_DB_PASSWORD not set; integration test skipped")
+	}
+	ctx := t.Context()
+	pool := openPool(t, pwd, 1)
+	t.Cleanup(pool.Close)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := cache.NewRegistry(pool, logger)
+	defer reg.Stop()
+	w := activities.NewWriter(pool, logger, reg)
+	committed, _, committedURI := fixtureUser(t, ctx, pool)
+	rolledBack, _, rolledBackURI := fixtureUser(t, ctx, pool)
+
+	peer, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+	if err != nil {
+		t.Fatalf("listener: %v", err)
+	}
+	defer func() { _ = peer.Close(context.Background()) }()
+	if _, err := peer.Exec(ctx, "LISTEN "+cache.ChannelName); err != nil {
+		t.Fatalf("LISTEN: %v", err)
+	}
+
+	like := func(ref int64, actorURI string) activities.Input {
+		in := newInput(ref, actorURI, "https://test.example/activities/"+randHex(t, 16), federation.ActivityLike)
+		in.Object = &activities.ObjectRef{URI: "https://test.example/posts/pool-test", Kind: activities.ObjectKindPost, LocalID: "pool-test"}
+		return in
+	}
+	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	boom := errors.New("domain write failed")
+	failed := like(rolledBack, rolledBackURI)
+	if err := w.WithEmission(deadline, activities.EmissionInput{Activity: failed}, func(pgx.Tx) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("a failed domain write: %v; want it returned", err)
+	}
+	in := like(committed, committedURI)
+	start := time.Now()
+	if err := w.WithEmissionFn(deadline, func(pgx.Tx) (activities.EmissionInput, error) {
+		return activities.EmissionInput{Activity: in}, nil
+	}); err != nil {
+		t.Fatalf("the emission on a one-connection pool: %v after %s", err, time.Since(start))
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("the emission took %s on a one-connection pool", d)
+	}
+
+	for {
+		n, err := peer.WaitForNotification(deadline)
+		if err != nil {
+			t.Fatalf("no cache invalidation reached the peer: %v", err)
+		}
+		var p cache.Payload
+		if err := json.Unmarshal([]byte(n.Payload), &p); err != nil {
+			t.Fatalf("payload %q: %v", n.Payload, err)
+		}
+		if p.Domain != "activities.actor_outbox" {
+			continue
+		}
+		if p.Key != strconv.FormatInt(committed, 10) {
+			t.Fatalf("the first outbox invalidation names actor %q; want the committed actor %d (the rolled-back one is %d)", p.Key, committed, rolledBack)
+		}
+		break
+	}
+	var rows, failedRows int
+	if err := peer.QueryRow(ctx, `SELECT count(*) FROM activities WHERE activity_uri = $1`, in.ActivityURI).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("the committed row seen by the peer: %d (%v); want 1", rows, err)
+	}
+	if err := peer.QueryRow(ctx, `SELECT count(*) FROM activities WHERE activity_uri = $1`, failed.ActivityURI).Scan(&failedRows); err != nil || failedRows != 0 {
+		t.Fatalf("the rolled-back row: %d (%v); want 0", failedRows, err)
+	}
 }
 
 // --- MintActivityURI -----------------------------------------------------

@@ -861,3 +861,105 @@ func TestConversationLogicalDigest_Like(t *testing.T) {
 		}
 	}
 }
+
+// TestWireObject_ConversationLikeOfALocalPost: a Like of a post of this
+// instance bound to its local like (LocalLikeIDKey) names the post itself;
+// without that binding it is never sent; an owner-directed Like keeps its
+// target_uri.
+func TestWireObject_ConversationLikeOfALocalPost(t *testing.T) {
+	local := []byte(`{"post_title":"Harbour","like_id":"0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"}`)
+	if obj, err := WireObject(ActivityLike, "post", convPost, local); err != nil || obj != convPost {
+		t.Fatalf("a bound local Like: %q %v; want the post", obj, err)
+	}
+	for name, payload := range map[string]string{
+		"no like_id":            `{"post_title":"Harbour"}`,
+		"a bad like_id":         `{"post_title":"Harbour","like_id":"not-a-uuid"}`,
+		"a like_id of an asset": `{"like_id":"0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"}`,
+	} {
+		kind := "post"
+		if name == "a like_id of an asset" {
+			kind = "asset"
+		}
+		if _, err := WireObject(ActivityLike, kind, convPost, []byte(payload)); !errors.Is(err, ErrNotFederated) {
+			t.Fatalf("%s: %v; want not federated", name, err)
+		}
+	}
+	owner := []byte(`{"post_title":"Harbour","target_uri":"https://studio-c.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}`)
+	if obj, err := WireObject(ActivityLike, "post", convPost, owner); err != nil || obj != "https://studio-c.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" {
+		t.Fatalf("the owner-directed Like: %q %v", obj, err)
+	}
+}
+
+// TestWireMembers_ConversationLike: a Like and its Undo carry the built
+// aa:audience under both profiles only (refused without them), the Undo
+// still names object_type Like, and no local record member is projected;
+// the owner-directed v1 Like (target_uri) and the v1 Undo, without
+// aa:audience, keep their v1 shape.
+func TestWireMembers_ConversationLike(t *testing.T) {
+	both := func(tok string) bool { return tok == ProfileConversation1 || tok == ProfileShareLifecycle1 }
+	like := []byte(`{"post_title":"Harbour","like_id":"0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e","aa:audience":"` + convShare + `"}`)
+	out, err := WireMembers(ActivityLike, "post", like, both)
+	if err != nil || len(out) != 1 || string(out[MemberAudience]) != `"`+convShare+`"` {
+		t.Fatalf("a conversation Like projects %v (%v); want only aa:audience", out, err)
+	}
+	undo := []byte(`{"target_type":"Like","target_post_id":"6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","aa:audience":"` + convShare + `"}`)
+	out, err = WireMembers(ActivityUndo, "activity", undo, both)
+	if err != nil || len(out) != 2 || string(out[MemberAudience]) != `"`+convShare+`"` || string(out[MemberObjectType]) != `"Like"` {
+		t.Fatalf("a conversation Undo projects %v (%v); want object_type and aa:audience", out, err)
+	}
+	only := func(tok string) bool { return tok == ProfileShareLifecycle1 }
+	for typ, payload := range map[ActivityType][]byte{ActivityLike: like, ActivityUndo: undo} {
+		kind := "post"
+		if typ == ActivityUndo {
+			kind = "activity"
+		}
+		if _, err := WireMembers(typ, kind, payload, only); !errors.Is(err, ErrProfileNotNegotiated) {
+			t.Fatalf("%s with aa:audience and one profile: %v", typ, err)
+		}
+	}
+	out, err = WireMembers(ActivityLike, "post", []byte(`{"post_title":"Harbour","target_uri":"https://studio-c.example/posts/x"}`), only)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("the v1 Like projects %v (%v); want nothing", out, err)
+	}
+	out, err = WireMembers(ActivityUndo, "activity", []byte(`{"target_type":"Like"}`), only)
+	if err != nil || len(out) != 1 || string(out[MemberObjectType]) != `"Like"` {
+		t.Fatalf("the v1 Undo projects %v (%v); want object_type only", out, err)
+	}
+}
+
+// TestWireMembers_LocalPostLikeFailsClosed: a Like bound to a local like
+// with no target_uri (a Like of a post of this instance) is never
+// projected without a built absolute https aa:audience, or without both
+// profiles; a Like with neither has no object (WireObject refuses it); an
+// owner-directed v1 Like, bound to a local like or not, keeps its v1
+// shape, and no local record member is projected.
+func TestWireMembers_LocalPostLikeFailsClosed(t *testing.T) {
+	both := func(tok string) bool { return tok == ProfileConversation1 || tok == ProfileShareLifecycle1 }
+	none := func(string) bool { return false }
+	bound := `"post_title":"Harbour","like_id":"0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"`
+	for name, payload := range map[string]string{
+		"no aa:audience":         `{` + bound + `}`,
+		"an empty aa:audience":   `{` + bound + `,"aa:audience":""}`,
+		"a relative aa:audience": `{` + bound + `,"aa:audience":"/activities/x"}`,
+		"an http aa:audience":    `{` + bound + `,"aa:audience":"http://studio-a.example/activities/x"}`,
+		"a non-string audience":  `{` + bound + `,"aa:audience":7}`,
+		"a like_id only":         `{"like_id":"0b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e"}`,
+	} {
+		if out, err := WireMembers(ActivityLike, "post", []byte(payload), both); !errors.Is(err, ErrNotFederated) {
+			t.Fatalf("%s: projected %v (%v); want not federated", name, out, err)
+		}
+	}
+	if _, err := WireObject(ActivityLike, "post", convPost, []byte(`{"post_title":"Harbour"}`)); !errors.Is(err, ErrNotFederated) {
+		t.Fatalf("a Like with neither target_uri nor like_id: %v; want no object", err)
+	}
+	withAudience := []byte(`{` + bound + `,"aa:audience":"` + convShare + `"}`)
+	if _, err := WireMembers(ActivityLike, "post", withAudience, none); !errors.Is(err, ErrProfileNotNegotiated) {
+		t.Fatalf("a built aa:audience without the profiles: %v; want profile not negotiated", err)
+	}
+	owner := []byte(`{` + bound + `,"target_uri":"https://studio-c.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}`)
+	for name, has := range map[string]func(string) bool{"no profiles": none, "both profiles": both} {
+		if out, err := WireMembers(ActivityLike, "post", owner, has); err != nil || len(out) != 0 {
+			t.Fatalf("the owner-directed v1 Like bound to a local like, %s: %v (%v); want nothing", name, out, err)
+		}
+	}
+}

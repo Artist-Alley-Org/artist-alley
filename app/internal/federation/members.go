@@ -1032,7 +1032,10 @@ func UndoneType(payload []byte) string {
 // comment's own URI stays in the sender's local record: on the wire the
 // Create's signed `id` identifies the comment, which is what a reply's
 // inReplyTo and a future Delete or Undo of it (#1572) refer to. A Like
-// without target_uri is of a local object and is never sent.
+// without target_uri is of a local object and is never sent, except a Like
+// of a post of this instance bound to its local like (LocalLikeIDKey),
+// whose object is that post and which goes only under a conversation-1
+// route (#1608).
 func WireObject(t ActivityType, objectKind, objectURI string, payload []byte) (string, error) {
 	if t == ActivityUndo {
 		// An Undo names the activity it undoes by its id (#1572), which
@@ -1056,6 +1059,7 @@ func WireObject(t ActivityType, objectKind, objectURI string, payload []byte) (s
 	}
 	var local struct {
 		TargetURI string `json:"target_uri"`
+		LikeID    string `json:"like_id"`
 	}
 	if len(bytes.TrimSpace(payload)) > 0 {
 		if err := json.Unmarshal(payload, &local); err != nil {
@@ -1063,6 +1067,14 @@ func WireObject(t ActivityType, objectKind, objectURI string, payload []byte) (s
 		}
 	}
 	if !absoluteHTTPS(local.TargetURI) {
+		// #1608, §16.8: a Like by a user of this instance of a post of
+		// this instance, bound to the like its emission inserted
+		// (LocalLikeIDKey), names that post itself: it is sent only under
+		// a conversation-1 route (the delivery worker builds aa:audience,
+		// and nothing else addresses it).
+		if t == ActivityLike && objectKind == "post" && uuidRE.MatchString(local.LikeID) && absoluteHTTPS(objectURI) {
+			return objectURI, nil
+		}
 		if t == ActivityLike {
 			return "", fmt.Errorf("%w: a Like is sent only for an object on another instance (target_uri)", ErrNotFederated)
 		}
@@ -1144,8 +1156,9 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		return nil
 	}
 	// #1608, §16.8: aa:audience, built by the delivery worker for one
-	// recipient of a comment Create, Update or Delete, is sent only under
-	// conversation-1 and never stripped.
+	// recipient of a comment Create, Update or Delete, of a Like of a post
+	// of this instance or of its Undo, is sent only under conversation-1
+	// and never stripped.
 	copyConversationAudience := func() error {
 		if _, ok := local[MemberAudience]; !ok {
 			return nil
@@ -1162,11 +1175,33 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 			return nil, err
 		}
 	case ActivityLike:
-		// No activity members: the liked object is the envelope object.
+		// No v1 activity members: the liked object is the envelope
+		// object. #1608: a conversation-1 Like of a post of this instance
+		// carries the aa:audience the delivery worker built for its route.
+		// A Like bound to a local like (LocalLikeIDKey) with no target_uri
+		// is such a Like (an owner-directed v1 Like always names its
+		// target): it is never projected without a built absolute https
+		// aa:audience under both profiles. A Like with neither has no
+		// object and is refused by WireObject, before this projection.
+		_, owner := local["target_uri"]
+		if _, bound := local[LocalLikeIDKey]; bound && !owner {
+			var audience string
+			if raw, ok := local[MemberAudience]; !ok || json.Unmarshal(raw, &audience) != nil || !absoluteHTTPS(audience) {
+				return nil, fmt.Errorf("%w: a Like of a post of this instance is sent only with a built %s", ErrNotFederated, MemberAudience)
+			}
+		}
+		// The aa:audience is projected under both profiles only.
+		if err := copyConversationAudience(); err != nil {
+			return nil, err
+		}
 	case ActivityUndo:
 		// Federated admitted only an Undo of a Like; the undone Like is
-		// the envelope object (#1572).
+		// the envelope object (#1572). #1608: the Undo of a conversation-1
+		// Like carries the aa:audience its Like was sent under.
 		out[MemberObjectType] = json.RawMessage(strconv.Quote(UndoObjectTypeLike))
+		if err := copyConversationAudience(); err != nil {
+			return nil, err
+		}
 	case ActivityDelete:
 		if objectKind == "asset" {
 			// #1575: the withdrawal of an asset, its aa:tombstone built

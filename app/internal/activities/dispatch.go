@@ -117,19 +117,21 @@ func (w *Writer) ResolveUsername(ctx context.Context, userRef int64) string {
 // Sequence:
 //  1. Begin transaction.
 //  2. Run fn(tx) — the caller's domain write.
-//  3. Record the activity in the SAME tx.
+//  3. Record the activity in the SAME tx, through tx only (no
+//     other pooled connection is taken while tx is open).
 //  4. Commit.
-//  5. Fire notifications AFTER commit (best-effort; errors
-//     logged, not propagated).
+//  5. AFTER commit, invalidate the actor's outbox cache (locally
+//     and by cache NOTIFY), then fire notifications (both
+//     best-effort; errors logged, not propagated).
 //
 // Returns:
-//   - nil on full success (commit + notifications fired).
-//   - fn's error if the domain write failed — tx rolled back,
-//     activity NOT recorded, notifications NOT fired.
-//   - the RecordActivity error if the activity insert failed —
-//     tx rolled back.
-//   - the Commit error if commit failed — notifications NOT
-//     fired.
+//   - nil on full success (commit, invalidation, notifications).
+//   - fn's error if the domain write failed: tx rolled back,
+//     activity NOT recorded, cache NOT invalidated, notifications
+//     NOT fired.
+//   - the activity insert error if it failed: tx rolled back.
+//   - the Commit error if commit failed: cache NOT invalidated,
+//     notifications NOT fired.
 //
 // Notifications fire after commit so they can't block the
 // social action. They also can't fail it.
@@ -171,16 +173,25 @@ func (w *Writer) withEmissionImpl(ctx context.Context, fn func(tx pgx.Tx) (Emiss
 	if err != nil {
 		return err
 	}
-	if _, err := w.RecordActivity(ctx, tx, em.Activity); err != nil {
+	// The ledger row through tx only: no second pooled connection is
+	// taken while tx holds its locks (#1608: concurrent duplicate likes
+	// waiting on this tx's unique row could otherwise hold every other
+	// connection while the cache NOTIFY waits for one, and neither side
+	// could advance).
+	in := em.Activity
+	if _, err := w.recordInTx(ctx, tx, &in); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("activities: commit: %w", err)
 	}
 
-	// Post-commit side effects. Errors logged, not propagated —
-	// the social action already succeeded; we won't fail it on a
-	// notification dispatch issue.
+	// Post-commit side effects. Errors logged, not propagated: the
+	// social action already succeeded; we won't fail it on a cache or
+	// notification dispatch issue. The actor's outbox cache is
+	// invalidated (locally and by NOTIFY) once the row is committed,
+	// then the notifications fire.
+	w.invalidateActorOutbox(ctx, in)
 	w.fireNotifications(ctx, em.Activity.ActorUserRef, em.Notifications)
 	return nil
 }

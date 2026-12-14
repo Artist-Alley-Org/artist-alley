@@ -219,6 +219,12 @@ type Input struct {
 	// aa:Share id it is sent under. Nil for every other activity.
 	PostRetraction *federation.PostRetractionRoute
 
+	// LikeID is the like row a local Like is bound to, from its local
+	// record (federation.LocalLikeIDKey, #1608): a Like of a post of
+	// this instance is addressed only while that exact row is still this
+	// actor's like of that post. Zero for every other activity.
+	LikeID uuid.UUID
+
 	// PriorActivityURI is the id of the earlier activity a follow-up
 	// refers to, and PriorType that activity's type (#1572): for an Undo
 	// its object and payload target_type (a Like), for a Delete or an
@@ -440,6 +446,15 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	}
 	if in.Verb == string(federation.ActivityCreate) && in.TargetKind == "comment" {
 		return r.commentRecipient(ctx, in)
+	}
+	// conversation-1 (#1608, §16.8): a Like by a user of this instance of
+	// a post of this instance (no target_uri, no owning peer) goes to the
+	// exact qualifying share rows of that post, like a comment. Before
+	// #1608 it had no recipient, and without the profile, or for a post
+	// that does not qualify, it still has none.
+	if in.Verb == string(federation.ActivityLike) && in.TargetKind == "post" && in.TargetURI == "" &&
+		in.TargetPeerID == (uuid.UUID{}) && in.TargetID != (uuid.UUID{}) {
+		return r.conversationLikeRecipients(ctx, in)
 	}
 	// A Like goes to the owner of the liked object only (#1611), never
 	// by the visibility of a local object: a Like of a local object has

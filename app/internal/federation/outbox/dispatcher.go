@@ -336,18 +336,24 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 		// addresses it to that share's peer only.
 		// A comment Create or a Like of another instance's object names
 		// its target (and a Like its owning peer), #1604 / #1611.
-		var shareID, targetPeerID uuid.UUID
+		// A local Like of a post of this instance names the like row it
+		// is bound to (#1608).
+		var shareID, targetPeerID, likeID uuid.UUID
 		var targetURI string
 		if len(row.Payload) > 0 {
 			var p struct {
 				ShareID      string `json:"share_id"`
 				TargetURI    string `json:"target_uri"`
 				TargetPeerID string `json:"target_peer_id"`
+				LikeID       string `json:"like_id"` // federation.LocalLikeIDKey
 			}
 			if json.Unmarshal(row.Payload, &p) == nil {
 				shareID, _ = uuid.Parse(p.ShareID)
 				targetURI = p.TargetURI
 				targetPeerID, _ = uuid.Parse(p.TargetPeerID)
+				if federation.ActivityType(row.ActivityType) == federation.ActivityLike {
+					likeID, _ = uuid.Parse(p.LikeID)
+				}
 			}
 		}
 		// A follow-up names the earlier activity it refers to and that
@@ -399,6 +405,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			PriorActivityURI: priorURI,
 			PriorType:        priorType,
 			PostRetraction:   postRetraction,
+			LikeID:           likeID,
 			Tx:               tx,
 			AuthorRef:        authorRef,
 			AuthorURI:        row.ActorUri,

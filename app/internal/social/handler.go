@@ -284,21 +284,39 @@ func (h *Handler) LikePost(
 		postRef.AuthorURI = h.actorURIForUserRef(ctx, author.AuthorUserRef)
 	}
 
-	// Gold-standard path: WithEmission wraps the LikeTarget insert
+	// Gold-standard path: WithEmissionFn wraps the LikeTarget insert
 	// + activity row in one transaction. Notification fires AFTER
 	// commit through the writer's notifier. 1.22.B-cleanup made
 	// activities required.
+	//
+	// #1608: the Like is recorded only for a like this request inserted,
+	// bound to that likes row by its id (federation.LocalLikeIDKey), so a
+	// repeated request records no second Like (nothing more to federate
+	// or notify), and an Unlike names exactly this Like.
 	em := emit.Like(h.actorContext(ctx, caller), postRef)
-	if err := h.activities.WithEmission(ctx, activities.EmissionInput{
-		Activity:      em.Activity,
-		Notifications: convertNotifications(em.Notifications),
-	}, func(tx pgx.Tx) error {
-		return New(tx).LikeTarget(ctx, LikeTargetParams{
+	err := h.activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		likeID, err := New(tx).LikeTarget(ctx, LikeTargetParams{
 			TargetKind: "post",
 			TargetID:   pgID,
 			UserRef:    &caller.UserRef,
 		})
-	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return activities.EmissionInput{}, errLikePresent
+		}
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		em.Activity.Payload[federation.LocalLikeIDKey] = uuid.UUID(likeID.Bytes).String()
+		return activities.EmissionInput{
+			Activity:      em.Activity,
+			Notifications: convertNotifications(em.Notifications),
+		}, nil
+	})
+	if errors.Is(err, errLikePresent) {
+		// Already liked: idempotent, nothing recorded.
+		return openapi.LikePost204Response{}, nil
+	}
+	if err != nil {
 		return nil, fmt.Errorf("social: like: %w", err)
 	}
 	// The trigger just moved posts.like_count; the post cache does not
@@ -367,27 +385,41 @@ func (h *Handler) UnlikePost(
 	postIDStr := uuid.UUID(pgID.Bytes).String()
 
 	// Gold-standard path: WithEmissionFn so we can check the
-	// UnlikeTarget rows-affected count inside the tx and skip the
-	// Undo emission (returning a sentinel error) when there was
-	// no like to remove — the tx rolls back, no spurious activity.
-	// 1.22.B-cleanup made activities required.
-	// Look up the original Like's activity_uri BEFORE the tx
-	// so the Undo's object_uri is correctly populated.
-	originalURI := h.activities.LookupMostRecent(ctx, caller.UserRef, federation.ActivityLike, activities.ObjectKindPost, postIDStr)
-
+	// UnlikeTarget result inside the tx and skip the Undo emission
+	// (returning a sentinel error) when there was no like to remove:
+	// the tx rolls back, no spurious activity. 1.22.B-cleanup made
+	// activities required.
+	//
+	// #1608: the Undo names exactly the Like recorded with the like this
+	// transaction removes (its likes row id, federation.LocalLikeIDKey),
+	// read in the same transaction, never the most recent Like by time. A
+	// like that predates that binding has no recorded Like: its Undo names
+	// none and goes nowhere.
 	var notFound bool
 	err := h.activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
-		rows, err := New(tx).UnlikeTarget(ctx, UnlikeTargetParams{
+		likeID, err := New(tx).UnlikeTarget(ctx, UnlikeTargetParams{
 			TargetKind: "post",
 			TargetID:   pgID,
 			UserRef:    &caller.UserRef,
 		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			notFound = true
+			return activities.EmissionInput{}, errLikeAbsent
+		}
 		if err != nil {
 			return activities.EmissionInput{}, fmt.Errorf("social: unlike: %w", err)
 		}
-		if rows == 0 {
-			notFound = true
-			return activities.EmissionInput{}, errLikeAbsent
+		objectKind := string(activities.ObjectKindPost)
+		originalURI, err := New(tx).LikeActivityForLike(ctx, LikeActivityForLikeParams{
+			ActorUserRef:  &caller.UserRef,
+			ObjectKind:    &objectKind,
+			ObjectLocalID: &postIDStr,
+			Column4:       uuid.UUID(likeID.Bytes).String(),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			originalURI = ""
+		} else if err != nil {
+			return activities.EmissionInput{}, fmt.Errorf("social: unlike: the like's Like: %w", err)
 		}
 		em := emit.UndoLike(h.actorContext(ctx, caller), originalURI, emit.PostRef{ID: postIDStr})
 		return activities.EmissionInput{
@@ -411,6 +443,11 @@ func (h *Handler) UnlikePost(
 // handler treats this as the 404 path rather than a real error.
 // Used as an internal signal only; never escapes the handler.
 var errLikeAbsent = errors.New("social: like row absent")
+
+// errLikePresent is the sentinel the LikePost closure returns when the
+// like already existed: nothing is recorded and the request is answered
+// as done.
+var errLikePresent = errors.New("social: like row present")
 
 // ---------------------------------------------------------------------------
 // Comments
