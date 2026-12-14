@@ -134,6 +134,18 @@ the soak is clean.
 > the 30-day runtime default remain open under #1581. The accepted
 > decision is unchanged.
 
+> **Implementation note (2026-12-14, #1581, Decision 4):** the runtime
+> default of `federation.user_keys.retained_until_days` is now 7 days
+> (`userkeys.DefaultRetentionDays`), matching Decision 4, by the owner's
+> ruling on ADR 0105 O7. It applies to rotations from now on: a positive
+> whole-number value of the setting still overrides it, a missing,
+> unreadable or non-positive value means 7 days, and every retained key
+> keeps the `retained_until` stored when it was rotated, so an earlier
+> 30-day window is not shortened. Both rotation endpoints report the
+> window they applied. The two notes above that call the 7-day and
+> 30-day defaults unreconciled describe the state before this change.
+> The accepted decision is unchanged.
+
 The frontmatter `status: accepted` reflects the project's ADR
 convention (no `implemented` value is used anywhere else in
 `docs/adr/`); this section is the implementation-milestone
@@ -473,7 +485,8 @@ phases b through i (Track B).
   primitive (`RotateForUser`); background `Sweeper` goroutine
   that reaps retained keys past `retained_until` (configurable
   via `federation.user_keys.retained_until_days` system_config,
-  default 30 days); receiver-side `encryption_required` defense
+  default 30 days then, 7 days since the 2026-12-14 note above);
+  receiver-side `encryption_required` defense
   gate added (shipped DORMANT pending sensitivity columns on
   local objects — activated by I-i); admin observability via
   `GET /admin/federation/key-health` aggregating users-without-

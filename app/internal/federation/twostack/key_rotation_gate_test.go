@@ -45,6 +45,10 @@
 //     it to A's production handler unchanged.
 //   - Retention end: the retained row's retained_until is moved into the
 //     past on A's disposable database.
+//   - Retention default: neither instance sets the retention setting, so
+//     every rotation answers, and stores for the demoted version, exactly
+//     the 7-day default (#1581); the in-window cases decrypt inside it and
+//     the retention-end case ends it as above, with no waiting.
 //   - A's in-process key cache drops an entry on a NOTIFY. Where a case
 //     needs the learned version and the old one may still be cached, the
 //     next envelope is retried a bounded number of times and every
@@ -128,12 +132,16 @@ func (k *rotationGate) likeOf(actor likeActor, post uuid.UUID, postURI string, a
 
 // rotation is the rotation endpoint's answer.
 type rotation struct {
-	NewVersion      int32  `json:"new_version"`
-	PreviousVersion int32  `json:"previous_version"`
-	NewPublicKeyB64 string `json:"new_public_key_b64"`
+	NewVersion        int32  `json:"new_version"`
+	PreviousVersion   int32  `json:"previous_version"`
+	NewPublicKeyB64   string `json:"new_public_key_b64"`
+	RetainedUntilDays int32  `json:"retained_until_days"`
 }
 
 // rotate rotates user's encryption key on in through in's admin API.
+// Neither instance sets federation.user_keys.retained_until_days, so
+// every rotation answers, and stores for the demoted version, exactly
+// the 7-day default (#1581, ADR 0105 O7).
 func (k *rotationGate) rotate(in *instance, user int64) (rotation, []byte) {
 	k.t.Helper()
 	var out rotation
@@ -143,6 +151,16 @@ func (k *rotationGate) rotate(in *instance, user int64) (rotation, []byte) {
 	pub, err := base64.StdEncoding.DecodeString(out.NewPublicKeyB64)
 	if err != nil || len(pub) != 32 {
 		k.t.Fatalf("rotate %d on %s: public key %q (%v)", user, in.name, out.NewPublicKeyB64, err)
+	}
+	if out.RetainedUntilDays != 7 {
+		k.t.Fatalf("rotate %d on %s: retained_until_days %d, want the 7-day default", user, in.name, out.RetainedUntilDays)
+	}
+	if out.PreviousVersion > 0 {
+		var exact bool
+		if err := in.pool.QueryRow(context.Background(), `SELECT retained_until = rotated_at + interval '7 days'
+			  FROM federation_user_keys WHERE user_ref = $1 AND version = $2 AND NOT is_current`, user, out.PreviousVersion).Scan(&exact); err != nil || !exact {
+			k.t.Fatalf("rotate %d on %s: v%d not retained for exactly 7 days (%v)", user, in.name, out.PreviousVersion, err)
+		}
 	}
 	return out, pub
 }

@@ -28,10 +28,14 @@ federation keys") or by an administrator
 
 **Retention window.** The runtime value comes from the system setting
 `federation.user_keys.retained_until_days`. No migration sets it, so a
-fresh install uses 30 days, and a value of 0 or less also means 30. The
-rotation response reports the window it used (`retained_until_days`).
-ADR 0049 Decision 4 described a 7-day policy. The two are not
-reconciled (ADR 0105 O7), and this guide does not change either.
+fresh install retains a rotated key for 7 days (ADR 0049 Decision 4;
+ADR 0105 O7, decided 2026-12-14). A value that is missing, unreadable
+or not a positive whole number also means 7 days; a positive whole
+number of days overrides it. The rotation response reports the window
+it used (`retained_until_days`). The window is fixed when a key is
+rotated: changing the setting, or this default, affects later rotations
+only, and every key already retained keeps the `retained_until` it was
+given, including keys retained for 30 days under the earlier default.
 
 ## How a peer learns a key
 

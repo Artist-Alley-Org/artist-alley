@@ -5,8 +5,9 @@
   //
   // One action surface today: rotate my federation encryption keypair.
   // Generates a new X25519 keypair, retires the previous key into the
-  // grace window (default 30 days), and surfaces the new version +
-  // base64 public bytes so the user can verify the change took effect.
+  // grace window (default 7 days, set by the server), and surfaces the
+  // new version, the window the server applied and the base64 public
+  // bytes so the user can verify the change took effect.
   //
   // Future I-h-followup will add: list-my-keys table (current +
   // retained-grace + expiry preview), revoke-this-session, and
@@ -53,9 +54,10 @@
 <p class="mb-4 max-w-2xl text-sm text-fg-muted">
   Your account's X25519 keypair seals federated activities sent to peers
   who advertise nacl-box encryption. Rotating mints a fresh keypair and
-  retires the previous one into a 30-day grace window — long enough for
-  in-flight envelopes to land but short enough to limit the blast radius
-  of a compromised key. Recommended after suspected credential exposure.
+  retires the previous one into a grace window (7 days unless your
+  administrator has set another): long enough for in-flight envelopes to
+  land but short enough to limit the blast radius of a compromised key.
+  Recommended after suspected credential exposure.
 </p>
 
 {#if result}
@@ -64,7 +66,7 @@
     <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-xs text-fg-muted">
       <dt>New version</dt><dd class="text-fg">v{result.new_version}</dd>
       {#if result.previous_version && result.previous_version > 0}
-        <dt>Previous version</dt><dd class="text-fg">v{result.previous_version} (retained {result.retained_until_days ?? 30} days)</dd>
+        <dt>Previous version</dt><dd class="text-fg">v{result.previous_version}{#if result.retained_until_days} (retained {result.retained_until_days} {result.retained_until_days === 1 ? 'day' : 'days'}){/if}</dd>
       {/if}
       <dt>Algorithm</dt><dd class="text-fg">{result.algorithm}</dd>
       <dt>New public key</dt>

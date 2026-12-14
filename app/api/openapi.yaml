@@ -2469,7 +2469,10 @@ paths:
         row + the demoted previous row both record
         rotated_by_user_ref = the admin's ref. Distinct from
         self-rotation (subject == rotated_by) at the audit row
-        level so operator-initiated recoveries are greppable.
+        level so operator-initiated recoveries are greppable. The
+        previous key is retained for the same grace window as a
+        self-rotation (federation.user_keys.retained_until_days,
+        default 7 days).
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -2495,11 +2498,11 @@ paths:
         User self-rotation. Generates a fresh
         X25519 keypair, demotes the previous current key to
         retained state with the configured grace window
-        (federation.user_keys.retained_until_days, default 30d),
+        (federation.user_keys.retained_until_days, default 7 days),
         and returns the new key version + public bytes for the UI
-        to render verification feedback. The previous key
-        remains decrypt-capable until the sweeper reaps it
-        post-grace.
+        to render verification feedback. The demoted key can open
+        envelopes sealed to its version until its stored retained_until
+        time. The hourly sweeper removes the expired row afterward.
       tags: [account]
       security:
         - cookieAuth: []
@@ -25334,9 +25337,13 @@ components:
           type: integer
           format: int32
           description: |
-            Grace window applied to the demoted previous key. Read
-            from sysconfig at rotation time; pass-through so the UI
-            can render "your previous key is reapable on YYYY-MM-DD."
+            The grace window this rotation applied to the demoted
+            previous key, as a whole number of days:
+            federation.user_keys.retained_until_days read at rotation
+            time when it is a positive whole number, otherwise the
+            7-day default. It is a count of days, not a timestamp: the
+            stored retained_until is the rotation time plus this many
+            days.
 
     FederationKeyHealth:
       type: object
