@@ -4977,6 +4977,66 @@ COMMENT ON TABLE public.federation_received_post_retractions IS 'conversation-1 
 
 
 --
+-- Name: federation_received_conversation_likes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_likes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    received_post_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    logical_digest text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    undone_at timestamp with time zone,
+    undo_activity_uri text,
+    CONSTRAINT federation_received_conversation_likes_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_conversation_likes_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_received_conversation_likes_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_likes_undone_check CHECK (((undone_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_conversation_likes_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conversation_likes_post_idx ON public.federation_received_conversation_likes USING btree (received_post_id) WHERE (undone_at IS NULL);
+
+
+--
+-- Name: TABLE federation_received_conversation_likes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_likes IS 'conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users'' Likes of a received post (federation_received_post_likes) and from Likes of local objects.';
+
+
+--
+-- Name: federation_received_conversation_like_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_like_tombstones (
+    peer_id uuid NOT NULL,
+    original_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    undo_activity_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_conversation_like_tombstones_pkey PRIMARY KEY (peer_id, original_activity_uri, actor_uri, grant_activity_uri),
+    CONSTRAINT federation_received_conversation_like_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_received_conversation_like_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_like_tombstones IS 'conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.';
+
+
+--
 -- Name: federation_conversation_waits; Type: TABLE; Schema: public; Owner: -
 --
 

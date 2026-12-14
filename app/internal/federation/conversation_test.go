@@ -693,3 +693,171 @@ func TestPostRetraction_FederatedAndWireMembers(t *testing.T) {
 		t.Fatalf("a route on a comment edit: %v", err)
 	}
 }
+
+// convLike is the id of a conversation Like of convPost.
+const convLike = convOrigin + "/activities/9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"
+
+// conversationLike is a Like of convPost carrying aa:audience (§16.8),
+// signed by alice.
+func conversationLike(t *testing.T, audience string) *Envelope {
+	return &Envelope{Context: ContextV1, Type: ActivityLike, ID: convLike, Actor: convAlice,
+		Published: time.Date(2026, 12, 8, 14, 0, 0, 0, time.UTC), Object: convPost,
+		Extra: map[string]json.RawMessage{MemberAudience: rawJSON(t, audience)}}
+}
+
+// likeUndo is an Undo of convLike carrying aa:audience (§16.8), signed by
+// alice.
+func likeUndo(t *testing.T, audience string) *Envelope {
+	return &Envelope{Context: ContextV1, Type: ActivityUndo, ID: convOrigin + "/activities/2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+		Actor: convAlice, Published: time.Date(2026, 12, 8, 14, 5, 0, 0, time.UTC), Object: convLike,
+		Extra: map[string]json.RawMessage{MemberObjectType: rawJSON(t, UndoObjectTypeLike), MemberAudience: rawJSON(t, audience)}}
+}
+
+// TestValidateMembers_ConversationLike: a Like of the sender's own post
+// carrying aa:audience is a conversation Like under both profiles only;
+// every identity rule is conversation_invalid, no other member is defined
+// on it, and the base Like of a local object (no aa:audience) is
+// unchanged.
+func TestValidateMembers_ConversationLike(t *testing.T) {
+	both := convMC(ProfileShareLifecycle1, ProfileConversation1)
+	env := conversationLike(t, convShare)
+	if !IsConversationLike(env) || !IsConversationActivity(env) || IsConversationLikeUndo(env) || IsConversationCreate(env) ||
+		IsConversationCommentFollowUp(env) || IsConversationPostRevision(env) || IsConversationPostRetraction(env) {
+		t.Fatal("a Like carrying aa:audience is not classified as a conversation Like")
+	}
+	if err := ValidateMembers(env, both); err != nil {
+		t.Fatalf("a conversation Like refused under the profile: %v", err)
+	}
+	for _, only := range []string{ProfileShareLifecycle1, ProfileConversation1} {
+		if err := ValidateMembers(conversationLike(t, convShare), convMC(only)); !errors.Is(err, ErrProfileNotNegotiated) {
+			t.Fatalf("a conversation Like with only %s: %v", only, err)
+		}
+	}
+	invalid := map[string]func(e *Envelope){
+		"aa:audience not a string": func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, 7) },
+		"aa:audience its own id":   func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, e.ID) },
+		"aa:audience off the origin": func(e *Envelope) {
+			e.Extra[MemberAudience] = rawJSON(t, "https://studio-c.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed")
+		},
+		"aa:audience not an activity": func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, convPost) },
+		"object not a post":           func(e *Envelope) { e.Object = convOrigin + "/assets/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+		"object an activity":          func(e *Envelope) { e.Object = convCreate },
+		"object a post of another origin": func(e *Envelope) {
+			e.Object = "https://receiver.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+		},
+		"actor not an actor": func(e *Envelope) { e.Actor = convOrigin + "/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+		"id off the origin": func(e *Envelope) {
+			e.ID = "https://studio-c.example/activities/9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"
+		},
+		"id not an activity": func(e *Envelope) { e.ID = convOrigin + "/posts/9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d" },
+	}
+	for name, mutate := range invalid {
+		e := conversationLike(t, convShare)
+		mutate(e)
+		if err := ValidateMembers(e, both); !errors.Is(err, ErrConversationInvalid) {
+			t.Errorf("%s: %v; want conversation_invalid", name, err)
+		}
+	}
+	for _, member := range []string{MemberContent, MemberObjectType, MemberPost, MemberInReplyTo} {
+		e := conversationLike(t, convShare)
+		e.Extra[member] = rawJSON(t, "x")
+		if err := ValidateMembers(e, both); err == nil || errors.Is(err, ErrProfileNotNegotiated) {
+			t.Errorf("a conversation Like with %s: %v; want a refusal", member, err)
+		}
+	}
+	// The base Like of a local object: no aa:audience, not of this profile,
+	// valid for any peer.
+	base := conversationLike(t, convShare)
+	delete(base.Extra, MemberAudience)
+	base.Object = "https://receiver.example/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	if IsConversationLike(base) || IsConversationActivity(base) {
+		t.Fatal("a Like without aa:audience is classified as a conversation activity")
+	}
+	for _, mc := range []MemberContext{both, convMC()} {
+		if err := ValidateMembers(base, mc); err != nil {
+			t.Fatalf("the base Like changed: %v", err)
+		}
+	}
+}
+
+// TestValidateMembers_ConversationLikeUndo: an Undo of a Like carrying
+// aa:audience is a conversation Undo under both profiles only; its object
+// is the Like's id on the sender's origin, aa:audience is neither its own
+// id nor that Like's; the base Undo of a Like (no aa:audience) is
+// unchanged.
+func TestValidateMembers_ConversationLikeUndo(t *testing.T) {
+	both := convMC(ProfileShareLifecycle1, ProfileConversation1)
+	env := likeUndo(t, convShare)
+	if !IsConversationLikeUndo(env) || !IsConversationActivity(env) || IsConversationLike(env) ||
+		IsConversationCommentFollowUp(env) || IsConversationPostRetraction(env) {
+		t.Fatal("an Undo carrying aa:audience is not classified as a conversation Undo")
+	}
+	if err := ValidateMembers(env, both); err != nil {
+		t.Fatalf("a conversation Undo refused under the profile: %v", err)
+	}
+	for _, only := range []string{ProfileShareLifecycle1, ProfileConversation1} {
+		if err := ValidateMembers(likeUndo(t, convShare), convMC(only)); !errors.Is(err, ErrProfileNotNegotiated) {
+			t.Fatalf("a conversation Undo with only %s: %v", only, err)
+		}
+	}
+	invalid := map[string]func(e *Envelope){
+		"aa:audience its own id":   func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, e.ID) },
+		"aa:audience the Like":     func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, convLike) },
+		"aa:audience not a string": func(e *Envelope) { e.Extra[MemberAudience] = rawJSON(t, 7) },
+		"aa:audience off the origin": func(e *Envelope) {
+			e.Extra[MemberAudience] = rawJSON(t, "https://studio-c.example/activities/1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed")
+		},
+		"object the post, not a Like": func(e *Envelope) { e.Object = convPost },
+		"actor not an actor":          func(e *Envelope) { e.Actor = convOrigin + "/posts/6f1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d" },
+	}
+	for name, mutate := range invalid {
+		e := likeUndo(t, convShare)
+		mutate(e)
+		if err := ValidateMembers(e, both); !errors.Is(err, ErrConversationInvalid) {
+			t.Errorf("%s: %v; want conversation_invalid", name, err)
+		}
+	}
+	// The base rules still apply first: the object on the actor's origin,
+	// object_type exactly "Like".
+	off := likeUndo(t, convShare)
+	off.Object = "https://studio-c.example/activities/9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d"
+	if err := ValidateMembers(off, both); !errors.Is(err, ErrInvalidMember) {
+		t.Fatalf("an Undo naming an activity of another origin: %v", err)
+	}
+	note := likeUndo(t, convShare)
+	note.Extra[MemberObjectType] = rawJSON(t, CommentObjectType)
+	if err := ValidateMembers(note, both); !errors.Is(err, ErrUnsupportedActivity) {
+		t.Fatalf("an Undo of a Note: %v", err)
+	}
+	// The base Undo of a Like: no aa:audience, not of this profile.
+	base := likeUndo(t, convShare)
+	delete(base.Extra, MemberAudience)
+	if IsConversationLikeUndo(base) || IsConversationActivity(base) {
+		t.Fatal("an Undo without aa:audience is classified as a conversation activity")
+	}
+	for _, mc := range []MemberContext{both, convMC()} {
+		if err := ValidateMembers(base, mc); err != nil {
+			t.Fatalf("the base Undo changed: %v", err)
+		}
+	}
+}
+
+// TestConversationLogicalDigest_Like: the digest of a conversation Like and
+// of its Undo does not depend on aa:audience, and does on what they name.
+func TestConversationLogicalDigest_Like(t *testing.T) {
+	for _, build := range []func(string) *Envelope{
+		func(a string) *Envelope { return conversationLike(t, a) },
+		func(a string) *Envelope { return likeUndo(t, a) },
+	} {
+		a, err1 := ConversationLogicalDigest(build(convShare))
+		b, err2 := ConversationLogicalDigest(build(convCreate))
+		if err1 != nil || err2 != nil || a != b {
+			t.Fatalf("the digest depends on aa:audience: %v %v %s %s", err1, err2, a, b)
+		}
+		other := build(convShare)
+		other.Object = convOrigin + "/posts/7c8d9e0f-1a2b-4c3d-8e4f-5a6b7c8d9e0f"
+		if c, _ := ConversationLogicalDigest(other); c == a {
+			t.Fatal("the digest does not depend on the object")
+		}
+	}
+}

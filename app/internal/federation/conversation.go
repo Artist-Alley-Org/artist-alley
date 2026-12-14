@@ -11,10 +11,10 @@
 // carrying aa:post (no aa:audience); a Create of a comment or reply on
 // that post, and an Update or a Delete of such a comment, carrying
 // aa:audience; an Update of the post (a revision) carrying aa:post and
-// aa:audience and no object_type; and a Delete of the post (its
-// retraction) carrying aa:audience only. Every other conversation-1
-// activity (Like, Undo) stays unsupported at the receiver until its own
-// gate.
+// aa:audience and no object_type; a Delete of the post (its
+// retraction) carrying aa:audience only; and a Like of the post carrying
+// aa:audience, with an Undo of such a Like (object_type "Like") carrying
+// aa:audience.
 
 package federation
 
@@ -303,23 +303,48 @@ func validateConversationCreate(env *Envelope, mc MemberContext) error {
 	return nil
 }
 
-// validateConversationFollowUp checks an Update or a Delete of a comment
-// carrying aa:audience (§16.8): the profile in effect, actor and id on the
-// sender's origin, and aa:audience an activity URI on the sender's origin
-// other than the activity's own id or its object. The comment members (the
-// object the comment's Create id on the actor's origin, object_type
-// "Note", an edit's content) were checked by the §7.5.5 rule before this.
+// validateConversationFollowUp checks an Update or a Delete of a comment,
+// or an Undo of a Like, carrying aa:audience (§16.8): the profile in
+// effect, actor, id and object (the comment's Create id, or the Like's id)
+// on the sender's origin, and aa:audience an activity URI on the sender's
+// origin other than the activity's own id or its object. The members the
+// base rule defines (object_type "Note" or "Like", the object an activity
+// of the actor's origin, an edit's content) were checked by the §7.5.4 or
+// §7.5.5 rule before this.
 func validateConversationFollowUp(env *Envelope, mc MemberContext) error {
 	if !ConversationInEffect(mc.Negotiated) {
 		return fmt.Errorf("%w: %s needs %s and %s", ErrProfileNotNegotiated, MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
 	}
 	origin := originOf(env.Actor)
 	if !conversationURI(env.Actor, origin, actorPathRE) || !IsActivityURIOn(env.ID, origin) || !IsActivityURIOn(env.Object, origin) {
-		return fmt.Errorf("%w: actor, id and the comment's Create must be on the sender origin", ErrConversationInvalid)
+		return fmt.Errorf("%w: actor, id and the activity it names must be on the sender origin", ErrConversationInvalid)
 	}
 	audience, err := memberString(env.Extra[MemberAudience], MemberAudience)
 	if err != nil || !IsActivityURIOn(audience, origin) || audience == env.ID || audience == env.Object {
 		return fmt.Errorf("%w: %s must be an aa:Share activity URI on the sender origin", ErrConversationInvalid, MemberAudience)
+	}
+	return nil
+}
+
+// validateConversationLike checks a Like carrying aa:audience (§16.8): the
+// profile in effect, actor and id on the sender's origin, aa:audience an
+// activity URI on the sender's origin other than the activity's own id,
+// and the object a post on the sender's origin: a peer likes, under this
+// profile, only the post it shared. A Like carries no other member.
+func validateConversationLike(env *Envelope, mc MemberContext) error {
+	if !ConversationInEffect(mc.Negotiated) {
+		return fmt.Errorf("%w: a Like with %s needs %s and %s", ErrProfileNotNegotiated, MemberAudience, ProfileConversation1, ProfileShareLifecycle1)
+	}
+	origin := originOf(env.Actor)
+	if !conversationURI(env.Actor, origin, actorPathRE) || !IsActivityURIOn(env.ID, origin) {
+		return fmt.Errorf("%w: actor and id must be on the sender origin", ErrConversationInvalid)
+	}
+	audience, err := memberString(env.Extra[MemberAudience], MemberAudience)
+	if err != nil || !IsActivityURIOn(audience, origin) || audience == env.ID {
+		return fmt.Errorf("%w: %s must be an aa:Share activity URI on the sender origin", ErrConversationInvalid, MemberAudience)
+	}
+	if !IsPostURI(env.Object, origin) {
+		return fmt.Errorf("%w: the liked post must be a post on the sender origin", ErrConversationInvalid)
 	}
 	return nil
 }
@@ -446,11 +471,29 @@ func IsBootstrapShare(env *Envelope) bool {
 // IsConversationActivity reports whether env is an activity of this
 // profile that the receiver applies: a bootstrap aa:Share, a conversation
 // Create, an edit or retraction of such a comment, a revision of the post,
-// or a retraction of the post. A repeat of one is verified in full and
-// compared (§16.8 Repeated id).
+// a retraction of the post, a conversation Like or an Undo of one. A
+// repeat of one is verified in full and compared (§16.8 Repeated id).
 func IsConversationActivity(env *Envelope) bool {
 	return IsBootstrapShare(env) || IsConversationCreate(env) || IsConversationCommentFollowUp(env) ||
-		IsConversationPostRevision(env) || IsConversationPostRetraction(env)
+		IsConversationPostRevision(env) || IsConversationPostRetraction(env) ||
+		IsConversationLike(env) || IsConversationLikeUndo(env)
+}
+
+// IsConversationLike reports whether env is a conversation-1 Like: a Like
+// carrying aa:audience. Its object is the post on the sender's origin,
+// never a local object (a Like without aa:audience is the base §7.5.4
+// Like of a local object).
+func IsConversationLike(env *Envelope) bool {
+	_, ok := env.Extra[MemberAudience]
+	return env.Type == ActivityLike && ok
+}
+
+// IsConversationLikeUndo reports whether env is a conversation-1 Undo of a
+// Like: an Undo carrying aa:audience (its object_type is "Like", the only
+// Undo a receiver applies). Its object is the Like's id.
+func IsConversationLikeUndo(env *Envelope) bool {
+	_, ok := env.Extra[MemberAudience]
+	return env.Type == ActivityUndo && ok
 }
 
 // IsConversationPostRetraction reports whether env is a conversation-1

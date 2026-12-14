@@ -15,10 +15,17 @@
 // under the same aa:Share rule, and then only from the author the
 // receiver recorded for that grant's received post, or, before that
 // grant has one, under a pending aa:Share or a live, peer-wide grant at
-// view scope or above (admitPostRetraction). A repeated id of a
+// view scope or above (admitPostRetraction). A Like of the post
+// carrying aa:audience is admitted like a Create (comment scope or above),
+// and an Undo of such a Like by the same decision its dispatch makes
+// (admitLikeUndo): under an applied peer-wide grant of a post, for the
+// exact Like this receiver accepted from the same actor under that grant,
+// whatever the grant's state now, or, with that Like not received, only
+// under a live grant, or a pending peer-wide share of a post, at comment
+// scope or above. A repeated id of a
 // stored activity of this profile (a bootstrap aa:Share, a conversation
 // Create, an edit or retraction of such a comment, a revision or a
-// retraction of the post) is not
+// retraction of the post, a conversation Like or its Undo) is not
 // answered from its stored row: the delivery is verified in full, and its
 // logical digest and its audience must equal the stored ones
 // (conversation_invalid or audience_refused otherwise). A match is
@@ -27,8 +34,8 @@
 // At dispatch, the bootstrap aa:Share's aa:post is stored against the
 // grant it established once that grant is applied and live, and a
 // conversation Create, a follow-up of such a comment, a revision and a
-// retraction of the post are applied by the ConversationReceiver. A
-// retraction never waits. An activity whose exact
+// retraction of the post, a conversation Like and its Undo are applied by
+// the ConversationReceiver. A retraction and an Undo never wait. An activity whose exact
 // in-profile dependency is not applied yet waits durably
 // (federation_conversation_waits): its inbox row stays pending without
 // counting an attempt, is looked at again after a backoff, as soon as
@@ -40,6 +47,7 @@ package inbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -102,6 +110,16 @@ type ConversationReceiver interface {
 	// tombstone for that peer, grant, post and actor when that grant has
 	// no received post yet. It never waits.
 	ApplyPostRetraction(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
+	// ApplyLike decides and, when it can, stores a conversation Like (a
+	// Like of the post carrying aa:audience) against the received post of
+	// exactly the grant its aa:audience names, in the §16.8 order, waiting
+	// only for that grant or its snapshot.
+	ApplyLike(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
+	// ApplyLikeUndo decides and, when it can, applies an Undo of a
+	// conversation Like to that Like's exact peer, actor and grant, or
+	// records it as a tombstone for them when the Like has not arrived. It
+	// never waits.
+	ApplyLikeUndo(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (ConversationDecision, error)
 }
 
 // SetConversationReceiver wires the conversation-1 receiver (#1608). Nil
@@ -134,7 +152,7 @@ func convReject(s federation.InboxStatus, code int, msg string) *rejection {
 // failure the caller answers as unavailable.
 func (h *Handler) storedConversation(ctx context.Context, activityURI string) (bool, error) {
 	var conv bool
-	err := h.pool.db.QueryRow(ctx, `SELECT (activity_type IN ('Create', 'Update', 'Delete') AND envelope_json ? 'aa:audience')
+	err := h.pool.db.QueryRow(ctx, `SELECT (activity_type IN ('Create', 'Update', 'Delete', 'Like', 'Undo') AND envelope_json ? 'aa:audience')
 		    OR (activity_type = 'aa:Share' AND envelope_json ? 'aa:post')
 		 FROM federation_inbox WHERE activity_uri = $1`, activityURI).Scan(&conv)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -144,9 +162,9 @@ func (h *Handler) storedConversation(ctx context.Context, activityURI string) (b
 }
 
 // admitConversation is the §16.8 admission at receipt for a conversation
-// Create, for an edit or a retraction of a conversation comment, and for
-// a revision of the post. It returns nil to admit, or the terminal
-// rejection.
+// Create, for an edit or a retraction of a conversation comment, for a
+// revision or a retraction of the post, and for a conversation Like and
+// its Undo. It returns nil to admit, or the terminal rejection.
 //
 // A Create's object, and a revision's, is its post, which must be the
 // post of the aa:Share aa:audience names. A revision adds content and
@@ -162,18 +180,26 @@ func (h *Handler) storedConversation(ctx context.Context, activityURI string) (b
 // this receiver accepted, from the same actor, under that very grant
 // (§16.8 Retraction). A retraction of the post names its post like a
 // revision; once its grant is applied it is decided by
-// admitPostRetraction.
+// admitPostRetraction. A Like names its post like a Create and needs the
+// same live, peer-wide grant at comment scope; an Undo of a Like names the
+// Like's id and is decided by admitLikeUndo.
 func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) *rejection {
 	refuse := func(msg string) *rejection {
 		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity, msg)
 	}
-	followUp := federation.IsConversationCommentFollowUp(env)
-	retraction := followUp && env.Type == federation.ActivityDelete
+	likeUndo := federation.IsConversationLikeUndo(env)
+	// followUp: the object is an activity (a comment's Create, or a Like),
+	// not the post.
+	followUp := federation.IsConversationCommentFollowUp(env) || likeUndo
+	retraction := followUp && env.Type != federation.ActivityUpdate
 	revision := federation.IsConversationPostRevision(env)
 	postRetraction := federation.IsConversationPostRetraction(env)
 	need, activity := federation.ShareScopeComment, "a comment"
-	if revision {
+	switch {
+	case revision:
 		need, activity = federation.ShareScopeView, "a revision"
+	case federation.IsConversationLike(env):
+		activity = "a Like"
 	}
 	audience := federation.ConversationAudience(env)
 	var shareObject string
@@ -186,6 +212,9 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	}
 	if err != nil {
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+	}
+	if likeUndo {
+		return h.admitLikeUndo(ctx, peerID, env, audience)
 	}
 	// A revision's own snapshot must be public whether or not its grant is
 	// applied yet: a pending grant's revision is stored and waits, so this
@@ -306,6 +335,117 @@ func (h *Handler) admitPostRetraction(ctx context.Context, peerID uuid.UUID, env
 		"a retraction of a post under a grant that is not live must name a snapshot this receiver accepted under that grant")
 }
 
+// admitLikeUndo is the §16.8 admission at receipt for an Undo of a
+// conversation Like (the aa:Share it names was found admitted by
+// admitConversation). It decides what ApplyLikeUndo decides at dispatch,
+// in the same order, so an Undo it stores is not refused at dispatch for a
+// reason already known (dispatch decides again, under its locks).
+//
+// Everything it decides from is read in one statement, so in one snapshot:
+// whether this Undo is a repeat, the exact admitted aa:Share (its status and
+// stored envelope), the inbound grant that aa:Share established if it is
+// applied, and the Like the Undo names if this receiver stored it. A grant
+// being applied concurrently is therefore seen either not yet applied (its
+// aa:Share pending) or applied, never as neither; both states decide the
+// same eligible Undo the same way.
+//
+//   - A repeat of an Undo this peer already delivered is left to the
+//     repeated-id comparison (conversationReplay), whatever happened since.
+//   - An applied grant must be a peer-wide grant of a post (a grant of
+//     another kind, or bound to one user, is audience_refused). A grant not
+//     applied needs its aa:Share still pending, with a stored envelope that
+//     is a share of a post, peer-wide, at comment scope or above
+//     (audience_refused otherwise).
+//   - When the Like it names was received, the Undo must be signed by that
+//     Like's actor and name that Like's grant (conversation_invalid
+//     otherwise, also when the aa:Share it names is still pending). It is
+//     then admitted whatever the grant's state or scope now, so the
+//     original actor's Undo of the Like accepted under a grant downgraded
+//     below comment, or ended, is admitted.
+//   - With the Like not received, an early Undo is admitted under the
+//     eligible pending aa:Share, or under an applied grant that is live and
+//     at comment scope or above; anything else names nothing this receiver
+//     accepted or could still accept: audience_refused.
+func (h *Handler) admitLikeUndo(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string) *rejection {
+	refuse := func(msg string) *rejection {
+		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity, msg)
+	}
+	unavailable := convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+	var (
+		repeat, applied      bool
+		status               string
+		shareEnvelope        []byte
+		state, scope, kind   *string
+		target               *string
+		expires              *time.Time
+		likeActor, likeGrant *string
+	)
+	err := h.pool.db.QueryRow(ctx, `SELECT
+		    EXISTS (SELECT 1 FROM federation_inbox r WHERE r.peer_id = s.peer_id AND r.activity_uri = $3),
+		    s.status, s.envelope_json,
+		    g.grant_activity_uri IS NOT NULL, g.state, g.scope, g.object_kind, g.target_user_uri, g.expires_at,
+		    l.actor_uri, l.grant_activity_uri
+		 FROM federation_inbox s
+		 LEFT JOIN federation_inbound_grants g ON g.peer_id = s.peer_id AND g.grant_activity_uri = s.activity_uri
+		 LEFT JOIN federation_received_conversation_likes l ON l.peer_id = s.peer_id AND l.activity_uri = $4
+		 WHERE s.peer_id = $1 AND s.activity_uri = $2 AND s.activity_type = 'aa:Share' AND s.status <> 'rejected'`,
+		peerID, audience, env.ID, env.Object).Scan(&repeat, &status, &shareEnvelope,
+		&applied, &state, &scope, &kind, &target, &expires, &likeActor, &likeGrant)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return refuse("aa:audience names no admitted aa:Share of this peer")
+	}
+	if err != nil {
+		return unavailable
+	}
+	if repeat {
+		return nil
+	}
+	early := "an Undo of a Like not received needs a live or pending peer-wide grant of a post at comment scope"
+	if applied {
+		if kind == nil || *kind != string(federation.ShareObjectKindPost) || target != nil {
+			return refuse("the grant aa:audience names is not a peer-wide grant of a post")
+		}
+	} else if status != "pending" || !pendingLikeGrant(shareEnvelope) {
+		return refuse(early)
+	}
+	if likeActor != nil {
+		if *likeActor != env.Actor || likeGrant == nil || *likeGrant != audience {
+			return convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest,
+				"the Undo names a Like of another actor or grant")
+		}
+		return nil
+	}
+	if !applied {
+		return nil
+	}
+	live := state != nil && *state == "live" && (expires == nil || expires.After(time.Now()))
+	if !live || scope == nil || !federation.ShareScope(*scope).Covers(federation.ShareScopeComment) {
+		return refuse(early)
+	}
+	return nil
+}
+
+// pendingLikeGrant reports whether a stored aa:Share envelope, as
+// authenticated at receipt, is one a conversation Like can be accepted
+// under once applied: a share of a post, peer-wide (no target_user), at
+// comment scope or above.
+func pendingLikeGrant(shareEnvelope []byte) bool {
+	share, err := federation.Unmarshal(shareEnvelope)
+	if err != nil {
+		return false
+	}
+	member := func(k string) string {
+		var v string
+		if raw, ok := share.Extra[k]; ok && json.Unmarshal(raw, &v) == nil {
+			return v
+		}
+		return ""
+	}
+	_, named := share.Extra[federation.MemberTargetUser]
+	return member(federation.MemberObjectKind) == string(federation.ShareObjectKindPost) && !named &&
+		federation.ShareScope(member(federation.MemberScope)).Covers(federation.ShareScopeComment)
+}
+
 // revisionSnapshotRefusal is the public-only scope of the revision slice
 // for the revision's own snapshot, at receipt: one that is not public is
 // refused (audience_refused), also while its grant is not applied yet.
@@ -382,10 +522,10 @@ func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env 
 }
 
 // conversationComment dispatches a conversation Create, an edit or a
-// retraction of a conversation comment, or a revision or a retraction of
-// the post, to the receiver and records its wait, if any (a retraction
-// never waits). Only a plaintext delivery is in
-// this slice.
+// retraction of a conversation comment, a revision or a retraction of
+// the post, or a conversation Like or its Undo, to the receiver and
+// records its wait, if any (a retraction and an Undo never wait). Only a
+// plaintext delivery is in this slice.
 func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	clearWait := func() {
 		_, _ = d.pool.db.Exec(ctx, `DELETE FROM federation_conversation_waits WHERE inbox_id = $1`, row.ID)
@@ -408,6 +548,10 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 		apply, postRecord = d.conversation.ApplyPostRevision, true
 	case federation.IsConversationPostRetraction(env):
 		apply, postRecord = d.conversation.ApplyPostRetraction, true
+	case federation.IsConversationLike(env):
+		apply = d.conversation.ApplyLike
+	case federation.IsConversationLikeUndo(env):
+		apply = d.conversation.ApplyLikeUndo
 	}
 	dec, err := apply(ctx, peerID, env)
 	if err != nil {

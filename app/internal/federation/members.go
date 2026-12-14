@@ -225,6 +225,14 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		if env.Object == "" {
 			return fmt.Errorf("%w: Like requires object", ErrInvalidMember)
 		}
+		// #1608, §16.8: a Like of the post the sender shared, under
+		// conversation-1 only, naming the grant it is sent under.
+		if _, ok := env.Extra[MemberAudience]; ok {
+			if err := validateConversationLike(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberAudience] = true
+		}
 	case ActivityCreate:
 		if err := validateCommentCreate(env); err != nil {
 			return err
@@ -243,6 +251,14 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 		allowed[MemberObjectType] = true
+		// #1608, §16.8: the Undo of a conversation Like, naming the grant
+		// that Like was sent under.
+		if _, ok := env.Extra[MemberAudience]; ok {
+			if err := validateConversationFollowUp(env, mc); err != nil {
+				return err
+			}
+			allowed[MemberAudience] = true
+		}
 	case ActivityDelete:
 		if _, ok := env.Extra[MemberArchivalTombstone]; ok {
 			// #1575, §17.1 / §17.3: an origin's withdrawal of its own

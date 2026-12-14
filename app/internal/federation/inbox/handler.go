@@ -536,7 +536,8 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) ||
-		federation.IsConversationPostRevision(env) || federation.IsConversationPostRetraction(env) {
+		federation.IsConversationPostRevision(env) || federation.IsConversationPostRetraction(env) ||
+		federation.IsConversationLike(env) || federation.IsConversationLikeUndo(env) {
 		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
 			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
 			writeRejection(w, r, h.logger, *rej)
@@ -993,13 +994,14 @@ func isShareVerb(t federation.ActivityType) bool {
 
 // objectRefFor is extractObjectRef for an activity about a local
 // object. A share activity and an aa:AssetVersion (#1574) name the
-// sender's object, and an Undo, a Delete or an Update the sender's own
-// earlier activity (#1572); ValidateMembers has checked that each is on
+// sender's object, an Undo, a Delete or an Update the sender's own
+// earlier activity (#1572), and a conversation-1 Create or Like (#1608)
+// the post the sender shared; ValidateMembers has checked that each is on
 // the sender's origin, and all are stored without a local reference.
 func (h *Handler) objectRefFor(ctx context.Context, env *federation.Envelope) (*string, pgtype.UUID, error) {
 	if isShareVerb(env.Type) || env.Type == federation.ActivityUndo || env.Type == federation.ActivityDelete ||
 		env.Type == federation.ActivityUpdate || env.Type == federation.ActivityAAAssetVersion ||
-		federation.IsConversationCreate(env) {
+		federation.IsConversationCreate(env) || federation.IsConversationLike(env) {
 		return nil, pgtype.UUID{}, nil
 	}
 	return h.extractObjectRef(ctx, env)
