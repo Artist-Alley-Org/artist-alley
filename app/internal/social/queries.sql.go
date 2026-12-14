@@ -570,12 +570,42 @@ func (q *Queries) IsFollowing(ctx context.Context, arg IsFollowingParams) (bool,
 	return following, err
 }
 
-const likeTarget = `-- name: LikeTarget :exec
+const likeActivityForLike = `-- name: LikeActivityForLike :one
+SELECT activity_uri FROM activities
+WHERE activity_type = 'Like' AND source = 'local' AND actor_user_ref = $1
+  AND object_kind = $2 AND object_local_id = $3 AND payload ->> 'like_id' = $4::text
+`
+
+type LikeActivityForLikeParams struct {
+	ActorUserRef  *int64
+	ObjectKind    *string
+	ObjectLocalID *string
+	Column4       string
+}
+
+// The Like activity this user's local like was recorded with (#1608): the
+// one whose local record names exactly that likes row (like_id), recorded
+// in the transaction that inserted it. No row for a like that predates
+// that binding: its Undo names no Like.
+func (q *Queries) LikeActivityForLike(ctx context.Context, arg LikeActivityForLikeParams) (string, error) {
+	row := q.db.QueryRow(ctx, likeActivityForLike,
+		arg.ActorUserRef,
+		arg.ObjectKind,
+		arg.ObjectLocalID,
+		arg.Column4,
+	)
+	var activity_uri string
+	err := row.Scan(&activity_uri)
+	return activity_uri, err
+}
+
+const likeTarget = `-- name: LikeTarget :one
 
 
 INSERT INTO likes (target_kind, target_id, user_ref)
 VALUES ($1, $2, $3)
 ON CONFLICT (target_kind, target_id, user_ref) WHERE user_ref IS NOT NULL DO NOTHING
+RETURNING id
 `
 
 type LikeTargetParams struct {
@@ -594,10 +624,14 @@ type LikeTargetParams struct {
 // likes_local_uniq_idx on (target_kind, target_id, user_ref)
 // WHERE user_ref IS NOT NULL means re-inserting a row the same
 // LOCAL user already liked is a no-op, and the counter trigger
-// doesn't fire a second time.
-func (q *Queries) LikeTarget(ctx context.Context, arg LikeTargetParams) error {
-	_, err := q.db.Exec(ctx, likeTarget, arg.TargetKind, arg.TargetID, arg.UserRef)
-	return err
+// doesn't fire a second time. Returns the inserted row's id, or no row
+// (pgx.ErrNoRows) when the like already existed: the caller records a
+// Like activity only for an inserted like (#1608).
+func (q *Queries) LikeTarget(ctx context.Context, arg LikeTargetParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, likeTarget, arg.TargetKind, arg.TargetID, arg.UserRef)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const listAnnotationsForAsset = `-- name: ListAnnotationsForAsset :many
@@ -1300,9 +1334,10 @@ func (q *Queries) UnfollowUser(ctx context.Context, arg UnfollowUserParams) (int
 	return result.RowsAffected(), nil
 }
 
-const unlikeTarget = `-- name: UnlikeTarget :execrows
+const unlikeTarget = `-- name: UnlikeTarget :one
 DELETE FROM likes
 WHERE target_kind = $1 AND target_id = $2 AND user_ref = $3
+RETURNING id
 `
 
 type UnlikeTargetParams struct {
@@ -1311,15 +1346,16 @@ type UnlikeTargetParams struct {
 	UserRef    *int64
 }
 
-// Returns 1 if a row was removed (and the trigger decremented the
-// counter), 0 if the user didn't have a like to remove. Handler maps
-// 0 to a 404 so the client knows its optimistic update was wrong.
-func (q *Queries) UnlikeTarget(ctx context.Context, arg UnlikeTargetParams) (int64, error) {
-	result, err := q.db.Exec(ctx, unlikeTarget, arg.TargetKind, arg.TargetID, arg.UserRef)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+// Returns the removed row's id (and the trigger decremented the
+// counter), or no row (pgx.ErrNoRows) if the user didn't have a like to
+// remove. Handler maps no row to a 404 so the client knows its optimistic
+// update was wrong. The id binds the Undo to exactly that like's Like
+// (#1608), in the same transaction.
+func (q *Queries) UnlikeTarget(ctx context.Context, arg UnlikeTargetParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, unlikeTarget, arg.TargetKind, arg.TargetID, arg.UserRef)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const updateAnnotationData = `-- name: UpdateAnnotationData :one

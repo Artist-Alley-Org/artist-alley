@@ -208,6 +208,16 @@ func PostRevisionCapture(payload []byte) (json.RawMessage, PostSnapshot, bool) {
 	return raw, snap, true
 }
 
+// LocalLikeIDKey is the local record key of a Like by a user of this
+// instance of a post of this instance (#1608, §16.8): the id of the likes
+// row its emission inserted, in the same transaction, so the Like is bound
+// to exactly that like and an Unlike to exactly its Like. It is local
+// only, never projected: a Like that carries it is the one a
+// conversation-1 route may send, with the post itself as its object
+// (WireObject), and a duplicate like request inserts no row and records no
+// Like.
+const LocalLikeIDKey = "like_id"
+
 // PostRetractionKey is the local record key of a retraction of a post
 // (#1608, §16.8): the exact association its author's earlier snapshot was
 // delivered under, one per Delete activity (a peer holding two grants of

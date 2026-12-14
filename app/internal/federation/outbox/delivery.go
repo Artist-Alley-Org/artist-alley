@@ -1272,7 +1272,9 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		if json.Unmarshal(payload, &routed) == nil && routed.Audience != "" && routed.PostID != "" {
 			postKind, postID := "post", routed.PostID
 			tierKind, tierID = &postKind, &postID
-			routedRetraction = federation.ActivityType(activityType) == federation.ActivityDelete
+			// #1608: the Undo of a conversation-1 Like is a retraction too.
+			routedRetraction = federation.ActivityType(activityType) == federation.ActivityDelete ||
+				federation.ActivityType(activityType) == federation.ActivityUndo
 		}
 		// #1608: a retraction of a post is sent at the tier recorded on
 		// its row (public), with no check of the post (§16.8).

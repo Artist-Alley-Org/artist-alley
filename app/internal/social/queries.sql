@@ -6,15 +6,18 @@
 -- Likes
 -- ---------------------------------------------------------------------------
 
--- name: LikeTarget :exec
+-- name: LikeTarget :one
 -- Idempotent. The partial-UNIQUE index
 -- likes_local_uniq_idx on (target_kind, target_id, user_ref)
 -- WHERE user_ref IS NOT NULL means re-inserting a row the same
 -- LOCAL user already liked is a no-op, and the counter trigger
--- doesn't fire a second time.
+-- doesn't fire a second time. Returns the inserted row's id, or no row
+-- (pgx.ErrNoRows) when the like already existed: the caller records a
+-- Like activity only for an inserted like (#1608).
 INSERT INTO likes (target_kind, target_id, user_ref)
 VALUES ($1, $2, $3)
-ON CONFLICT (target_kind, target_id, user_ref) WHERE user_ref IS NOT NULL DO NOTHING;
+ON CONFLICT (target_kind, target_id, user_ref) WHERE user_ref IS NOT NULL DO NOTHING
+RETURNING id;
 
 -- name: InsertRemoteLike :execrows
 -- Inbound federation Like from a remote actor on a target the
@@ -26,12 +29,24 @@ INSERT INTO likes (target_kind, target_id, peer_id, actor_uri)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (target_kind, target_id, peer_id, actor_uri) WHERE peer_id IS NOT NULL DO NOTHING;
 
--- name: UnlikeTarget :execrows
--- Returns 1 if a row was removed (and the trigger decremented the
--- counter), 0 if the user didn't have a like to remove. Handler maps
--- 0 to a 404 so the client knows its optimistic update was wrong.
+-- name: UnlikeTarget :one
+-- Returns the removed row's id (and the trigger decremented the
+-- counter), or no row (pgx.ErrNoRows) if the user didn't have a like to
+-- remove. Handler maps no row to a 404 so the client knows its optimistic
+-- update was wrong. The id binds the Undo to exactly that like's Like
+-- (#1608), in the same transaction.
 DELETE FROM likes
-WHERE target_kind = $1 AND target_id = $2 AND user_ref = $3;
+WHERE target_kind = $1 AND target_id = $2 AND user_ref = $3
+RETURNING id;
+
+-- name: LikeActivityForLike :one
+-- The Like activity this user's local like was recorded with (#1608): the
+-- one whose local record names exactly that likes row (like_id), recorded
+-- in the transaction that inserted it. No row for a like that predates
+-- that binding: its Undo names no Like.
+SELECT activity_uri FROM activities
+WHERE activity_type = 'Like' AND source = 'local' AND actor_user_ref = $1
+  AND object_kind = $2 AND object_local_id = $3 AND payload ->> 'like_id' = $4::text;
 
 -- name: HasUserLikedTarget :one
 SELECT EXISTS (
