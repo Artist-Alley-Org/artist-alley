@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"embed"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +42,9 @@ type serverConfig struct {
 func (s *serverConfig) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleGetRoot)
+	for path, a := range publicAssets {
+		mux.HandleFunc("GET "+path, a.serve)
+	}
 	mux.HandleFunc("GET /v1/operator", s.handleGetOperator)
 	mux.HandleFunc("GET /v1/listing", s.handleGetListing)
 	mux.HandleFunc("POST /v1/challenge", s.handlePostChallenge)
@@ -53,20 +58,67 @@ func (s *serverConfig) routes() *http.ServeMux {
 
 // --- GET / ----------------------------------------------------------------
 
+// publicFiles holds the public page and its assets, compiled into the
+// binary: the page fetches nothing from anywhere else.
+//
+//go:embed public_page.html public_assets
+var publicFiles embed.FS
+
 // rootPage is the directory's public page (#1520): how many servers have
 // listed themselves, from the same store as /v1/listing. Only the total
 // is shown; the entries are on the signed listing.
-var rootPage = template.Must(template.New("root").Parse(`<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>{{.Name}}</title></head>
-<body>
-<h1>{{.Name}}</h1>
-<p>{{.Count}} Artist Alley {{if eq .Count 1}}server has{{else}}servers have{{end}} chosen to list {{if eq .Count 1}}itself{{else}}themselves{{end}} in this directory.</p>
-<p>Each listed server's administrator opted in and proved control of the server's domain. Servers that have not listed themselves are not counted, so this is a minimum, not a count of every Artist Alley server.</p>
-<p>The <a href="/v1/listing">signed listing</a> is public.</p>
-</body>
-</html>
-`))
+var rootPage = template.Must(template.New("public_page.html").
+	Funcs(template.FuncMap{"grouped": groupDigits}).
+	ParseFS(publicFiles, "public_page.html"))
+
+// groupDigits writes n with a comma between each group of three digits,
+// so a large count stays readable: 1234567 is "1,234,567".
+func groupDigits(n int) string {
+	d := strconv.Itoa(n)
+	sign := ""
+	if n < 0 {
+		sign, d = "-", d[1:]
+	}
+	var b strings.Builder
+	for i, c := range d {
+		if i > 0 && (len(d)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	return sign + b.String()
+}
+
+// publicAsset is one file the public page uses, served with a fixed type.
+type publicAsset struct {
+	body        []byte
+	contentType string
+}
+
+// publicAssets are the public page's files by URL path: the project logo,
+// the Limelight wordmark font and the font's license.
+var publicAssets = map[string]publicAsset{
+	"/assets/artist-alley.svg":  mustPublicAsset("public_assets/artist-alley.svg", "image/svg+xml"),
+	"/assets/limelight.woff2":   mustPublicAsset("public_assets/limelight.woff2", "font/woff2"),
+	"/assets/Limelight-OFL.txt": mustPublicAsset("public_assets/Limelight-OFL.txt", "text/plain; charset=utf-8"),
+}
+
+func mustPublicAsset(name, contentType string) publicAsset {
+	b, err := publicFiles.ReadFile(name)
+	if err != nil {
+		panic(err)
+	}
+	return publicAsset{body: b, contentType: contentType}
+}
+
+func (a publicAsset) serve(w http.ResponseWriter, _ *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", a.contentType)
+	h.Set("Content-Length", strconv.Itoa(len(a.body)))
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "public, max-age=86400")
+	_, _ = w.Write(a.body)
+}
 
 func (s *serverConfig) handleGetRoot(w http.ResponseWriter, _ *http.Request) {
 	name := s.store.GetOperator().Name
