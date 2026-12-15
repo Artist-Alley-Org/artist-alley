@@ -436,6 +436,12 @@ func (s *senderGate) refuseHeld(hs []held, reason string) {
 	for _, h := range hs {
 		s.schedule(h.id, "now()")
 	}
+	// Rescheduling the held rows makes them due. The notification trigger
+	// runs only on inserts, so signal the source's delivery worker here,
+	// as the Undo Like and key rotation fixtures do.
+	if _, err := s.src.pool.Exec(context.Background(), `SELECT pg_notify('federation_outbox_pending', '')`); err != nil {
+		s.t.Fatalf("%s: wake the source's delivery worker: %v", s.dir, err)
+	}
 	for _, h := range hs {
 		s.waitFor("held "+h.uri+" refused", 120*time.Second, func() bool { st, _, _ := s.outboxRow(h.id); return st == "failed" })
 		var lastError string
