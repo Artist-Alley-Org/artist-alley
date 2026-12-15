@@ -1,0 +1,56 @@
+{{/* The guide to adding a server to this directory (#1520), GET /join: what
+     an instance administrator needs and does, on their own Artist Alley
+     server, to be listed. Read-only. The directory URL shown is the
+     configured operator URL, never the request's Host header. The admin
+     labels quoted are the deployed admin pages' own. */ -}}
+<!doctype html>
+<html lang="en">
+<head>
+{{template "head" .}}
+<meta name="description" content="How an Artist Alley server's administrator adds it to {{.Name}}.">
+<title>Add your server · {{.Name}}</title>
+</head>
+<body>
+{{template "site-header" .}}
+<main id="main">
+  <section class="guide">
+    <div class="wrap guide-inner">
+      <h1>Add your server</h1>
+      <p class="lead">Listing is voluntary and done by the server's administrator, from the server's own admin pages. This page is a guide; nothing is submitted here.</p>
+
+      <h2>What you need</h2>
+      <ul>
+        <li>An Artist Alley server reachable over HTTPS at its canonical, publicly accessible URL, set in <span class="ui">System → Site → Base URL</span>.</li>
+        <li>Control of that URL's DNS: you will add one TXT record to it.</li>
+        <li>An administrator account on that server.</li>
+      </ul>
+
+      <h2>List your server</h2>
+      <ol>
+        <li>On your own server, open <span class="ui">Admin → Federation → Directories</span>.</li>
+        <li>Under <span class="ui">Subscribe to directory</span>, enter this directory's URL, then choose <span class="ui">Subscribe</span>:
+          <code class="copy">{{if .OperatorURL}}{{.OperatorURL}}{{else}}(this directory's configured URL){{end}}</code>
+          Confirm this directory's public identity: the <span class="ui">Fingerprint</span> your server shows for it must be exactly
+          <code class="copy">{{.Fingerprint}}</code>
+          It is also published, with the directory's public key, at <a href="/v1/operator">the operator identity</a>.</li>
+        <li>On this directory's row, choose <span class="ui">Publish here</span> and fill in the <span class="ui">Display name (shown in the directory)</span>, and the optional region, description and tags.</li>
+        <li>Choose <span class="ui">Request DNS challenge</span>. Under <span class="ui">Add this DNS-TXT record</span>, copy the <span class="ui">name:</span> and <span class="ui">value:</span> exactly as shown into a TXT record in your server's DNS.</li>
+        <li>Wait until the record resolves publicly (a DNS change can take a few minutes to appear), then choose <span class="ui">Register listing</span> before the challenge's <span class="ui">expires:</span> time.</li>
+        <li>If the challenge expires first, choose <span class="ui">Re-issue challenge</span> to request a new one, put its new name and value in your DNS, and register again.</li>
+      </ol>
+
+      <h2>Check your listing</h2>
+      <p>On your own server, this directory's row shows <span class="ui">Listed</span> once registration succeeds. To see it from outside, find your server's URL in this directory's <a href="/v1/listing">signed listing</a>, or, on another server subscribed to this directory, open <span class="ui">Admin → Federation → Directories</span>, choose <span class="ui">Poll now</span> and then <span class="ui">Browse</span>.</p>
+
+      <h2>More than one directory</h2>
+      <p>One server can be listed in more than one directory. Publication is separate for each directory: repeat <span class="ui">Publish here</span> and the DNS challenge on each directory's row. Each challenge is checked against its own value, so if two challenges use the same TXT record name, add each issued value as its own TXT record under that name, without replacing the others.</p>
+
+      <h2>What is public</h2>
+      <p>A listing shows your server's URL, its display name, its public key and fingerprint, the optional region, description and tags, its listing id, and when and how its domain was verified. Nothing about your server's users or content is listed.</p>
+      <p class="note">Subscribing to a directory and pairing with another server do not publish your server. Only <span class="ui">Publish here</span> followed by <span class="ui">Register listing</span> does.</p>
+    </div>
+  </section>
+</main>
+{{template "site-footer" .}}
+</body>
+</html>

@@ -42,6 +42,7 @@ type serverConfig struct {
 func (s *serverConfig) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", s.handleGetRoot)
+	mux.HandleFunc("GET /join", s.handleGetJoin)
 	for path, a := range publicAssets {
 		mux.HandleFunc("GET "+path, a.serve)
 	}
@@ -58,18 +59,35 @@ func (s *serverConfig) routes() *http.ServeMux {
 
 // --- GET / ----------------------------------------------------------------
 
-// publicFiles holds the public page and its assets, compiled into the
-// binary: the page fetches nothing from anywhere else.
+// publicFiles holds the public pages and their assets, compiled into the
+// binary: the pages fetch nothing from anywhere else.
 //
-//go:embed public_page.html public_assets
+//go:embed public_page.html public_join.html public_assets
 var publicFiles embed.FS
 
-// rootPage is the directory's public page (#1520): how many servers have
-// listed themselves, from the same store as /v1/listing. Only the total
-// is shown; the entries are on the signed listing.
-var rootPage = template.Must(template.New("public_page.html").
+// publicPages are the directory's two public pages (#1520), one template
+// set so they share the head, header and footer public_page.html defines:
+//
+//   - public_page.html, GET /: how many servers have listed themselves, from
+//     the same store as /v1/listing (only the total; the entries are on the
+//     signed listing);
+//   - public_join.html, GET /join: the guide an instance administrator
+//     follows to list a server, read-only.
+var publicPages = template.Must(template.New("public_page.html").
 	Funcs(template.FuncMap{"grouped": groupDigits}).
-	ParseFS(publicFiles, "public_page.html"))
+	ParseFS(publicFiles, "public_page.html", "public_join.html"))
+
+// publicPageData is what both public pages show. OperatorURL and
+// Fingerprint are the configured operator's (the same identity
+// /v1/operator serves), never anything from the request. Page names the
+// current page for the navigation.
+type publicPageData struct {
+	Name        string
+	Count       int
+	OperatorURL string
+	Fingerprint string
+	Page        string
+}
 
 // groupDigits writes n with a comma between each group of three digits,
 // so a large count stays readable: 1234567 is "1,234,567".
@@ -95,12 +113,15 @@ type publicAsset struct {
 	contentType string
 }
 
-// publicAssets are the public page's files by URL path: the project logo,
-// the Limelight wordmark font and the font's license.
+// publicAssets are the public pages' files by URL path: the project logo,
+// the Limelight wordmark font and the font's license, the shared stylesheet
+// and the light/dark toggle.
 var publicAssets = map[string]publicAsset{
-	"/assets/artist-alley.svg":  mustPublicAsset("public_assets/artist-alley.svg", "image/svg+xml"),
-	"/assets/limelight.woff2":   mustPublicAsset("public_assets/limelight.woff2", "font/woff2"),
-	"/assets/Limelight-OFL.txt": mustPublicAsset("public_assets/Limelight-OFL.txt", "text/plain; charset=utf-8"),
+	"/assets/artist-alley.svg":   mustPublicAsset("public_assets/artist-alley.svg", "image/svg+xml"),
+	"/assets/limelight.woff2":    mustPublicAsset("public_assets/limelight.woff2", "font/woff2"),
+	"/assets/Limelight-OFL.txt":  mustPublicAsset("public_assets/Limelight-OFL.txt", "text/plain; charset=utf-8"),
+	"/assets/directory.css":      mustPublicAsset("public_assets/directory.css", "text/css; charset=utf-8"),
+	"/assets/directory-theme.js": mustPublicAsset("public_assets/directory-theme.js", "text/javascript; charset=utf-8"),
 }
 
 func mustPublicAsset(name, contentType string) publicAsset {
@@ -121,15 +142,27 @@ func (a publicAsset) serve(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *serverConfig) handleGetRoot(w http.ResponseWriter, _ *http.Request) {
-	name := s.store.GetOperator().Name
+	s.servePublicPage(w, "public_page.html", "home")
+}
+
+// --- GET /join -------------------------------------------------------------
+
+func (s *serverConfig) handleGetJoin(w http.ResponseWriter, _ *http.Request) {
+	s.servePublicPage(w, "public_join.html", "join")
+}
+
+// servePublicPage writes one public page with the configured operator's
+// identity and the current listing count.
+func (s *serverConfig) servePublicPage(w http.ResponseWriter, page, current string) {
+	op := s.store.GetOperator()
+	name := op.Name
 	if name == "" {
 		name = "Artist Alley directory"
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = rootPage.Execute(w, struct {
-		Name  string
-		Count int
-	}{name, s.store.CountListings()})
+	_ = publicPages.ExecuteTemplate(w, page, publicPageData{
+		Name: name, Count: s.store.CountListings(), OperatorURL: op.OperatorURL, Fingerprint: op.Fingerprint, Page: current,
+	})
 }
 
 // --- GET /v1/operator ----------------------------------------------------
