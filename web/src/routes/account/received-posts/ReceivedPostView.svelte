@@ -11,6 +11,12 @@
   // (`conversation_visible`): both the share the post arrived under and
   // the share in effect now allow commenting. Otherwise `comments` is
   // empty and the page says the share doesn't include the conversation.
+  // With a visible conversation the server also sends
+  // `conversation_like_count`: how many people of the sharing studio have
+  // a Like of the post in effect under that same share (zero included),
+  // shown as a number next to the conversation and never naming anyone.
+  // It does not include the caller's own Like below. A view-only answer
+  // omits it and nothing is shown.
   // Every title, description, author and comment is the sending studio's
   // text and is rendered as plain text; nothing links to the sending
   // studio.
@@ -48,9 +54,9 @@
   // /federation/received-posts/{id}/like) is read after the post, for the
   // same id and account, and only while the post is readable: the server
   // reads the Like state only once the post's read rule allows it. It is
-  // the caller's own state, with no count of anyone's Likes, and is shown
-  // by the action it offers: "Like" to an account holding `posts.like`, and
-  // "Withdraw like" for a recorded Like whatever the account's
+  // the caller's own state, apart from the sharing studio's count above,
+  // and is shown by the action it offers: "Like" to an account holding
+  // `posts.like`, and "Withdraw like" for a recorded Like whatever the account's
   // capabilities, while the post is shown. Neither depends on the
   // conversation being visible. A state read that fails offers only a
   // retry of that read, for the post shown: it leaves the post, the
@@ -546,6 +552,11 @@
 
   <section class="mb-8" aria-labelledby="received-post-conversation-heading" data-testid="received-post-conversation">
     <h3 id="received-post-conversation-heading" class="mb-2 text-lg font-semibold">{t('account.received_posts.conversation')}</h3>
+    {#if !withheld && detail.conversation_visible && typeof detail.conversation_like_count === 'number'}
+      <p class="mb-2 text-sm text-fg-muted" data-testid="received-post-conversation-likes" data-count={detail.conversation_like_count}>
+        {t('card.feed.likes', { count: detail.conversation_like_count })}
+      </p>
+    {/if}
     {#if withheld}
       <p class="text-sm text-fg-muted" data-testid="received-post-conversation-withheld">
         {t('account.received_posts.conversation_withheld')}

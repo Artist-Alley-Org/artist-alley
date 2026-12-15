@@ -117,7 +117,12 @@ func (h *Handler) ListReceivedPosts(ctx context.Context, _ openapi.ListReceivedP
 
 // GetReceivedPost returns one received post and, while both its original
 // grant and its current one cover comment scope, the conversation
-// delivered under that grant, from the same read.
+// delivered under that grant, from the same read: its comments and
+// conversation_like_count, the number of distinct origin actors with an
+// active (not undone) conversation Like of this record under its own grant
+// (§16.8). Several active Likes of one actor count once; no actor and no
+// other grant's Like is shown or counted. A view-only answer omits the
+// count, as it shows no comments.
 func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPostRequestObject) (openapi.GetReceivedPostResponseObject, error) {
 	caller := callerRef(ctx)
 	if caller <= 0 {
@@ -152,6 +157,14 @@ func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPo
 			if err := rows.Err(); err != nil {
 				return err
 			}
+			var likes int
+			if err := tx.QueryRow(ctx, `SELECT count(DISTINCT actor_uri)
+				 FROM federation_received_conversation_likes
+				 WHERE received_post_id = $1 AND peer_id = $2 AND grant_activity_uri = $3
+				   AND undone_at IS NULL`, p.id, p.peerID, p.grantURI).Scan(&likes); err != nil {
+				return err
+			}
+			d.ConversationLikeCount = &likes
 		}
 		out = &d
 		return nil

@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -522,4 +523,132 @@ func TestApplyLike_GrantAppliedDuringDispatch(t *testing.T) {
 	if r := f.likeRow(like2.ID); !r.found || !r.undone {
 		t.Fatalf("the Like after its early Undo: %+v", r)
 	}
+}
+
+// countText is conversation_like_count as a failure message shows it.
+func countText(n *int) string {
+	if n == nil {
+		return "omitted"
+	}
+	return strconv.Itoa(*n)
+}
+
+// likeCountRead is the received-post API's answer to caller for id: the
+// status, Cache-Control, whether the conversation is visible and
+// conversation_like_count (nil when the answer omits it).
+func (f *convFx) likeCountRead(caller int64, id uuid.UUID) (code int, cacheControl string, visible bool, count *int) {
+	f.t.Helper()
+	h := &receivedposts.Handler{Service: f.svc}
+	ctx := auth.WithIdentity(context.Background(), &auth.Identity{UserRef: caller})
+	resp, err := h.GetReceivedPost(ctx, openapi.GetReceivedPostRequestObject{Id: id})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	if err := resp.VisitGetReceivedPostResponse(w); err != nil {
+		f.t.Fatal(err)
+	}
+	var out struct {
+		Visible bool `json:"conversation_visible"`
+		Count   *int `json:"conversation_like_count"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, w.Header().Get("Cache-Control"), out.Visible, out.Count
+}
+
+// wantLikeCount fails unless caller's read of id is a no-store 200 with a
+// visible conversation and conversation_like_count n.
+func (f *convFx) wantLikeCount(what string, caller int64, id uuid.UUID, n int) {
+	f.t.Helper()
+	code, cc, visible, count := f.likeCountRead(caller, id)
+	if code != http.StatusOK || cc != "no-store" || !visible || count == nil || *count != n {
+		f.t.Fatalf("%s: %d %q visible %v count %s; want a visible count of %d", what, code, cc, visible, countText(count), n)
+	}
+}
+
+// The read shows conversation_like_count with the conversation, from the
+// same snapshot: the number of distinct origin actors with an active Like of
+// exactly this record under its own grant. Zero is shown; several active
+// Likes of one actor count once; an undone Like is not counted; a Like
+// under another grant of the same post (with its own record), a row naming
+// another grant, and a local user's own Like of the post are never counted.
+// A view-only answer omits the count, and an expired, revoked or retracted
+// grant reads as the same 404 with no count.
+func TestGetReceivedPost_ConversationLikeCount(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	caller := f.commenter()
+	id := f.receivedID()
+	f.wantLikeCount("before any Like", caller, id, 0)
+
+	a1 := f.likeOf(f.grant, f.post, f.alice())
+	a2 := f.likeOf(f.grant, f.post, f.alice())
+	b1 := f.likeOf(f.grant, f.post, f.bob())
+	for _, l := range []*federation.Envelope{a1, a2, b1} {
+		wantApplied(t, "a Like", f.applyLike(l))
+	}
+	f.wantLikeCount("two Likes by alice and one by bob", caller, id, 2)
+
+	// Another live, peer-wide comment grant of the same post, from another
+	// of the peer's users, with its own record: its Like is its own.
+	other := f.origin + "/activities/" + uuid.NewString()
+	f.exec(`INSERT INTO federation_inbound_grants
+		 (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+		 VALUES ($1, $2, $3, 'post', $4, 'comment', 'live')`, f.peerID, other, f.origin+"/users/second-sharer", f.post)
+	var otherID uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO federation_received_posts
+		 (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
+		  comments_enabled, published_at, updated_at, logical_digest)
+		 VALUES ($1, $2, $3, $4, 'Harbour', 'Lighting pass.', 'public', TRUE, now(), now(), 'fixture') RETURNING id`,
+		f.peerID, other, f.post, f.alice()).Scan(&otherID); err != nil {
+		t.Fatal(err)
+	}
+	carol := f.origin + "/users/carol"
+	wantApplied(t, "carol's Like under the other grant", f.applyLike(f.likeOf(other, f.post, carol)))
+	f.wantLikeCount("the other grant's record", caller, otherID, 1)
+	f.wantLikeCount("after a Like under another grant", caller, id, 2)
+	// A row of this record that names another grant is not this grant's.
+	f.exec(`INSERT INTO federation_received_conversation_likes
+		 (received_post_id, peer_id, activity_uri, grant_activity_uri, actor_uri, logical_digest)
+		 VALUES ($1, $2, $3, $4, $5, 'fixture')`, id, f.peerID, f.origin+"/activities/"+uuid.NewString(), other, carol)
+	f.wantLikeCount("with a row naming another grant", caller, id, 2)
+	// The caller's own Like of the received post is not an origin Like.
+	if authorized, recorded, _ := f.like(caller, id); !authorized || !recorded {
+		t.Fatalf("the caller's own Like: authorized %v recorded %v", authorized, recorded)
+	}
+	f.wantLikeCount("after the caller's own Like", caller, id, 2)
+
+	wantApplied(t, "bob's Undo", f.applyUndo(f.undoOf(b1.ID, f.grant, f.bob())))
+	f.wantLikeCount("after bob's Undo", caller, id, 1)
+	wantApplied(t, "alice's first Undo", f.applyUndo(f.undoOf(a1.ID, f.grant, f.alice())))
+	f.wantLikeCount("alice with one Like still active", caller, id, 1)
+	wantApplied(t, "alice's second Undo", f.applyUndo(f.undoOf(a2.ID, f.grant, f.alice())))
+	f.wantLikeCount("after every Undo", caller, id, 0)
+	wantApplied(t, "bob likes again", f.applyLike(f.likeOf(f.grant, f.post, f.bob())))
+	f.wantLikeCount("bob's new Like", caller, id, 1)
+
+	// View scope: the post reads, without its conversation or a count.
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'view' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	if code, cc, visible, count := f.likeCountRead(caller, id); code != http.StatusOK || cc != "no-store" || visible || count != nil {
+		t.Fatalf("after a downgrade to view: %d %q visible %v count %s; want no conversation and no count", code, cc, visible, countText(count))
+	}
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'comment' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	f.wantLikeCount("back at comment scope", caller, id, 1)
+
+	refused := func(what string, rid uuid.UUID) {
+		t.Helper()
+		if code, cc, _, count := f.likeCountRead(caller, rid); code != http.StatusNotFound || cc != "no-store" || count != nil {
+			t.Fatalf("%s: %d %q count %s; want the no-store 404 with no count", what, code, cc, countText(count))
+		}
+	}
+	f.exec(`UPDATE federation_inbound_grants SET expires_at = now() - interval '1 minute' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	refused("after the grant expired", id)
+	f.exec(`UPDATE federation_inbound_grants SET expires_at = NULL WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	f.wantLikeCount("the grant live again", caller, id, 1)
+	if dec := f.decide(f.svc.ApplyPostRetraction, f.retraction(other, f.post, f.alice())); !dec.Applied {
+		t.Fatalf("the retraction under the other grant: %+v", dec)
+	}
+	refused("the other grant's retracted record", otherID)
+	f.wantLikeCount("this record after the other grant's retraction", caller, id, 1)
+	f.endGrant(f.grant)
+	refused("after the grant was revoked", id)
 }

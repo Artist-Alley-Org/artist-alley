@@ -27,8 +27,13 @@
 //     once, a submit for an account no longer signed in is not sent even
 //     before any effect runs, and a late read or a late submission result
 //     for the earlier id or account never writes;
+//   - with a visible conversation, the sharing studio's conversation Like
+//     count (conversation_like_count) is shown in the conversation section,
+//     zero included, as a number with no actor; a view-only answer shows no
+//     count even if it carries the field;
 //   - the caller's own Like state is read from GET .../like after the post
-//     and shown without any count; "Like" (POST .../like) needs posts.like
+//     and shown without any count, apart from the studio's count, which the
+//     caller's Like never changes; "Like" (POST .../like) needs posts.like
 //     and works on a view-only post; a recorded Like can be withdrawn
 //     (DELETE .../like) without posts.like; the new state shows only after
 //     the 204, one action at a time; 404 and 401 clear the post, 403 closes
@@ -858,5 +863,55 @@ describe('/account/received-posts/[id] Like (rendered)', () => {
     await waitFor(() => expect(screen.getByTestId('received-post-conversation-hidden')).toBeTruthy());
     expect(action(c)).toBe('withdraw');
     expect(state.likeAsked).toEqual([ID]);
+  });
+
+  /** The conversation Like count shown, as its data-count, or null when none is. */
+  const originCount = (c: HTMLElement): string | null =>
+    c.querySelector('[data-testid="received-post-conversation-likes"]')?.getAttribute('data-count') ?? null;
+
+  it('a visible conversation shows the studio count in the conversation section, zero included, with no actor', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk', { conversation_like_count: 0 }))]);
+    const c = await shown();
+    const count = screen.getByTestId('received-post-conversation-likes');
+    expect(originCount(c)).toBe('0');
+    expect(count.textContent?.trim()).toBe('card.feed.likes');
+    expect(count.textContent).not.toContain('https://');
+    expect(screen.getByTestId('received-post-conversation').contains(count)).toBe(true);
+    expect(screen.getByTestId('received-post-like').contains(count)).toBe(false);
+    expect(screen.getAllByTestId('received-post-comment').length).toBe(2);
+    expect(action(c)).toBe('like');
+  });
+
+  it('a nonzero studio count stays apart from the caller Like, which never changes it', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk', { conversation_like_count: 3 }))]);
+    state.likeAnswers = [noContent(), noContent()];
+    const c = await shown();
+    expect(originCount(c)).toBe('3');
+    expect(action(c)).toBe('like');
+    await fireEvent.click(screen.getByTestId('received-post-like-submit'));
+    await waitFor(() => expect(action(c)).toBe('withdraw'));
+    expect(originCount(c)).toBe('3');
+    await fireEvent.click(screen.getByTestId('received-post-unlike'));
+    await waitFor(() => expect(action(c)).toBe('like'));
+    expect(originCount(c)).toBe('3');
+    expect(state.likeCalls).toEqual([
+      { method: 'POST', path: LIKE, id: ID },
+      { method: 'DELETE', path: LIKE, id: ID },
+    ]);
+    expect(state.detailAsked).toEqual([ID]);
+    expect(screen.getByTestId('received-post-like').textContent).not.toMatch(/\d/);
+  });
+
+  it('a view-only answer shows no studio count, even with a stale field, and keeps the caller Like', async () => {
+    signIn(bob, liking);
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk', { conversation_visible: false, comments: [], conversation_like_count: 4 }))]);
+    state.like.set(ID, [ok({ liked: true })]);
+    const c = await shown();
+    expect(screen.getByTestId('received-post-conversation-hidden')).toBeTruthy();
+    expect(originCount(c)).toBeNull();
+    expect(screen.getByTestId('received-post-conversation').textContent).not.toMatch(/\d/);
+    expect(action(c)).toBe('withdraw');
   });
 });
