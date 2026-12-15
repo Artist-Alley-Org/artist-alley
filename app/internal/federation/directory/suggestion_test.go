@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,7 @@ import (
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/directory"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
@@ -189,12 +191,25 @@ func TestSuggestedDirectory_ZeroContactUntilAdminSubscribes(t *testing.T) {
 	reg := directory.NewRegistry(pool, logger, regCache)
 	client := rewriteClient(t, logger, srv.URL)
 
-	// What boot does: build the handler and set the configured
-	// suggestion. A trailing slash is normalized away.
-	host := "suggested-" + randHex(t, 4) + ".example"
-	want := "https://" + host
+	// What boot does (internal/http): load the configuration, here with
+	// AA_FEDERATION_DIRECTORY_SUGGESTED_URL unset, build the handler and set
+	// the configured suggestion: the official directory (#1520, #74), whose
+	// every request reaches the counting local fixture above.
+	t.Setenv("AA_SCRAMBLE_KEY", "test-only")
+	t.Setenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", "")
+	if err := os.Unsetenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	const want = "https://directory.artist-alley.org"
+	if cfg.DirectorySuggestedURL != want {
+		t.Fatalf("unset: suggested %q, want the official directory %q", cfg.DirectorySuggestedURL, want)
+	}
 	h := directory.NewAdminHandler(reg, client)
-	if err := h.SetSuggestedURL(want + "/"); err != nil {
+	if err := h.SetSuggestedURL(cfg.DirectorySuggestedURL); err != nil {
 		t.Fatalf("SetSuggestedURL: %v", err)
 	}
 
