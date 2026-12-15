@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -1030,6 +1031,54 @@ func (s *Server) Run(ctx context.Context) error {
 			s.lifecycleCancel()
 		}
 	}()
+	// shutdown is Run's graceful end when the caller cancels ctx: it
+	// stops the HTTP server within 15s, cancels the server lifecycle and
+	// returns nil, or the Shutdown error.
+	shutdown := func() error {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.shutdown.start", slog.Any("cause", ctx.Err()))
+		if err := s.srv.Shutdown(shutdownCtx); err != nil {
+			s.logger.LogAttrs(ctx, slog.LevelError, "http.shutdown.error", slog.Any("err", err))
+			s.lifecycleCancel()
+			return err
+		}
+		s.lifecycleCancel()
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.shutdown.done")
+		return nil
+	}
+	// Bind the HTTP listener before any worker starts (#1520 gate). A
+	// bind failure (the address is already in use) returns here, so no
+	// startup-owned worker is started only to be cancelled. When the
+	// workers started first, Run could return the bind error while they
+	// were still starting, and one could take a pool connection after
+	// Run had returned. The address rule is http.Server.ListenAndServe's:
+	// an empty address means ":http". The bind takes runCtx, so a caller
+	// that cancels ctx while a host name is still resolving ends the bind
+	// at once; Run then ends through shutdown, as it does when ctx is
+	// cancelled after the bind and before the workers start. Serve below
+	// owns the listener and closes it on Shutdown; the deferred Close
+	// covers a return before Serve has taken it (a second Close only
+	// reports an error).
+	s.logger.LogAttrs(ctx, slog.LevelInfo, "http.listen",
+		slog.String("addr", s.cfg.HTTPAddr),
+	)
+	addr := s.srv.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(runCtx, "tcp", addr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return shutdown()
+		}
+		return err
+	}
+	defer ln.Close()
+	if ctx.Err() != nil {
+		return shutdown()
+	}
 	// Start the in-process worker pool first so jobs are draining
 	// before any HTTP traffic enqueues new work. instanceID is just
 	// the hostname for now; once federation lands it'll come from
@@ -1150,10 +1199,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	listenErr := make(chan error, 1)
 	go func() {
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.listen",
-			slog.String("addr", s.cfg.HTTPAddr),
-		)
-		err := s.srv.ListenAndServe()
+		err := s.srv.Serve(ln)
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			listenErr <- err
 			return
@@ -1165,17 +1211,7 @@ func (s *Server) Run(ctx context.Context) error {
 	case err := <-listenErr:
 		return err
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.shutdown.start", slog.Any("cause", ctx.Err()))
-		if err := s.srv.Shutdown(shutdownCtx); err != nil {
-			s.logger.LogAttrs(ctx, slog.LevelError, "http.shutdown.error", slog.Any("err", err))
-			s.lifecycleCancel()
-			return err
-		}
-		s.lifecycleCancel()
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.shutdown.done")
-		return nil
+		return shutdown()
 	}
 }
 

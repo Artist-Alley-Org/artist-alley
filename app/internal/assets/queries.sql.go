@@ -1334,7 +1334,7 @@ func (q *Queries) ListAssetsPage(ctx context.Context, arg ListAssetsPageParams) 
 }
 
 const lockAssetForPreviewState = `-- name: LockAssetForPreviewState :one
-SELECT id FROM assets WHERE id = $1 FOR UPDATE
+SELECT id FROM assets WHERE id = $1 FOR NO KEY UPDATE
 `
 
 // #1639: the second statement of a processing-state transition. The
@@ -1342,6 +1342,14 @@ SELECT id FROM assets WHERE id = $1 FOR UPDATE
 // write, so the write below reads the asset's versions as committed
 // once no replacement can be holding the row; a replacement locks the
 // same row first (LockAssetForReplace).
+//
+// FOR NO KEY UPDATE, not FOR UPDATE (#1520): the transition writes only
+// processing columns, never the asset's key, so it needs no stronger
+// lock. It still excludes a replacement (FOR UPDATE), every other
+// writer and this same lock, but not the FOR KEY SHARE a foreign key
+// check takes: a post update naming this asset as its cover no longer
+// waits for the transition while the transition's derived post write
+// waits for the post (a deadlock, 40P01).
 func (q *Queries) LockAssetForPreviewState(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
 	row := q.db.QueryRow(ctx, lockAssetForPreviewState, id)
 	var id_2 pgtype.UUID

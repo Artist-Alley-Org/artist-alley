@@ -4,12 +4,15 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -227,13 +230,42 @@ func waitCacheListener(t *testing.T, observer *pgxpool.Pool, app string, want in
 	}
 }
 
+// lockedLog is a log sink safe for the concurrent writers a running
+// server has.
+type lockedLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func (l *lockedLog) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.b.Reset()
+}
+
+// workerStartEvent matches the start event Run logs for each worker it
+// starts (jobs.pool.start, inbox.dispatcher.start, ...).
+var workerStartEvent = regexp.MustCompile(`msg=[A-Za-z0-9_.]+\.start\b`)
+
 // Run's error path releases every listener too (#1605 review): when
-// ListenAndServe fails (here, the address is already bound), Run
-// returns, and neither the cache listener (bound to the server's
-// lifecycle) nor the three pool-held federation listeners (bound to the
-// context Run gives its workers) may stay connected. The caller's
-// context is NOT cancelled by the test, so only Run's own exit can end
-// them.
+// the bind fails (here, the address is already bound), Run returns,
+// and neither the cache listener (bound to the server's lifecycle) nor
+// any worker may stay connected. The caller's context is NOT cancelled
+// by the test, so only Run's own exit can end them. Run binds before it
+// starts any worker (#1520 gate), so a failed bind starts none: no
+// worker start event is logged and no pool connection is taken.
 func TestServerRun_ListenErrorReleasesEveryListener(t *testing.T) {
 	pool, app := openServerPool(t)
 	observer := openPoolForSensitivity(t)
@@ -244,8 +276,9 @@ func TestServerRun_ListenErrorReleasesEveryListener(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = busy.Close() })
+	logs := &lockedLog{}
 	s, err := New(config.Config{StorageBackend: "fs", StorageFSRoot: t.TempDir(), HTTPAddr: busy.Addr().String()},
-		slog.New(slog.NewTextHandler(io.Discard, nil)), pool, "test")
+		slog.New(slog.NewTextHandler(logs, nil)), pool, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +287,9 @@ func TestServerRun_ListenErrorReleasesEveryListener(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel() // only after the assertions
+	// Only what Run logs from here on.
+	logs.Reset()
+	acquired := pool.Stat().AcquireCount()
 	var runErr error
 	done := make(chan struct{})
 	go func() { runErr = s.Run(ctx); close(done) }()
@@ -290,5 +326,83 @@ func TestServerRun_ListenErrorReleasesEveryListener(t *testing.T) {
 			t.Fatalf("%d pool connections held after Run returned (sample %d)", n, i)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	// No startup-owned worker ever ran: Run logged its listen attempt and
+	// no worker start event, and nothing took a pool connection from the
+	// moment Run began to the end of the samples above.
+	out := logs.String()
+	if !strings.Contains(out, "msg=http.listen") {
+		t.Fatalf("Run did not log its listen attempt:\n%s", out)
+	}
+	if started := workerStartEvent.FindAllString(out, -1); len(started) != 0 {
+		t.Fatalf("workers started although the bind failed: %v", started)
+	}
+	if n := pool.Stat().AcquireCount() - acquired; n != 0 {
+		t.Fatalf("%d pool acquisitions after Run began, although the bind failed", n)
+	}
+}
+
+// A caller that has already cancelled ctx when Run starts gets Run's
+// graceful end (nil, http.shutdown.done) without any worker: no worker
+// start event is logged, no pool connection is taken, and the server
+// lifecycle (the cache listener) is released. The literal address binds
+// and Run stops right after the bind; the host name may instead end in
+// the bind itself, since the bind takes Run's context. Both end the same.
+func TestServerRun_CancelledStartStartsNoWorker(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:0", "localhost:0"} {
+		t.Run(addr, func(t *testing.T) {
+			pool, app := openServerPool(t)
+			observer := openPoolForSensitivity(t)
+			t.Cleanup(observer.Close)
+			initAtrestForOutboxWiring(t)
+			logs := &lockedLog{}
+			s, err := New(config.Config{StorageBackend: "fs", StorageFSRoot: t.TempDir(), HTTPAddr: addr},
+				slog.New(slog.NewTextHandler(logs, nil)), pool, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Close)
+			waitCacheListener(t, observer, app, 1)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			// Only what Run logs from here on.
+			logs.Reset()
+			acquired := pool.Stat().AcquireCount()
+			var runErr error
+			done := make(chan struct{})
+			go func() { runErr = s.Run(ctx); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("Run did not return on a cancelled start")
+			}
+			if runErr != nil {
+				t.Fatalf("Run returned %v on a cancelled start, want nil (the graceful end)", runErr)
+			}
+			waitCacheListener(t, observer, app, 0)
+			for i := 0; i < 5; i++ {
+				if n := pool.Stat().AcquiredConns(); n != 0 {
+					t.Fatalf("%d pool connections held after a cancelled start (sample %d)", n, i)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			out := logs.String()
+			if !strings.Contains(out, "msg=http.shutdown.done") {
+				t.Fatalf("Run did not end gracefully:\n%s", out)
+			}
+			var started []string
+			for _, e := range workerStartEvent.FindAllString(out, -1) {
+				if e != "msg=http.shutdown.start" { // the graceful end's own event
+					started = append(started, e)
+				}
+			}
+			if len(started) != 0 {
+				t.Fatalf("workers started although ctx was cancelled: %v", started)
+			}
+			if n := pool.Stat().AcquireCount() - acquired; n != 0 {
+				t.Fatalf("%d pool acquisitions after a cancelled start", n)
+			}
+		})
 	}
 }
