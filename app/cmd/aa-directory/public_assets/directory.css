@@ -1,0 +1,245 @@
+/* The directory's public pages (#1520): its home (/) and the guide to adding
+   a server (/join), one stylesheet for both. Palette, type, header and footer
+   follow the Artist Alley brand: warm cream (light) or ink (dark), a
+   burnt-orange accent, Limelight for the wordmark and headings only, a system
+   sans body. The appearance follows the system preference without any
+   script; a visitor's explicit choice (directory-theme.js) sets data-theme on
+   the root element, which wins over it. Every asset is served by this binary. */
+@font-face {
+  font-family: "Limelight";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("/assets/limelight.woff2") format("woff2");
+}
+:root {
+  color-scheme: light;
+  --font-brand: "Limelight", system-ui, sans-serif;
+  --font-body: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --accent: oklch(57.1% 0.161 41);
+  --accent-text: oklch(51% 0.165 40);
+  --btn: oklch(51% 0.165 40);
+  --btn-hover: oklch(45% 0.155 40);
+  --on-accent: oklch(98% 0.01 60);
+  --bg: oklch(96% 0.012 80);
+  --bg-sunken: oklch(93% 0.014 80);
+  --card: oklch(99% 0.008 80);
+  --text: oklch(24% 0.02 60);
+  --text-muted: oklch(42% 0.03 60);
+  --text-faint: oklch(47% 0.03 60);
+  --border: oklch(86% 0.015 80);
+  --border-soft: oklch(90% 0.012 80);
+  --dot-grid: oklch(57.1% 0.161 41 / 0.12);
+  --glow: oklch(66% 0.18 42 / 0.30);
+}
+/* Dark: the system preference unless the visitor chose light, or the
+   visitor's explicit choice. The two blocks hold the same values. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --accent: oklch(69.6% 0.167 42.6);
+    --accent-text: oklch(72% 0.16 43);
+    --btn: oklch(69.6% 0.167 42.6);
+    --btn-hover: oklch(77% 0.145 44);
+    --on-accent: oklch(21% 0.03 40);
+    --bg: oklch(13% 0.015 250);
+    --bg-sunken: oklch(11% 0.014 250);
+    --card: oklch(16% 0.018 250);
+    --text: oklch(96% 0.005 250);
+    --text-muted: oklch(78% 0.02 250);
+    --text-faint: oklch(70% 0.02 250);
+    --border: oklch(30% 0.02 250);
+    --border-soft: oklch(24% 0.018 250);
+    --dot-grid: oklch(69.6% 0.167 42.6 / 0.10);
+    --glow: oklch(66% 0.18 42 / 0.55);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --accent: oklch(69.6% 0.167 42.6);
+  --accent-text: oklch(72% 0.16 43);
+  --btn: oklch(69.6% 0.167 42.6);
+  --btn-hover: oklch(77% 0.145 44);
+  --on-accent: oklch(21% 0.03 40);
+  --bg: oklch(13% 0.015 250);
+  --bg-sunken: oklch(11% 0.014 250);
+  --card: oklch(16% 0.018 250);
+  --text: oklch(96% 0.005 250);
+  --text-muted: oklch(78% 0.02 250);
+  --text-faint: oklch(70% 0.02 250);
+  --border: oklch(30% 0.02 250);
+  --border-soft: oklch(24% 0.018 250);
+  --dot-grid: oklch(69.6% 0.167 42.6 / 0.10);
+  --glow: oklch(66% 0.18 42 / 0.55);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 1rem;
+  line-height: 1.55;
+}
+a { color: var(--accent-text); text-underline-offset: 0.18em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--accent-text); outline-offset: 3px; border-radius: 4px; }
+.wrap { width: 100%; max-width: 1200px; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 2.5rem); }
+.skip-link {
+  position: absolute; left: -999px; top: 0; z-index: 10;
+  background: var(--btn); color: var(--on-accent);
+  padding: 0.6rem 1rem; border-radius: 0 0 8px 0;
+}
+.skip-link:focus { left: 0; }
+
+/* ---------- Header ---------- */
+.site-header { border-bottom: 1px solid var(--border-soft); background: color-mix(in oklch, var(--bg) 82%, transparent); }
+.header-inner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 1.25rem;
+  min-height: 60px; padding-block: 0.55rem;
+}
+.brand {
+  display: inline-flex; align-items: center; gap: 0.6rem; margin-right: auto;
+  color: var(--text); text-decoration: none;
+}
+.brand:hover { color: var(--text); }
+.brand img { width: 32px; height: 32px; flex: none; }
+.brand-word { font-family: var(--font-brand); font-size: 1.25rem; line-height: 1; }
+.nav { order: 3; width: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; }
+.nav a {
+  color: var(--text-muted); text-decoration: none; font-size: 0.95rem; font-weight: 500;
+  padding-block: 0.35rem;
+}
+.nav a:hover, .nav a[aria-current="page"] { color: var(--accent-text); }
+.nav a[aria-current="page"] { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 0.4em; }
+@media (min-width: 40rem) {
+  .nav { order: 0; width: auto; }
+}
+/* The toggle needs its script; without it the page follows the system
+   appearance and shows no control that cannot work. */
+.theme-toggle { display: none; }
+.js .theme-toggle {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 38px; height: 38px; padding: 0;
+  border: 1px solid var(--border); background: var(--card); color: var(--text-muted);
+  border-radius: 10px; cursor: pointer;
+}
+.js .theme-toggle:hover { color: var(--accent-text); border-color: var(--accent); }
+.icon-sun { display: none; }
+.icon-moon { display: inline; }
+:root[data-theme="dark"] .icon-sun { display: inline; }
+:root[data-theme="dark"] .icon-moon { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .icon-sun { display: inline; }
+  :root:not([data-theme="light"]) .icon-moon { display: none; }
+}
+
+/* ---------- Home ---------- */
+main { flex: 1; }
+.hero {
+  position: relative; isolation: isolate; overflow: hidden;
+  padding: clamp(3rem, 8vw, 6.5rem) 0 clamp(3rem, 7vw, 5.5rem);
+}
+.hero::before {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  background-image: radial-gradient(circle, var(--dot-grid) 1px, transparent 1px);
+  background-size: 30px 30px;
+  -webkit-mask-image: radial-gradient(ellipse 75% 65% at 50% 25%, black 25%, transparent 78%);
+  mask-image: radial-gradient(ellipse 75% 65% at 50% 25%, black 25%, transparent 78%);
+}
+.hero::after {
+  content: ""; position: absolute; z-index: -2; width: 560px; height: 560px; top: -240px; left: -140px;
+  border-radius: 50%; background: radial-gradient(circle, var(--glow), transparent 65%); filter: blur(80px); opacity: 0.6;
+}
+.hero-inner { display: grid; gap: clamp(2rem, 5vw, 4rem); align-items: center; }
+@media (min-width: 52rem) {
+  .hero-inner { grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); }
+}
+h1 {
+  margin: 0; font-family: var(--font-brand); font-weight: 400;
+  font-size: clamp(2.4rem, 7vw, 4.75rem); line-height: 1.02; letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.lead { margin: 1.25rem 0 0; max-width: 46ch; font-size: clamp(1.05rem, 1.6vw, 1.25rem); color: var(--text-muted); }
+.actions { margin-top: 2rem; display: flex; flex-wrap: wrap; gap: 0.75rem; }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 44px;
+  padding: 0.7rem 1.35rem; border-radius: 10px; font-weight: 600; text-decoration: none;
+  background: var(--btn); color: var(--on-accent); box-shadow: 0 8px 24px -12px var(--accent);
+}
+.btn:hover { background: var(--btn-hover); color: var(--on-accent); }
+.btn-ghost {
+  background: transparent; color: var(--text); border: 1px solid var(--border); box-shadow: none;
+}
+.btn-ghost:hover { background: var(--card); color: var(--accent-text); border-color: var(--accent); }
+
+.stat-card {
+  background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+  padding: clamp(1.5rem, 4vw, 2.25rem); box-shadow: 0 24px 60px -40px var(--accent);
+}
+.stat { margin: 0; font-size: 1rem; font-weight: 600; }
+.stat-num {
+  display: block; font-size: clamp(3rem, 11vw, 5.5rem); font-weight: 700; line-height: 1;
+  letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--accent-text); overflow-wrap: anywhere;
+}
+.stat-label { display: block; margin-top: 0.75rem; font-size: 1.25rem; }
+.stat-note { margin: 1.25rem 0 0; padding-top: 1.25rem; border-top: 1px solid var(--border-soft); color: var(--text-muted); font-size: 0.95rem; }
+
+/* ---------- Guide (/join) ---------- */
+.guide { padding: clamp(2.5rem, 6vw, 4.5rem) 0 clamp(3rem, 7vw, 5rem); }
+.guide-inner { max-width: 50rem; }
+.guide h2 {
+  margin: 2.5rem 0 0.75rem; font-family: var(--font-brand); font-weight: 400;
+  font-size: clamp(1.5rem, 3.5vw, 2rem); line-height: 1.15;
+}
+.guide p, .guide li { color: var(--text); }
+.guide .lead { color: var(--text-muted); }
+.guide ul, .guide ol { padding-left: 1.4rem; margin: 0.75rem 0 0; }
+.guide li { margin-top: 0.6rem; }
+.guide li::marker { color: var(--accent-text); font-weight: 700; }
+.ui { font-weight: 600; }
+.copy {
+  display: block; margin: 0.5rem 0 0; padding: 0.65rem 0.85rem;
+  background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  font-family: var(--font-mono); font-size: 0.95rem; overflow-wrap: anywhere; user-select: all;
+}
+code { font-family: var(--font-mono); font-size: 0.92em; overflow-wrap: anywhere; }
+.note {
+  margin: 1.25rem 0 0; padding: 1rem 1.15rem; border-left: 3px solid var(--accent);
+  background: var(--card); border-radius: 0 10px 10px 0; color: var(--text-muted);
+}
+
+/* ---------- Footer ---------- */
+/* The marketing footer's structure: the brand column and three link groups
+   in four columns on a wide screen; on a small one the brand spans the row
+   and the groups wrap two to a row. */
+.site-footer {
+  border-top: 1px solid var(--border-soft);
+  background: var(--bg-sunken);
+  padding-top: clamp(2.5rem, 5vw, 4rem);
+}
+.footer-inner {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem 1.5rem; padding-bottom: 2.5rem;
+}
+.footer-brand { grid-column: 1 / -1; }
+@media (min-width: 46rem) {
+  .footer-inner { grid-template-columns: 2fr 1fr 1fr 1fr; }
+  .footer-brand { grid-column: auto; }
+}
+.footer-tagline { margin: 1rem 0 0.5rem; color: var(--text-muted); max-width: 40ch; line-height: 1.55; }
+.footer-os { margin: 0; color: var(--text-faint); font-size: 0.9rem; }
+.footer-col { display: flex; flex-direction: column; gap: 0.6rem; align-items: flex-start; }
+.footer-col h2 {
+  margin: 0 0 0.4rem; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.06em;
+  color: var(--text-faint);
+}
+.footer-col a { color: var(--text-muted); text-decoration: none; font-size: 0.95rem; }
+.footer-col a:hover { color: var(--accent-text); text-decoration: underline; }
+.footer-legal { border-top: 1px solid var(--border-soft); padding-block: 1.25rem 1.75rem; }
+.footer-legal p { margin: 0; color: var(--text-faint); font-size: 0.82rem; }
