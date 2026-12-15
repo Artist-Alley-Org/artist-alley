@@ -149,11 +149,14 @@ type Config struct {
 
 	// DirectorySuggestedURL mirrors AA_FEDERATION_DIRECTORY_SUGGESTED_URL
 	// (#1520, #74): the directory the admin directories page offers as a
-	// one-click subscription. Empty (the default) offers none. Setting it
-	// contacts nothing: the URL is only shown to an admin, and the server
-	// talks to that directory only when an admin subscribes to it. It is
-	// checked with the directory package's subscription URL rule at boot;
-	// a value that fails it is logged and nothing is suggested.
+	// one-click subscription. Unset, it is the official Artist Alley
+	// directory (officialDirectoryURL); set, it is that value trimmed (envStr
+	// keeps an explicit empty value), so an empty or blank value offers none
+	// and another origin is offered instead. Suggesting contacts nothing:
+	// the URL is only shown to an admin, and the server talks to that
+	// directory only when an admin subscribes to it. It is checked with the
+	// directory package's subscription URL rule at boot; a value that fails
+	// it is logged and nothing is suggested.
 	DirectorySuggestedURL string
 
 	// Setup-wizard prefills. Pre-populating these via env makes it
@@ -216,7 +219,7 @@ func Load() (Config, error) {
 
 		UpdateCheckLocked: updateCheckLocked(os.LookupEnv("AA_UPDATE_CHECK")),
 
-		DirectorySuggestedURL: strings.TrimSpace(envStr("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", "")),
+		DirectorySuggestedURL: strings.TrimSpace(envStr("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", officialDirectoryURL)),
 
 		StorageBackend:        envStr("AA_STORAGE_BACKEND", "fs"),
 		StorageFSRoot:         envStr("AA_STORAGE_FS_ROOT", "/var/lib/artist-alley/storage"),
@@ -271,6 +274,12 @@ func updateCheckLocked(v string, ok bool) bool {
 		return true
 	}
 }
+
+// officialDirectoryURL is the official Artist Alley federation directory
+// (#1520), suggested when AA_FEDERATION_DIRECTORY_SUGGESTED_URL is unset.
+// Listing on it stays opt-in: a server is listed only after its admin
+// requests it.
+const officialDirectoryURL = "https://directory.artist-alley.org"
 
 func envStr(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok {

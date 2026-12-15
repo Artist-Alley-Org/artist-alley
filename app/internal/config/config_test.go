@@ -3,7 +3,10 @@
 
 package config
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 // TestUpdateCheckLocked pins the AA_UPDATE_CHECK contract (#1518, ADR
 // 0107): the variable can only lock the update check off. Unset, empty
@@ -67,26 +70,43 @@ func TestLoad_UpdateCheckLocked(t *testing.T) {
 }
 
 // TestLoad_DirectorySuggestedURL pins AA_FEDERATION_DIRECTORY_SUGGESTED_URL
-// (#1520): unset means no suggested directory, and a set value is read as
-// the one place the suggestion comes from, trimmed of surrounding space.
+// (#1520, #74): unset suggests the official directory; set to an empty or
+// blank value suggests none; any other value is the suggestion, trimmed of
+// surrounding space (its URL rule is the directory package's, at boot).
 func TestLoad_DirectorySuggestedURL(t *testing.T) {
 	t.Setenv("AA_DB_PASSWORD", "test-only")
 	t.Setenv("AA_SCRAMBLE_KEY", "test-only")
-
-	c, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	cases := []struct {
+		name  string
+		value string
+		set   bool
+		want  string
+	}{
+		{"unset suggests the official directory", "", false, "https://directory.artist-alley.org"},
+		{"empty suggests none", "", true, ""},
+		{"blank suggests none", " \t ", true, ""},
+		{"a custom origin, trimmed", "  https://directory.example  ", true, "https://directory.example"},
+		{"the official origin, set explicitly", "https://directory.artist-alley.org", true, "https://directory.artist-alley.org"},
+		{"a malformed value is kept for the boot check", "ftp://not-a-directory", true, "ftp://not-a-directory"},
 	}
-	if c.DirectorySuggestedURL != "" {
-		t.Fatalf("unset: DirectorySuggestedURL = %q, want empty (no suggestion by default)", c.DirectorySuggestedURL)
-	}
-
-	t.Setenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", "  https://directory.example  ")
-	c, err = Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if c.DirectorySuggestedURL != "https://directory.example" {
-		t.Fatalf("set: DirectorySuggestedURL = %q, want %q", c.DirectorySuggestedURL, "https://directory.example")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.set {
+				t.Setenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", c.value)
+			} else {
+				// t.Setenv first, so the cleanup restores the variable.
+				t.Setenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", "")
+				if err := os.Unsetenv("AA_FEDERATION_DIRECTORY_SUGGESTED_URL"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c2, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if c2.DirectorySuggestedURL != c.want {
+				t.Fatalf("DirectorySuggestedURL = %q, want %q", c2.DirectorySuggestedURL, c.want)
+			}
+		})
 	}
 }
