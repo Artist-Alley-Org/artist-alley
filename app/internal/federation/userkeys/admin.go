@@ -59,9 +59,9 @@ const (
 
 // RetentionDaysSysconfigKey is the system_config row that holds
 // the default retained_until grace window (in days). NO migration
-// seeds it — a fresh install has no such row, and the fallback is
-// [DefaultRetentionDays] in-binary until an admin writes one via the
-// sysconfig admin UI. (This doc used to name a migration as the
+// seeds it: a fresh install has no such row, and the fallback is
+// [DefaultRetentionDays] (7) in-binary until an admin writes a
+// positive whole number of days via the sysconfig admin UI. (This doc used to name a migration as the
 // source of a default 30; nothing in db/migrations inserts this key.)
 // The rotation primitive reads this before each call so an updated
 // setting takes effect on the next rotation without a restart.
@@ -93,10 +93,11 @@ func NewAdminHandler(
 }
 
 // retentionDays reads the sysconfig override + falls back to
-// DefaultRetentionDays. Returns the resolved value + any
-// transient error from the read; callers fall back to the
-// default on error so a sysconfig outage doesn't block
-// rotation.
+// DefaultRetentionDays: a missing row, a value that is not a JSON
+// whole number, a value of 0 or less, or a failed read all resolve to
+// the default, so a sysconfig outage or a bad setting doesn't block
+// rotation. The resolved value is what the rotation stores and what
+// the response reports.
 func (h *AdminHandler) retentionDays(ctx context.Context) int {
 	var raw []byte
 	err := h.pool.QueryRow(ctx,

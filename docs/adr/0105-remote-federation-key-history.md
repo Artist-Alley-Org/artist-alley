@@ -112,6 +112,18 @@ excerpt: >-
 > use for this release; it does not resolve the rotation acceptance
 > #1581 tracks. O1 itself stays open (see O1 under "Not decided here"),
 > as do O2, O4, O6b and O7 to O9.
+>
+> **Status note (2026-12-14): O7 decided, 7 days.** The owner ruled on
+> O7 on 2026-12-14: the local retention default is 7 days, as ADR 0049
+> Decision 4 says. `userkeys.DefaultRetentionDays` is 7, so a fresh
+> install, or a `federation.user_keys.retained_until_days` value that is
+> missing, unreadable or not a positive whole number, retains a rotated
+> key for 7 days; a positive value still overrides it. Only rotations
+> from now on are affected: each retained key keeps the `retained_until`
+> stored when it was rotated. ADR 0049 carries the matching dated note.
+> This is a policy for this instance's own keys only: peer retention,
+> sender selection (current version only, the O1 note above) and the
+> history ledger are unchanged. O1, O2, O4, O6b, O8 and O9 stay open.
 
 ## Context
 
@@ -235,8 +247,9 @@ Facts that bound the design:
   the document without the member.
 - **Local and remote retention are different questions.** ADR 0049
   Decision 4 says 7 days. The runtime default of
-  `federation.user_keys.retained_until_days` is 30 days
-  (`userkeys.DefaultRetentionDays`). Both govern this instance's own
+  `federation.user_keys.retained_until_days` was 30 days
+  (`userkeys.DefaultRetentionDays`) when this record was written; it is
+  7 days since the O7 ruling (status note of 2026-12-14). Both govern this instance's own
   keys, and each stored `retained_until` is fixed when the key is
   rotated. They say nothing about how long a peer keeps its keys.
 
@@ -1183,9 +1196,11 @@ settled by this record:
     again as a first contact, under a new lifetime. Post-pin rotation
     and refresh remain open.
 - **O7, local key retention.** The 7-day wording of ADR 0049
-  Decision 4 against the 30-day runtime default. This is a separate,
-  unresolved policy for this instance's own keys. This record does not
-  change it, and ADR 0049 stays as accepted.
+  Decision 4 against the 30-day runtime default. Decided by the owner
+  on 2026-12-14: 7 days, for rotations from then on, with a positive
+  setting still overriding it and stored windows unchanged (status note
+  of 2026-12-14). It is a policy for this instance's own keys only, and
+  ADR 0049 stays as accepted.
 - **O8, operator surface.** What an operator sees (ledger counts,
   conflicts, stale listings, dropped observations), and the interim
   wording that tells a rotating user peers may not read their later
@@ -1211,7 +1226,7 @@ settled by this record:
 | Recipient key-id check and selection (O5b) | Yes, accepted 2026-12-04 | None (O5b accepted) | Positive opens for each reference-sealed shape and for encrypted shares and retractions; refusals (`recipient_key_id_mismatch`, `recipient_unresolvable`) with no key lookup, fixed diagnostics and the envelope kept; O5a, version reasons and grant rules unchanged | Select the recipient by an exact canonical `recipient_key_id` before O5a at dispatch, replacing the `to`/`cc` choice; implemented on `dev` (PR #1704) |
 | Mirror attribution | No | O9 | How often a row changes lifetime while holding a key; effect on outbound and forecast readers | A lifetime check on the mirror's readers, or none |
 | Operator surface | No | O8 | Owner approval of the interim rotation wording; which counts help an operator | Read-only ledger counts on the existing admin federation view |
-| Local retention default | Not in this ADR | O7 | Owner ruling on 7 versus 30 days | Dated note on ADR 0049 and, if changed, the constant and setting text |
+| Local retention default | Not in this ADR | None (O7 decided 2026-12-14: 7 days) | Owner ruling on 7 versus 30 days (given) | Dated note on ADR 0049, the constant and the setting text (#1581) |
 
 ## Consequences
 
