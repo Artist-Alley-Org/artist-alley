@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -340,14 +341,25 @@ func seedListings(t *testing.T, st *store.Store, n int) {
 	}
 }
 
+// pageText is the page's visible sentence text: tags removed and runs of
+// whitespace collapsed, so a count reads the same whatever its markup.
+func pageText(body string) string {
+	return strings.Join(strings.Fields(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(body, " ")), " ")
+}
+
+// countHeading matches the page's statistic: the heading that names the
+// exact total and its label.
+var countHeading = regexp.MustCompile(`(?s)<h2 class="stat" id="count">(.*?)</h2>`)
+
 func wantCount(t *testing.T, body string, n int) {
 	t.Helper()
-	want := fmt.Sprintf("<p>%d Artist Alley servers have chosen", n)
+	want := fmt.Sprintf("%s listed servers", groupDigits(n))
 	if n == 1 {
-		want = "<p>1 Artist Alley server has chosen to list itself"
+		want = "1 listed server"
 	}
-	if !strings.Contains(body, want) {
-		t.Fatalf("page does not show %d listed servers:\n%s", n, body)
+	m := countHeading.FindAllStringSubmatch(body, -1)
+	if len(m) != 1 || pageText(m[0][1]) != want {
+		t.Fatalf("page does not show exactly %q:\n%s", want, body)
 	}
 }
 
@@ -359,6 +371,11 @@ func TestRoot_ZeroListings(t *testing.T) {
 	wantCount(t, body, 0)
 	if !strings.Contains(body, "<title>Test Directory</title>") || !strings.Contains(body, `href="/v1/listing"`) {
 		t.Fatalf("page: %s", body)
+	}
+	// The directory's name is the one heading, named once on the page
+	// besides the title and the description.
+	if strings.Count(body, "<h1") != 1 || !strings.Contains(body, "<h1>Test Directory</h1>") || strings.Count(body, "Test Directory") != 3 {
+		t.Fatalf("page does not name the directory once in a single h1:\n%s", body)
 	}
 }
 
@@ -457,4 +474,91 @@ func TestRoot_OtherPathsAreUnchanged(t *testing.T) {
 		}
 	}
 	wantCount(t, rootCount(t, srv), 2)
+}
+
+// The page's look (#1520) is served by this binary alone: each asset has
+// its exact type and bytes, and the page names no other origin and runs no
+// script.
+func TestRoot_PageAssetsAreSelfHosted(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	body := rootCount(t, srv)
+	for _, tc := range []struct{ path, file, contentType string }{
+		{"/assets/artist-alley.svg", "public_assets/artist-alley.svg", "image/svg+xml"},
+		{"/assets/limelight.woff2", "public_assets/limelight.woff2", "font/woff2"},
+		{"/assets/Limelight-OFL.txt", "public_assets/Limelight-OFL.txt", "text/plain; charset=utf-8"},
+	} {
+		if !strings.Contains(body, tc.path) {
+			t.Errorf("page does not use %s", tc.path)
+		}
+		want, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != tc.contentType ||
+			resp.Header.Get("X-Content-Type-Options") != "nosniff" || !bytes.Equal(got, want) {
+			t.Errorf("GET %s: status %d, type %q, nosniff %q, %d bytes (want %d)", tc.path, resp.StatusCode,
+				resp.Header.Get("Content-Type"), resp.Header.Get("X-Content-Type-Options"), len(got), len(want))
+		}
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, nil)
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("POST %s: status %d, want 405", tc.path, resp.StatusCode)
+		}
+	}
+	resp, err := http.Get(srv.URL + "/assets/other.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /assets/other.svg: status %d, want 404", resp.StatusCode)
+	}
+	if strings.Contains(strings.ToLower(body), "<script") || regexp.MustCompile(`(?i)(src|href|url)\s*[=(]\s*["']?(https?:)?//`).MatchString(body) {
+		t.Fatalf("page loads a script or names another origin:\n%s", body)
+	}
+	if !strings.Contains(body, `href="/v1/listing"`) {
+		t.Fatalf("page does not link the signed listing:\n%s", body)
+	}
+}
+
+// The operator's configured name is shown escaped, as before.
+func TestRoot_EscapesTheOperatorName(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	op := cfg.store.GetOperator()
+	op.Name = `<b>"Alley" & Co</b>`
+	if err := cfg.store.SetOperator(op); err != nil {
+		t.Fatal(err)
+	}
+	body := rootCount(t, srv)
+	if strings.Contains(body, "<b>") || !strings.Contains(body, "<title>&lt;b&gt;&#34;Alley&#34; &amp; Co&lt;/b&gt;</title>") ||
+		!strings.Contains(body, "<h1>&lt;b&gt;&#34;Alley&#34; &amp; Co&lt;/b&gt;</h1>") {
+		t.Fatalf("operator name not escaped:\n%s", body)
+	}
+}
+
+// A large count is exact and grouped by thousands.
+func TestRoot_LargeCountIsGrouped(t *testing.T) {
+	for n, want := range map[int]string{0: "0", 7: "7", 999: "999", 1000: "1,000", 12345: "12,345", 1234567: "1,234,567", -1000: "-1,000"} {
+		if got := groupDigits(n); got != want {
+			t.Errorf("groupDigits(%d) = %q, want %q", n, got, want)
+		}
+	}
+	var b bytes.Buffer
+	if err := rootPage.Execute(&b, struct {
+		Name  string
+		Count int
+	}{"Test Directory", 1234567}); err != nil {
+		t.Fatal(err)
+	}
+	wantCount(t, b.String(), 1234567)
 }
