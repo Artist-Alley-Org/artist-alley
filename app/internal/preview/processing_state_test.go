@@ -365,7 +365,8 @@ func psfPins(t *testing.T, pool *pgxpool.Pool, id uuid.UUID) int {
 }
 
 // holdTransition opens what setProcessingState's first two statements
-// leave behind: the claim row held FOR SHARE and the asset row FOR UPDATE.
+// leave behind: the claim row held FOR SHARE and the asset row FOR NO KEY
+// UPDATE.
 func holdTransition(t *testing.T, pool *pgxpool.Pool, c *jobs.Claim, id uuid.UUID) (pgx.Tx, assets.LockPreviewJobClaimParams) {
 	t.Helper()
 	f, _ := c.Fence()
@@ -394,6 +395,93 @@ func readyUnder(tx pgx.Tx, t *testing.T, id uuid.UUID, p dispatch.Payload, claim
 		t.Fatalf("write under the held claim: %v", err)
 	}
 	return n
+}
+
+// The transition's asset lock (#1520) is FOR NO KEY UPDATE: an ordinary
+// reference to the asset (the FOR KEY SHARE a foreign key check takes, as
+// a post update naming it as its cover does) neither waits for a held
+// transition nor stops its write, so the two cannot deadlock; a
+// replacement's lock, another transition's lock and an ordinary write of
+// the asset still wait for it, as Postgres reports (pg_blocking_pids), and
+// go on once it ends.
+func TestSetProcessingState_TheAssetLockAdmitsAReferenceAndExcludesWriters(t *testing.T) {
+	rig := newPreviewTestRig(t)
+	q := newPSFQueue(t, rig.pool)
+	id, p := psfAsset(t, rig, "png", []byte("x"))
+	c := q.claim(t, "w1", q.enqueue(t, p))
+	ctx := t.Context()
+
+	t.Run("an ordinary reference to the asset does not wait", func(t *testing.T) {
+		tx, claim := holdTransition(t, rig.pool, c, id)
+		ref, err := rig.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ref.Rollback(context.Background()) }()
+		// Defensive: a reference that had to wait for the held lock fails
+		// here instead of hanging the test.
+		if _, err := ref.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ref.Exec(ctx, `SELECT 1 FROM assets WHERE id = $1 FOR KEY SHARE`, id); err != nil {
+			t.Fatalf("the foreign key check's lock waited for the transition: %v", err)
+		}
+		if _, err := ref.Exec(ctx, `INSERT INTO extraction_failure (asset_id, format, error_kind, message)
+			 VALUES ($1, 'png', 'validation', 'processing-state lock test')`, id); err != nil {
+			t.Fatalf("a row referencing the asset could not be written under the held transition: %v", err)
+		}
+		// With the reference still open, the transition's own write lands.
+		if n := readyUnder(tx, t, id, p, claim); n != 1 {
+			t.Fatalf("the transition's write under an open reference matched %d rows", n)
+		}
+		_ = ref.Rollback(ctx)
+		_ = tx.Rollback(ctx)
+	})
+
+	for _, w := range []struct {
+		name string
+		run  func(context.Context) error
+	}{
+		{"a replacement's lock", func(ctx context.Context) error {
+			tx, err := rig.pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			_, err = assets.New(tx).LockAssetForReplace(ctx, pgtype.UUID{Bytes: id, Valid: true})
+			return err
+		}},
+		{"another transition's lock", func(ctx context.Context) error {
+			tx, err := rig.pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			_, err = assets.New(tx).LockAssetForPreviewState(ctx, pgtype.UUID{Bytes: id, Valid: true})
+			return err
+		}},
+		{"an ordinary write of the asset", func(ctx context.Context) error {
+			_, err := rig.pool.Exec(ctx, `UPDATE assets SET updated_at = updated_at WHERE id = $1`, id)
+			return err
+		}},
+	} {
+		t.Run(w.name+" waits for the held transition", func(t *testing.T) {
+			tx, _ := holdTransition(t, rig.pool, c, id)
+			holder := backendPID(t, tx)
+			done := make(chan error, 1)
+			go func() { done <- w.run(context.Background()) }()
+			waiter := waitBlockedBy(t, rig.pool, holder)
+			if !stillBlockedBy(t, rig.pool, waiter, holder) {
+				t.Fatalf("%s stopped waiting while the transition still held the asset", w.name)
+			}
+			if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("%s after the transition ended: %v", w.name, err)
+			}
+		})
+	}
 }
 
 // Nothing that changes the job row can land between a transition's claim
