@@ -14,7 +14,11 @@
 // with that grant's aa:Share as aa:audience; B stores it against exactly
 // that grant's received post, from that actor. The user then unlikes it
 // through A's real DELETE /posts/{id}/like: A sends the Undo naming that
-// Like under the same aa:audience, and B marks it undone.
+// Like under the same aa:audience, and B marks it undone. B's own
+// authenticated read (GET /federation/received-posts/{id}, no-store) shows
+// conversation_like_count 0 before the Like, 1 once it is stored and 0
+// again after the Undo; a second post A shares with B peer-wide at view
+// scope reads without its conversation and without the count.
 //
 // TestTwoStack_ConversationLikeNeedsTheSnapshot: the post has comments
 // off (A's real PATCH) when it is granted to B at comment scope, so B
@@ -31,8 +35,10 @@ package twostack_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -75,6 +81,11 @@ func TestTwoStack_ConversationLikeAndUndo(t *testing.T) {
 	if err := c.a.pool.QueryRow(ctx, `SELECT $1::text || '/users/' || username FROM "user" WHERE ref = $2`, c.a.url, c.a.admin).Scan(&actor); err != nil {
 		t.Fatal(err)
 	}
+	peerAonB := c.peerID(c.b, c.a)
+	receivedID := receivedPostOnB(t, c, peerAonB, c.a.url+"/posts/"+post.String())
+	if visible, count := likeCountOnB(t, c, receivedID); !visible || count == nil || *count != 0 {
+		t.Fatalf("B's read before the Like: visible %v, count %s; want a visible 0", visible, countText(count))
+	}
 
 	for i := 0; i < 2; i++ { // a repeated like records nothing more
 		if st := c.api(c.a, http.MethodPost, "/posts/"+post.String()+"/like", nil, nil); st != http.StatusNoContent {
@@ -102,6 +113,9 @@ func TestTwoStack_ConversationLikeAndUndo(t *testing.T) {
 	if r, _ := read(); r.grant != grant || r.actor != actor {
 		t.Fatalf("B stored the Like under %q from %q; want %s from %s", r.grant, r.actor, grant, actor)
 	}
+	if visible, count := likeCountOnB(t, c, receivedID); !visible || count == nil || *count != 1 {
+		t.Fatalf("B's read after the Like: visible %v, count %s; want 1", visible, countText(count))
+	}
 
 	if st := c.api(c.a, http.MethodDelete, "/posts/"+post.String()+"/like", nil, nil); st != http.StatusNoContent {
 		t.Fatalf("DELETE like on A: %d", st)
@@ -116,6 +130,9 @@ func TestTwoStack_ConversationLikeAndUndo(t *testing.T) {
 	if err := c.b.pool.QueryRow(ctx, `SELECT COALESCE(undo_activity_uri, '') FROM federation_received_conversation_likes WHERE activity_uri = $1`,
 		like).Scan(&by); err != nil || by != undo {
 		t.Fatalf("B's Like undone by %q (%v); want %s", by, err, undo)
+	}
+	if visible, count := likeCountOnB(t, c, receivedID); !visible || count == nil || *count != 0 {
+		t.Fatalf("B's read after the Undo: visible %v, count %s; want 0", visible, countText(count))
 	}
 	// What B received under the grant: the Like of the post and the Undo of
 	// the Like, aa:audience the grant, nothing of A's local record.
@@ -135,6 +152,47 @@ func TestTwoStack_ConversationLikeAndUndo(t *testing.T) {
 			t.Fatalf("%s received under %q of %q (local members %v)", id, audience, object, local)
 		}
 	}
+
+	// A live peer-wide view grant: B reads the post without its
+	// conversation, and the count is omitted, not zero.
+	viewPost := publicPostOnA(t, c)
+	shareOnA(t, c, viewPost, peerBonA, "view")
+	viewReceived := receivedPostOnB(t, c, peerAonB, c.a.url+"/posts/"+viewPost.String())
+	if n := c.countRows(c.b, `SELECT count(*) FROM federation_received_posts rp JOIN federation_inbound_grants g
+		 ON g.peer_id = rp.peer_id AND g.grant_activity_uri = rp.grant_activity_uri
+		 WHERE rp.id = $1 AND g.state = 'live' AND g.scope = 'view' AND g.target_user_uri IS NULL`, viewReceived); n != 1 {
+		t.Fatalf("B's view-only snapshot is under %d live peer-wide view grants, want 1", n)
+	}
+	if visible, count := likeCountOnB(t, c, viewReceived); visible || count != nil {
+		t.Fatalf("B's read under the view grant: visible %v, count %s; want no conversation and no count", visible, countText(count))
+	}
+}
+
+// countText is conversation_like_count as a failure message shows it.
+func countText(n *int) string {
+	if n == nil {
+		return "omitted"
+	}
+	return strconv.Itoa(*n)
+}
+
+// likeCountOnB is B's admin's read of received post id through B's real
+// API: whether its conversation is visible and conversation_like_count, nil
+// when the answer omits it. The answer must be a no-store 200.
+func likeCountOnB(t *testing.T, c *cluster, id uuid.UUID) (bool, *int) {
+	t.Helper()
+	st, raw, cc := getOnBAs(t, c, c.b.token, "/federation/received-posts/"+id.String())
+	if st != http.StatusOK || cc != "no-store" {
+		t.Fatalf("B's read of %s: %d, Cache-Control %q: %s", id, st, cc, raw)
+	}
+	var out struct {
+		Visible bool `json:"conversation_visible"`
+		Count   *int `json:"conversation_like_count"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("B's read of %s: %v: %s", id, err, raw)
+	}
+	return out.Visible, out.Count
 }
 
 // likeOnA likes post through A's real API and returns the Like A recorded

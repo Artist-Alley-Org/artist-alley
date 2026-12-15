@@ -924,11 +924,15 @@ paths:
       summary: One received post and its received conversation (#1608, proposed)
       description: |
         The snapshot under the rule of `listReceivedPosts`, and the
-        comments and replies the peer sent under that same grant. The
-        conversation is returned only while the effective grant is at
-        `comment` scope or above: after a downgrade to `view` it is empty
-        and `conversation_visible` is false. Anything the caller may not
-        read is the same 404. Every answer is `Cache-Control: no-store`.
+        comments and replies the peer sent under that same grant, with
+        `conversation_like_count`: the number of distinct actors of that
+        peer with an active (not undone) `Like` of the post under that same
+        grant. The conversation and the count are returned only while both
+        the grant the post arrived under and the grant in effect now allow
+        commenting (`comment` scope or above): when either is at `view`,
+        `comments` is empty, `conversation_visible` is false and the count
+        is omitted. Anything the caller may not read is the same 404. Every
+        answer is `Cache-Control: no-store`.
       tags: [federation, account]
       security:
         - cookieAuth: []
@@ -24054,6 +24058,20 @@ components:
         comments:
           type: array
           items: { $ref: "#/components/schemas/ReceivedPostComment" }
+        conversation_like_count:
+          type: integer
+          minimum: 0
+          description: |
+            Present exactly when `conversation_visible` is true (both the
+            grant the post arrived under and the grant in effect now allow
+            commenting), zero included; omitted otherwise. The number of
+            distinct actors of the peer that shared the post with an active
+            (not undone) `Like` of it delivered under this record's own
+            grant: several active `Like`s of one actor count once, and a
+            `Like` under another grant, from another peer, or by a local
+            user (the caller's own `Like` included) is never counted. Only
+            the number is returned, and the received-post page shows it
+            without naming any actor.
     ReceivedPostCommentCreate:
       type: object
       required: [body]
