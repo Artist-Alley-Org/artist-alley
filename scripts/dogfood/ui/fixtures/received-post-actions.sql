@@ -16,6 +16,13 @@
 -- record also shows one comment the peer delivered under her grant (a
 -- received comment and its association with her record and grant), the
 -- parent her Reply names; rpa_bob's view record shows no conversation.
+-- Last, one complete public received asset from the same peer, with a
+-- named direct asset grant to rpa_alice and one to rpa_bob (rpa_carol has
+-- none). Its URI is the canonical form, the asset's fixed UUID under
+-- /assets/, and origin_asset_id is that same UUID. Its record carries a
+-- verified, pinned original row and the normal view fields, enough for
+-- the received-asset page and its Like (#1608). It is synthetic, for the UI only: no bytes are stored or
+-- transferred (the real transfer is proven by the two-instance gate).
 BEGIN;
 
 INSERT INTO "user" (username, fullname, approved) VALUES
@@ -64,5 +71,51 @@ INSERT INTO federation_received_comment_associations (comment_id, received_post_
 SELECT c.id, c.received_post_id, c.grant_activity_uri, c.content
   FROM federation_received_post_comments c
  WHERE c.activity_uri = 'https://received-post-actions.invalid/activities/comment-owner-1';
+
+INSERT INTO federation_inbound_grants
+  (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state, target_user_uri, recipient_user_ref)
+SELECT p.id, 'https://received-post-actions.invalid/activities/share-asset-' || g.who,
+       'https://received-post-actions.invalid/users/owner', 'asset',
+       'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80', 'view', 'live',
+       'http://app.aa:8080/users/rpa_' || g.who, u.ref
+  FROM federation_peers p
+  CROSS JOIN (VALUES ('alice'), ('bob')) AS g(who)
+  JOIN "user" u ON u.username = 'rpa_' || g.who
+ WHERE p.instance_url = 'https://received-post-actions.invalid';
+
+INSERT INTO storage_objects (hash, size_bytes, content_type, backend)
+VALUES (repeat('ab', 32), 4096, 'image/png', 'fs');
+
+INSERT INTO federation_received_assets
+  (peer_id, activity_uri, actor_uri, origin_asset_uri, origin_asset_id, version_uri, version_number,
+   file_set_sha256, record, sensitivity, signer_key_id)
+SELECT p.id, 'https://received-post-actions.invalid/activities/announce-harbour-print',
+       'https://received-post-actions.invalid/users/owner',
+       'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80', '5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80'::uuid,
+       'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80/versions/1', 1, repeat('0', 64),
+       jsonb_build_object('id', 'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80',
+                          'description', jsonb_build_object('title', 'Harbour print (synthetic fixture)')),
+       'public', 'received-post-actions.invalid#main-key'
+  FROM federation_peers p
+ WHERE p.instance_url = 'https://received-post-actions.invalid';
+
+INSERT INTO federation_received_asset_files
+  (received_asset_id, position, role, object_hash, size_bytes, checksums, declared_media_type, declared_original_filename,
+   state, verified_at, detected_media_type, detected_by)
+SELECT r.id, 0, 'original', repeat('ab', 32), 4096, '[]'::jsonb, 'image/png', 'harbour-print.png',
+       'verified', now(), 'image/png', 'net/http.DetectContentType'
+  FROM federation_received_assets r
+ WHERE r.origin_asset_uri = 'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80';
+
+INSERT INTO storage_pins (object_hash, pin_subject_type, pin_subject_id)
+SELECT repeat('ab', 32), 'federation_received_asset', r.id::text
+  FROM federation_received_assets r
+ WHERE r.origin_asset_uri = 'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80';
+
+UPDATE federation_received_assets r
+   SET state = 'complete', completed_at = now(),
+       authorizing_grant_id = (SELECT g.id FROM federation_inbound_grants g
+                                WHERE g.grant_activity_uri = 'https://received-post-actions.invalid/activities/share-asset-alice')
+ WHERE r.origin_asset_uri = 'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80';
 
 COMMIT;

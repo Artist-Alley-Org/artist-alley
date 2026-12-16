@@ -30,8 +30,45 @@
   // declared details, which are then labelled as the original record's,
   // with that record's own activity and actor. It is part of `detail`, so
   // it disappears with the record, and it never selects files.
+  //
+  // The caller's own Like of the asset (#1608; GET, POST and DELETE
+  // /federation/received-assets/{id}/like) is read after the record, for the
+  // same id and signed-in account, and only once the record was shown: the
+  // server reads the Like state only while the record is viewable. It is
+  // the caller's own state, never a count, shown by the one action it
+  // offers: "Like" to an account holding `posts.like`, and "Withdraw like"
+  // for a recorded Like whatever the account's capabilities, while the
+  // record is shown. The page shows the new state only after the 204 and
+  // says the Like or its withdrawal is RECORDED here, not that it arrived.
+  // One Like action at a time. A Like refused 404 hides the record at once
+  // and reads it again (a withdrawal then shows its notice, a refusal "not
+  // available"); a 401 hides it; a 403 closes the Like action and reads
+  // the state again; any other failure reads the state again. A state read
+  // that fails offers only a retry of that read, and never a guessed state.
+  // A state read answered 404 (the record not viewable any more) drops the
+  // record at once and reads it again, once: a withdrawal then shows its
+  // notice, a refusal "not available", and a record viewable again its
+  // current details, with its state read once more and no action unless
+  // that read answers; a second 404 leaves the details with no action and
+  // reads nothing more. A withdrawal's 204 says nothing about whether the
+  // record is still viewable (it is answered even after the grant ended), so
+  // the record is read again, hidden meanwhile, and the withdrawn notice is
+  // shown only once that read and the state read answer for it. That bound
+  // of one reread belongs to one chain of reads: the page's own read, a
+  // retry the user asks for, and the state read after a Like action each
+  // start their own, so an earlier reread (a completed withdrawal's, say)
+  // never stops a later 404 from being checked against the record.
+  //
+  // Every read and action is bound to the id and the signed-in account it
+  // started for: a change of either clears what was shown at once, an
+  // action for a stale id or account is not sent, and a late answer for an
+  // earlier id or account is dropped. With no signed-in account (signed
+  // out, or between two accounts) nothing is read and nothing of a record
+  // is shown.
   import { untrack } from 'svelte';
   import { api } from '$api/client';
+  import type { components } from '$api/schema';
+  import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
   import ReceivedMetadata from '$lib/received/ReceivedMetadata.svelte';
   import {
@@ -43,6 +80,8 @@
     type ReceivedAssetWithdrawal,
   } from '$lib/received/received';
 
+  type LikeState = components['schemas']['PostLikeState'];
+
   let { id }: { id: string } = $props();
 
   let detail = $state<ReceivedAssetDetail | null>(null);
@@ -51,29 +90,111 @@
   let withdrawn = $state<ReceivedAssetWithdrawal | null>(null);
   let error = $state<string | null>(null);
 
-  // The newest request's number; a response from any other is dropped.
+  // The caller's own Like state for the shown record: known only after its
+  // read answered 200 for this id and account.
+  let liked = $state(false);
+  let likeLoaded = $state(false);
+  let likeLoadFailed = $state(false);
+  let likeBusy = $state(false);
+  let likeNotice = $state<'liked' | 'withdrawn' | null>(null);
+  let likeError = $state<string | null>(null);
+  // Set by a 403 on Like: the account can no longer like, so the action
+  // stays closed until the record is read afresh.
+  let likeRefused = $state(false);
+  // Set synchronously when a Like action starts.
+  let likeInFlight = false;
+  // A retry of a failed Like state read is running; set synchronously with
+  // likeReading, so a second retry is not started.
+  let likeRetrying = $state(false);
+  let likeReading = false;
+
+  // The id and account the shown record was read for.
+  let loadedId: string | null = null;
+  let loadedViewer: number | null = null;
+
+  // The current view's number: bumped by every (re)load and every change of
+  // id or account; a response for any other is dropped.
   let seq = 0;
+
+  function currentViewer(): number | null {
+    return auth.user?.ref ?? null;
+  }
+
+  /** Whether an answer for view `mine`, id `want` and account `who` may still write. */
+  function isCurrent(mine: number, want: string, who: number | null): boolean {
+    return mine === seq && want === id && who === currentViewer();
+  }
+
+  /** isCurrent, and the record it was for is still the one shown. */
+  function stillShown(mine: number, want: string, who: number | null): boolean {
+    return isCurrent(mine, want, who) && loadedId === want && loadedViewer === who && detail !== null;
+  }
+
+  const viewer = $derived(auth.user?.ref ?? null);
 
   $effect(() => {
     const want = id;
-    untrack(() => void load(want));
+    const who = viewer;
+    untrack(() => void load(want, who));
     return () => {
       seq++;
     };
   });
 
-  async function load(want: string): Promise<void> {
+  /** Keep nothing of the caller's Like state. */
+  function clearLike(): void {
+    liked = false;
+    likeLoaded = false;
+    likeLoadFailed = false;
+    likeNotice = null;
+    likeError = null;
+    likeRefused = false;
+  }
+
+  /**
+   * How a read of the record continues: mayRecheck, whether a Like state
+   * answered 404 may read the record again once; notice, the Like notice to
+   * show once the record and its state both answered for this read.
+   */
+  type ReadOptions = { mayRecheck: boolean; notice: 'liked' | 'withdrawn' | null };
+  const firstRead: ReadOptions = { mayRecheck: true, notice: null };
+  // The state read after a Like action answered 403 or failed: a new chain,
+  // with its own one reread of the record.
+  const afterAction: ReadOptions = { mayRecheck: true, notice: null };
+
+  // The notice a read of the record was made to show and has not shown yet
+  // (its state read failed): a retry of that state read shows it once the
+  // read answers. Cleared once shown and when a Like action starts; only
+  // the notice carries over, never the bound of the read that set it.
+  let pendingNotice: 'liked' | 'withdrawn' | null = null;
+
+  /** Drop everything shown, then read record `want` for account `who`. */
+  async function load(want: string, who: number | null, opts: ReadOptions = firstRead): Promise<void> {
     const mine = ++seq;
     detail = null;
+    loadedId = null;
+    loadedViewer = null;
     missing = false;
     withdrawn = null;
     error = null;
+    clearLike();
+    likeBusy = false;
+    likeInFlight = false;
+    likeRetrying = false;
+    likeReading = false;
+    pendingNotice = opts.notice;
+    if (who === null) {
+      // No signed-in account: no record is read or shown.
+      missing = true;
+      loading = false;
+      return;
+    }
     loading = true;
     try {
       const r = await api.GET('/federation/received-assets/{id}', {
         params: { path: { id: want } },
       });
-      if (mine !== seq) return;
+      if (!isCurrent(mine, want, who)) return;
       if (r.response?.status === 404) {
         missing = true;
         return;
@@ -87,13 +208,162 @@
         return;
       }
       detail = r.data as ReceivedAssetDetail;
+      loadedId = want;
+      loadedViewer = who;
+      void loadLike(want, who, mine, opts);
     } catch (e) {
-      if (mine !== seq) return;
+      if (!isCurrent(mine, want, who)) return;
       error = e instanceof Error ? e.message : t('common.failed_to_load');
     } finally {
-      if (mine === seq) loading = false;
+      if (isCurrent(mine, want, who)) loading = false;
     }
   }
+
+  /** The record is no longer viewable by this account: show nothing of it. */
+  function hideRecord(): void {
+    detail = null;
+    loadedId = null;
+    loadedViewer = null;
+    clearLike();
+    missing = true;
+  }
+
+  /**
+   * Read the caller's own Like state for the shown record. A 404 drops the
+   * record and reads it again once (opts.mayRecheck), or else leaves the
+   * details with no action; a 401 hides the record; any other failure
+   * leaves the state unknown, with only a retry offered. opts.notice is
+   * shown once the state answered.
+   */
+  async function loadLike(want: string, who: number, mine: number, opts: ReadOptions): Promise<void> {
+    try {
+      const r = await api.GET('/federation/received-assets/{id}/like', {
+        params: { path: { id: want } },
+      });
+      if (!stillShown(mine, want, who)) return;
+      const status = r.response?.status;
+      if (status === 401) {
+        hideRecord();
+        return;
+      }
+      if (status === 404) {
+        if (opts.mayRecheck) {
+          // The record changed since it was read: drop it and read it once more.
+          void load(want, who, { mayRecheck: false, notice: null });
+        } else {
+          // Already read again: keep its details, offer no action, read nothing more.
+          clearLike();
+        }
+        return;
+      }
+      if (status !== 200 || !r.data) {
+        likeUnknown();
+        return;
+      }
+      liked = (r.data as LikeState).liked === true;
+      likeLoaded = true;
+      likeLoadFailed = false;
+      likeNotice = opts.notice;
+      pendingNotice = null;
+    } catch {
+      if (stillShown(mine, want, who)) likeUnknown();
+    }
+  }
+
+  /** The caller's Like state could not be read: offer no Like action. */
+  function likeUnknown(): void {
+    liked = false;
+    likeLoaded = false;
+    likeLoadFailed = true;
+  }
+
+  /** Read the Like state again after a failed read, for the record shown; nothing else. */
+  async function retryLike(): Promise<void> {
+    if (likeReading || likeInFlight) return;
+    const want = id;
+    const who = currentViewer();
+    if (who === null || detail === null || loadedId !== want || loadedViewer !== who) return;
+    const mine = seq;
+    likeReading = true;
+    likeRetrying = true;
+    try {
+      // A retry the user asks for is a new chain of reads: one reread of the
+      // record allowed, whatever an earlier read already used.
+      await loadLike(want, who, mine, { mayRecheck: true, notice: pendingNotice });
+    } finally {
+      if (isCurrent(mine, want, who)) {
+        likeReading = false;
+        likeRetrying = false;
+      }
+    }
+  }
+
+  const canLike = $derived(auth.user !== null && auth.can('posts.like') && !likeRefused);
+
+  /** Like the shown record's asset, or withdraw the caller's recorded Like of it. */
+  async function toggleLike(): Promise<void> {
+    if (likeInFlight || !likeLoaded) return;
+    const want = id;
+    const who = currentViewer();
+    // Only for the record shown, as read for this id and this account.
+    if (who === null || detail === null || loadedId !== want || loadedViewer !== who) return;
+    const withdraw = liked;
+    // A new Like needs the capability now; a recorded Like can always be withdrawn.
+    if (!withdraw && !(auth.user !== null && auth.can('posts.like') && !likeRefused)) return;
+    likeInFlight = true;
+    likeBusy = true;
+    likeNotice = null;
+    likeError = null;
+    pendingNotice = null;
+    const mine = seq;
+    const params = { params: { path: { id: want } } };
+    try {
+      const r = withdraw
+        ? await api.DELETE('/federation/received-assets/{id}/like', params)
+        : await api.POST('/federation/received-assets/{id}/like', params);
+      if (!stillShown(mine, want, who)) return;
+      const status = r.response?.status;
+      if (status === 204 && withdraw) {
+        // Answered whether or not the record is still viewable: read it again
+        // (hidden meanwhile) before showing it, its state or the notice.
+        void load(want, who, { mayRecheck: false, notice: 'withdrawn' });
+        return;
+      }
+      if (status === 204) {
+        liked = true;
+        likeNotice = 'liked';
+        return;
+      }
+      if (status === 404) {
+        // Not viewable any more: nothing stale stays shown, and the record
+        // is read again once (a withdrawal shows its notice, a refusal "not
+        // available").
+        void load(want, who, { mayRecheck: false, notice: null });
+        return;
+      }
+      if (status === 401) {
+        hideRecord();
+        return;
+      }
+      if (status === 403) {
+        likeRefused = true;
+      } else {
+        likeError = t('account.received_posts.like_failed');
+      }
+      await loadLike(want, who, mine, afterAction);
+    } catch {
+      if (!stillShown(mine, want, who)) return;
+      likeError = t('account.received_posts.like_failed');
+      await loadLike(want, who, mine, afterAction);
+    } finally {
+      if (isCurrent(mine, want, who)) {
+        likeInFlight = false;
+        likeBusy = false;
+      }
+    }
+  }
+
+  const likeShown = $derived(likeLoadFailed || (likeLoaded && (liked || canLike || likeRefused || likeNotice !== null)));
 
   function stateLabel(state: string): string {
     switch (state) {
@@ -175,6 +445,63 @@
       </p>
     {/if}
   </div>
+
+  {#if likeShown}
+    <section class="mb-6" aria-labelledby="received-like-heading" aria-busy={likeBusy} data-testid="received-like">
+      <h3 id="received-like-heading" class="mb-2 text-lg font-semibold">{t('account.received_posts.like_heading')}</h3>
+      {#if likeLoadFailed}
+        <p role="alert" class="mb-2 text-sm text-fg-muted" data-testid="received-like-unknown">
+          {t('account.received.like_state_failed')}
+        </p>
+        <button
+          type="button"
+          class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover disabled:opacity-50"
+          disabled={likeRetrying}
+          aria-busy={likeRetrying}
+          onclick={retryLike}
+          data-testid="received-like-retry"
+        >
+          {likeRetrying ? t('common.loading') : t('account.received_posts.like_retry')}
+        </button>
+      {:else}
+        {#if liked}
+          <button
+            type="button"
+            class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
+            disabled={likeBusy}
+            onclick={toggleLike}
+            data-testid="received-unlike"
+          >
+            {likeBusy ? t('account.received_posts.like_sending') : t('account.received_posts.unlike_submit')}
+          </button>
+        {:else if canLike}
+          <button
+            type="button"
+            class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
+            disabled={likeBusy}
+            onclick={toggleLike}
+            data-testid="received-like-submit"
+          >
+            {likeBusy ? t('account.received_posts.like_sending') : t('account.received_posts.like_submit')}
+          </button>
+        {:else if likeRefused}
+          <p role="status" class="text-sm text-fg-muted" data-testid="received-like-refused">
+            {t('account.received.like_refused')}
+          </p>
+        {/if}
+        {#if likeNotice}
+          <p role="status" class="mt-3 rounded border border-border px-3 py-2 text-sm" data-testid="received-like-notice" data-notice={likeNotice}>
+            {likeNotice === 'liked' ? t('account.received.like_recorded') : t('account.received.like_withdrawn')}
+          </p>
+        {/if}
+        {#if likeError}
+          <p role="alert" class="mt-3 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger" data-testid="received-like-error">
+            {likeError}
+          </p>
+        {/if}
+      {/if}
+    </section>
+  {/if}
 
   <h3 class="mb-1 text-lg font-semibold">{t('account.received.files')}</h3>
   <p class="mb-2 text-xs text-fg-muted">{t('account.received.files_note')}</p>

@@ -22,7 +22,8 @@
 #   2. starts app and postgres, waits for the migrations and /healthz, and
 #      loads ui/fixtures/received-post-actions.sql into that database only:
 #      three synthetic local accounts and two received posts from a reserved
-#      .invalid peer, each bound to one account;
+#      .invalid peer, each bound to one account, and one received asset with
+#      a named grant to two of them (#1608);
 #   3. runs ui/tests/received-post-actions/named-actions.spec.ts from this
 #      checkout with ui/playwright.received-post-actions.config.ts, phase 1;
 #      revokes one grant and expires the other; runs phase 2;
@@ -173,9 +174,10 @@ psql -f - < "${WORK}/repo/scripts/dogfood/ui/fixtures/received-post-actions.sql"
 PEER_URL="https://received-post-actions.invalid"
 rec() { psql -c "SELECT rp.id FROM federation_received_posts rp JOIN federation_peers p ON p.id = rp.peer_id WHERE p.instance_url = '${PEER_URL}' AND rp.grant_activity_uri = '${PEER_URL}/activities/share-$1'"; }
 ref() { psql -c "SELECT ref FROM \"user\" WHERE username = 'rpa_$1'"; }
-ENVS=(-e "RECEIVED_POST_ACTIONS_REC_ALICE=$(rec alice)" -e "RECEIVED_POST_ACTIONS_REC_BOB=$(rec bob)"
+asset() { psql -c "SELECT id FROM federation_received_assets WHERE origin_asset_uri = '${PEER_URL}/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80' AND origin_asset_id = '5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80' AND state = 'complete'"; }
+ENVS=(-e "RECEIVED_POST_ACTIONS_REC_ALICE=$(rec alice)" -e "RECEIVED_POST_ACTIONS_REC_BOB=$(rec bob)" -e "RECEIVED_POST_ACTIONS_REC_ASSET=$(asset)"
       -e "RECEIVED_POST_ACTIONS_REF_ALICE=$(ref alice)" -e "RECEIVED_POST_ACTIONS_REF_BOB=$(ref bob)" -e "RECEIVED_POST_ACTIONS_REF_CAROL=$(ref carol)")
-echo "fixture loaded: 3 synthetic accounts, 2 named received posts from ${PEER_URL}"
+echo "fixture loaded: 3 synthetic accounts, 2 named received posts and 1 named received asset from ${PEER_URL}"
 
 echo "== playwright ${PW_VERSION}"
 pw "${PW_IMAGE}" sh -c 'npm ci --no-audit --no-fund >/dev/null 2>&1' || fail "npm ci failed"

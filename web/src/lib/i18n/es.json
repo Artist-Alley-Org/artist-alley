@@ -32,6 +32,10 @@
       "search_placeholder": "Nombre de archivo o título",
       "search_submit": "Buscar",
       "search_clear": "Borrar búsqueda",
+      "like_recorded": "Tu me gusta quedó guardado aquí y se enviará en segundo plano al estudio que compartió este recurso. Esta página no puede saber si ha llegado y no muestra ningún recuento de me gusta.",
+      "like_withdrawn": "Tu me gusta quedó retirado aquí, y la retirada se enviará en segundo plano al estudio que compartió este recurso. Esta página no puede saber si ha llegado.",
+      "like_refused": "Tu cuenta no puede marcar recursos con me gusta.",
+      "like_state_failed": "No se pudo cargar tu me gusta de este recurso.",
       "search_empty": "Nada de lo recibido coincide con «{q}».",
       "search_hint": "La búsqueda mira el nombre de archivo de cada recurso y su título actual."
     },

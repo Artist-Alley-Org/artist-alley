@@ -34,7 +34,12 @@
 // comments with its text) and is not added to the conversation; the case
 // retracts it again through the same session so the later cases see only
 // her first comment. rpa_bob's view record, and every other account, shows
-// no Reply.
+// no Reply. Also in phase 1, on the received-asset page of the fixture's one
+// received asset (a named direct asset grant to rpa_alice and one to
+// rpa_bob, #1608): each of them likes it there through the real API, each
+// sees only their own state, rpa_bob withdraws his Like while rpa_alice's
+// stays, and rpa_carol, with no grant, gets not available and every Like
+// endpoint refused.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -46,6 +51,7 @@ const BASE = process.env.STUDIO_A_HOST ?? 'http://app.aa:8080';
 const PHASE = process.env.RECEIVED_POST_ACTIONS_PHASE ?? '';
 const REC_ALICE = process.env.RECEIVED_POST_ACTIONS_REC_ALICE ?? '';
 const REC_BOB = process.env.RECEIVED_POST_ACTIONS_REC_BOB ?? '';
+const REC_ASSET = process.env.RECEIVED_POST_ACTIONS_REC_ASSET ?? '';
 const REF: Record<string, string> = {
   alice: process.env.RECEIVED_POST_ACTIONS_REF_ALICE ?? '',
   bob: process.env.RECEIVED_POST_ACTIONS_REF_BOB ?? '',
@@ -111,7 +117,7 @@ test.describe('named received-post actions', () => {
 
   test.beforeAll(async () => {
     // The runner sets these; without them this gate is not being run by it.
-    for (const [k, v] of Object.entries({ PHASE, REC_ALICE, REC_BOB, ...REF })) {
+    for (const [k, v] of Object.entries({ PHASE, REC_ALICE, REC_BOB, REC_ASSET, ...REF })) {
       if (!v) throw new Error(`RECEIVED_POST_ACTIONS ${k} is not set: run scripts/dogfood/run-received-post-actions.sh`);
     }
     if (PHASE !== '1') return;
@@ -296,6 +302,89 @@ test.describe('named received-post actions', () => {
       summary(`${NAME[who]} on rpa_${rec}'s record`, { get: status, actions: 0 });
       await ctx.close();
     }
+  });
+
+  test('rpa_alice and rpa_bob each like the received asset on its page with their own state; rpa_carol gets not available', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    const ASSET = `/api/v1/federation/received-assets/${REC_ASSET}`;
+    const LIKE = `${ASSET}/like`;
+    // openAsset opens the asset page and returns the real detail and Like state answers.
+    const openAsset = async (ctx: BrowserContext) => {
+      const page = await ctx.newPage();
+      const detailP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === ASSET);
+      await page.goto(`/account/received/${REC_ASSET}`);
+      const detail = await detailP;
+      return { page, detail };
+    };
+    const state = async (ctx: BrowserContext) => {
+      const r = await ctx.request.get(LIKE);
+      return { status: r.status(), cache: r.headers()['cache-control'], body: r.ok() ? await r.json() : null };
+    };
+    const alice = await signedIn(browser, 'alice');
+    const bob = await signedIn(browser, 'bob');
+    const out: Record<string, unknown> = {};
+    for (const [who, ctx] of [['alice', alice], ['bob', bob]] as const) {
+      const before = await state(ctx);
+      expect(before.status, `${NAME[who]} state before`).toBe(200);
+      expect(before.cache).toBe('no-store');
+      expect(before.body).toEqual({ liked: false });
+      const likeReadP = (p: import('@playwright/test').Page) =>
+        p.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === LIKE);
+      const page = await ctx.newPage();
+      const detailP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === ASSET);
+      const readP = likeReadP(page);
+      await page.goto(`/account/received/${REC_ASSET}`);
+      expect((await detailP).status()).toBe(200);
+      expect((await readP).status()).toBe(200);
+      await expect(page.getByTestId('received-title')).toContainText('harbour-print.png');
+      const button = page.getByTestId('received-like-submit');
+      await expect(button).toBeVisible();
+      const postP = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === LIKE);
+      await button.click();
+      const post = await postP;
+      expect(post.status()).toBe(204);
+      expect(post.headers()['cache-control']).toBe('no-store');
+      await expect(page.getByTestId('received-like-notice')).toHaveAttribute('data-notice', 'liked');
+      await expect(page.getByTestId('received-unlike')).toBeVisible();
+      // No count is shown anywhere in the Like section.
+      await expect(page.getByTestId('received-like')).not.toContainText(/\d/);
+      const after = await state(ctx);
+      expect(after.body, `${NAME[who]} state after the Like`).toEqual({ liked: true });
+      out[`${who}_post`] = post.status();
+      if (who === 'alice') {
+        // rpa_bob's own state is still not liked: the state is the caller's alone.
+        expect((await state(bob)).body).toEqual({ liked: false });
+      }
+      await page.close();
+    }
+    // rpa_bob withdraws on the page; rpa_alice's Like stays.
+    const { page: bp, detail } = await openAsset(bob);
+    expect(detail.status()).toBe(200);
+    await expect(bp.getByTestId('received-unlike')).toBeVisible();
+    const delP = bp.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === LIKE);
+    await bp.getByTestId('received-unlike').click();
+    const del = await delP;
+    expect(del.status()).toBe(204);
+    await expect(bp.getByTestId('received-like-notice')).toHaveAttribute('data-notice', 'withdrawn');
+    await expect(bp.getByTestId('received-like-submit')).toBeVisible();
+    expect((await state(bob)).body).toEqual({ liked: false });
+    expect((await state(alice)).body).toEqual({ liked: true });
+    await alice.close();
+    await bob.close();
+    // rpa_carol, with no grant: not available, no Like action, every Like endpoint refused.
+    const carol = await signedIn(browser, 'carol');
+    const { page: cp, detail: cd } = await openAsset(carol);
+    expect(cd.status()).toBe(404);
+    await expect(cp.getByTestId('received-missing')).toBeVisible();
+    await expect(cp.getByTestId('received-like')).toHaveCount(0);
+    const cs = await state(carol);
+    expect(cs.status).toBe(404);
+    expect(cs.cache).toBe('no-store');
+    const cpost = await carol.request.post(LIKE);
+    expect(cpost.status()).toBe(404);
+    expect(await cpost.json()).toEqual({ error: 'received asset not found' });
+    await carol.close();
+    summary('received asset Likes', { ...out, bob_delete: del.status(), alice_after: 'liked', bob_after: 'not liked', carol: [cd.status(), cs.status, cpost.status()] });
   });
 
   test('after the revoke and the expiry both records are gone with their actions', async ({ browser }) => {

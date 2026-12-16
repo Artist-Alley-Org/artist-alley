@@ -299,6 +299,10 @@
       "search_placeholder": "Nom de fichier ou titre",
       "search_submit": "Rechercher",
       "search_clear": "Effacer la recherche",
+      "like_recorded": "Votre j'aime est enregistré ici et sera envoyé en arrière-plan au studio qui a partagé cette ressource. Cette page ne peut pas savoir s'il est arrivé, et elle n'affiche aucun nombre de j'aime.",
+      "like_withdrawn": "Votre j'aime est retiré ici, et ce retrait sera envoyé en arrière-plan au studio qui a partagé cette ressource. Cette page ne peut pas savoir s'il est arrivé.",
+      "like_refused": "Votre compte ne peut pas aimer de ressources.",
+      "like_state_failed": "Votre j'aime pour cette ressource n'a pas pu être chargé.",
       "search_empty": "Aucune ressource reçue ne correspond à « {q} ».",
       "search_hint": "La recherche porte sur le nom de fichier de chaque ressource et sur son titre actuel."
     },
