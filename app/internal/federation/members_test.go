@@ -900,3 +900,68 @@ func TestValidateMembers_AssetAnnotation(t *testing.T) {
 		t.Error("a time selector parsed as a region")
 	}
 }
+
+// #1578: a holder's canvas annotation of a received asset is federated, and
+// projected to exactly its two recorded members under archival-1; a
+// whiteboard annotation of a local post (a comment-kind activity) stays
+// local, and nothing local reaches the wire.
+func TestWireMembers_CanvasAnnotation(t *testing.T) {
+	object := "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c"
+	annotation := json.RawMessage(`{"type":"Annotation","motivation":"commenting","body":{"type":"TextualBody","value":"x","format":"text/plain"},` +
+		`"target":{"source":"https://studio-a.example/iiif/3/asset/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/manifest.json/canvas/1"}}`)
+	media := json.RawMessage(`{"version":"` + object + `/versions/3","contentUri":"cas://` + strings.Repeat("ab", 32) + `"}`)
+	local := map[string]any{"target_uri": object, "target_peer_id": "p", "target_received_asset_id": "r", "target_mature": false,
+		federation.CanvasAnnotationMemberKey: annotation, federation.CanvasAnnotationMediaKey: media}
+	payload, _ := json.Marshal(local)
+	archival := func(token string) bool { return token == federation.ProfileArchival1 }
+
+	if !federation.Federated(federation.ActivityAAAnnotation, "asset", payload) {
+		t.Fatal("a canvas annotation of an asset is federated")
+	}
+	whiteboard, _ := json.Marshal(map[string]any{"annotation_kind": "whiteboard", "target_post_id": "p", "target_post_uri": "https://studio-b.example/posts/p"})
+	for name, c := range map[string]struct {
+		kind    string
+		payload []byte
+	}{
+		"a whiteboard annotation of a local post": {"comment", whiteboard},
+		"a whiteboard kind with the members":      {"comment", payload},
+		"an asset without the members":            {"asset", whiteboard},
+		"a post":                                  {"post", payload},
+		"no payload":                              {"asset", nil},
+	} {
+		if federation.Federated(federation.ActivityAAAnnotation, c.kind, c.payload) {
+			t.Errorf("%s is federated", name)
+		}
+		if _, err := federation.WireMembers(federation.ActivityAAAnnotation, c.kind, c.payload, archival); !errors.Is(err, federation.ErrNotFederated) {
+			t.Errorf("%s projected: %v", name, err)
+		}
+	}
+	for _, missing := range []string{federation.CanvasAnnotationMemberKey, federation.CanvasAnnotationMediaKey} {
+		partial := map[string]any{}
+		for k, v := range local {
+			if k != missing {
+				partial[k] = v
+			}
+		}
+		p, _ := json.Marshal(partial)
+		if federation.Federated(federation.ActivityAAAnnotation, "asset", p) {
+			t.Errorf("without %s it is federated", missing)
+		}
+	}
+	if _, err := federation.WireMembers(federation.ActivityAAAnnotation, "asset", payload, func(string) bool { return false }); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+		t.Fatalf("without archival-1: %v", err)
+	}
+	out, err := federation.WireMembers(federation.ActivityAAAnnotation, "asset", payload, archival)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 2 || !bytes.Equal(out[federation.MemberArchivalAnnotation], annotation) || !bytes.Equal(out[federation.MemberArchivalAnnotationMedia], media) {
+		t.Fatalf("projected %v", out)
+	}
+	if err := federation.ValidateArchivalMembers(&federation.Envelope{Type: federation.ActivityAAAnnotation, Object: object, Extra: out}, true); err != nil {
+		t.Fatalf("the projection fails the receiver's check: %v", err)
+	}
+	if obj, err := federation.WireObject(federation.ActivityAAAnnotation, "asset", object, payload); err != nil || obj != object {
+		t.Fatalf("wire object %q %v", obj, err)
+	}
+}

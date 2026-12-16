@@ -1647,6 +1647,11 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// original-transfer-1, which no production peer has: the profiles are
 	// not advertised.
 	s.outboxDelivery.SetAssetProvenanceMember(assetsend.Source{Pool: pool}.ProvenanceMember)
+	// #1578: a holder's canvas annotation of a received asset is checked
+	// again before every delivery attempt (the record, its direct grant at
+	// annotate scope and its media as authorised); unwired, none is sent.
+	// It goes only to a peer with archival-1, which no production peer has.
+	s.outboxDelivery.SetCanvasAnnotationCheck(receivedassets.AnnotationSendCheck{Pool: pool}.Check)
 	s.provenanceWork = &assetsend.ProvenanceWorkRunner{
 		Work:   assetsend.ProvenanceWork{Pool: pool, Writer: s.activities},
 		Origin: baseURLFn,

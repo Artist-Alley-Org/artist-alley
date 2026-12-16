@@ -1054,6 +1054,12 @@ func Federated(t ActivityType, objectKind string, payload []byte) bool {
 		return true
 	case ActivityAAAssetVersion, ActivityAAProvenance:
 		return objectKind == "asset"
+	case ActivityAAAnnotation:
+		// #1578: only a holder's canvas annotation of a received asset,
+		// recorded with both of its members (CanvasAnnotationMemberKey,
+		// CanvasAnnotationMediaKey). A whiteboard annotation of a local
+		// post (object kind comment, emit.CreateAnnotation) stays local.
+		return objectKind == "asset" && carriesCanvasAnnotation(payload)
 	case ActivityCreate:
 		return objectKind == "comment"
 	case ActivityUndo:
@@ -1201,6 +1207,11 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		return nil, fmt.Errorf("%w: %w: %s is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated, t,
 			ProfileArchival1, ProfileOriginalTransfer1)
 	}
+	if t == ActivityAAAnnotation && !has(ProfileArchival1) {
+		// #1578, §16.3: a canvas annotation is sent only to a peer with
+		// archival-1, never stripped to fit one.
+		return nil, fmt.Errorf("%w: %w: %s is sent only with %s", ErrNotFederated, ErrProfileNotNegotiated, t, ProfileArchival1)
+	}
 	local := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(payload)) > 0 && string(bytes.TrimSpace(payload)) != "null" {
 		if err := json.Unmarshal(payload, &local); err != nil {
@@ -1264,6 +1275,17 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		// keys (the event, share and announcement ids, the tier, the bytes)
 		// are never projected.
 		if err := copyAs(ProvenanceEventMemberKey, MemberArchivalEvent, true); err != nil {
+			return nil, err
+		}
+	case ActivityAAAnnotation:
+		// #1578, §17.5: exactly the annotation and its media binding as
+		// recorded, the same bytes on every attempt of this id; the local
+		// record's own keys (the received record, the peer, the target) are
+		// never projected.
+		if err := copyAs(CanvasAnnotationMemberKey, MemberArchivalAnnotation, true); err != nil {
+			return nil, err
+		}
+		if err := copyAs(CanvasAnnotationMediaKey, MemberArchivalAnnotationMedia, true); err != nil {
 			return nil, err
 		}
 	case ActivityLike:
@@ -1521,6 +1543,31 @@ const AssetTombstoneMemberKey = "tombstone"
 // aa:Provenance's built aa:event member under before WireMembers projects
 // it (#1577). The stored local record never holds it.
 const ProvenanceEventMemberKey = "event"
+
+// The local record keys of a holder's canvas annotation of a received asset
+// (#1578, receivedassets annotation.go): the aa:annotation and the
+// aa:annotationMedia exactly as authorised and recorded, projected by
+// WireMembers under their wire names, unchanged on every attempt.
+const (
+	CanvasAnnotationMemberKey = "canvas_annotation"
+	CanvasAnnotationMediaKey  = "canvas_annotation_media"
+)
+
+// carriesCanvasAnnotation reports whether a local payload is an object
+// holding both canvas annotation members as JSON objects.
+func carriesCanvasAnnotation(payload []byte) bool {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return false
+	}
+	for _, k := range []string{CanvasAnnotationMemberKey, CanvasAnnotationMediaKey} {
+		raw := bytes.TrimSpace(local[k])
+		if len(raw) == 0 || raw[0] != '{' {
+			return false
+		}
+	}
+	return true
+}
 
 // MetadataCaptureKey is the local record key of a metadata Update's
 // captured snapshot (#1577, assetsend.RecordMetadataUpdate): the capture's

@@ -87,7 +87,7 @@ func AuthorizeLike(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (
 	if err != nil || !ok {
 		return LikeTarget{}, false, err
 	}
-	live, _, err := heldScope(ctx, tx, t, caller, held)
+	live, _, _, err := heldScope(ctx, tx, t, caller, held)
 	if err != nil {
 		return LikeTarget{}, false, err
 	}
@@ -140,20 +140,23 @@ func lockViewable(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (t
 // direct grant of t's asset from t's peer that covers caller (peer-wide, or
 // bound to caller) and is unexpired by clock_timestamp(), read in this
 // statement once those locks are held (the rule's now() is the
-// transaction's start): live; and whether such a grant is also at comment
-// scope or above (comment, annotate or remix): comment. A grant committed
-// after the locking statement began is not in held and counts for neither.
-func heldScope(ctx context.Context, tx pgx.Tx, t LikeTarget, caller int64, held []uuid.UUID) (live, comment bool, err error) {
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(bool_or(TRUE), FALSE), COALESCE(bool_or(g.scope IN ('comment', 'annotate', 'remix')), FALSE)
+// transaction's start): live; whether such a grant is also at comment
+// scope or above (comment, annotate or remix): comment; and whether one is
+// at annotate scope or above (annotate or remix, #1578): annotate. A grant
+// committed after the locking statement began is not in held and counts
+// for none of them.
+func heldScope(ctx context.Context, tx pgx.Tx, t LikeTarget, caller int64, held []uuid.UUID) (live, comment, annotate bool, err error) {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(bool_or(TRUE), FALSE), COALESCE(bool_or(g.scope IN ('comment', 'annotate', 'remix')), FALSE),
+		       COALESCE(bool_or(g.scope IN ('annotate', 'remix')), FALSE)
 		  FROM federation_inbound_grants g
 		 WHERE g.id = ANY($4::uuid[])
 		   AND g.peer_id = $1 AND g.object_kind = 'asset' AND g.object_uri = $2 AND g.state = 'live'
 		   AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
 		   AND ((g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL) OR g.recipient_user_ref = $3)`,
-		t.PeerID, t.OriginAssetURI, caller, held).Scan(&live, &comment); err != nil {
-		return false, false, fmt.Errorf("receivedassets: grant clock: %w", err)
+		t.PeerID, t.OriginAssetURI, caller, held).Scan(&live, &comment, &annotate); err != nil {
+		return false, false, false, fmt.Errorf("receivedassets: grant clock: %w", err)
 	}
-	return live, comment, nil
+	return live, comment, annotate, nil
 }
 
 // boundToItsOrigin reports whether t's record, its announcing actor and its

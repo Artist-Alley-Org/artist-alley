@@ -991,6 +991,17 @@ func BuildStorageBackend(cfg config.Config) (storage.Backend, error) {
 // from their own listener (the #72 two-database gate).
 func (s *Server) Handler() http.Handler { return s.srv.Handler }
 
+// ReceivedAssets is the server's received-asset service (#1574), nil
+// before the API is built. Exported for in-process harnesses that drive a
+// production operation with no HTTP route yet: a holder's canvas annotation
+// (#1578, receivedassets.Handler.AnnotateReceivedAsset).
+func (s *Server) ReceivedAssets() *receivedassets.Handler {
+	if s.api == nil {
+		return nil
+	}
+	return s.api.receivedAssets
+}
+
 // Close cancels the server's lifecycle context without running it. For
 // in-process harnesses that never call Run.
 func (s *Server) Close() {

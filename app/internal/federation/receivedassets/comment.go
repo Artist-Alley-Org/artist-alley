@@ -66,7 +66,7 @@ func AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID
 	if err != nil || !ok {
 		return LikeTarget{}, CommentNotFound, err
 	}
-	live, comment, err := heldScope(ctx, tx, t, caller, held)
+	live, comment, _, err := heldScope(ctx, tx, t, caller, held)
 	if err != nil {
 		return LikeTarget{}, CommentNotFound, err
 	}

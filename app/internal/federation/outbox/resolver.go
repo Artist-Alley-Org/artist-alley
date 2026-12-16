@@ -444,6 +444,14 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	if isShareVerb(in.Verb) {
 		return r.shareRecipient(ctx, in)
 	}
+	// A holder's canvas annotation of a received asset (#1578) goes to the
+	// one peer and actor its emitter bound, under a live direct grant at
+	// annotate scope, never by a visibility tier. It has no local tier
+	// (unresolved), so it is queued only when this instance can encrypt
+	// (the refusal above) and is sealed to its recipient or not sent.
+	if in.Verb == string(federation.ActivityAAAnnotation) {
+		return r.canvasAnnotationRecipient(ctx, in)
+	}
 	// An aa:AssetVersion (#1574) rides on one original-file share and
 	// goes to that share's peer only, like the share itself.
 	if in.Verb == string(federation.ActivityAAAssetVersion) {

@@ -1594,3 +1594,119 @@ func TestResolver_BoundCommentEdit_ReceivedAssetExactPriorRecipientOnly(t *testi
 		t.Fatalf("the post edit rule on the same rows: %d recipients, want 2", n)
 	}
 }
+
+// #1578: a holder's canvas annotation of a received asset is addressed to
+// exactly its bound peer and the actor in its `to`, only while that peer is
+// enabled, connected, the asset's origin and has archival-1, and a live
+// direct asset grant of the URI from it covers the author at annotate scope
+// or above. It has no local tier (unresolved): without encryption it is not
+// queued at all. A view or comment grant, a grant from another peer of the
+// same origin, or a recipient that is not a canonical actor of the origin
+// never substitutes.
+func TestResolver_CanvasAnnotationRecipient(t *testing.T) {
+	for _, enc := range []bool{false, true} {
+		r, pool, _, _, ref := newResolverFixture(t, enc)
+		withReceivedGrants(r, pool)
+		ctx := context.Background()
+		host := "https://canvas-annotations-" + randHex(4) + ".example"
+		seedPeer := func(instanceURL, caps string) uuid.UUID {
+			t.Helper()
+			var id uuid.UUID
+			if err := pool.QueryRow(ctx,
+				`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+				    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref, capabilities)
+				 VALUES ($1, 'Asset Peer', '', 'connected', 'plaintext', TRUE, 'connected', $2, $3::jsonb)
+				 RETURNING id`, instanceURL, ref, caps).Scan(&id); err != nil {
+				t.Fatalf("seed peer %s: %v", instanceURL, err)
+			}
+			t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, id) })
+			return id
+		}
+		peerA := seedPeer(host, `["archival-1"]`)
+		peerB := seedPeer(host+"/", `["archival-1"]`) // another row of the same origin
+		owner := host + "/users/alice"
+		author := localActorURI(t, pool, ref)
+		asset := host + "/assets/" + uuid.NewString()
+		grant := func(scope string) uuid.UUID {
+			t.Helper()
+			var id uuid.UUID
+			if err := pool.QueryRow(ctx,
+				`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+				 VALUES ($1, $2, $3, 'asset', $4, $5, 'live') RETURNING id`,
+				peerA, asset+"#grant-"+randHex(6), owner, asset, scope).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+			})
+			return id
+		}
+		end := func(id uuid.UUID) {
+			t.Helper()
+			if _, err := pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resolve := func(kind, recipient string, bound uuid.UUID) outbox.Result {
+			t.Helper()
+			got, err := r.Resolve(ctx, outbox.Input{
+				Verb: string(federation.ActivityAAAnnotation), TargetKind: kind,
+				TargetURI: asset, TargetPeerID: bound, RecipientActor: recipient,
+				AuthorRef: ref, AuthorURI: author, Visibility: outbox.VisibilityPrivate, Sensitivity: outbox.SensitivityUnresolved,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		skipped := func(label string, got outbox.Result, want outbox.SkippedReason) {
+			t.Helper()
+			if !enc {
+				want = outbox.SkippedEncryptionRequiredButNotSupported
+			}
+			if got.Skipped != want || len(got.Recipients) != 0 {
+				t.Fatalf("enc=%v %s: skipped=%q recipients=%+v, want %q with none", enc, label, got.Skipped, got.Recipients, want)
+			}
+		}
+		only := func(label string, got outbox.Result) {
+			t.Helper()
+			if !enc {
+				skipped(label, got, "")
+				return
+			}
+			if got.Skipped != "" || len(got.Recipients) != 1 || got.Recipients[0].PeerID != peerA || got.Recipients[0].TargetUserURL != owner {
+				t.Fatalf("%s: skipped=%q recipients=%+v, want only peer A to the owner", label, got.Skipped, got.Recipients)
+			}
+		}
+
+		skipped("no grant", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+		// One live grant per tuple: each scope replaces the last.
+		view := grant("view")
+		skipped("a live view grant", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+		end(view)
+		comment := grant("comment")
+		skipped("a live comment grant", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+		end(comment)
+		annotate := grant("annotate")
+		only("an annotate grant", resolve("asset", owner, peerA))
+		skipped("bound to another peer of the same origin", resolve("asset", owner, peerB), outbox.SkippedNoReceivedGrant)
+		skipped("not an asset", resolve("comment", owner, peerA), outbox.SkippedRecipientSetEmpty)
+		skipped("no bound peer", resolve("asset", owner, uuid.UUID{}), outbox.SkippedRecipientSetEmpty)
+		for _, actor := range []string{host + "/users/alice/", host + "/actors/alice", "https://elsewhere-" + randHex(4) + ".example/users/alice", ""} {
+			skipped("recipient "+actor, resolve("asset", actor, peerA), outbox.SkippedRecipientSetEmpty)
+		}
+		end(annotate)
+		skipped("the grant ended", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+		remix := grant("remix")
+		only("a remix grant", resolve("asset", owner, peerA))
+		if _, err := pool.Exec(ctx, `UPDATE federation_peers SET capabilities = '[]'::jsonb WHERE id = $1`, peerA); err != nil {
+			t.Fatal(err)
+		}
+		skipped("no archival-1", resolve("asset", owner, peerA), outbox.SkippedProfileNotNegotiated)
+		if _, err := pool.Exec(ctx, `UPDATE federation_peers SET capabilities = '["archival-1"]'::jsonb, enabled = FALSE WHERE id = $1`, peerA); err != nil {
+			t.Fatal(err)
+		}
+		skipped("a disabled peer", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+		end(remix)
+	}
+}

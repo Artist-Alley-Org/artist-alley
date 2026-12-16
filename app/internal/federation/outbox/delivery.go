@@ -188,6 +188,10 @@ type Worker struct {
 	// conversationMembers builds the conversation-1 members of one
 	// delivery (#1608, §16.8). nil sends every activity as before.
 	conversationMembers ConversationMembersFunc
+	// canvasAnnotationCheck rechecks a canvas annotation before each
+	// attempt (#1578, receivedassets.AnnotationSendCheck). Unwired, no
+	// canvas annotation is sent.
+	canvasAnnotationCheck CanvasAnnotationCheckFunc
 
 	// wake is signalled by the LISTEN goroutine on every
 	// federation_outbox_pending notification. Buffered=1 so the
@@ -1220,6 +1224,17 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	isAssetWithdrawal := federation.ActivityType(activityType) == federation.ActivityDelete && kind == "asset"
 	isAssetFlagUpdate := federation.ActivityType(activityType) == federation.ActivityUpdate && kind == "asset"
 	isAssetProvenance := federation.ActivityType(activityType) == federation.ActivityAAProvenance
+	// #1578: a holder's canvas annotation is checked again now, before this
+	// attempt and before any key lookup or wire payload (this row's recipient
+	// the envelope's one recipient; then the record, its grant and its media
+	// as authorised), and sent as recorded or refused for good; nothing is
+	// rebuilt from the record. Both delivery paths build every envelope here.
+	isCanvasAnnotation := federation.ActivityType(activityType) == federation.ActivityAAAnnotation
+	if isCanvasAnnotation {
+		if err := w.checkCanvasAnnotation(ctx, peerID, recipientActorURI, actorUserRef, env, payload); err != nil {
+			return nil, false, err
+		}
+	}
 	// #1577: a local record holding a metadata capture (any value, even
 	// null or malformed) is a metadata Update. It is built by its own
 	// source or refused; it never falls back to a flags-only Update.
@@ -1408,9 +1423,9 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
-	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate || isAssetProvenance {
+	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate || isAssetProvenance || isCanvasAnnotation {
 		// The member names the envelope object and matches §17.2 (or
-		// §17.3, or §17.4), as the receiver will check (§17.1).
+		// §17.3, or §17.4, or §17.5), as the receiver will check (§17.1).
 		if err := federation.ValidateArchivalMembers(env, true); err != nil {
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
