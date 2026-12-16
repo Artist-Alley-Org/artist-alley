@@ -39,9 +39,9 @@
 // that B sends to A alone, as the Like was; and the snapshot route still
 // withdraws a Like of a post that is still shared.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1 (received posts exist only under it, and production does
-// not advertise it); the TEST-ONLY key bootstrap of the comment gate (a
+// Both instances advertise the reference capability set as it is
+// (received posts exist only under conversation-1, which the normal
+// handshake negotiates); the TEST-ONLY key bootstrap of the comment gate (a
 // Like is sent encrypted to the post's author or not at all, and key
 // exchange is not #1608).
 package twostack_test
@@ -58,15 +58,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 func TestTwoStack_ReceivedPostLike(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string

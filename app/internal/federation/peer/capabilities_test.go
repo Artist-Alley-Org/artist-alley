@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 func TestCapabilitySet_Has_True(t *testing.T) {
@@ -302,22 +304,81 @@ func TestCapDerivedTransfer1_NotAdvertised(t *testing.T) {
 	}
 }
 
-// TestConversation1_NotAdvertised pins #1608's rule: the conversation-1
-// profile (spec v1 §16.8, ADR 0108) is reserved but not advertised while
-// its receiver and sender are built in slices (the named sealed comment
-// receiver among them), so a handshake never offers it and a negotiated
-// intersection never contains it, even when the other side claims it. The
-// two-instance tests add it in process only.
-func TestConversation1_NotAdvertised(t *testing.T) {
-	conv := PeerCapability("conversation-1")
-	if KnownCapabilities.Has(conv) {
-		t.Fatal("conversation-1 is in KnownCapabilities before the profile is complete and frozen")
+// TestConversation1_Advertised pins #1608's private review candidate:
+// conversation-1, the exact federation.ProfileConversation1, is in the
+// normal capability set once, with a dispatch purpose, and nothing else in
+// the set changed. The asset profiles stay unadvertised.
+func TestConversation1_Advertised(t *testing.T) {
+	if CapConversation1 != "conversation-1" || string(CapConversation1) != federation.ProfileConversation1 {
+		t.Fatalf("token drifted: %q", CapConversation1)
 	}
-	theirs := append(CapabilitySet{conv}, KnownCapabilities...)
-	if Intersect(KnownCapabilities, theirs).Has(conv) {
-		t.Fatal("conversation-1 reached a negotiated intersection")
+	want := CapabilitySet{CapE2EEncrypted, CapNaClBox, CapX25519, CapEd25519EnvelopeSig, CapHTTP2BatchedInbox, CapShareLifecycle1, CapConversation1}
+	if !slices.Equal(KnownCapabilities, want) {
+		t.Fatalf("KnownCapabilities = %v, want %v", KnownCapabilities, want)
 	}
-	if purposeOf(conv) != "" {
-		t.Error("conversation-1 has a dispatch purpose; it must stay undispatched until advertised")
+	if purposeOf(CapConversation1) == "" {
+		t.Error("conversation-1 has no dispatch purpose")
+	}
+	for _, c := range []PeerCapability{CapArchival1, CapOriginalTransfer1, CapDerivedTransfer1, PeerCapability(federation.ProfileAssetMetadata1)} {
+		if KnownCapabilities.Has(c) || purposeOf(c) != "" {
+			t.Errorf("%s is advertised or dispatched; conversation-1 enables no asset profile", c)
+		}
+	}
+}
+
+// TestConversation1_InEffectOnlyWithBothProfiles is the bilateral
+// intersection the handshake stores on both sides (Intersect of our
+// KnownCapabilities with the other side's advertisement, handshake.go),
+// read through the production gate federation.ConversationInEffect. It
+// separates the three cases: neither or only one side advertises
+// conversation-1 (not negotiated), conversation-1 without
+// share-lifecycle-1 (negotiated, not in effect), and both (in effect).
+func TestConversation1_InEffectOnlyWithBothProfiles(t *testing.T) {
+	without := func(drop PeerCapability) CapabilitySet {
+		var out CapabilitySet
+		for _, c := range KnownCapabilities {
+			if c != drop {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	inEffect := func(s CapabilitySet) bool {
+		return federation.ConversationInEffect(func(tok string) bool { return s.Has(PeerCapability(tok)) })
+	}
+	cases := []struct {
+		name         string
+		ours, theirs CapabilitySet
+		negotiated   bool
+		effect       bool
+	}{
+		{"the other side advertises nothing", KnownCapabilities, CapabilitySet{}, false, false},
+		{"the other side lacks conversation-1 (an older build)", KnownCapabilities, without(CapConversation1), false, false},
+		{"only the other side advertises conversation-1", without(CapConversation1), KnownCapabilities, false, false},
+		{"conversation-1 without share-lifecycle-1", KnownCapabilities, without(CapShareLifecycle1), true, false},
+		{"conversation-1 alone", KnownCapabilities, CapabilitySet{CapConversation1}, true, false},
+		{"both profiles", KnownCapabilities, CapabilitySet{CapShareLifecycle1, CapConversation1}, true, true},
+		{"both profiles beside asset and unknown tokens", KnownCapabilities,
+			append(CapabilitySet{"future-pq-kem", CapArchival1, CapOriginalTransfer1, CapDerivedTransfer1}, KnownCapabilities...), true, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, side := range []struct {
+				who    string
+				stored CapabilitySet
+			}{{"ours", Intersect(c.ours, c.theirs)}, {"theirs", Intersect(c.theirs, c.ours)}} {
+				if got := side.stored.Has(CapConversation1); got != c.negotiated {
+					t.Errorf("%s stored %v: conversation-1 negotiated %v, want %v", side.who, side.stored, got, c.negotiated)
+				}
+				if got := inEffect(side.stored); got != c.effect {
+					t.Errorf("%s stored %v: in effect %v, want %v", side.who, side.stored, got, c.effect)
+				}
+				for _, asset := range []PeerCapability{CapArchival1, CapOriginalTransfer1, CapDerivedTransfer1} {
+					if side.stored.Has(asset) {
+						t.Errorf("%s stored %v: %s negotiated", side.who, side.stored, asset)
+					}
+				}
+			}
+		})
 	}
 }

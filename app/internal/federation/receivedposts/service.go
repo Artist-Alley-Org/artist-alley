@@ -3,7 +3,7 @@
 
 // Package receivedposts is the receiver of the proposed profile
 // conversation-1, first slice (#1608, spec v1 §16.8, ADR 0108; the profile
-// is not advertised).
+// is advertised by this private review candidate only, and not frozen).
 //
 // It stores what a paired peer sends under conversation-1, each
 // bound to the exact grant it arrived under, never to the peer or the

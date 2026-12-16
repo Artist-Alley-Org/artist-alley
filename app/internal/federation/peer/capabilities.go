@@ -32,6 +32,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // Capability is the typed wrapper for the strings carried in
@@ -130,6 +132,20 @@ const CapDerivedTransfer1 PeerCapability = "derived-transfer-1"
 // them in either direction.
 const CapShareLifecycle1 PeerCapability = "share-lifecycle-1"
 
+// CapConversation1 is the conversation-1 profile token, exactly
+// federation.ProfileConversation1 (docs/spec/federation/v1.md §16.8; #1608,
+// ADR 0108). It is in effect with a peer only when the stored intersection
+// holds both it and share-lifecycle-1 (federation.ConversationInEffect),
+// and every sender and receiver decision checks that pair, together with
+// the peer's state and the grant's owner and scope rules. Advertised in
+// this private review candidate, so the normal handshake negotiates it
+// with a peer that advertises it too. Published builds before this change
+// do not advertise it, and a pairing with one never holds it. The draft
+// wire contract is not frozen by this (Implementation status, S5), and it
+// enables no asset profile: archival-1, original-transfer-1,
+// derived-transfer-1 and asset-metadata-1 stay unadvertised.
+const CapConversation1 = PeerCapability(federation.ProfileConversation1)
+
 // KnownCapabilities is the closed set this reference implementation
 // recognises + dispatches on. Order is the order the handshake
 // envelope emits them; receivers see the same order, the
@@ -171,6 +187,7 @@ var KnownCapabilities = CapabilitySet{
 	CapEd25519EnvelopeSig,
 	CapHTTP2BatchedInbox,
 	CapShareLifecycle1,
+	CapConversation1,
 }
 
 // purposeOf maps a known Capability to a short human-readable
@@ -197,6 +214,8 @@ func purposeOf(c PeerCapability) string {
 		return "/federation/inbox/batch endpoint accepts multi-envelope POSTs"
 	case CapShareLifecycle1:
 		return "aa:Share / aa:Unshare applied as inbound grants, ordered by signed aa:supersedes / aa:revokes (#1571)"
+	case CapConversation1:
+		return "conversation of a shared post (aa:post, aa:audience) sent and applied only with share-lifecycle-1 also negotiated (#1608)"
 	default:
 		return ""
 	}

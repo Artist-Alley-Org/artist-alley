@@ -40,6 +40,24 @@ architecture only. It changes no code, no normative v1 text, no capability
 set and no production wiring. Advertising the profile is a later decision
 with its own gate.
 
+**Amendment (2026-12-16, private review candidate).** For the bilateral
+negotiation review of #1608, the private review candidate adds the exact
+`conversation-1` token to the reference implementation's normal
+capability set (`peer.KnownCapabilities`, with a dispatch purpose). Two
+candidate builds negotiate it in the normal handshake, and the profile is
+in effect only where the stored intersection holds both `conversation-1`
+and `share-lifecycle-1`, under the unchanged peer, owner and grant scope
+rules; a pairing with a build that does not advertise it, or without
+`share-lifecycle-1`, stays quiet. The two-instance gates below run on that
+normal handshake, with no test-only advertisement; the one test of a peer
+without the profile suppresses the token for its own handshake. No
+published build advertises it, so this is not the advertisement decision
+above, not a release and not a freeze of the v1 §16.8 draft. It enables no
+asset profile: `archival-1`, `original-transfer-1`, `derived-transfer-1`
+and `asset-metadata-1` stay unadvertised, and the received-asset release
+gates (#1574, #1582) still apply. No wire, member, schema, API or UI
+change comes with it.
+
 ## Context
 
 #1608 asks for two directions. A person on the receiving instance acts on
@@ -155,8 +173,10 @@ The answer to each action is its local result: the activity is recorded
 for asynchronous delivery, which the grant the object was received under
 does not guarantee. Withdrawing one's own contribution follows
 Retracting one's own contribution below for both kinds. The receiving
-profiles of both kinds are not advertised yet, so these actions remain
-experimental until each profile passes its own advertisement gate.
+profiles of both kinds are advertised by no published build (the private
+review candidate advertises `conversation-1` only, see the Status
+amendment), so these actions remain experimental until each profile passes
+its own advertisement gate.
 
 ### Profile `conversation-1`
 
@@ -194,7 +214,8 @@ nothing changes for a peer without the profile. The spec slice reserves the
 token in §16.5 and specifies it in §16.8, with conformance vectors in
 app/internal/federation/testdata/conformance/conversation-1/, beside the
 existing profile vectors. The wire draft there is a proposal. It is not
-implemented, not advertised and not frozen, and v1 §7.5.5 and §7.5.6 keep
+frozen, no published build advertises it (the private review candidate
+does, see the Status amendment), and v1 §7.5.5 and §7.5.6 keep
 their owner-directed behaviour.
 
 ### Audience binding

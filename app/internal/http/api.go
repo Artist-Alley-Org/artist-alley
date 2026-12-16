@@ -1613,8 +1613,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// with archival-1 and original-transfer-1, which no production peer
 	// has yet.
 	s.outboxDelivery.SetAssetVersionMember(assetsend.Source{Pool: pool}.Member)
-	// #1608 (proposed conversation-1, not advertised): aa:post on a post's
-	// aa:Share and aa:audience on a routed comment, built at send.
+	// #1608 (proposed conversation-1, advertised in this private review
+	// candidate only, not frozen): aa:post on a post's aa:Share and
+	// aa:audience on a routed comment, built at send.
 	s.outboxDelivery.SetConversationMembers(outbox.ConversationSource{Pool: pool, Sensitivity: outboxSensitivityLookup(pool)}.Members)
 	// #1575: an asset Delete's aa:tombstone, likewise, from its last sealed
 	// version, after the peer's announcement was delivered.
@@ -1703,11 +1704,12 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// record's own peer.
 	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg),
 		Activities: s.activities}
-	// #1608 (proposed conversation-1, not advertised): received post
-	// snapshots and their conversation, each bound to its exact grant,
-	// read only under that live grant. A signed-in user's comment on one,
-	// and a Like of one or its withdrawal, is recorded by the activities
-	// writer and sent to the post's own peer.
+	// #1608 (proposed conversation-1, advertised in this private review
+	// candidate only, not frozen): received post snapshots and their
+	// conversation, each bound to its exact grant, read only under that
+	// live grant. A signed-in user's comment on one, and a Like of one or
+	// its withdrawal, is recorded by the activities writer and sent to the
+	// post's own peer.
 	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool},
 		Activities: s.activities, BaseURL: sysconfigBaseURLFn(sysCfg)}
 	// #1608: the receiver writes the in-app notice of a conversation

@@ -35,9 +35,9 @@
 // (outbox conversation.go), so that refusal is covered by the receivedposts
 // service test.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1 (received posts exist only under it, and production does
-// not advertise it); the TEST-ONLY key bootstrap of the comment gate (a
+// Both instances advertise the reference capability set as it is
+// (received posts exist only under conversation-1, which the normal
+// handshake negotiates); the TEST-ONLY key bootstrap of the comment gate (a
 // comment is sent encrypted to the post's author, and key exchange is not
 // #1608); a TEST-ONLY short expiry written to B's grant row.
 package twostack_test
@@ -58,7 +58,6 @@ import (
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
@@ -152,11 +151,10 @@ func settledOnA(t *testing.T, c *cluster, activity string) string {
 }
 
 func TestTwoStack_ReceivedPostComment(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string
@@ -687,14 +685,13 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 // the post itself) is the ordinary 404 and records nothing; after a revoke
 // a reply is 404 and under a view regrant 403, recording nothing either.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1; the TEST-ONLY key bootstrap of the comment gate.
+// The normal handshake negotiates conversation-1. Test-only, labelled
+// where installed: the TEST-ONLY key bootstrap of the comment gate.
 func TestTwoStack_ReceivedPostReply(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string
@@ -862,14 +859,13 @@ func TestTwoStack_ReceivedPostReply(t *testing.T) {
 // local actor and only the remote actor's metadata. B sending the same
 // Create again (a transport retry) changes nothing on A.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1; the TEST-ONLY key bootstrap of the comment gate.
+// The normal handshake negotiates conversation-1. Test-only, labelled
+// where installed: the TEST-ONLY key bootstrap of the comment gate.
 func TestTwoStack_ReceivedPostReplyNotifiesTheParentAuthor(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string

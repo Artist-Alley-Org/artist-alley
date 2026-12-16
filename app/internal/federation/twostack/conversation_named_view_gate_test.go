@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // #1608, spec v1 §16.8 (ADR 0108), the named-view post lifecycle, on two
-// real instances wired as in production, with conversation-1 advertised
-// in this test only: A's admin shares a public post with two users of B,
+// real instances wired as in production, with conversation-1 negotiated
+// by the normal handshake: A's admin shares a public post with two users of B,
 // each through A's real share API naming that user (view scope). Each
 // aa:Share reaches B sealed to its named user and carries the snapshot,
 // which B binds to exactly that user's grant. The author's edit through
@@ -28,15 +28,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 func TestTwoStack_ConversationNamedView(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	// The sender of every activity here is A's admin (the share API, the

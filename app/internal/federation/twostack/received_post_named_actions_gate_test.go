@@ -28,9 +28,9 @@
 // The owner-directed deliveries carry no aa:audience member (they are v1
 // activities, not conversation-1 ones) and name no peer on the wire.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1 (received posts exist only under it, and production does
-// not advertise it); the TEST-ONLY key bootstrap of the named gates (named
+// Both instances advertise the reference capability set as it is
+// (received posts exist only under conversation-1, which the normal
+// handshake negotiates); the TEST-ONLY key bootstrap of the named gates (named
 // deliveries are sealed to their user, and a comment is sent encrypted to
 // the post's author; key exchange is not #1608); a TEST-ONLY short expiry
 // and a TEST-ONLY peer pause written to B's rows.
@@ -47,15 +47,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 func TestTwoStack_ReceivedPostNamedActions(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string

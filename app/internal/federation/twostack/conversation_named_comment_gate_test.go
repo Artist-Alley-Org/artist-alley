@@ -3,7 +3,7 @@
 
 // #1608, spec v1 §16.8 (ADR 0108), a named comment from origin to two
 // named recipients, on two real instances wired as in production, with
-// conversation-1 advertised in this test only. A's admin shares a public
+// conversation-1 negotiated by the normal handshake. A's admin shares a public
 // post through A's real share API with users of B: alice and bob at
 // comment scope, carol (a third, unrelated subscriber) at view scope, dave
 // at comment scope whose encryption key A can never obtain, and erin
@@ -35,9 +35,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 // namedHoldFront answers 503 to every request to B's inbox that carries one of
@@ -85,11 +82,10 @@ func (f *namedHoldFront) serve(w http.ResponseWriter, r *http.Request, h http.Ha
 }
 
 func TestTwoStack_ConversationNamedComment(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string

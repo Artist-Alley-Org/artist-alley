@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // Profile conversation-1 (#1608, spec v1 §16.8, ADR 0108; a proposed
-// draft, not advertised). This file holds the wire pieces both sides
+// draft, not frozen, advertised by this private review candidate through
+// peer.CapConversation1 and by no published build). This file holds the wire pieces both sides
 // share: the token, the two members, the strict post snapshot, the
 // receiver's member checks and the logical digest of a delivery.
 //

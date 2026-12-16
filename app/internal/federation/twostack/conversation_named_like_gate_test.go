@@ -3,8 +3,8 @@
 
 // #1608, spec v1 §16.8 (migration 00131), a conversation Like and its Undo
 // from origin to a peer-wide grant and two named recipients, on two real
-// instances wired as in production, with conversation-1 advertised in this
-// test only. A's admin shares a public post through A's real share API with
+// instances wired as in production, with conversation-1 negotiated by the
+// normal handshake. A's admin shares a public post through A's real share API with
 // B peer-wide at comment scope, with alice and bob (users of B) by named
 // grants at comment scope, and with carol at view scope. The admin's Like
 // and Unlike through A's real POST and DELETE /posts/{id}/like go, by A's
@@ -26,16 +26,14 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 func TestTwoStack_ConversationNamedLike(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	var adminName string

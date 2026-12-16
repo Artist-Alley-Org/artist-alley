@@ -25,9 +25,9 @@
 //     retraction of a comment B accepted under the revoked grant still
 //     removes it.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1, before the real handshake. Production does not
-// advertise it. The v1 comment edit and delete paths keep their own gates
+// Both instances advertise the reference capability set as it is, so the
+// normal handshake negotiates conversation-1 and share-lifecycle-1; no
+// test-only advertisement is installed. The v1 comment edit and delete paths keep their own gates
 // (TestTwoStack_UpdateComment, TestTwoStack_DeleteComment).
 package twostack_test
 
@@ -36,15 +36,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/uuid"
-
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 // matchFront answers 503 to a delivery whose envelope match selects, so
@@ -145,18 +141,11 @@ func commentOnB(t *testing.T, c *cluster, received uuid.UUID, create string) (st
 }
 
 func TestTwoStack_ConversationCommentLifecycle(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
-	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {
-		caps := c.capabilities(side.in, side.other)
-		if !slices.Contains(caps, federation.ProfileConversation1) || !slices.Contains(caps, federation.ProfileShareLifecycle1) {
-			t.Fatalf("%s did not negotiate conversation-1 and share-lifecycle-1 with %s: %v", side.in.name, side.other.name, caps)
-		}
-	}
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	front := &parentFront{held: map[string]heldDelivery{}}
 	c.b.setInboxFront(front.serve)
