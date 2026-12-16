@@ -248,6 +248,15 @@ describe('/account/received (rendered)', () => {
     expect(link.textContent).toContain('account.received_posts.my_comments_link');
   });
 
+  it('states once what can be done with shared items (#1608), also with nothing received', async () => {
+    const { container } = render(ListPage);
+    await waitFor(() => expect(screen.getByTestId('received-empty')).toBeTruthy());
+    const notes = container.querySelectorAll('[data-testid="received-support-note"]');
+    expect(notes.length).toBe(1);
+    expect(notes[0].textContent).toBe('account.received.support_note');
+    expect(notes[0].closest('header')).not.toBeNull();
+  });
+
   it('links to the own Likes of received assets (#1608) even with nothing received, apart from the received-post My likes', async () => {
     render(ListPage);
     await waitFor(() => expect(screen.getByTestId('received-empty')).toBeTruthy());

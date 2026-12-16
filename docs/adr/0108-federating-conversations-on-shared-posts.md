@@ -138,6 +138,26 @@ at all, and a refusal at its dispatch never reaches the sender. The sender
 therefore shows such an action as sent, not as applied, and states every
 kind other than received posts and received assets as unsupported.
 
+Coverage differs by kind (clarified 2026-12-16 for #1608):
+
+- **A received post.** A user likes it, comments on it, replies to a
+  comment its conversation shows, and edits or withdraws their own
+  contribution. The origin's own conversation on the post reaches them
+  under `conversation-1`.
+- **A received asset.** A user likes it, comments on it at top level, and
+  edits or withdraws their own contribution. Replies are not offered: this
+  record carries the conversation of shared posts only, so no comment of
+  the asset's origin reaches the receiver to be replied to.
+- **Every other kind** (collections, annotations and whiteboards among
+  them) has no action and is stated as unsupported.
+
+The answer to each action is its local result: the activity is recorded
+for asynchronous delivery, which the grant the object was received under
+does not guarantee. Withdrawing one's own contribution follows
+Retracting one's own contribution below for both kinds. The receiving
+profiles of both kinds are not advertised yet, so these actions remain
+experimental until each profile passes its own advertisement gate.
+
 ### Profile `conversation-1`
 
 `conversation-1` is a new profile token, in effect only together with
@@ -563,7 +583,9 @@ application on production wiring. It checks these invariants:
   above).
 - Sending a post's earlier comments when it is shared. This record sends
   activity from the grant on.
-- Conversations on shared collections, annotations and whiteboards.
+- Conversations on shared assets, collections, annotations and
+  whiteboards. The owner-directed actions on a received asset (above) are
+  not a conversation of the asset.
 
 ## References
 

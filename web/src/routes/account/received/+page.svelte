@@ -171,6 +171,8 @@
     </div>
   </div>
   <p class="mt-1 text-sm text-fg-muted">{t('account.received.intro')}</p>
+  <!-- What can be done with shared items here (#1608): likes, comments and withdrawals; replies on posts only; other kinds unsupported. -->
+  <p class="mt-1 text-sm text-fg-muted" data-testid="received-support-note">{t('account.received.support_note')}</p>
 </header>
 
 <form role="search" class="mb-4 flex flex-wrap items-center gap-2" onsubmit={onSubmit} data-testid="received-search">
