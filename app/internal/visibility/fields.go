@@ -5,6 +5,7 @@ package visibility
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -576,4 +577,60 @@ func LoadFieldsRow(
 	}
 	row.ApplyMutationCaps(mut)
 	return row, ownerName, nil
+}
+
+// AdmitAssetFields decides, for one asset, whether the caller may receive
+// its COLUMNS and FIELD VALUES at all (#1577). It is the single-asset
+// admission every surface that hands out an asset's values goes through
+// before reading one: the metadata API's GET /assets/{id}/fields, and the
+// IIIF Presentation manifest and Content Search.
+//
+// Both planes, in order:
+//
+//   - the ROW plane: the EntityAsset [Predicate] for the caller, which
+//     drops a soft-deleted row for everyone and, for an anonymous caller,
+//     anything not active, ready and public. [FieldsReadable] does not
+//     look at deleted_at, so this half is not redundant;
+//   - the FIELD plane: [LoadFieldsRow] plus [FieldsReadable], with the
+//     caller's global capabilities (caps) and resolved asset-mutation
+//     scope (mut, from [ResolveAssetMutationCaps]), exactly as
+//     GET /assets/{id} decides whether to withhold.
+//
+// ok is false for a missing, hidden, soft-deleted or unopenable asset
+// alike, so a surface that answers 404 for all of them does not confirm
+// which. err is reserved for a failed read; a surface must treat it as a
+// refusal too (fails closed). The FieldsRow is returned for the per-field
+// read gate that follows (its TeamID is the scope).
+func AdmitAssetFields(
+	ctx context.Context,
+	pool FieldsPool,
+	caller Caller,
+	caps CapabilityChecker,
+	mut AssetMutationCaps,
+	assetID uuid.UUID,
+) (FieldsRow, bool, error) {
+	pred, err := Filter(ctx, EntityAsset, caller)
+	if err != nil {
+		return FieldsRow{}, false, fmt.Errorf("visibility.AdmitAssetFields: %w", err)
+	}
+	frag, args := pred.ToSQL("", 1)
+	var one int
+	err = pool.QueryRow(ctx, `SELECT 1 FROM assets WHERE id = $1`+frag, append([]any{assetID}, args...)...).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return FieldsRow{}, false, nil
+	}
+	if err != nil {
+		return FieldsRow{}, false, fmt.Errorf("visibility.AdmitAssetFields: %w", err)
+	}
+	row, _, err := LoadFieldsRow(ctx, pool, caller, assetID, mut)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return FieldsRow{}, false, nil
+	}
+	if err != nil {
+		return FieldsRow{}, false, err
+	}
+	if !FieldsReadable(row, caller, caps) {
+		return FieldsRow{}, false, nil
+	}
+	return row, true, nil
 }

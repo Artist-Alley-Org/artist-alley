@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/pixeldims"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
@@ -50,13 +51,24 @@ func NewLoader(pool *pgxpool.Pool) *Loader { return &Loader{Pool: pool} }
 // read path uses. See sensitivity_test.go, whose header documented the
 // absence this fixes.
 
-// LoadAsset returns the asset's EntityRef with metadata pairs
-// pre-filtered by field-definition visibility (public-only for
-// anonymous callers).
+// LoadAsset returns the asset's EntityRef. Two planes decide what it
+// carries, for the caller in ctx (#1577):
 //
-// Returns ErrNotFound when the row does not exist OR the caller may not
-// see it — the two collapse deliberately, so the 404 the HTTP layer
-// emits does not confirm a hidden id.
+//   - the asset's COLUMNS (title, description, canvas size, GPS, the
+//     metadata pairs) need visibility.FieldsReadable, the rule
+//     GET /assets/{id} applies. A row the caller reaches but may not
+//     open (a restricted asset of someone else's, say) is ErrNotFound:
+//     a manifest without a label or a canvas is not a manifest, and IIIF
+//     has no placeholder a viewer could use (see BuildCollectionManifest,
+//     which omits such a member for the same reason);
+//   - each value read from a field then passes that field's own read
+//     gate (auth.FieldValueReadable, the rule GET /assets/{id}/fields
+//     applies), so a gated field's value never reaches a caller who does
+//     not hold its capability, an anonymous caller included.
+//
+// Returns ErrNotFound when the row does not exist, the caller may not
+// see it, or may not read its columns. The cases collapse deliberately,
+// so the 404 the HTTP layer emits does not confirm a hidden id.
 func (l *Loader) LoadAsset(ctx context.Context, id uuid.UUID, caller visibility.Caller) (EntityRef, error) {
 	var (
 		ref         EntityRef
@@ -98,33 +110,65 @@ func (l *Loader) LoadAsset(ctx context.Context, id uuid.UUID, caller visibility.
 	if fileExt != nil {
 		ref.FileExtension = *fileExt
 	}
+	// The field plane, before any column leaves this function. The
+	// columns scanned above are dropped with the EntityRef on refusal.
+	team, err := l.fieldsPlane(ctx, id, caller)
+	if err != nil {
+		return EntityRef{}, err
+	}
+	gate := fieldGate(ctx, team)
 
-	// Real canvas dimensions (#196), read only now that the predicate
-	// above has admitted the row, so they can never reveal a hidden
-	// asset. Fail-soft like GPS: a missing, half-present, malformed or
+	// Real canvas dimensions (#196), read only now that both planes have
+	// admitted the row, so they can never reveal a hidden asset.
+	// Fail-soft like GPS: a missing, half-present, malformed or
 	// unreadable pair leaves Width/Height zero and the builder keeps its
 	// placeholder canvas rather than failing the manifest.
-	if w, h, ok, derr := l.loadPixelDims(ctx, id); derr == nil && ok {
+	if w, h, ok, derr := l.loadPixelDims(ctx, id, gate); derr == nil && ok {
 		ref.Width, ref.Height = w, h
 	}
 
 	// GPS from the canonical field-value system (per pre-audit
 	// Q7). Stored as two numeric field values under the
 	// gps_latitude + gps_longitude canonical extraction sources.
-	lat, lon, gerr := l.loadGPS(ctx, id)
+	lat, lon, gerr := l.loadGPS(ctx, id, gate)
 	if gerr == nil && lat != nil && lon != nil {
 		ref.Latitude = lat
 		ref.Longitude = lon
 	}
 
-	// Custom-field metadata pairs — respecting per-field
-	// visibility. Anonymous callers only see fields flagged as
-	// visible in public IIIF surfaces.
-	pairs, mErr := l.loadMetadataPairs(ctx, id, caller.IsAnonymous)
+	// Custom-field metadata pairs, each through its field's read gate.
+	// A failed read leaves no metadata rather than failing the manifest.
+	pairs, mErr := l.loadMetadataPairs(ctx, id, gate)
 	if mErr == nil {
 		ref.Metadata = pairs
 	}
 	return ref, nil
+}
+
+// fieldsPlane admits assetID's COLUMNS and field values for the caller
+// in ctx (#1577) through visibility.AdmitAssetFields, the admission the
+// metadata API's GET /assets/{id}/fields uses too: the EntityAsset row
+// predicate, then visibility.FieldsReadable with the caller's resolved
+// capabilities, the team-scoped assets.admin set included (capsFrom,
+// mutCapsFrom). It returns the asset's team for the per-field gate.
+// Refusal is ErrNotFound, whatever the reason; a failed read is an error
+// (the HTTP layer answers 500), and no column is handed out on either.
+func (l *Loader) fieldsPlane(ctx context.Context, assetID uuid.UUID, caller visibility.Caller) (*uuid.UUID, error) {
+	row, ok, err := visibility.AdmitAssetFields(ctx, l.Pool, caller, capsFrom(ctx), mutCapsFrom(ctx), assetID)
+	if err != nil {
+		return nil, fmt.Errorf("presentation.fieldsPlane: %w", err)
+	}
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return row.TeamID, nil
+}
+
+// fieldGate is the per-field read gate for the caller in ctx on an asset
+// of team (#1577): auth.FieldValueReadable with that team as the scope.
+func fieldGate(ctx context.Context, team *uuid.UUID) func(readCapability *string) bool {
+	id := auth.IdentityFromContext(ctx)
+	return func(readCapability *string) bool { return auth.FieldValueReadable(id, readCapability, team) }
 }
 
 // LoadCollection returns the collection's EntityRef.
@@ -369,18 +413,26 @@ const maxCanvasDimension = 1_000_000
 // `::INT` cast, so that a malformed value is rejected here (fallback
 // canvas) instead of erroring the query. ok is false unless BOTH are
 // present and pass canvasDims.
-func (l *Loader) loadPixelDims(ctx context.Context, assetID uuid.UUID) (w, h int, ok bool, err error) {
+//
+// Each side passes its field's read gate: a side the caller may not read
+// is treated as absent, so the placeholder canvas is kept.
+func (l *Loader) loadPixelDims(ctx context.Context, assetID uuid.UUID, readable func(*string) bool) (w, h int, ok bool, err error) {
 	const one = `(SELECT afv.value_num FROM asset_field_value afv
 	                WHERE afv.asset_id = $1
 	                  AND afv.field_id = (SELECT id FROM field_definition WHERE code = %s LIMIT 1)
 	                LIMIT 1)`
+	const gate = `(SELECT read_capability FROM field_definition WHERE code = %s LIMIT 1)`
 	var rawW, rawH *float64
+	var capW, capH *string
 	err = l.Pool.QueryRow(ctx,
-		`SELECT `+fmt.Sprintf(one, "$2")+`, `+fmt.Sprintf(one, "$3"),
+		`SELECT `+fmt.Sprintf(one, "$2")+`, `+fmt.Sprintf(one, "$3")+`, `+fmt.Sprintf(gate, "$2")+`, `+fmt.Sprintf(gate, "$3"),
 		assetID, pixeldims.Width, pixeldims.Height,
-	).Scan(&rawW, &rawH)
+	).Scan(&rawW, &rawH, &capW, &capH)
 	if err != nil {
 		return 0, 0, false, err
+	}
+	if !readable(capW) || !readable(capH) {
+		return 0, 0, false, nil
 	}
 	w, h, ok = canvasDims(rawW, rawH)
 	return w, h, ok, nil
@@ -405,9 +457,12 @@ func canvasDims(w, h *float64) (int, int, bool) {
 // loadGPS looks up the asset's gps_latitude + gps_longitude
 // canonical field values. Returns (nil, nil) with no error when
 // GPS isn't populated.
-func (l *Loader) loadGPS(ctx context.Context, assetID uuid.UUID) (*float64, *float64, error) {
+//
+// A coordinate whose field the caller may not read is left out; GPS is
+// emitted only as a pair.
+func (l *Loader) loadGPS(ctx context.Context, assetID uuid.UUID, readable func(*string) bool) (*float64, *float64, error) {
 	sql := `
-		SELECT f.extraction_source, v.value_num
+		SELECT f.extraction_source, v.value_num, f.read_capability
 		  FROM asset_field_value v
 		  JOIN field_definition f ON f.id = v.field_id
 		 WHERE v.asset_id = $1
@@ -422,11 +477,15 @@ func (l *Loader) loadGPS(ctx context.Context, assetID uuid.UUID) (*float64, *flo
 	var lat, lon *float64
 	for rows.Next() {
 		var (
-			source string
-			val    float64
+			source  string
+			val     float64
+			readCap *string
 		)
-		if err := rows.Scan(&source, &val); err != nil {
+		if err := rows.Scan(&source, &val, &readCap); err != nil {
 			return nil, nil, err
+		}
+		if !readable(readCap) {
+			continue
 		}
 		v := val
 		switch source {
@@ -439,24 +498,32 @@ func (l *Loader) loadGPS(ctx context.Context, assetID uuid.UUID) (*float64, *flo
 	return lat, lon, rows.Err()
 }
 
-// LoadMetadataPairs reads the caller-visible custom-field values.
-// For MVP the filter is coarse: pull all field_values for the
-// asset whose field_definition is 'active'; anonymous callers get
-// the same set (no per-field public flag exists today). A
-// follow-up phase can add a field_definition.public_to_iiif
-// column + flip anonymous callers to the public-only subset.
+// LoadMetadataPairs reads the custom-field values of assetID the caller
+// may see, for IIIF Content Search (#1577). The asset is admitted first
+// exactly as LoadAsset admits it (fieldsPlane: the EntityAsset predicate,
+// then the field plane). A hidden, missing or unopenable asset is
+// ErrNotFound before any value is read (the HTTP layer answers 404 and
+// the cases collapse, as for the manifest), so its values can neither
+// match a query nor be emitted. Each value then passes its field's read
+// gate for the caller in ctx.
 //
 // Exported so the sibling content_search package can consume the
 // same rows via a thin adapter shim (avoids an import cycle by
 // keeping the LangString conversion at the caller side).
-func (l *Loader) LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, isAnonymous bool) ([]MetadataPair, error) {
-	return l.loadMetadataPairs(ctx, assetID, isAnonymous)
+func (l *Loader) LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, caller visibility.Caller) ([]MetadataPair, error) {
+	team, err := l.fieldsPlane(ctx, assetID, caller)
+	if err != nil {
+		return nil, err
+	}
+	return l.loadMetadataPairs(ctx, assetID, fieldGate(ctx, team))
 }
 
-func (l *Loader) loadMetadataPairs(ctx context.Context, assetID uuid.UUID, isAnonymous bool) ([]MetadataPair, error) {
-	_ = isAnonymous
+// loadMetadataPairs reads the asset's active custom-field values that
+// pass readable (the field's read gate for this caller), label order, at
+// most 50.
+func (l *Loader) loadMetadataPairs(ctx context.Context, assetID uuid.UUID, readable func(*string) bool) ([]MetadataPair, error) {
 	sql := `
-		SELECT f.label, v.value_text, v.value_options
+		SELECT f.label, v.value_text, v.value_options, f.read_capability
 		  FROM asset_field_value v
 		  JOIN field_definition f ON f.id = v.field_id
 		 WHERE v.asset_id = $1
@@ -473,12 +540,16 @@ func (l *Loader) loadMetadataPairs(ctx context.Context, assetID uuid.UUID, isAno
 	out := make([]MetadataPair, 0)
 	for rows.Next() {
 		var (
-			label string
-			text  *string
-			opts  []string
+			label   string
+			text    *string
+			opts    []string
+			readCap *string
 		)
-		if err := rows.Scan(&label, &text, &opts); err != nil {
+		if err := rows.Scan(&label, &text, &opts, &readCap); err != nil {
 			return nil, err
+		}
+		if !readable(readCap) {
+			continue
 		}
 		value := ""
 		switch {

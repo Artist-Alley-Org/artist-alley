@@ -74,6 +74,41 @@ func (g *casGate) announcementsOnA(o original) []string {
 	return out
 }
 
+// announcementOfVersionOnA is A's local aa:AssetVersion activity URI for
+// o naming exactly version under share, selected by that identity rather
+// than by its position in time (rev812): two announcements' created_at
+// need not order as they were recorded, since each is its transaction's
+// now() and the wall clock can step back between them. n is how many
+// match; more than one is a failure, and none yet is ("", 0).
+func (g *casGate) announcementOfVersionOnA(o original, version uuid.UUID, share string) (uri string, n int) {
+	g.t.Helper()
+	rows, err := g.a.pool.Query(context.Background(), `SELECT activity_uri FROM activities
+		WHERE activity_type = 'aa:AssetVersion' AND source = 'local' AND object_local_id = $1
+		  AND payload->>'version_id' = $2 AND payload->>'share_id' = $3`, o.asset.String(), version.String(), share)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			g.t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		g.t.Fatal(err)
+	}
+	if len(out) > 1 {
+		g.t.Fatalf("A recorded %d announcements of version %s under share %s, want at most 1: %v", len(out), version, share, out)
+	}
+	if len(out) == 0 {
+		return "", 0
+	}
+	return out[0], 1
+}
+
 // recordStateOnB waits for B's record of activityURI to reach want.
 func (g *casGate) recordStateOnB(activityURI, want string) {
 	g.t.Helper()

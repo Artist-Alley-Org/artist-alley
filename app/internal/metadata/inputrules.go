@@ -186,6 +186,20 @@ func validateReadOnlyConfig(cur FieldDefinition, readOnly bool) string {
 	return ""
 }
 
+// validateReadCapabilityConfig refuses a read capability on a mirrored
+// definition (#1577, see mirrorGateRefusal). Only a non-empty gate is
+// refused: clearing one stays legal on every field, so a gate set before the
+// rule can always be taken back off.
+func validateReadCapabilityConfig(cur FieldDefinition, readCapability string) string {
+	if readCapability == "" {
+		return ""
+	}
+	if col, ok := MirrorColumnOf(cur); ok {
+		return mirrorGateRefusal(cur.Code, col)
+	}
+	return ""
+}
+
 // readOnlyRefusal returns the sentence refusing a human write to a
 // read-only field, or "" when the field is writable.
 //

@@ -376,7 +376,7 @@ func TestTwoStack_ANewVersionIsAnnouncedWithoutARegrant(t *testing.T) {
 		"file_hash": hash2, "upload_receipt": receipt, "expected_version": 1, "file_extension": "png"}, nil); st != http.StatusCreated {
 		t.Fatalf("version 2 on A: %d", st)
 	}
-	g.sealedOnA(o)
+	v2 := g.sealedOnA(o)
 	for n, want := range map[int]string{1: "harbour.png", 2: "harbour-v2.png"} {
 		var name, source string
 		if err := g.a.pool.QueryRow(ctx, `SELECT COALESCE(original_basename, ''), original_basename_source FROM asset_versions
@@ -384,12 +384,17 @@ func TestTwoStack_ANewVersionIsAnnouncedWithoutARegrant(t *testing.T) {
 			t.Fatalf("A's version %d base name %q (%s, %v), want %q from the upload request", n, name, source, err, want)
 		}
 	}
+	// Version 2's announcement is selected by its identity (the sealed
+	// version and the existing share), not as the later of the two by
+	// created_at, which need not order as they were recorded (rev812).
 	var ann2 string
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if ann := g.announcementsOnA(o); len(ann) == 2 {
-			ann2 = ann[1]
-			break
+			if uri, n := g.announcementOfVersionOnA(o, v2, share); n == 1 {
+				ann2 = uri
+				break
+			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -419,6 +424,45 @@ func TestTwoStack_ANewVersionIsAnnouncedWithoutARegrant(t *testing.T) {
 	if st, _ := g.getOnB(member, "/federation/received-assets/"+id1); st != http.StatusNotFound {
 		t.Fatalf("version 1 after it was replaced: %d", st)
 	}
+
+	// Selector regression (rev812), after the genuine receipt above.
+	// TEST-ONLY PERTURBATION: only version 2's announcement row on A has
+	// its created_at moved before version 1's, as a wall clock stepped
+	// back would have recorded it, and it is restored exactly. Nothing
+	// else (payload, published, version ids, wire, capture, dispatch work,
+	// outbox or B's records) is touched. Picking "the second by
+	// created_at" then names version 1, while the identity selection still
+	// names version 2.
+	var created2 time.Time
+	if err := g.a.pool.QueryRow(ctx, `SELECT created_at FROM activities WHERE activity_uri = $1`, ann2).Scan(&created2); err != nil {
+		t.Fatal(err)
+	}
+	restore := func() {
+		if _, err := g.a.pool.Exec(context.Background(), `UPDATE activities SET created_at = $2 WHERE activity_uri = $1`, ann2, created2); err != nil {
+			t.Errorf("restore %s created_at: %v", ann2, err)
+		}
+	}
+	tag, err := g.a.pool.Exec(ctx, `UPDATE activities SET created_at = (SELECT created_at FROM activities WHERE activity_uri = $2) - interval '1 second'
+		WHERE activity_uri = $1`, ann2, ann1)
+	if err != nil || tag.RowsAffected() != 1 {
+		restore()
+		t.Fatalf("perturb %s: %v (%d rows)", ann2, err, tag.RowsAffected())
+	}
+	chrono := g.announcementsOnA(o)
+	byIdentity, n := g.announcementOfVersionOnA(o, v2, share)
+	restore()
+	t.Logf("perturbed order: chronological %v; by identity %s (%d)", chrono, byIdentity, n)
+	if len(chrono) != 2 || chrono[1] != ann1 {
+		t.Fatalf("the perturbation did not reverse the chronological order: %v", chrono)
+	}
+	if n != 1 || byIdentity != ann2 {
+		t.Fatalf("the identity selection after the perturbation is %s (%d), want version 2's %s", byIdentity, n, ann2)
+	}
+	var restored time.Time
+	if err := g.a.pool.QueryRow(ctx, `SELECT created_at FROM activities WHERE activity_uri = $1`, ann2).Scan(&restored); err != nil || !restored.Equal(created2) {
+		t.Fatalf("%s created_at %s after the restore (%v), want %s", ann2, restored, err, created2)
+	}
+
 	// Nothing else is announced: A's reconciler running again adds none.
 	if n := len(g.announcementsOnA(o)); n != 2 {
 		t.Fatalf("A announced %d times, want 2", n)

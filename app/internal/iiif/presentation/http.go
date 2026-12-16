@@ -67,20 +67,30 @@ func (h *Handler) serveAssetManifest(w http.ResponseWriter, r *http.Request) {
 	caller := callerFrom(r)
 	isAnon := caller.IsAnonymous
 	rb := h.Builder.ForRequest(PublicBaseURL(r))
-	ref, err := h.loadWithCache(r.Context(), EntityAsset, id, caller, func() (any, error) {
-		e, err := h.Loader.LoadAsset(r.Context(), id, caller)
-		if err != nil {
-			return nil, err
-		}
-		e = h.applyFederation(r.Context(), e)
-		return rb.BuildAssetManifest(e, isAnon)
-	})
+	// #1577: an asset manifest is built per request and never cached,
+	// for an anonymous caller as well. It carries field values, and each
+	// value passes its field's read gate at build time. A cached copy
+	// would outlive a change to that gate: tightening a field's
+	// read_capability writes field_definition, not asset_field_value, so
+	// none of the cache's invalidation paths (asset writes, the
+	// asset_field_value NOTIFY of migration 00073) fires, and the old
+	// value would keep being served. Until a definition change can
+	// invalidate across processes, the fail-closed answer is not to
+	// cache, here or downstream (writeManifest with shared=false sends
+	// no-store, anonymous included: a proxy holding the manifest would
+	// serve the old value just the same). Collection manifests
+	// (loadWithCache) carry no field values.
+	e, err := h.Loader.LoadAsset(r.Context(), id, caller)
+	var m *Manifest
+	if err == nil {
+		m, err = rb.BuildAssetManifest(h.applyFederation(r.Context(), e), isAnon)
+	}
 	if err != nil {
 		h.mapError(w, err, EntityAsset, start)
 		return
 	}
 	h.record(EntityAsset, http.StatusOK, time.Since(start))
-	writeManifest(w, ref)
+	writeManifest(w, m, false)
 }
 
 func (h *Handler) serveCollectionManifest(w http.ResponseWriter, r *http.Request) {
@@ -106,7 +116,7 @@ func (h *Handler) serveCollectionManifest(w http.ResponseWriter, r *http.Request
 		// the mapping above. BuildCollectionManifest still runs the
 		// content-plane check on the parent, so this is one expression
 		// removed, not one gate removed.
-		members, err := h.Loader.LoadCollectionMembers(r.Context(), id, caller, capsFrom(r), mutCapsFrom(r), 200)
+		members, err := h.Loader.LoadCollectionMembers(r.Context(), id, caller, capsFrom(r.Context()), mutCapsFrom(r.Context()), 200)
 		if err != nil {
 			return nil, err
 		}
@@ -120,7 +130,7 @@ func (h *Handler) serveCollectionManifest(w http.ResponseWriter, r *http.Request
 		return
 	}
 	h.record(EntityCollection, http.StatusOK, time.Since(start))
-	writeManifest(w, ref)
+	writeManifest(w, ref, isAnon)
 }
 
 // callerFrom builds the visibility caller for the request. No identity
@@ -134,26 +144,29 @@ func callerFrom(r *http.Request) visibility.Caller {
 	return visibility.NewCaller(nil)
 }
 
-// capsFrom is callerFrom's capability half, for the #883 member gate.
-// Nil for anonymous — it holds no capabilities, which FieldsReadable
-// handles. Mirrors iiif.contentCaller / assets.contentCaller.
-func capsFrom(r *http.Request) visibility.CapabilityChecker {
-	if id := auth.IdentityFromContext(r.Context()); id != nil {
+// capsFrom is callerFrom's capability half, for the field plane of a
+// collection member (#883) and of an asset manifest or Content Search
+// (#1577). Nil for anonymous: it holds no capabilities, which
+// FieldsReadable handles. Mirrors iiif.contentCaller /
+// assets.contentCaller.
+func capsFrom(ctx context.Context) visibility.CapabilityChecker {
+	if id := auth.IdentityFromContext(ctx); id != nil {
 		return func(code string) bool { return id.Can(code) }
 	}
 	return nil
 }
 
 // mutCapsFrom resolves the caller's `assets.admin` scope (#939) for the
-// FIELD plane of a collection's member list. Separate from capsFrom
-// because that checker answers GLOBAL codes only and this capability is
-// team-scoped, so the team set has to travel as data.
+// FIELD plane of a collection's member list, an asset manifest and
+// Content Search (#1577). Separate from capsFrom because that checker
+// answers GLOBAL codes only and this capability is team-scoped, so the
+// team set has to travel as data.
 //
 // Safe against the manifest cache: an AUTHENTICATED collection manifest
-// is never cached (see loadWithCache), and this can only widen for an
-// authenticated caller.
-func mutCapsFrom(r *http.Request) visibility.AssetMutationCaps {
-	id := auth.IdentityFromContext(r.Context())
+// is never cached (see loadWithCache), an asset manifest is never cached
+// at all, and this can only widen for an authenticated caller.
+func mutCapsFrom(ctx context.Context) visibility.AssetMutationCaps {
+	id := auth.IdentityFromContext(ctx)
 	if id == nil {
 		return visibility.AssetMutationCaps{}
 	}
@@ -163,24 +176,27 @@ func mutCapsFrom(r *http.Request) visibility.AssetMutationCaps {
 	)
 }
 
-// loadWithCache serves from the manifest cache when fresh.
+// loadWithCache serves a COLLECTION manifest from the manifest cache when
+// fresh. Asset manifests do not come through here (#1577, see
+// serveAssetManifest).
 //
 // #661 — an AUTHENTICATED collection manifest is not cached, and that
 // is load-bearing rather than an oversight. The EntityCollection
 // predicate binds the caller's own ref (owner OR a live ACL grant), so
 // two signed-in callers can legitimately get different answers for the
 // same id; a cache keyed on "authenticated" alone would hand the first
-// entitled caller's manifest to every later one. Every other
-// combination stays cached: the anonymous branch of both predicates
-// binds no caller, and the authenticated EntityAsset branch is
-// soft-delete only, so those answers really are caller-independent.
+// entitled caller's manifest to every later one.
 //
-// Keying the collection entry on the user ref instead was the
-// alternative; it was rejected because InvalidateCollection could then
-// no longer enumerate the keys to drop on a write, and a manifest cache
-// that cannot be invalidated is worse than one that misses.
+// Only an ANONYMOUS collection answer is cached: the anonymous branch
+// of both predicates binds no caller, so that answer really is
+// caller-independent.
+//
+// Keying the entries on the user ref instead was the alternative; it was
+// rejected because InvalidateCollection could then no longer enumerate
+// the keys to drop on a write, and a manifest cache that cannot be
+// invalidated is worse than one that misses.
 func (h *Handler) loadWithCache(ctx context.Context, kind EntityType, id uuid.UUID, caller visibility.Caller, build func() (any, error)) (any, error) {
-	if h.Cache == nil || (kind == EntityCollection && !caller.IsAnonymous) {
+	if h.Cache == nil || !caller.IsAnonymous {
 		return build()
 	}
 	key := h.Cache.Key(kind, id, caller.IsAnonymous)
@@ -246,10 +262,22 @@ func (h *Handler) record(kind EntityType, status int, latency time.Duration) {
 // content type + CORS-friendly headers Mirador expects. Since
 // Presentation manifests are the entry point for embedded viewers
 // on third-party sites, permissive CORS is by-design.
-func writeManifest(w http.ResponseWriter, v any) {
+//
+// shared says whether a shared cache (a proxy or CDN) may store the
+// answer (#1577). Only an anonymous COLLECTION manifest may: a signed-in
+// caller's manifest depends on who they are (the field plane, each
+// field's read gate, a collection's ACL), so `public` would let a proxy
+// hand it to the next caller of the same URL, and an ASSET manifest
+// carries field values whose read gate can tighten with no write the
+// proxy could see, so it is never stored, an anonymous one included.
+func writeManifest(w http.ResponseWriter, v any, shared bool) {
 	w.Header().Set("Content-Type", "application/json;profile=\"http://iiif.io/api/presentation/3/context.json\"")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	if shared {
+		w.Header().Set("Cache-Control", "public, max-age=300")
+	} else {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
 	_ = json.NewEncoder(w).Encode(v)
 }
 

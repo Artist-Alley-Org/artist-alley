@@ -102,12 +102,16 @@ func TestAssetManifest_AnonymousPublic_IsFull(t *testing.T) {
 	}
 }
 
-// TestAssetManifest_Authenticated_SeesRestricted is the other side of
-// the plane split: an authenticated caller reaches the manifest of a
-// restricted asset. The content-plane gate is scoped to ANONYMOUS
-// callers, because the row plane already admitted this caller to the
-// asset's existence — the two planes answer different questions.
-func TestAssetManifest_Authenticated_SeesRestricted(t *testing.T) {
+// TestAssetManifest_Authenticated_BuilderLeavesRestrictedToTheLoader is
+// the other side of the plane split: the builder's content-plane gate
+// is scoped to ANONYMOUS callers, so it builds a restricted entity for an
+// authenticated one. Whether a signed-in caller may receive that
+// entity's columns at all is decided before the builder, in
+// Loader.LoadAsset, by visibility.FieldsReadable (#1577): a stranger
+// gets ErrNotFound there (see
+// TestIIIFAssetManifest_AuthenticatedFollowsTheFieldPlane), and the
+// owner or a capability holder reaches this builder.
+func TestAssetManifest_Authenticated_BuilderLeavesRestrictedToTheLoader(t *testing.T) {
 	b := testBuilder()
 	m, err := b.BuildAssetManifest(assetRef(SensitivityRestricted), false)
 	if err != nil {

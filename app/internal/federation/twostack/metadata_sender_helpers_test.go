@@ -82,26 +82,6 @@ func newSenderGate(t *testing.T, g *flowGate, title, desc, rights, statement str
 	return s
 }
 
-// restoreDefLater snapshots source definition id and puts its code,
-// status and read capability back after the workers stopped.
-func (s *senderGate) restoreDefLater(id uuid.UUID) {
-	s.t.Helper()
-	var row []byte
-	if err := s.src.pool.QueryRow(context.Background(), `SELECT to_jsonb(d) FROM field_definition d WHERE id = $1`, id).Scan(&row); err != nil {
-		s.t.Fatalf("snapshot definition %s: %v", id, err)
-	}
-	pool, t := s.src.pool, s.t
-	s.mu.Lock()
-	s.restores = append(s.restores, func() {
-		if _, err := pool.Exec(context.Background(), `
-			UPDATE field_definition d SET code = r.code, status = r.status, read_capability = r.read_capability
-			  FROM jsonb_populate_record(NULL::field_definition, $2::jsonb) r WHERE d.id = $1`, id, row); err != nil {
-			t.Errorf("restore definition %s: %v", id, err)
-		}
-	})
-	s.mu.Unlock()
-}
-
 // heldRows is the destination's full stored rows of the original record,
 // its files, the original's pins, variants and storage object.
 func (s *senderGate) heldRows() string {

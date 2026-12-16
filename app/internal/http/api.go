@@ -6170,8 +6170,11 @@ type iiifPairAdapter struct {
 	loader *presentation.Loader
 }
 
-func (a iiifPairAdapter) LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, isAnonymous bool) ([]contentsearch.Pair, error) {
-	pairs, err := a.loader.LoadMetadataPairs(ctx, assetID, isAnonymous)
+func (a iiifPairAdapter) LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, caller visibility.Caller) ([]contentsearch.Pair, error) {
+	pairs, err := a.loader.LoadMetadataPairs(ctx, assetID, caller)
+	if errors.Is(err, presentation.ErrNotFound) {
+		return nil, contentsearch.ErrAssetNotFound
+	}
 	if err != nil {
 		return nil, err
 	}

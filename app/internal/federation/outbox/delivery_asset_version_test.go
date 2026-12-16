@@ -533,12 +533,44 @@ func TestDelivery_AssetWithdrawal_AfterItsAnnouncementThenOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// rev812: this test schedules rows only with FIXED instants. Each
+	// statement reads its own now(), and two reads need not increase (a
+	// wall clock stepped back between them leaves a row set due at the
+	// first read not yet due at the worker's `next_attempt_at <= NOW()`),
+	// so a row the test means to send is made due with an instant long
+	// past (pastDue), a row it means to hold is parked at an instant far
+	// ahead (parked), and the production release is detected as the
+	// parked deadline being REPLACED, never by comparing with now().
+	pastDue := time.Unix(0, 0).UTC()
+	parked := time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)
+	setNext := func(activity uuid.UUID, at time.Time) {
+		t.Helper()
+		exec(`UPDATE federation_outbox SET next_attempt_at = $3 WHERE activity_id = $1 AND peer_id = $2`, activity, f.peer, at)
+	}
+	waiting := func(activity uuid.UUID) bool {
+		t.Helper()
+		var lastError *string
+		if err := f.pool.QueryRow(ctx, `SELECT last_error FROM federation_outbox WHERE activity_id = $1 AND peer_id = $2`,
+			activity, f.peer).Scan(&lastError); err != nil {
+			t.Fatal(err)
+		}
+		return lastError != nil && *lastError != ""
+	}
+	round := 0
+	run := func(label string) {
+		t.Helper()
+		round++
+		before := len(f.stub.types())
+		f.worker.RunOnce(ctx)
+		t.Logf("round %d (%s): sent %v", round, label, f.stub.types()[before:])
+	}
+
 	a := f.newAsset("public", true)
 	g := f.grant(a, true)
 	exec(`UPDATE federation_outbox SET status = 'sent' WHERE activity_id = $1`, g.shareActivity)
 	// The announcement is built, and its request still in flight, when the
 	// asset is deleted.
-	exec(`UPDATE federation_outbox SET next_attempt_at = now() + interval '1 hour' WHERE activity_id = $1`, g.announcement)
+	setNext(g.announcement, parked)
 	f.inFlight(g)
 	ids := f.withdraw(a)
 	if len(ids) != 1 {
@@ -546,51 +578,80 @@ func TestDelivery_AssetWithdrawal_AfterItsAnnouncementThenOnce(t *testing.T) {
 	}
 	wd := ids[0]
 
-	f.worker.RunOnce(ctx)
+	// The withdrawal is due, so the worker considers it in this round.
+	setNext(wd, pastDue)
+	run("withdrawal due, its announcement in flight")
 	if len(f.stub.types()) != 0 {
 		t.Fatalf("sent %v before the announcement", f.stub.types())
 	}
 	// Held back without counting an attempt (rev629: waiting is not a
-	// failed attempt).
-	if st, attempts, due := f.row(wd); st != "queued" || attempts != 0 || due {
-		t.Fatalf("withdrawal before its announcement: %s, %d attempts, due %v", st, attempts, due)
+	// failed attempt): still queued, no attempt, rescheduled off pastDue
+	// with the reason recorded.
+	st, _, _ := f.row(wd)
+	attempts, next := f.retry(wd)
+	t.Logf("withdrawal after round %d: %s, %d attempts, next %s, waiting %v", round, st, attempts, next.UTC(), waiting(wd))
+	if st != "queued" || attempts != 0 || !next.After(pastDue) || !waiting(wd) {
+		t.Fatalf("withdrawal before its announcement: %s, %d attempts, next %s, waiting %v", st, attempts, next, waiting(wd))
 	}
 	// The in-flight request completes (marked sent here, as its own
-	// round would); an unrelated send does not release the withdrawal.
+	// round would); an unrelated send, made due and actually sent, does
+	// not release the withdrawal.
 	exec(`UPDATE federation_outbox SET status = 'sent' WHERE activity_id = $1`, g.announcement)
-	exec(`UPDATE federation_outbox SET next_attempt_at = now() + interval '1 hour' WHERE activity_id = $1`, wd)
+	setNext(wd, parked)
 	other := f.unrelatedShare()
-	f.worker.RunOnce(ctx)
-	if st, _, due := f.row(wd); st != "queued" || due {
-		t.Fatalf("an unrelated send released the withdrawal: %s due %v", st, due)
+	setNext(other, pastDue)
+	before := len(f.stub.types())
+	run("an unrelated aa:Share due")
+	if got := f.stub.types(); len(got) != before+1 || got[len(got)-1] != string(federation.ActivityAAShare) {
+		t.Fatalf("the unrelated send: sent %v", got)
 	}
-	_ = other
+	if st, _, _ := f.row(other); st != "sent" {
+		t.Fatalf("the unrelated aa:Share %s", st)
+	}
+	if st, _, _ := f.row(wd); st != "queued" {
+		t.Fatalf("an unrelated send released the withdrawal: %s", st)
+	}
+	if _, n := f.retry(wd); !n.Equal(parked) {
+		t.Fatalf("an unrelated send released the withdrawal: next %s, want still parked at %s", n, parked)
+	}
 
 	// Released by its own announcement's send, in that round.
 	b := f.newAsset("public", true)
 	gb := f.grant(b, true)
 	exec(`UPDATE federation_outbox SET status = 'sent' WHERE activity_id = $1`, gb.shareActivity)
-	f.worker.RunOnce(ctx) // b's announcement is sent
+	setNext(gb.announcement, pastDue)
+	run("b's announcement due")
 	if st, _, _ := f.row(gb.announcement); st != "sent" {
 		t.Fatalf("b's announcement %s", st)
 	}
-	exec(`UPDATE federation_outbox SET next_attempt_at = now() + interval '1 hour', status = 'queued' WHERE activity_id = $1`, gb.announcement)
+	exec(`UPDATE federation_outbox SET status = 'queued' WHERE activity_id = $1`, gb.announcement)
+	setNext(gb.announcement, parked)
 	idsB := f.withdraw(b)
-	exec(`UPDATE federation_outbox SET next_attempt_at = now() + interval '1 hour' WHERE activity_id = $1`, idsB[0])
-	exec(`UPDATE federation_outbox SET next_attempt_at = now() WHERE activity_id = $1`, gb.announcement)
+	setNext(idsB[0], parked)
+	setNext(gb.announcement, pastDue)
 	exec(`UPDATE assets SET deleted_at = NULL WHERE id = $1`, b.id) // so its announcement can still be built
-	before := len(f.stub.types())
-	f.worker.RunOnce(ctx)
+	before = len(f.stub.types())
+	run("b's announcement due again, its withdrawal parked")
 	if got := f.stub.types(); len(got) != before+1 || got[len(got)-1] != string(federation.ActivityAAAssetVersion) {
 		t.Fatalf("sent %v", got)
 	}
-	if st, _, due := f.row(idsB[0]); st != "queued" || !due {
-		t.Fatalf("withdrawal after its announcement was sent: %s due %v; want released", st, due)
+	// The production release (releaseAnnouncements) replaced the parked
+	// deadline in that round; the withdrawal is still queued with no
+	// attempt. Without the release it would still be parked.
+	st, _, _ = f.row(idsB[0])
+	attempts, next = f.retry(idsB[0])
+	t.Logf("withdrawal after round %d: %s, %d attempts, next %s", round, st, attempts, next.UTC())
+	if st != "queued" || attempts != 0 || !next.Before(parked) {
+		t.Fatalf("withdrawal after its announcement was sent: %s, %d attempts, next %s; want released from %s", st, attempts, next, parked)
 	}
-	f.worker.RunOnce(ctx)
+	// Only now, after the release is proved, the withdrawal is made due
+	// explicitly, so its own round does not depend on the clock.
+	setNext(idsB[0], pastDue)
+	before = len(f.stub.types())
+	run("b's released withdrawal due")
 	got := f.stub.types()
-	if got[len(got)-1] != string(federation.ActivityDelete) {
-		t.Fatalf("sent %v, want the Delete last", got)
+	if len(got) != before+1 || got[len(got)-1] != string(federation.ActivityDelete) {
+		t.Fatalf("sent %v, want exactly one more request, the Delete", got)
 	}
 	if st, _, _ := f.row(idsB[0]); st != "sent" {
 		t.Fatalf("withdrawal %s", st)
