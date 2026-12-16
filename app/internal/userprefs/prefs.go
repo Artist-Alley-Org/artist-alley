@@ -463,6 +463,12 @@ const (
 
 	// #875 — someone granted you access to one of their posts.
 	EventPostSharedWithMe = "post_shared_with_me"
+	// #1608: a comment or a reply from another instance on a post it shared
+	// with you alone (conversation-1). In-app only; it is resolved by
+	// ChannelsInTx in the apply transaction. Not yet in KnownEventTypes:
+	// its settings toggle and label arrive with the notification UI, so
+	// until then it takes its system default (in_app).
+	EventReceivedPostComment = "received_post_comment"
 
 	// Phase 1.17.L — resource access requests.
 	EventResourceRequestApproved = "resource_request_approved"

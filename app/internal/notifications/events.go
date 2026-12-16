@@ -54,6 +54,15 @@ const (
 	// single recipient and notifies nobody.
 	VerbPostSharedWithMe = "post_shared_with_me" // emitter: posts.AddPostAcl
 
+	// #1608: a comment or a reply a peer sent under conversation-1 to a
+	// grant bound to one local user, applied by this receiver. Written in
+	// the receiver's apply transaction (ReceivedPostCommentInTx), in-app
+	// only, at most once per logical comment and user; its target is the
+	// local received post and its payload is empty. The preference catalog
+	// holds the matching userprefs.EventReceivedPostComment; its settings
+	// toggle arrives with the notification UI.
+	VerbReceivedPostComment = "received_post_comment" // emitter: receivedposts.Service.ApplyComment
+
 	// System-generated (actor NULL); already-shipped emitters call
 	// these via the same Notify writer.
 	VerbLicenseExpiringSoon = "license_expiring_soon" // emitter: licensing.State re-verify ticker (planned hook)

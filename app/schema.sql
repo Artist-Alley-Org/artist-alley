@@ -5324,6 +5324,34 @@ COMMENT ON TABLE public.federation_received_comment_associations IS 'conversatio
 
 
 --
+-- Name: federation_received_conversation_notifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_notifications (
+    comment_id uuid NOT NULL,
+    user_ref bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_conversation_notifications_pkey PRIMARY KEY (comment_id, user_ref),
+    CONSTRAINT federation_received_conversation_notifications_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES public.federation_received_post_comments(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_notifications_user_ref_fkey FOREIGN KEY (user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE
+);
+
+
+--
+-- Name: federation_received_conversation_notifications_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conversation_notifications_user_idx ON public.federation_received_conversation_notifications USING btree (user_ref);
+
+
+--
+-- Name: TABLE federation_received_conversation_notifications; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_notifications IS 'conversation-1 receiver (#1608, ADR 0108): a local user was considered for the in-app notice of one received conversation comment, recorded with the association that applied it (also when muted), so the notice is written at most once per logical comment and user. Identities only: no text, title, actor, origin or grant.';
+
+
+--
 -- Name: federation_received_conversation_like_associations; Type: TABLE; Schema: public; Owner: -
 --
 

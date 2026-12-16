@@ -997,6 +997,13 @@ type FederationReceivedConversationLikeTombstone struct {
 	RecordedAt          pgtype.Timestamptz
 }
 
+// conversation-1 receiver (#1608, ADR 0108): a local user was considered for the in-app notice of one received conversation comment, recorded with the association that applied it (also when muted), so the notice is written at most once per logical comment and user. Identities only: no text, title, actor, origin or grant.
+type FederationReceivedConversationNotification struct {
+	CommentID pgtype.UUID
+	UserRef   int64
+	CreatedAt pgtype.Timestamptz
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
 type FederationReceivedPost struct {
 	ID                      pgtype.UUID

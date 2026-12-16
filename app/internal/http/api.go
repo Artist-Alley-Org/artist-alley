@@ -1105,6 +1105,10 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	notifWriter := notifications.NewWriter(pool, logger, nil, nil, nil, cacheReg)
 	notifWriter.SetBlockChecker(socialBlockAdapter{h: s.social})
 	notifWriter.SetPrefsResolver(userprefsPrefsAdapter{h: s.userprefs})
+	// #1608: the received conversation notice is written inside the
+	// receiver's apply transaction, its preference read on that
+	// transaction's connection.
+	notifWriter.SetTxPrefsResolver(userprefs.ChannelsInTx)
 	s.notifications = notifications.NewHandler(pool, logger, notifWriter)
 	// Plumb the writer back into the social handler so its
 	// comment/like/follow paths can fire notifications. The adapter
@@ -1706,7 +1710,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// writer and sent to the post's own peer.
 	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool},
 		Activities: s.activities, BaseURL: sysconfigBaseURLFn(sysCfg)}
-	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool})
+	// #1608: the receiver writes the in-app notice of a conversation
+	// comment applied under a grant bound to one user (notifWriter).
+	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool, Notifier: notifWriter})
 	// Phase 1.22.I-e per-recipient encryption hooks. A delivery
 	// is encrypted when the peer negotiated E2E (e2e-encrypted +
 	// nacl-box + x25519, all in KnownCapabilities since I-f) and

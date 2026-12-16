@@ -69,6 +69,10 @@ import (
 // Service stores and reads received posts and their conversation.
 type Service struct {
 	Pool *pgxpool.Pool
+	// Notifier writes the in-app notice of a received conversation comment
+	// to the user of the grant it was applied under (notification.go);
+	// nil writes none and records no marker.
+	Notifier ConversationNotifier
 }
 
 // grantRow is one inbound grant as the rules read it.
@@ -213,11 +217,15 @@ func waiting(reason, on string) inbox.ConversationDecision {
 // this grant's received post.
 func (s Service) ApplyComment(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
 	var dec inbox.ConversationDecision
+	var notified int64 // the user whose notice the committed apply wrote, if any
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
 		var err error
-		dec, err = s.applyComment(ctx, tx, peerID, env)
+		dec, notified, err = s.applyComment(ctx, tx, peerID, env)
 		return err
 	})
+	if err == nil && notified > 0 {
+		s.Notifier.InvalidateUnread(ctx, notified)
+	}
 	return dec, err
 }
 
@@ -304,45 +312,47 @@ func lockActivityIdentity(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, orig
 	return err
 }
 
-func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
+// applyComment also answers the user whose in-app notice it wrote in tx
+// (notifyNamedComment), 0 for none, for the unread count after the commit.
+func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, int64, error) {
 	// 1. The peer: enabled and connected, with both profiles.
 	if dec, err := lockPeerLive(ctx, tx, peerID); dec != nil || err != nil {
 		if err != nil {
-			return inbox.ConversationDecision{}, err
+			return inbox.ConversationDecision{}, 0, err
 		}
-		return *dec, nil
+		return *dec, 0, nil
 	}
 	// 2. The exact grant aa:audience names; when it is not applied, read
 	// again with its aa:Share under the per-peer lock (lockAudienceGrant).
 	audience := federation.ConversationAudience(env)
 	g, ok, st, err := lockAudienceGrant(ctx, tx, peerID, audience)
 	if err != nil {
-		return inbox.ConversationDecision{}, err
+		return inbox.ConversationDecision{}, 0, err
 	}
 	if !ok {
 		if st == "pending" {
-			return waiting("awaiting_grant", audience), nil
+			return waiting("awaiting_grant", audience), 0, nil
 		}
-		return refused(federation.InboxStatusAudienceRefused, "aa:audience names no grant of this peer"), nil
+		return refused(federation.InboxStatusAudienceRefused, "aa:audience names no grant of this peer"), 0, nil
 	}
 	if !g.live {
-		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), nil
+		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), 0, nil
 	}
 	if !g.scope.Covers(federation.ShareScopeComment) {
-		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not at comment scope"), nil
+		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not at comment scope"), 0, nil
 	}
 	// The delivery's own receipt under exactly this grant, read under the
 	// grant's lock: a grant bound to one user takes only a comment sealed to
 	// that user, a peer-wide grant only one in clear (#1608, 00129).
 	if dec, err := deliveryBinding(ctx, tx, peerID, env.ID, audience, g); dec != nil || err != nil {
 		if err != nil {
-			return inbox.ConversationDecision{}, err
+			return inbox.ConversationDecision{}, 0, err
 		}
-		return *dec, nil
+		return *dec, 0, nil
 	}
 	// 3. The post is the grant's post.
 	if g.kind != string(federation.ShareObjectKindPost) || g.objectURI != env.Object {
-		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is for another object"), nil
+		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is for another object"), 0, nil
 	}
 	// 4. The grant's own snapshot of this post, and its commentsEnabled.
 	// The grant passed 2 and 3 under its lock: applied, live, peer-wide,
@@ -357,18 +367,18 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3 FOR SHARE`,
 		peerID, audience, env.Object).Scan(&postID, &commentsEnabled, &retracted)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return waiting("awaiting_post", audience), nil
+		return waiting("awaiting_post", audience), 0, nil
 	}
 	if err != nil {
-		return inbox.ConversationDecision{}, err
+		return inbox.ConversationDecision{}, 0, err
 	}
 	// Its author retracted the post under this grant: final, so a comment
 	// waiting for it, or arriving after it, is refused, never kept waiting.
 	if retracted {
-		return refused(federation.InboxStatusConversationInvalid, "the received post was retracted by its author"), nil
+		return refused(federation.InboxStatusConversationInvalid, "the received post was retracted by its author"), 0, nil
 	}
 	if !commentsEnabled {
-		return refused(federation.InboxStatusConversationInvalid, "the received post does not take comments"), nil
+		return refused(federation.InboxStatusConversationInvalid, "the received post does not take comments"), 0, nil
 	}
 	// 5. A reply's parent: applied under this very grant on this very post,
 	// read through its association with this grant's received post only, so
@@ -380,7 +390,7 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	if raw, ok := env.Extra[federation.MemberInReplyTo]; ok {
 		var p string
 		if err := jsonString(raw, &p); err != nil {
-			return refused(federation.InboxStatusConversationInvalid, "inReplyTo is not a string"), nil
+			return refused(federation.InboxStatusConversationInvalid, "inReplyTo is not a string"), 0, nil
 		}
 		// Its existence, its exact association and its delivery under this
 		// grant, in one statement (one snapshot): a parent applied
@@ -388,23 +398,23 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 		// processed without its association (conversation_dependencies.go).
 		pr, err := parentUnder(ctx, tx, peerID, p, audience, g, postID)
 		if err != nil {
-			return inbox.ConversationDecision{}, err
+			return inbox.ConversationDecision{}, 0, err
 		}
 		if !pr.associated {
 			// Not received yet, received and not yet applied, or applied
 			// under another grant only: decided by its delivery under this
 			// very grant.
-			return dependencyDecision(pr.create, p, audience, env.Object, "awaiting_parent", nil, pr.rooted), nil
+			return dependencyDecision(pr.create, p, audience, env.Object, "awaiting_parent", nil, pr.rooted), 0, nil
 		}
 		parent = &p
 	}
 	var content string
 	if err := jsonString(env.Extra[federation.MemberContent], &content); err != nil {
-		return refused(federation.InboxStatusConversationInvalid, "content is not a string"), nil
+		return refused(federation.InboxStatusConversationInvalid, "content is not a string"), 0, nil
 	}
 	digest, err := federation.ConversationLogicalDigest(env)
 	if err != nil {
-		return refused(federation.InboxStatusConversationInvalid, err.Error()), nil
+		return refused(federation.InboxStatusConversationInvalid, err.Error()), 0, nil
 	}
 	// A Delete that arrived first, from this peer and actor, for this id,
 	// under this grant: the comment is stored already deleted (§16.8), so
@@ -412,40 +422,44 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	// that Delete either committed before this read or waiting for this
 	// transaction.
 	if err := lockActivityIdentity(ctx, tx, peerID, env.ID); err != nil {
-		return inbox.ConversationDecision{}, err
+		return inbox.ConversationDecision{}, 0, err
 	}
 	var deletedBy *string
 	if err := tx.QueryRow(ctx, `SELECT delete_activity_uri FROM federation_received_post_comment_tombstones
 		 WHERE peer_id = $1 AND original_activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4`,
 		peerID, env.ID, env.Actor, audience).Scan(&deletedBy); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return inbox.ConversationDecision{}, err
+		return inbox.ConversationDecision{}, 0, err
 	}
 	// The logical comment, under the identity lock: stored once; applied
 	// under a further grant only as the same logical activity.
 	c, found, err := lockReceivedComment(ctx, tx, peerID, env.ID)
 	if err != nil {
-		return inbox.ConversationDecision{}, err
+		return inbox.ConversationDecision{}, 0, err
 	}
 	if found {
 		if c.digest != digest {
-			return refused(federation.InboxStatusConversationInvalid, "another activity was applied under this comment's id"), nil
+			return refused(federation.InboxStatusConversationInvalid, "another activity was applied under this comment's id"), 0, nil
 		}
 		state, err := lockCommentAssociation(ctx, tx, &c, postID, audience)
 		if err != nil {
-			return inbox.ConversationDecision{}, err
+			return inbox.ConversationDecision{}, 0, err
 		}
 		switch state {
 		case associationExact:
 			// Applied under this grant already: a repeated delivery never
 			// changes what that association shows.
-			return inbox.ConversationDecision{Applied: true}, nil
+			return inbox.ConversationDecision{Applied: true}, 0, nil
 		case associationMismatch:
-			return refused(federation.InboxStatusConversationInvalid, "the comment is associated with this received post under another grant"), nil
+			return refused(federation.InboxStatusConversationInvalid, "the comment is associated with this received post under another grant"), 0, nil
 		}
 		if err := insertCommentAssociation(ctx, tx, c.id, postID, audience, content, deletedBy); err != nil {
-			return inbox.ConversationDecision{}, fmt.Errorf("associate received comment: %w", err)
+			return inbox.ConversationDecision{}, 0, fmt.Errorf("associate received comment: %w", err)
 		}
-		return inbox.ConversationDecision{Applied: true}, nil
+		notified, err := s.notifyNamedComment(ctx, tx, peerID, audience, g, c.id, postID, deletedBy)
+		if err != nil {
+			return inbox.ConversationDecision{}, 0, err
+		}
+		return inbox.ConversationDecision{Applied: true}, notified, nil
 	}
 	stored := content
 	if deletedBy != nil {
@@ -459,12 +473,16 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 		 RETURNING id`,
 		postID, peerID, env.ID, audience, env.Actor, stored, parent, env.Published,
 		env.Published.Unix(), int32(env.Published.Nanosecond()), digest, deletedBy).Scan(&id); err != nil {
-		return inbox.ConversationDecision{}, fmt.Errorf("store received comment: %w", err)
+		return inbox.ConversationDecision{}, 0, fmt.Errorf("store received comment: %w", err)
 	}
 	if err := insertCommentAssociation(ctx, tx, id, postID, audience, content, deletedBy); err != nil {
-		return inbox.ConversationDecision{}, fmt.Errorf("associate received comment: %w", err)
+		return inbox.ConversationDecision{}, 0, fmt.Errorf("associate received comment: %w", err)
 	}
-	return inbox.ConversationDecision{Applied: true}, nil
+	notified, err := s.notifyNamedComment(ctx, tx, peerID, audience, g, id, postID, deletedBy)
+	if err != nil {
+		return inbox.ConversationDecision{}, 0, err
+	}
+	return inbox.ConversationDecision{Applied: true}, notified, nil
 }
 
 // ApplyCommentFollowUp decides and applies an edit (Update) or a

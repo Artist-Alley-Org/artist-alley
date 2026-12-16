@@ -16,7 +16,11 @@
 // A reply to bob waits on A while bob's own delivery of its parent is
 // held, although alice's was delivered. After alice's account is removed
 // on B, bob's late delivery of a comment alice already received still
-// applies through bob's own receipt.
+// applies through bob's own receipt. Each applied comment gives each named
+// user exactly one in-app notice on B through B's own notifications API
+// (ADR 0108, "notifies each user once"): the local received post as
+// target, no actor and nothing of the comment; carol, dave, erin and an
+// outside account get none.
 
 package twostack_test
 
@@ -211,6 +215,61 @@ func TestTwoStack_ConversationNamedComment(t *testing.T) {
 		return acct, digest
 	}
 
+	// notices is the user's received conversation notices on B, through B's
+	// own notifications API, and the unread count it answers.
+	type notice struct {
+		Verb       string         `json:"verb"`
+		TargetKind string         `json:"target_kind"`
+		TargetID   string         `json:"target_id"`
+		ActorRef   *int64         `json:"actor_user_ref"`
+		Payload    map[string]any `json:"payload"`
+	}
+	notices := func(t *testing.T, token string) ([]notice, int) {
+		t.Helper()
+		st, raw, _ := onBAs(t, c, token, http.MethodGet, "/account/notifications?limit=100", nil)
+		var list struct {
+			Items []notice `json:"items"`
+		}
+		if st != http.StatusOK || json.Unmarshal(raw, &list) != nil {
+			t.Fatalf("notifications: %d %s", st, raw)
+		}
+		var mine []notice
+		for _, n := range list.Items {
+			if n.Verb == "received_post_comment" {
+				mine = append(mine, n)
+			}
+		}
+		st, raw, _ = onBAs(t, c, token, http.MethodGet, "/account/notifications/unread-count", nil)
+		var count struct {
+			Count int `json:"count"`
+		}
+		if st != http.StatusOK || json.Unmarshal(raw, &count) != nil {
+			t.Fatalf("unread count: %d %s", st, raw)
+		}
+		return mine, count.Count
+	}
+	// noticesAre fails unless the user holds exactly want notices, each of
+	// the record, with no actor and an empty payload, and as many unread.
+	noticesAre := func(t *testing.T, who, token string, record uuid.UUID, want int) {
+		t.Helper()
+		got, unread := notices(t, token)
+		if len(got) != want || unread != want {
+			t.Fatalf("%s: %d received conversation notices, unread %d; want %d and %d", who, len(got), unread, want, want)
+		}
+		for _, n := range got {
+			if n.TargetKind != "received_post" || n.TargetID != record.String() || n.ActorRef != nil || len(n.Payload) != 0 {
+				t.Fatalf("%s's notice: %+v; want the record %s, no actor, an empty payload", who, n, record)
+			}
+		}
+	}
+	// markersOnB counts B's notice markers of the logical comment activity.
+	markersOnB := func(t *testing.T, activity string, user int64) int {
+		t.Helper()
+		return c.countRows(c.b, `SELECT count(*) FROM federation_received_conversation_notifications m
+			 JOIN federation_received_post_comments rc ON rc.id = m.comment_id WHERE rc.peer_id = $1 AND rc.activity_uri = $2 AND m.user_ref = $3`,
+			peerAonB, activity, user)
+	}
+
 	_, aliceGrant := share(t, aliceURI, "comment")
 	_, bobGrant := share(t, bobURI, "comment")
 	_, carolGrant := share(t, carolURI, "view")
@@ -307,6 +366,31 @@ func TestTwoStack_ConversationNamedComment(t *testing.T) {
 		}
 	})
 
+	t.Run("each named user has exactly one notice of the comment; nobody else has one", func(t *testing.T) {
+		noticesAre(t, "alice", aliceTok, aliceRecord, 1)
+		noticesAre(t, "bob", bobTok, bobRecord, 1)
+		noticesAre(t, "carol (view)", carolTok, carolRecord, 0)
+		noticesAre(t, "an outside account", outsiderTok, aliceRecord, 0)
+		if n := markersOnB(t, first, alice); n != 1 {
+			t.Fatalf("alice's markers of the comment: %d", n)
+		}
+		if n := markersOnB(t, first, bob); n != 1 {
+			t.Fatalf("bob's markers of the comment: %d", n)
+		}
+		// The cluster's databases are shared by the gates of this package:
+		// only this post's received records are read.
+		thisPost := `SELECT rp.id::text FROM federation_received_posts rp WHERE rp.peer_id = $1 AND rp.object_uri = $2`
+		postURI := c.a.url + "/posts/" + post.String()
+		if n := c.countRows(c.b, `SELECT count(*) FROM notifications WHERE verb = 'received_post_comment' AND target_id IN (`+thisPost+`)
+			 AND recipient_user_ref NOT IN ($3, $4)`, peerAonB, postURI, alice, bob); n != 0 {
+			t.Fatalf("%d notices of this post for accounts other than alice and bob", n)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM notifications WHERE verb = 'received_post_comment' AND target_id IN (`+thisPost+`)
+			 AND (payload::text <> '{}' OR actor_user_ref IS NOT NULL)`, peerAonB, postURI); n != 0 {
+			t.Fatalf("%d notices of this post carry a payload or an actor", n)
+		}
+	})
+
 	t.Run("bob's reply waits for bob's own delivery of its parent", func(t *testing.T) {
 		parentID, parent := commentOnA(t, c, post, nil, "A parent bob gets late.")
 		front.hold(parent, bobURI)
@@ -367,6 +451,17 @@ func TestTwoStack_ConversationNamedComment(t *testing.T) {
 		acct, _ := receiptsOnB(t, late)
 		if len(acct) != 1 || acct[bobGrant] != bob {
 			t.Fatalf("B's receipts of the late comment: %v", acct)
+		}
+		// bob's late claim notified bob once; every notice he holds is one
+		// logical comment applied under his grant, each once.
+		if n := markersOnB(t, late, bob); n != 1 {
+			t.Fatalf("bob's markers of the late comment: %d", n)
+		}
+		applied := c.countRows(c.b, `SELECT count(DISTINCT a.comment_id) FROM federation_received_comment_associations a
+			 WHERE a.received_post_id = $1 AND a.deleted_at IS NULL`, bobRecord)
+		noticesAre(t, "bob", bobTok, bobRecord, applied)
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_received_conversation_notifications WHERE user_ref = $1`, bob); n != applied {
+			t.Fatalf("bob's markers: %d; want one per applied comment (%d)", n, applied)
 		}
 		var identity int
 		if err := c.b.pool.QueryRow(ctx, `SELECT count(*) FROM federation_inbox_conversation_identities d JOIN federation_inbox i ON i.id = d.inbox_id
