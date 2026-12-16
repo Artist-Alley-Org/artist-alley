@@ -374,3 +374,30 @@ rung when NULL. Backend-first stays the source of truth for *existence*; the DB 
 *record* of it, and the record self-heals on the next render pass. Note the 3D handler's
 sentinel needed its own reconcile — a handler whose done-check asks about fewer rungs
 than the frontend requests heals fewer rows than the frontend needs.
+
+## Amendment 2026-12-01 - by-hash reads ask a read gate (#1575)
+
+`GET /storage/objects/{hash}` and `GET /storage/objects/{hash}/variants/{variant}`
+read stored bytes by their content hash. They checked only that the caller was
+signed in, so they bypassed the resource layer this ADR puts permission checks
+in. Bytes this instance received from a peer sit in the same store, so a hash
+was enough to read them outside the received read rule (ADR 0104).
+
+The original route now asks a read gate before any byte is read, for full and
+range reads alike. The HTTP wiring supplies the gate, so the storage package
+still holds no resource rule, and without one every by-hash read is refused.
+The gate refuses an object this instance received from a peer (ADR 0104, "The
+by-hash storage routes") and a hash with no `storage_objects` row, with the
+same 404 as an unknown hash. A subtitle track's file on a live local asset stays
+readable by a caller who may read that asset and its content.
+
+The variant route has never served a variant: its responses could not be
+returned. It is now closed on purpose. An anonymous caller gets 401 and every
+signed-in caller 404, before any lookup or backend read. Variants are read
+through their asset's routes.
+
+Every answer of both routes is `Cache-Control: no-store`.
+
+Objects with no received provenance keep their earlier behaviour for now: any
+signed-in caller may read them by hash. Which local caller may read a local
+object by its hash is a separate local authorization decision, not made here.

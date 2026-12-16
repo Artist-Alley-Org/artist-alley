@@ -425,6 +425,10 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		// #1574: every answer of the received-asset routes is no-store,
 		// refusals included (receivedassets.NoStore).
 		r.Use(receivedassets.NoStore)
+		// #1575: every answer of the by-hash storage GET routes is
+		// no-store, refusals and partial bodies included
+		// (storage_read_gate.go).
+		r.Use(storageObjectsNoStore)
 
 		// HLS variants live at multi-segment keys like
 		// `hls/master.m3u8`, `hls/720p/seg00012.ts`. chi's default

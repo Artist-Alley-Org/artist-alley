@@ -56,7 +56,7 @@ func TestAssetLifecycle_HappyPath(t *testing.T) {
 
 	const userRef int64 = 424343
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	storageH := storage.NewHandler(svc, logger)
+	storageH := storage.NewHandler(svc, logger, nil) // no by-hash reads here: a nil gate refuses them
 	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
 
 	router := chi.NewRouter()
@@ -286,7 +286,7 @@ func TestCreateAssetWithoutFile(t *testing.T) {
 
 	const userRef int64 = 424344
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	storageH := storage.NewHandler(svc, logger)
+	storageH := storage.NewHandler(svc, logger, nil) // no by-hash reads here: a nil gate refuses them
 	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
 	router := chi.NewRouter()
 	router.Use(func(next http.Handler) http.Handler {
@@ -339,7 +339,7 @@ func TestCreateAssetInputValidation(t *testing.T) {
 	svc.TempDir = t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	storageH := storage.NewHandler(svc, logger)
+	storageH := storage.NewHandler(svc, logger, nil) // no by-hash reads here: a nil gate refuses them
 	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
 	router := chi.NewRouter()
 	router.Use(func(next http.Handler) http.Handler {

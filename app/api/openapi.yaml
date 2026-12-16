@@ -5492,7 +5492,16 @@ paths:
       description: |
         Returns the bytes of the `original` variant. Supports HTTP
         Range requests for partial downloads (video scrub, resumable
-        downloads). 404 when the hash isn't known to this server.
+        downloads). 404 when the hash isn't known to this server, and
+        the same 404 when this caller may not read the object by its
+        hash: bytes received from a federation peer are read only
+        through the received-asset routes (#1575). The one exception is
+        a subtitle track's file on a live local asset, which the player
+        reads here: it stays readable by a caller who may read that asset
+        and its content, even when the same bytes also arrived from a
+        peer. Every answer,
+        refusals and partial bodies included, is
+        `Cache-Control: no-store`.
       tags: [storage]
       security:
         - cookieAuth: []
@@ -5534,9 +5543,12 @@ paths:
       operationId: downloadStorageObjectVariant
       summary: Download a specific variant of a stored object
       description: |
-        Same semantics as the original download but for any named
-        variant key (e.g. "preview_2048", "thumb_512",
-        "hls/seg00001.ts").
+        Unavailable: this route serves no variant (#1575). An anonymous
+        caller gets 401, and every signed-in request gets 404
+        (`object not found`), whatever the hash, variant key or Range.
+        Every answer is `Cache-Control: no-store`. Read a variant
+        through its asset, `/assets/{id}/variants/{variant}`, which
+        decides per asset.
       tags: [storage]
       security:
         - cookieAuth: []
