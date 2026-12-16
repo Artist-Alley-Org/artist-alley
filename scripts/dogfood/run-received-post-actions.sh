@@ -27,8 +27,9 @@
 #      checkout with ui/playwright.received-post-actions.config.ts, phase 1;
 #      revokes one grant and expires the other; runs phase 2;
 #   4. on any exit (failure and interrupt included) removes only what this
-#      run created: its Compose project (compose down -v), its browser
-#      containers, its image and the throwaway directory.
+#      run created: first its browser containers (they attach to the project
+#      network), then its Compose project (compose down -v), its image and
+#      the throwaway directory; an incomplete cleanup fails the run.
 #
 # It never adopts or removes another project's resources, a configured
 # database, an owner account or a live peer. Exit status: 0 when both
@@ -36,7 +37,7 @@
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 
@@ -65,10 +66,10 @@ dk compose version >/dev/null 2>&1 || fail "the docker compose plugin is require
 
 RUN_ID="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 PROJECT="${PREFIX}-${RUN_ID}"
-RUN_LABEL="com.artist-alley.test.run=${PROJECT}"
+BROWSER_LABEL="com.artist-alley.test.browser=${PROJECT}"
 IMAGE="${PROJECT}-app:local"
 # Fresh names only: nothing of this run's name may exist already.
-[ -z "$(dk ps -aq --filter "label=com.docker.compose.project=${PROJECT}")$(dk ps -aq --filter "label=${RUN_LABEL}")" ] || fail "containers of ${PROJECT} already exist"
+[ -z "$(dk ps -aq --filter "label=com.docker.compose.project=${PROJECT}")$(dk ps -aq --filter "label=${BROWSER_LABEL}")" ] || fail "containers of ${PROJECT} already exist"
 [ -z "$(dk volume ls -q --filter "label=com.docker.compose.project=${PROJECT}")" ] || fail "volumes of ${PROJECT} already exist"
 [ -z "$(dk network ls -q --filter "label=com.docker.compose.project=${PROJECT}")" ] || fail "networks of ${PROJECT} already exist"
 [ -z "$(dk image ls -q "${IMAGE}")" ] || fail "image ${IMAGE} already exists"
@@ -89,16 +90,33 @@ dc() {
 cleanup() {
   status=$?
   set +e
-  if [ "${COMPOSE_READY}" = 1 ]; then dc down -v --remove-orphans >/dev/null 2>&1; fi
-  for c in $(dk ps -aq --filter "label=${RUN_LABEL}"); do dk rm -f "$c" >/dev/null 2>&1; done
-  if [ "${IMAGE_BUILT}" = 1 ]; then dk image rm "${IMAGE}" >/dev/null 2>&1; fi
-  rm -rf "${WORK}"
-  echo "cleanup of ${PROJECT}: containers $(dk ps -aq --filter "label=com.docker.compose.project=${PROJECT}" | wc -l)" \
-       "browser $(dk ps -aq --filter "label=${RUN_LABEL}" | wc -l)" \
-       "volumes $(dk volume ls -q --filter "label=com.docker.compose.project=${PROJECT}" | wc -l)" \
-       "networks $(dk network ls -q --filter "label=com.docker.compose.project=${PROJECT}" | wc -l)" \
-       "image $(dk image ls -q "${IMAGE}" | wc -l), work dir $([ -e "${WORK}" ] && echo kept || echo removed)" >&3
-  exit "$status"
+  local failed="" left
+  # Browser containers first: one still attached to the project network
+  # would keep compose down from removing that network.
+  for c in $(dk ps -aq --filter "label=${BROWSER_LABEL}"); do
+    dk rm -f "$c" >/dev/null 2>&1 || failed="${failed} browser-container"
+  done
+  if [ "${COMPOSE_READY}" = 1 ]; then
+    dc down -v --remove-orphans >"${WORK}/down.log" 2>&1 || { failed="${failed} compose-down"; tail -5 "${WORK}/down.log" >&2; }
+  fi
+  if [ "${IMAGE_BUILT}" = 1 ] && [ -n "$(dk image ls -q "${IMAGE}")" ]; then
+    dk image rm "${IMAGE}" >/dev/null 2>&1 || failed="${failed} image"
+  fi
+  rm -rf "${WORK}" || failed="${failed} work-dir"
+  left="containers $(dk ps -aq --filter "label=com.docker.compose.project=${PROJECT}" | wc -l)"
+  left="${left} browser $(dk ps -aq --filter "label=${BROWSER_LABEL}" | wc -l)"
+  left="${left} volumes $(dk volume ls -q --filter "label=com.docker.compose.project=${PROJECT}" | wc -l)"
+  left="${left} networks $(dk network ls -q --filter "label=com.docker.compose.project=${PROJECT}" | wc -l)"
+  left="${left} image $(dk image ls -q "${IMAGE}" | wc -l)"
+  case "${left}" in *[1-9]*) failed="${failed} residue" ;; esac
+  [ -e "${WORK}" ] && failed="${failed} work-dir"
+  echo "cleanup of ${PROJECT}: ${left}, work dir $([ -e "${WORK}" ] && echo kept || echo removed)" >&3
+  if [ -n "${failed}" ]; then
+    echo "run-received-post-actions: cleanup INCOMPLETE:${failed}" >&2
+    # A failed gate keeps its own status; a passing gate fails on residue.
+    [ "${status}" = 0 ] && status=1
+  fi
+  exit "${status}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -118,16 +136,12 @@ git -C "${ROOT}" archive --format=tar HEAD | tar -x -C "${WORK}/app"
   echo "AA_BOOTSTRAP_DEFAULT_ADMIN=1"
 } > "${WORK}/app/.env"
 cat > "${WORK}/override.yml" <<YML
-# Disposable received-post action gate: this run's image tag and labels; the
-# CI resources file already clears every published port.
+# Disposable received-post action gate: this run's image tag; Compose labels
+# its containers with the project. The CI resources file already clears every
+# published port.
 services:
   app:
     image: ${IMAGE}
-    labels:
-      com.artist-alley.test.run: ${PROJECT}
-  postgres:
-    labels:
-      com.artist-alley.test.run: ${PROJECT}
 YML
 COMPOSE_READY=1
 IMAGE_BUILT=1
@@ -144,7 +158,7 @@ echo "migrations ${latest}"
 
 tar -C "${UI_DIR}" --exclude=./node_modules --exclude='./.pw-*' -cf - . | tar -x -C "${WORK}/repo/scripts/dogfood/ui"
 pw() {
-  dk run --rm --label "${RUN_LABEL}" --user "$(id -u):$(id -g)" --network "${PROJECT}_default" \
+  dk run --rm --label "${BROWSER_LABEL}" --user "$(id -u):$(id -g)" --network "${PROJECT}_default" \
     -v "${WORK}/repo:/repo" -w /repo/scripts/dogfood/ui -e HOME=/tmp -e CI=1 -e STUDIO_A_HOST=http://app.aa:8080 \
     -e AA_DOGFOOD_ADMIN_USER=admin -e AA_DOGFOOD_ADMIN_PASS=ArtistAlleyMogul "$@"
 }
