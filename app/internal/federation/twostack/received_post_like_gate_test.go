@@ -29,7 +29,15 @@
 // comment to nobody under that grant, and B's Like is applied on A once;
 // and a view regrant of a grant that was sent with no snapshot (the post
 // took no comments then), which carries the snapshot the chain never had
-// and is listed once.
+// and is listed once. Last, ADR 0108's retraction surface: after every
+// share of the post ended and its snapshot is gone on B, each user lists
+// only their own Likes not withdrawn (GET
+// /federation/received-post-contributions/likes, newest first, paged)
+// and withdraws one by its record id (DELETE .../likes/{id}): another
+// account's id, an unknown id and a repeat are the same empty 204 and
+// record nothing; the owner's withdrawal is one Undo of the original Like
+// that B sends to A alone, as the Like was; and the snapshot route still
+// withdraws a Like of a post that is still shared.
 //
 // Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
 // conversation-1 (received posts exist only under it, and production does
@@ -45,6 +53,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -541,6 +550,246 @@ func TestTwoStack_ReceivedPostLike(t *testing.T) {
 		}
 		if st != http.StatusOK || json.Unmarshal(raw, &detail) != nil || detail.ConversationVisible {
 			t.Fatalf("detail: %d %s", st, raw)
+		}
+	})
+
+	// ADR 0108's retraction surface, on the first post: every share of it
+	// ends on A, and B's received snapshot of it is gone. bob still has his
+	// Like of it from before the first revoke (and his Like of the fresh
+	// post), carol her Like under the view regrant.
+	t.Run("own Likes: listed and withdrawn by record id after the share ended and the snapshot is gone", func(t *testing.T) {
+		const own = "/federation/received-post-contributions/likes"
+		// ledger is user's Like records on B not withdrawn, newest first.
+		ledger := func(t *testing.T, user int64) []uuid.UUID {
+			t.Helper()
+			rows, err := c.b.pool.Query(ctx, `SELECT id FROM federation_received_post_likes WHERE actor_user_ref = $1 AND withdrawn_at IS NULL
+				 ORDER BY liked_at DESC, id DESC`, user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			out := []uuid.UUID{}
+			for rows.Next() {
+				var id uuid.UUID
+				if err := rows.Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+				out = append(out, id)
+			}
+			return out
+		}
+		// page is one GET of the list: 200, no-store, nothing recorded,
+		// each item exactly its id and liked_at, newest first.
+		type item struct {
+			ID      uuid.UUID `json:"id"`
+			LikedAt time.Time `json:"liked_at"`
+		}
+		page := func(t *testing.T, what, token, query string) ([]uuid.UUID, string) {
+			t.Helper()
+			raw := unchanged(t, what, token, http.MethodGet, own+query, http.StatusOK)
+			var body map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatalf("%s: %s (%v)", what, raw, err)
+			}
+			for k := range body {
+				if k != "items" && k != "next_cursor" {
+					t.Fatalf("%s: unexpected member %q in %s", what, k, raw)
+				}
+			}
+			var members []map[string]json.RawMessage
+			var items []item
+			if json.Unmarshal(body["items"], &members) != nil || json.Unmarshal(body["items"], &items) != nil {
+				t.Fatalf("%s: items %s", what, body["items"])
+			}
+			ids := []uuid.UUID{}
+			for i, m := range members {
+				if _, ok := m["id"]; !ok || len(m) != 2 {
+					t.Fatalf("%s: item %d is %v, want exactly id and liked_at", what, i, m)
+				}
+				if _, ok := m["liked_at"]; !ok {
+					t.Fatalf("%s: item %d has no liked_at", what, i)
+				}
+				if i > 0 && items[i].LikedAt.After(items[i-1].LikedAt) {
+					t.Fatalf("%s: item %d is newer than item %d", what, i, i-1)
+				}
+				ids = append(ids, items[i].ID)
+			}
+			var next string
+			if nc, ok := body["next_cursor"]; ok && json.Unmarshal(nc, &next) != nil {
+				t.Fatalf("%s: next_cursor %s", what, nc)
+			}
+			return ids, next
+		}
+		same := func(t *testing.T, what string, got, want []uuid.UUID) {
+			t.Helper()
+			if len(got) != len(want) {
+				t.Fatalf("%s: %v, want %v", what, got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("%s: %v, want %v", what, got, want)
+				}
+			}
+		}
+		var bobOnPost uuid.UUID
+		var bobOnPostLike string
+		if err := c.b.pool.QueryRow(ctx, `SELECT id, like_activity_uri FROM federation_received_post_likes
+			 WHERE actor_user_ref = $1 AND peer_id = $2 AND object_uri = $3 AND withdrawn_at IS NULL`, bob, peerAonB, postURI).Scan(&bobOnPost, &bobOnPostLike); err != nil {
+			t.Fatalf("fixture not established: bob's Like of the post: %v", err)
+		}
+
+		// Every share of the post ends on A, through A's real API.
+		shares, err := c.a.pool.Query(ctx, `SELECT id FROM federation_shares WHERE object_kind = 'post' AND object_id = $1 AND peer_id = $2 AND revoked_at IS NULL`, post, peerBonA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var live []uuid.UUID
+		for shares.Next() {
+			var id uuid.UUID
+			if err := shares.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			live = append(live, id)
+		}
+		shares.Close()
+		if len(live) == 0 {
+			t.Fatal("fixture not established: no live share of the post on A")
+		}
+		for _, id := range live {
+			if st := c.api(c.a, http.MethodDelete, "/admin/federation/shares/"+id.String(), nil, nil); st != http.StatusNoContent {
+				t.Fatalf("revoke %s: %d", id, st)
+			}
+		}
+		eventually(t, "B ends every grant of the post", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND object_uri = $2 AND state = 'live'`,
+				peerAonB, postURI) == 0
+		})
+		// TEST-ONLY: B's received snapshot of the post is removed, standing
+		// for a snapshot that is gone. The Like records name the post by its
+		// peer and URI, never by a snapshot, and stay.
+		if _, err := c.b.pool.Exec(ctx, `DELETE FROM federation_received_posts WHERE peer_id = $1 AND object_uri = $2`, peerAonB, postURI); err != nil {
+			t.Fatal(err)
+		}
+		if raw := unchanged(t, "the post after its snapshot is gone", bobTok, http.MethodGet, "/federation/received-posts/"+received.String(), http.StatusNotFound); !bytes.Equal(raw, unknownBody) {
+			t.Fatalf("the gone post: %s, want %s", raw, unknownBody)
+		}
+		unchanged(t, "the snapshot route's withdrawal with the snapshot gone", bobTok, http.MethodDelete, likePath, http.StatusNoContent)
+
+		// Signed out: 401, nothing recorded.
+		unchanged(t, "anonymous list", "", http.MethodGet, own, http.StatusUnauthorized)
+		unchanged(t, "anonymous withdrawal", "", http.MethodDelete, own+"/"+bobOnPost.String(), http.StatusUnauthorized)
+		unchanged(t, "limit 0", bobTok, http.MethodGet, own+"?limit=0", http.StatusBadRequest)
+		unchanged(t, "limit 201", bobTok, http.MethodGet, own+"?limit=201", http.StatusBadRequest)
+		unchanged(t, "a cursor that is not one", bobTok, http.MethodGet, own+"?cursor=not-a-cursor", http.StatusBadRequest)
+
+		// Each user's own Likes, newest first, and nothing else.
+		bobs := ledger(t, bob)
+		if len(bobs) != 2 || (bobs[0] != bobOnPost && bobs[1] != bobOnPost) {
+			t.Fatalf("fixture not established: bob's Likes on B %v, want 2 with %s", bobs, bobOnPost)
+		}
+		got, next := page(t, "bob's list", bobTok, "")
+		same(t, "bob's list", got, bobs)
+		if next != "" {
+			t.Fatalf("bob's whole list has a next_cursor %q", next)
+		}
+		first, next := page(t, "bob's first page of 1", bobTok, "?limit=1")
+		if len(first) != 1 || next == "" {
+			t.Fatalf("bob's first page of 1: %v next %q", first, next)
+		}
+		second, last := page(t, "bob's second page of 1", bobTok, "?limit=1&cursor="+next)
+		if last != "" {
+			t.Fatalf("bob's last page has a next_cursor %q", last)
+		}
+		same(t, "bob's list a page at a time", append(first, second...), bobs)
+		carols, _ := page(t, "carol's list", carolTok, "")
+		same(t, "carol's list", carols, ledger(t, carol))
+		for _, id := range carols {
+			if id == bobs[0] || id == bobs[1] {
+				t.Fatalf("carol's list holds bob's Like %s", id)
+			}
+		}
+		if raw := unchanged(t, "plain's list", plainTok, http.MethodGet, own, http.StatusOK); strings.TrimSpace(string(raw)) != `{"items":[]}` {
+			t.Fatalf("plain's list: %s", raw)
+		}
+
+		// Another account's id, an unknown id: the same empty 204, nothing
+		// recorded, bob's Like still active.
+		for _, tc := range []struct{ what, token, id string }{
+			{"carol withdrawing bob's Like", carolTok, bobOnPost.String()},
+			{"plain withdrawing bob's Like", plainTok, bobOnPost.String()},
+			{"an unknown id", bobTok, uuid.NewString()},
+		} {
+			if raw := unchanged(t, tc.what, tc.token, http.MethodDelete, own+"/"+tc.id, http.StatusNoContent); len(raw) != 0 {
+				t.Fatalf("%s: body %q, want none", tc.what, raw)
+			}
+		}
+		if a, _ := likesOnB(bob); a != 2 {
+			t.Fatalf("bob's Likes after the refusals: %d active, want 2", a)
+		}
+
+		// bob withdraws his Like of the post by its record id: one Undo of
+		// that Like, to its author, sent to A alone, as the Like was.
+		likes, undos, _ := recorded()
+		if raw := call(t, "bob's withdrawal by record id", bobTok, http.MethodDelete, own+"/"+bobOnPost.String(), http.StatusNoContent); len(raw) != 0 {
+			t.Fatalf("bob's withdrawal: body %q, want none", raw)
+		}
+		if l2, u2, _ := recorded(); l2 != likes || u2 != undos+1 {
+			t.Fatalf("bob's withdrawal recorded Likes %d -> %d, Undos %d -> %d; want one Undo", likes, l2, undos, u2)
+		}
+		undo := newest(t, bob, "Undo")
+		var object, to, kind string
+		var toCount int
+		var hasPostID bool
+		if err := c.b.pool.QueryRow(ctx, `SELECT object_uri, to_uris->>0, jsonb_array_length(to_uris), payload->>'target_type', payload ? 'target_post_id'
+			 FROM activities WHERE activity_uri = $1`, undo).Scan(&object, &to, &toCount, &kind, &hasPostID); err != nil {
+			t.Fatal(err)
+		}
+		if object != bobOnPostLike || to != adminURIOnA || toCount != 1 || kind != "Like" || hasPostID {
+			t.Fatalf("B's Undo: object %s to %s (%d) type %s target_post_id %v; want %s to %s", object, to, toCount, kind, hasPostID, bobOnPostLike, adminURIOnA)
+		}
+		var recordedUndo string
+		if err := c.b.pool.QueryRow(ctx, `SELECT undo_activity_uri FROM federation_received_post_likes WHERE id = $1`, bobOnPost).Scan(&recordedUndo); err != nil || recordedUndo != undo {
+			t.Fatalf("B's withdrawn state: %q (%v), want %s", recordedUndo, err, undo)
+		}
+		// No wider delivery than the Like's: the Like went to A alone.
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1 AND o.peer_id = $2`,
+			bobOnPostLike, peerAonB); n != 1 {
+			t.Fatalf("fixture not established: the Like had %d outbox rows to A, want 1", n)
+		}
+		sentToAOnly(t, undo)
+		if got := settledOnA(t, c, undo); got != "processed" {
+			t.Fatalf("A: %s", got)
+		}
+		wantOnA(t, bobURI, 0, 1, 4)
+		wantOnA(t, carolURI, 1, 1, 4)
+		if raw := unchanged(t, "a repeated withdrawal by record id", bobTok, http.MethodDelete, own+"/"+bobOnPost.String(), http.StatusNoContent); len(raw) != 0 {
+			t.Fatalf("a repeated withdrawal: body %q, want none", raw)
+		}
+		left, _ := page(t, "bob's list after his withdrawal", bobTok, "")
+		same(t, "bob's list after his withdrawal", left, ledger(t, bob))
+		if len(left) != 1 || left[0] == bobOnPost {
+			t.Fatalf("bob's list after his withdrawal: %v, want only his Like of the fresh post", left)
+		}
+		carolsAfter, _ := page(t, "carol's list after bob's withdrawal", carolTok, "")
+		same(t, "carol's list after bob's withdrawal", carolsAfter, carols)
+
+		// The snapshot route still works where the post is still shared:
+		// bob withdraws his Like of the fresh post through it, and his own
+		// list is then empty.
+		var freshReceived uuid.UUID
+		if err := c.b.pool.QueryRow(ctx, `SELECT rp.id FROM federation_received_post_likes l
+			 JOIN federation_received_posts rp ON rp.peer_id = l.peer_id AND rp.object_uri = l.object_uri
+			 WHERE l.id = $1 ORDER BY rp.id LIMIT 1`, left[0]).Scan(&freshReceived); err != nil {
+			t.Fatal(err)
+		}
+		freshLike := "/federation/received-posts/" + freshReceived.String() + "/like"
+		if raw := unchanged(t, "bob's state of the fresh post", bobTok, http.MethodGet, freshLike, http.StatusOK); strings.TrimSpace(string(raw)) != `{"liked":true}` {
+			t.Fatalf("bob's state of the fresh post: %s", raw)
+		}
+		call(t, "bob's withdrawal through the snapshot route", bobTok, http.MethodDelete, freshLike, http.StatusNoContent)
+		sentToAOnly(t, newest(t, bob, "Undo"))
+		if raw := unchanged(t, "bob's list once both are withdrawn", bobTok, http.MethodGet, own, http.StatusOK); strings.TrimSpace(string(raw)) != `{"items":[]}` {
+			t.Fatalf("bob's list once both are withdrawn: %s", raw)
 		}
 	})
 }

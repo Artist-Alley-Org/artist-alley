@@ -5,10 +5,13 @@ package receivedposts
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -23,7 +26,10 @@ import (
 // Handler serves GET /federation/received-posts,
 // GET /federation/received-posts/{id},
 // POST /federation/received-posts/{id}/comments and
-// GET, POST and DELETE /federation/received-posts/{id}/like (#1608, proposed). Every
+// GET, POST and DELETE /federation/received-posts/{id}/like, and the
+// author's own contributions: GET /federation/received-post-contributions/likes
+// and DELETE /federation/received-post-contributions/likes/{id} (#1608,
+// proposed). Every
 // answer, refusals included, is Cache-Control: no-store: each is decided
 // on its request, a cached refusal would hide a later regrant and a
 // cached answer would outlive its grant.
@@ -327,6 +333,14 @@ func (r likeResponse) VisitGetReceivedPostLikeResponse(w http.ResponseWriter) er
 	return r.write(w)
 }
 
+func (r likeResponse) VisitListOwnReceivedPostLikesResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+func (r likeResponse) VisitWithdrawOwnReceivedPostLikeResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
 // GetReceivedPostLike answers whether the caller has a Like that is not
 // withdrawn of the post received record id is a copy of (#1608): 401
 // anonymous; otherwise, in one read-only transaction, the read rule first
@@ -363,15 +377,25 @@ const capPostsLike = "posts.like"
 // set, the post is not readable).
 var errLikeUnchanged = errors.New("receivedposts: like unchanged")
 
+var (
+	// errRecorderNotWired: the handler has no activities writer or no
+	// BaseURL source (a wiring fault, an internal error).
+	errRecorderNotWired = errors.New("receivedposts: like recording is not wired")
+	// errNoBaseURL: this instance has no public origin configured yet, so
+	// no activity can be minted.
+	errNoBaseURL = errors.New("receivedposts: no public base URL to mint the like under")
+)
+
 // recorderBase is the public origin a Like or its withdrawal is minted
-// under, or an error while the recorder is not wired.
+// under, or an error while the recorder is not wired or no origin is
+// configured.
 func (h *Handler) recorderBase(ctx context.Context) (string, error) {
 	if h.Activities == nil || h.BaseURL == nil {
-		return "", errors.New("receivedposts: like recording is not wired")
+		return "", errRecorderNotWired
 	}
 	base := h.BaseURL(ctx)
 	if base == "" {
-		return "", errors.New("receivedposts: no public base URL to mint the like under")
+		return "", errNoBaseURL
 	}
 	return base, nil
 }
@@ -462,18 +486,46 @@ func (h *Handler) UnlikeReceivedPost(ctx context.Context, req openapi.UnlikeRece
 	if caller == nil || caller.UserRef <= 0 {
 		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
 	}
-	base, err := h.recorderBase(ctx)
-	if err != nil {
+	id := uuid.UUID(req.Id)
+	if err := h.withdrawLike(ctx, caller, func(tx pgx.Tx) (ActiveLike, bool, error) {
+		return h.Service.LockActiveLike(ctx, tx, caller.UserRef, id)
+	}); err != nil {
 		return nil, err
 	}
-	id := uuid.UUID(req.Id)
-	err = h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
-		like, ok, err := h.Service.LockActiveLike(ctx, tx, caller.UserRef, id)
+	return likeResponse{status: http.StatusNoContent}, nil
+}
+
+// withdrawLike withdraws the caller's Like that lock finds and locks
+// inside the activity transaction, if there is one: the federation v1 Undo
+// of that Like (#1572), built by the same emitter, whose object is the
+// Like's activity id and whose `to` is the author the Like was addressed
+// to, both as recorded with the Like, naming no local post. It is recorded
+// in the transaction that marks the Like withdrawn, and the outbox sends
+// it to exactly the recipients the Like was queued for
+// (Resolver.priorRecipients). When lock finds none, nothing is recorded.
+//
+// The public origin the Undo is minted under is read before the
+// transaction (no second read while the Like's row is locked) and is
+// needed only when lock finds a Like to withdraw: with none configured, a
+// request with nothing to withdraw still succeeds, and one that matches a
+// Like fails (errNoBaseURL) with the transaction rolled back, so the Like
+// stays as it was and nothing is recorded. A handler with no activities
+// writer or BaseURL source fails before the transaction.
+func (h *Handler) withdrawLike(ctx context.Context, caller *auth.Identity, lock func(pgx.Tx) (ActiveLike, bool, error)) error {
+	if h.Activities == nil || h.BaseURL == nil {
+		return errRecorderNotWired
+	}
+	base := h.BaseURL(ctx)
+	err := h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		like, ok, err := lock(tx)
 		if err != nil {
 			return activities.EmissionInput{}, err
 		}
 		if !ok {
 			return activities.EmissionInput{}, errLikeUnchanged
+		}
+		if base == "" {
+			return activities.EmissionInput{}, errNoBaseURL
 		}
 		em := emit.UndoLike(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base},
 			like.LikeActivityURI, emit.PostRef{AuthorURI: like.AuthorURI})
@@ -483,6 +535,106 @@ func (h *Handler) UnlikeReceivedPost(ctx context.Context, req openapi.UnlikeRece
 		return activities.EmissionInput{Activity: em.Activity}, nil
 	})
 	if err != nil && !errors.Is(err, errLikeUnchanged) {
+		return err
+	}
+	return nil
+}
+
+// ownLikesLimit is the default page of ListOwnReceivedPostLikes; a caller
+// may ask for 1 to listLimit.
+const ownLikesLimit = 50
+
+// encodeOwnLikesCursor is the position after an own Like, (liked_at, id),
+// base64url, as the received-asset list encodes its cursor.
+func encodeOwnLikesCursor(a OwnLikesAfter) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(a.LikedAt.UnixNano(), 10) + "." + a.ID.String()))
+}
+
+func decodeOwnLikesCursor(s string) (OwnLikesAfter, error) {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return OwnLikesAfter{}, err
+	}
+	ts, idStr, ok := strings.Cut(string(b), ".")
+	if !ok {
+		return OwnLikesAfter{}, errors.New("malformed cursor")
+	}
+	n, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return OwnLikesAfter{}, err
+	}
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		return OwnLikesAfter{}, err
+	}
+	return OwnLikesAfter{LikedAt: time.Unix(0, n).UTC(), ID: id}, nil
+}
+
+// ListOwnReceivedPostLikes lists the caller's own Likes of received posts
+// that are not withdrawn (#1608, ADR 0108's retraction surface), newest
+// first, a page at a time: 401 anonymous, 400 a bad limit or cursor, then
+// from the caller's own Like records alone (OwnLikes), whether or not the
+// post is still readable or its snapshot still held. Each item is the Like
+// record's id and when it was recorded, nothing else. No capability is
+// needed to see one's own Likes.
+func (h *Handler) ListOwnReceivedPostLikes(ctx context.Context, req openapi.ListOwnReceivedPostLikesRequestObject) (openapi.ListOwnReceivedPostLikesResponseObject, error) {
+	caller := callerRef(ctx)
+	if caller <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	limit := ownLikesLimit
+	if req.Params.Limit != nil {
+		limit = *req.Params.Limit
+	}
+	if limit < 1 || limit > listLimit {
+		return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "limit must be 1 to 200"}}, nil
+	}
+	var after *OwnLikesAfter
+	if req.Params.Cursor != nil && *req.Params.Cursor != "" {
+		a, err := decodeOwnLikesCursor(*req.Params.Cursor)
+		if err != nil {
+			return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "invalid cursor"}}, nil
+		}
+		after = &a
+	}
+	var likes []OwnLike
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		likes, err = h.Service.OwnLikes(ctx, tx, caller, after, limit+1)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := openapi.OwnReceivedPostLikeList{Items: []openapi.OwnReceivedPostLike{}}
+	for i, l := range likes {
+		if i == limit {
+			c := encodeOwnLikesCursor(OwnLikesAfter{LikedAt: likes[i-1].LikedAt, ID: likes[i-1].ID})
+			out.NextCursor = &c
+			break
+		}
+		out.Items = append(out.Items, openapi.OwnReceivedPostLike{Id: l.ID, LikedAt: l.LikedAt})
+	}
+	return likeResponse{http.StatusOK, out}, nil
+}
+
+// WithdrawOwnReceivedPostLike withdraws the caller's own Like record id,
+// if it is one that is not withdrawn (#1608, ADR 0108's retraction
+// surface), as UnlikeReceivedPost does but keyed by the Like record
+// (LockOwnLike): no received post, snapshot or grant is read, so it works
+// after the post is gone from view. 401 anonymous; otherwise 204 whether
+// the Like was withdrawn now, was already withdrawn, does not exist or is
+// another user's, so the answer says nothing about the record. No
+// capability is needed to withdraw one's own Like.
+func (h *Handler) WithdrawOwnReceivedPostLike(ctx context.Context, req openapi.WithdrawOwnReceivedPostLikeRequestObject) (openapi.WithdrawOwnReceivedPostLikeResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	id := uuid.UUID(req.Id)
+	if err := h.withdrawLike(ctx, caller, func(tx pgx.Tx) (ActiveLike, bool, error) {
+		return h.Service.LockOwnLike(ctx, tx, caller.UserRef, id)
+	}); err != nil {
 		return nil, err
 	}
 	return likeResponse{status: http.StatusNoContent}, nil

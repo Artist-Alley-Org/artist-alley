@@ -3610,6 +3610,14 @@ func (s *apiServer) UnlikeReceivedPost(ctx context.Context, req openapi.UnlikeRe
 	return s.receivedPosts.UnlikeReceivedPost(ctx, req)
 }
 
+func (s *apiServer) ListOwnReceivedPostLikes(ctx context.Context, req openapi.ListOwnReceivedPostLikesRequestObject) (openapi.ListOwnReceivedPostLikesResponseObject, error) {
+	return s.receivedPosts.ListOwnReceivedPostLikes(ctx, req)
+}
+
+func (s *apiServer) WithdrawOwnReceivedPostLike(ctx context.Context, req openapi.WithdrawOwnReceivedPostLikeRequestObject) (openapi.WithdrawOwnReceivedPostLikeResponseObject, error) {
+	return s.receivedPosts.WithdrawOwnReceivedPostLike(ctx, req)
+}
+
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {
 	return s.receivedAssets.GetReceivedAsset(ctx, req)
 }

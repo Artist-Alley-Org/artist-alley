@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -109,8 +110,87 @@ func (s Service) LockActiveLike(ctx context.Context, tx pgx.Tx, caller int64, id
 	return l, true, nil
 }
 
-// WithdrawLike marks l, locked by LockActiveLike in tx, withdrawn by the
-// Undo undoActivityURI.
+// OwnLike is one of a caller's Likes of a received post that is not
+// withdrawn, as the caller's own list of contributions shows it (#1608,
+// ADR 0108): only the Like record's id and when it was recorded, never the
+// post, its snapshot, its peer or its author.
+type OwnLike struct {
+	ID      uuid.UUID
+	LikedAt time.Time
+}
+
+// OwnLikesAfter is the position after which OwnLikes continues: the
+// liked_at and id of the last Like of the previous page.
+type OwnLikesAfter struct {
+	LikedAt time.Time
+	ID      uuid.UUID
+}
+
+// OwnLikes lists, inside tx, caller's own Likes of received posts that are
+// not withdrawn, newest first by liked_at and then id, at most limit of
+// them and only those after after when it is set. It reads the caller's
+// Like records alone: no received post, snapshot or grant is read, so a
+// Like is listed (and can be withdrawn) after the share has ended or the
+// snapshot is gone. Never another user's Like.
+func (s Service) OwnLikes(ctx context.Context, tx pgx.Tx, caller int64, after *OwnLikesAfter, limit int) ([]OwnLike, error) {
+	if caller <= 0 || limit <= 0 {
+		return nil, nil
+	}
+	var at *time.Time
+	atID := uuid.Nil
+	if after != nil {
+		at, atID = &after.LikedAt, after.ID
+	}
+	rows, err := tx.Query(ctx, `SELECT id, liked_at FROM federation_received_post_likes
+		 WHERE actor_user_ref = $1 AND withdrawn_at IS NULL
+		   AND ($2::timestamptz IS NULL OR (liked_at, id) < ($2::timestamptz, $3::uuid))
+		 ORDER BY liked_at DESC, id DESC
+		 LIMIT $4`, caller, at, atID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("receivedposts: own likes: %w", err)
+	}
+	defer rows.Close()
+	var out []OwnLike
+	for rows.Next() {
+		var l OwnLike
+		if err := rows.Scan(&l.ID, &l.LikedAt); err != nil {
+			return nil, fmt.Errorf("receivedposts: own likes: %w", err)
+		}
+		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("receivedposts: own likes: %w", err)
+	}
+	return out, nil
+}
+
+// LockOwnLike finds, inside tx, caller's Like record likeID when it is not
+// withdrawn and locks it FOR UPDATE; ok false when there is none: an
+// unknown id, a Like already withdrawn or another user's Like are alike.
+// Unlike LockActiveLike it is keyed by the Like record itself, so it reads
+// no received post and no grant: it works when the post's snapshot is gone.
+// A concurrent withdrawal of the same Like waits on the row lock and then
+// finds none.
+func (s Service) LockOwnLike(ctx context.Context, tx pgx.Tx, caller int64, likeID uuid.UUID) (ActiveLike, bool, error) {
+	if caller <= 0 {
+		return ActiveLike{}, false, nil
+	}
+	var l ActiveLike
+	err := tx.QueryRow(ctx, `SELECT id, like_activity_uri, author_uri
+		  FROM federation_received_post_likes
+		 WHERE id = $2 AND actor_user_ref = $1 AND withdrawn_at IS NULL
+		 FOR UPDATE`, caller, likeID).Scan(&l.id, &l.LikeActivityURI, &l.AuthorURI)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ActiveLike{}, false, nil
+	}
+	if err != nil {
+		return ActiveLike{}, false, fmt.Errorf("receivedposts: lock own like: %w", err)
+	}
+	return l, true, nil
+}
+
+// WithdrawLike marks l, locked by LockActiveLike or LockOwnLike in tx,
+// withdrawn by the Undo undoActivityURI.
 func WithdrawLike(ctx context.Context, tx pgx.Tx, l ActiveLike, undoActivityURI string) error {
 	tag, err := tx.Exec(ctx, `UPDATE federation_received_post_likes
 		   SET withdrawn_at = now(), undo_activity_uri = $2

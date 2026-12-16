@@ -1160,6 +1160,100 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /federation/received-post-contributions/likes:
+    get:
+      operationId: listOwnReceivedPostLikes
+      summary: My own Likes of received posts that I can still withdraw (#1608, proposed)
+      description: |
+        The caller's own authored Likes of posts other studios shared here
+        that are not withdrawn, as `likeReceivedPost` recorded them, so the
+        caller can withdraw one with `withdrawOwnReceivedPostLike` after
+        the post itself is gone from view (ADR 0108, "Retracting one's own
+        contribution"). This is the author's own list of contributions,
+        not access to the posts: it is answered from the caller's Like
+        records alone, whether or not the received post is still readable,
+        its share is still live or its snapshot is still held here.
+
+        Each item is only the opaque id of the Like record and when it was
+        recorded. No post title, snapshot, URI, text, actor, peer or share
+        detail is returned, and never another user's Like.
+
+        Newest first by `liked_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own Likes that are not withdrawn, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedPostLikeList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-post-contributions/likes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own Like records, as `listOwnReceivedPostLikes` returns it. It is not a received post id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: withdrawOwnReceivedPostLike
+      summary: Withdraw one of my own Likes of a received post by its record id (#1608, proposed)
+      description: |
+        Withdraws the caller's own Like record `id` when it is not
+        withdrawn. Like `unlikeReceivedPost`, the withdrawal is the
+        federation v1 `Undo` of that Like (spec v1 §7.5.4), naming the
+        Like's id and addressed to the author it was sent to, both as
+        recorded with the Like, and recorded as the caller's activity in
+        the transaction that marks the Like withdrawn. Delivery is
+        asynchronous and not tied to this answer: the outbox sends it to
+        exactly the recipients the Like was queued for, while each is still
+        enabled and connected. It needs no grant, no received snapshot and
+        no readable post, so it works after the share has ended and the
+        post is gone from view; it adds no reader and carries no content.
+
+        Uniform: every signed-in request answers 204 with no content,
+        whether the record was withdrawn now, was already withdrawn, does
+        not exist or belongs to another user, so the answer says nothing
+        about the record. When nothing is withdrawn, nothing is recorded.
+        Only the caller's own Like is ever affected. Needs no capability
+        beyond being signed in. Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own Like record, if it was one that was not withdrawn, is now withdrawn and its Undo recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /federation/received-assets:
     get:
       operationId: listReceivedAssets
@@ -23573,6 +23667,23 @@ components:
       required: [liked]
       properties:
         liked: { type: boolean }
+
+    OwnReceivedPostLike:
+      type: object
+      description: One of the caller's own Likes of a received post that is not withdrawn (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, liked_at]
+      properties:
+        id: { type: string, format: uuid, description: "The Like record's id, for `withdrawOwnReceivedPostLike`. Not a received post id." }
+        liked_at: { type: string, format: date-time }
+
+    OwnReceivedPostLikeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedPostLike" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
 
     SocialUserSummary:
       type: object
