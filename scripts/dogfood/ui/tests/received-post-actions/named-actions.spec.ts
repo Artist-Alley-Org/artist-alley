@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Kenneth Blossom
+
+// The named received-post action gate (#1608): the received-post page
+// (/account/received-posts/{id}) through the application's real
+// authenticated API. Nothing is intercepted or mocked; the page's own
+// requests are only observed.
+//
+// Run ONLY by scripts/dogfood/run-received-post-actions.sh with
+// playwright.received-post-actions.config.ts, against its disposable stack
+// and the synthetic fixture ui/fixtures/received-post-actions.sql: two
+// received posts of one public post from a reserved .invalid peer, each
+// bound to one local account (rpa_alice at comment scope, rpa_bob at view
+// scope), and rpa_carol with nothing. The runner passes the record ids and
+// account refs, and the phase, in RECEIVED_POST_ACTIONS_* variables.
+//
+// Phase 1: rpa_alice sees the conversation Like count and a working comment
+// form whose submit is recorded, and the Like action; rpa_bob sees no count
+// and no comment form, and likes; rpa_carol, and each named account on the
+// other's record, get not available. Phase 2 (after the runner revoked
+// rpa_alice's grant and expired rpa_bob's): both records answer not
+// available with no action left.
+//
+// Each account signs in with a one-shot password the bootstrap admin
+// issues through POST /admin/users/{ref}/password-reset; no password is
+// logged.
+import { test, expect, request as pwRequest, type Browser, type BrowserContext } from '@playwright/test';
+import { loginAsAdminViaAPI } from '../../helpers/auth';
+
+const BASE = process.env.STUDIO_A_HOST ?? 'http://app.aa:8080';
+const PHASE = process.env.RECEIVED_POST_ACTIONS_PHASE ?? '';
+const REC_ALICE = process.env.RECEIVED_POST_ACTIONS_REC_ALICE ?? '';
+const REC_BOB = process.env.RECEIVED_POST_ACTIONS_REC_BOB ?? '';
+const REF: Record<string, string> = {
+  alice: process.env.RECEIVED_POST_ACTIONS_REF_ALICE ?? '',
+  bob: process.env.RECEIVED_POST_ACTIONS_REF_BOB ?? '',
+  carol: process.env.RECEIVED_POST_ACTIONS_REF_CAROL ?? '',
+};
+const NAME: Record<string, string> = { alice: 'rpa_alice', bob: 'rpa_bob', carol: 'rpa_carol' };
+
+function summary(what: string, o: Record<string, unknown>): void {
+  console.log('RECEIVED_POST_ACTIONS ' + JSON.stringify({ what, ...o }));
+}
+
+async function adminContext() {
+  const admin = await pwRequest.newContext({ baseURL: BASE });
+  await loginAsAdminViaAPI(admin);
+  return admin;
+}
+
+async function signedIn(browser: Browser, who: string): Promise<BrowserContext> {
+  const admin = await adminContext();
+  const rs = await admin.post(`/api/v1/admin/users/${REF[who]}/password-reset`, {
+    data: { reason: 'received-post action gate (disposable stack)' },
+  });
+  expect(rs.ok(), `one-shot password for ${NAME[who]}: HTTP ${rs.status()}`).toBeTruthy();
+  const pass = (await rs.json()).temporary_password as string;
+  await admin.dispose();
+  const ctx = await browser.newContext({ baseURL: BASE, locale: 'en-US' });
+  const li = await ctx.request.post('/api/v1/auth/login', { data: { username: NAME[who], password: pass } });
+  expect(li.ok(), `${NAME[who]} login: HTTP ${li.status()}`).toBeTruthy();
+  return ctx;
+}
+
+async function open(ctx: BrowserContext, id: string) {
+  const page = await ctx.newPage();
+  const respP = page.waitForResponse(
+    (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === `/api/v1/federation/received-posts/${id}`,
+  );
+  await page.goto(`/account/received-posts/${id}`);
+  const resp = await respP;
+  let body: any = null;
+  try {
+    body = await resp.json();
+  } catch {
+    body = null;
+  }
+  return { page, status: resp.status(), body };
+}
+
+async function gone(ctx: BrowserContext, id: string, label: string): Promise<number> {
+  const { page, status } = await open(ctx, id);
+  expect(status, label).toBe(404);
+  await expect(page.getByTestId('received-post-missing')).toBeVisible();
+  await expect(page.getByTestId('received-post')).toHaveCount(0);
+  await expect(page.getByTestId('received-post-comment-form')).toHaveCount(0);
+  await expect(page.getByTestId('received-post-like')).toHaveCount(0);
+  return status;
+}
+
+test.describe('named received-post actions', () => {
+  test.describe.configure({ mode: 'serial' });
+
+  test.beforeAll(async () => {
+    // The runner sets these; without them this gate is not being run by it.
+    for (const [k, v] of Object.entries({ PHASE, REC_ALICE, REC_BOB, ...REF })) {
+      if (!v) throw new Error(`RECEIVED_POST_ACTIONS ${k} is not set: run scripts/dogfood/run-received-post-actions.sh`);
+    }
+    if (PHASE !== '1') return;
+    // The disposable stack is unseeded, so its site has no public base URL,
+    // which a comment, a Like and an Undo are minted under. The bootstrap
+    // admin sets it through the real admin API (read-modify-write).
+    const admin = await adminContext();
+    const cur = await admin.get('/api/v1/admin/system/site');
+    const site = cur.ok() ? await cur.json() : {};
+    const patched = await admin.patch('/api/v1/admin/system/site', {
+      data: { ...site, base_url: BASE },
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(patched.ok(), `set base_url: HTTP ${patched.status()}`).toBeTruthy();
+    await admin.dispose();
+  });
+
+  test('rpa_alice (named, comment scope) sees the count, comments (recorded) and is offered the Like', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    const ctx = await signedIn(browser, 'alice');
+    const { page, status, body } = await open(ctx, REC_ALICE);
+    expect(status).toBe(200);
+    expect(body.conversation_visible).toBe(true);
+    expect(typeof body.conversation_like_count).toBe('number');
+    await expect(page.getByTestId('received-post')).toBeVisible();
+    const likes = page.getByTestId('received-post-conversation-likes');
+    await expect(likes).toBeVisible();
+    await expect(likes).toHaveAttribute('data-count', String(body.conversation_like_count));
+    await expect(page.getByTestId('received-post-like-submit')).toBeVisible();
+    await expect(page.getByTestId('received-post-comment-form')).toBeVisible();
+    await page.getByTestId('received-post-comment-body').fill('A named browser check.');
+    const postP = page.waitForResponse(
+      (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/federation/received-posts/${REC_ALICE}/comments`,
+    );
+    await page.getByTestId('received-post-comment-submit').click();
+    const post = await postP;
+    expect(post.status()).toBe(201);
+    await expect(page.getByTestId('received-post-comment-recorded')).toBeVisible();
+    summary('rpa_alice on her record', {
+      get: status, conversation_like_count: body.conversation_like_count, form: true, like_offered: true, comment_post: post.status(),
+    });
+    await ctx.close();
+  });
+
+  test('rpa_bob (named, view scope) likes, with no count and no comment form', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    const ctx = await signedIn(browser, 'bob');
+    const { page, status, body } = await open(ctx, REC_BOB);
+    expect(status).toBe(200);
+    expect(body.conversation_visible).toBe(false);
+    expect('conversation_like_count' in body).toBe(false);
+    await expect(page.getByTestId('received-post')).toBeVisible();
+    await expect(page.getByTestId('received-post-comment-form')).toHaveCount(0);
+    await expect(page.getByTestId('received-post-commenting')).toHaveCount(0);
+    await expect(page.getByTestId('received-post-conversation-likes')).toHaveCount(0);
+    const likeP = page.waitForResponse(
+      (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/federation/received-posts/${REC_BOB}/like`,
+    );
+    await page.getByTestId('received-post-like-submit').click();
+    const like = await likeP;
+    expect(like.status()).toBe(204);
+    await expect(page.getByTestId('received-post-unlike')).toBeVisible();
+    summary('rpa_bob on his record', { get: status, count_in_body: false, form: false, like_post: like.status() });
+    await ctx.close();
+  });
+
+  test('another account, and each named account on the other record, get not available', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    for (const [who, id, rec] of [
+      ['carol', REC_ALICE, 'alice'], ['carol', REC_BOB, 'bob'], ['alice', REC_BOB, 'bob'], ['bob', REC_ALICE, 'alice'],
+    ] as const) {
+      const ctx = await signedIn(browser, who);
+      const status = await gone(ctx, id, `${NAME[who]} on rpa_${rec}'s record`);
+      summary(`${NAME[who]} on rpa_${rec}'s record`, { get: status, actions: 0 });
+      await ctx.close();
+    }
+  });
+
+  test('after the revoke and the expiry both records are gone with their actions', async ({ browser }) => {
+    test.skip(PHASE !== '2', 'phase 2 only');
+    for (const [who, id, why] of [['alice', REC_ALICE, 'revoked'], ['bob', REC_BOB, 'expired']] as const) {
+      const ctx = await signedIn(browser, who);
+      const status = await gone(ctx, id, `${NAME[who]} after the grant ${why}`);
+      summary(`${NAME[who]} after the grant ${why}`, { get: status, actions: 0 });
+      await ctx.close();
+    }
+  });
+});
