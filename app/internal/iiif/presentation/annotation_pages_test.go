@@ -605,3 +605,106 @@ func TestAnnotationPages_AnEarlierMediasCursorIsNotFound(t *testing.T) {
 		}
 	}
 }
+
+// annotateAs keeps one annotation by actor with envelope id eid through the
+// real receiver and returns its envelope.
+func (f *annFx) annotateAs(id uuid.UUID, actor, eid, selector, text string) *federation.Envelope {
+	f.t.Helper()
+	target := map[string]any{"source": presentation.AssetCanvasURI(annBase, id)}
+	if selector != "" {
+		target["selector"] = map[string]any{"type": "FragmentSelector", "conformsTo": "http://www.w3.org/TR/media-frags/", "value": selector}
+	}
+	raw, _ := json.Marshal(map[string]any{"type": "Annotation", "motivation": "commenting",
+		"body": map[string]any{"type": "TextualBody", "value": text, "format": "text/plain", "language": "en"}, "target": target})
+	env := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityAAAnnotation, ID: eid,
+		Actor: actor, Object: annBase + "/assets/" + id.String(), Published: time.Now().UTC(),
+		Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw, federation.MemberArchivalAnnotationMedia: f.media(id)}}
+	if _, err := f.svc.Apply(context.Background(), f.peer, env); err != nil {
+		f.t.Fatalf("apply: %v", err)
+	}
+	return env
+}
+
+// change applies a revision (with the whole new annotation) or a withdrawal
+// of create by actor.
+func (f *annFx) change(create *federation.Envelope, actor, op string, rev int64, selector, text string) {
+	f.t.Helper()
+	ch, _ := json.Marshal(map[string]any{"create": create.ID, "revision": rev, "operation": op})
+	env := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityAAAnnotation, ID: f.peerAt + "/activities/" + uuid.NewString(),
+		Actor: actor, Object: create.Object, Published: time.Now().UTC(),
+		Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: create.Extra[federation.MemberArchivalAnnotationMedia],
+			federation.MemberArchivalAnnotationChange: ch}}
+	if op == federation.AnnotationChangeRevise {
+		target := map[string]any{"source": presentation.AssetCanvasURI(annBase, uuid.MustParse(create.Object[strings.LastIndex(create.Object, "/")+1:]))}
+		if selector != "" {
+			target["selector"] = map[string]any{"type": "FragmentSelector", "conformsTo": "http://www.w3.org/TR/media-frags/", "value": selector}
+		}
+		env.Extra[federation.MemberArchivalAnnotation], _ = json.Marshal(map[string]any{"type": "Annotation", "motivation": "describing",
+			"body": map[string]any{"type": "TextualBody", "value": text, "format": "text/plain", "language": "fr"}, "target": target})
+	}
+	if _, err := f.svc.Apply(context.Background(), f.peer, env); err != nil {
+		f.t.Fatalf("%s %d: %v", op, rev, err)
+	}
+}
+
+// #1578: the view shows each annotation by its create's stable local id,
+// with its latest accepted revision's content, and leaves it out entirely
+// once withdrawn (no earlier body anywhere); a withdrawal that arrived
+// before its create suppresses that author's create only, never another
+// author's annotation with the same id; anonymous readers still get none.
+func TestAnnotationPages_TheLifecycleProjection(t *testing.T) {
+	f := newAnnFx(t)
+	id := f.asset()
+	grantee, other := f.peerAt+"/users/grantee", f.peerAt+"/users/other"
+	a := f.annotateAs(id, grantee, f.peerAt+"/activities/a-"+uuid.NewString(), "", "a first")
+	b := f.annotateAs(id, other, f.peerAt+"/activities/b-"+uuid.NewString(), "", "b withdrawn later")
+	f.annotateAs(id, grantee, f.peerAt+"/activities/c-"+uuid.NewString(), "", "c untouched")
+	r := f.router(&f.owner, true)
+	before := manifestOf(t, get(r, path(id))).Items[0].Annotations[0]
+	if len(before.Items) != 3 {
+		t.Fatalf("before: %d items", len(before.Items))
+	}
+	aID := before.Items[0].ID
+
+	f.change(a, grantee, federation.AnnotationChangeRevise, 2, "xywh=10,10,20,20", "a second")
+	f.change(a, grantee, federation.AnnotationChangeRevise, 3, "", "a third")
+	f.change(b, other, federation.AnnotationChangeWithdraw, 2, "", "")
+	// An early withdrawal by the grantee of a create it sends later: that
+	// create is kept and never shown. One by "other" of an id the grantee
+	// later uses suppresses nothing of the grantee's.
+	dID := f.peerAt + "/activities/d-" + uuid.NewString()
+	eID := f.peerAt + "/activities/e-" + uuid.NewString()
+	f.change(&federation.Envelope{ID: dID, Object: annBase + "/assets/" + id.String(),
+		Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: f.media(id)}}, grantee, federation.AnnotationChangeWithdraw, 2, "", "")
+	f.change(&federation.Envelope{ID: eID, Object: annBase + "/assets/" + id.String(),
+		Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: f.media(id)}}, other, federation.AnnotationChangeWithdraw, 2, "", "")
+	f.annotateAs(id, grantee, dID, "", "d withdrawn before it arrived")
+	f.annotateAs(id, grantee, eID, "", "e is the grantee's own")
+
+	rr := get(r, path(id))
+	page := manifestOf(t, rr).Items[0].Annotations[0]
+	var values []string
+	for _, it := range page.Items {
+		values = append(values, it.Body["value"].(string))
+	}
+	if strings.Join(values, "|") != "a third|c untouched|e is the grantee's own" {
+		t.Fatalf("shown %v", values)
+	}
+	first := page.Items[0]
+	var target string
+	if first.ID != aID || first.Motivation != "describing" || first.Body["language"] != "fr" || json.Unmarshal(first.Target, &target) != nil ||
+		target != presentation.AssetCanvasURI(annBase, id) {
+		t.Fatalf("the revised annotation %+v (id %s, was %s)", first, first.ID, aID)
+	}
+	for _, gone := range []string{"a first", "a second", "b withdrawn later", "d withdrawn before it arrived"} {
+		if strings.Contains(rr.Body.String(), gone) {
+			t.Fatalf("the manifest still holds %q", gone)
+		}
+	}
+	if got := pages(t, r, id); len(got) != 1 || len(got[0]) != 3 {
+		t.Fatalf("pages %v", got)
+	}
+	if m := manifestOf(t, get(f.router(nil, true), path(id))); len(m.Items[0].Annotations) != 0 {
+		t.Fatal("an anonymous reader received annotations")
+	}
+}

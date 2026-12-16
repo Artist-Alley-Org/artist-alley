@@ -335,3 +335,87 @@ func TestArchivalAnnotationMedia(t *testing.T) {
 		t.Errorf("media without the profile: %v", err)
 	}
 }
+
+// #1578: aa:annotationChange is a closed object of exactly create (an
+// https activity on the actor's origin, not this one), revision (a
+// canonical JSON integer from 2 to 2^53-1) and operation (revise or
+// withdraw); a revision carries the whole new aa:annotation and a
+// withdrawal none, both with aa:annotationMedia, on aa:Annotation only.
+func TestArchivalAnnotationChange(t *testing.T) {
+	actor := "https://studio-b.example/users/bea"
+	id := "https://studio-b.example/activities/change-1"
+	create := "https://studio-b.example/activities/create-1"
+	c, err := federation.ParseArchivalAnnotationChange(json.RawMessage(`{"create":"`+create+`","revision":2,"operation":"revise"}`), actor, id)
+	if err != nil || c.Create != create || c.Revision != 2 || c.Operation != "revise" {
+		t.Fatalf("conforming: %+v %v", c, err)
+	}
+	if c, err := federation.ParseArchivalAnnotationChange(json.RawMessage(` { "operation" : "withdraw", "revision" : 9007199254740991, "create" : "`+create+`" } `), actor, id); err != nil ||
+		c.Revision != federation.AnnotationChangeMaxRevision || c.Operation != "withdraw" {
+		t.Fatalf("the largest revision, reordered: %+v %v", c, err)
+	}
+	for name, raw := range map[string]string{
+		"revision 1":           `{"create":"` + create + `","revision":1,"operation":"revise"}`,
+		"revision 0":           `{"create":"` + create + `","revision":0,"operation":"revise"}`,
+		"beyond 2^53-1":        `{"create":"` + create + `","revision":9007199254740992,"operation":"revise"}`,
+		"a leading zero":       `{"create":"` + create + `","revision":02,"operation":"revise"}`,
+		"a negative revision":  `{"create":"` + create + `","revision":-2,"operation":"revise"}`,
+		"a fraction":           `{"create":"` + create + `","revision":2.0,"operation":"revise"}`,
+		"an exponent":          `{"create":"` + create + `","revision":2e0,"operation":"revise"}`,
+		"a string revision":    `{"create":"` + create + `","revision":"2","operation":"revise"}`,
+		"operation edit":       `{"create":"` + create + `","revision":2,"operation":"edit"}`,
+		"operation Withdraw":   `{"create":"` + create + `","revision":2,"operation":"Withdraw"}`,
+		"a capitalised member": `{"Create":"` + create + `","revision":2,"operation":"revise"}`,
+		"a repeated member":    `{"create":"` + create + `","revision":2,"revision":3,"operation":"revise"}`,
+		"an extra member":      `{"create":"` + create + `","revision":2,"operation":"revise","body":"x"}`,
+		"a missing member":     `{"create":"` + create + `","revision":2}`,
+		"another origin":       `{"create":"https://studio-c.example/activities/create-1","revision":2,"operation":"revise"}`,
+		"http":                 `{"create":"http://studio-b.example/activities/create-1","revision":2,"operation":"revise"}`,
+		"a fragment":           `{"create":"` + create + `#x","revision":2,"operation":"revise"}`,
+		"this activity":        `{"create":"` + id + `","revision":2,"operation":"revise"}`,
+		"not an object":        `"` + create + `"`,
+		"trailing data":        `{"create":"` + create + `","revision":2,"operation":"revise"} {}`,
+	} {
+		if _, err := federation.ParseArchivalAnnotationChange(json.RawMessage(raw), actor, id); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%s: %v, want archival_invalid", name, err)
+		}
+	}
+	object := "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c"
+	annotation := json.RawMessage(`{"type":"Annotation","motivation":"commenting","body":{"type":"TextualBody","value":"x","format":"text/plain"},` +
+		`"target":{"source":"https://studio-a.example/iiif/3/asset/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/manifest.json/canvas/1"}}`)
+	media := json.RawMessage(`{"version":"` + object + `/versions/1","contentUri":"cas://` + strings.Repeat("0f", 32) + `"}`)
+	revise := json.RawMessage(`{"create":"` + create + `","revision":2,"operation":"revise"}`)
+	withdraw := json.RawMessage(`{"create":"` + create + `","revision":3,"operation":"withdraw"}`)
+	env := func(typ federation.ActivityType, members map[string]json.RawMessage) *federation.Envelope {
+		return &federation.Envelope{Type: typ, ID: id, Actor: actor, Object: object, Extra: members}
+	}
+	for name, e := range map[string]*federation.Envelope{
+		"a revision": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: revise}),
+		"a withdrawal": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: media,
+			federation.MemberArchivalAnnotationChange: withdraw}),
+	} {
+		if err := federation.ValidateArchivalMembers(e, true); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for name, e := range map[string]*federation.Envelope{
+		"a withdrawal with a body": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: withdraw}),
+		"a revision without a body": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: media,
+			federation.MemberArchivalAnnotationChange: revise}),
+		"a withdrawal without media": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: withdraw}),
+		"a revision without media": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationChange: revise}),
+		"on Update":   env(federation.ActivityUpdate, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: withdraw}),
+		"on Delete":   env(federation.ActivityDelete, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: withdraw}),
+		"on a Create": env(federation.ActivityCreate, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: revise}),
+	} {
+		if err := federation.ValidateArchivalMembers(e, true); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%s: %v, want archival_invalid", name, err)
+		}
+	}
+	if err := federation.ValidateArchivalMembers(env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: media,
+		federation.MemberArchivalAnnotationChange: withdraw}), false); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+		t.Errorf("without the profile: %v", err)
+	}
+}

@@ -59,7 +59,89 @@ const (
 	// annotation was made on, the asset's version and its original's bytes.
 	// It is legal only beside aa:annotation, and only on aa:Annotation.
 	MemberArchivalAnnotationMedia = "aa:annotationMedia"
+	// MemberArchivalAnnotationChange is the closed lifecycle extension of
+	// an aa:Annotation (§17.5, #1578): which earlier annotation it changes
+	// (create), its place in the author's sequence (revision) and what it
+	// does (operation: revise or withdraw). An ordinary create has none.
+	// Like aa:annotationMedia it is a sibling, not counted as a member,
+	// and legal only on aa:Annotation.
+	MemberArchivalAnnotationChange = "aa:annotationChange"
 )
+
+// The two operations of aa:annotationChange (§17.5).
+const (
+	AnnotationChangeRevise   = "revise"
+	AnnotationChangeWithdraw = "withdraw"
+)
+
+// AnnotationChangeMaxRevision is the largest revision a JSON number holds
+// exactly (2^53-1).
+const AnnotationChangeMaxRevision = 1<<53 - 1
+
+// ArchivalAnnotationChange is a parsed aa:annotationChange.
+type ArchivalAnnotationChange struct {
+	Create    string
+	Revision  int64
+	Operation string
+}
+
+// annotationRevisionToken is a canonical positive JSON integer: digits
+// only, no sign, leading zero, fraction or exponent.
+var annotationRevisionToken = regexp.MustCompile(`^[1-9][0-9]{0,15}$`)
+
+// ParseArchivalAnnotationChange strictly decodes an aa:annotationChange
+// for the envelope by actorURI with id activityID (§17.5): an object with
+// exactly the literal, case-sensitive members create, revision and
+// operation, each once (CheckDuplicateMembers first, then exact map keys,
+// as for aa:annotationMedia), where create is an absolute https URI on the
+// actor's own origin other than this activity's id (the first activity of
+// the annotation, by the same author's instance), revision is a canonical
+// JSON integer from 2 to 2^53-1 (the create is 1), and operation is exactly
+// "revise" or "withdraw". Nothing is fetched.
+func ParseArchivalAnnotationChange(raw json.RawMessage, actorURI, activityID string) (ArchivalAnnotationChange, error) {
+	p := MemberArchivalAnnotationChange
+	if err := CheckDuplicateMembers(raw); err != nil {
+		return ArchivalAnnotationChange{}, invalid(p, "%v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := strictDecode(raw, &fields, p); err != nil {
+		return ArchivalAnnotationChange{}, err
+	}
+	create, hasCreate := fields["create"]
+	revision, hasRevision := fields["revision"]
+	operation, hasOperation := fields["operation"]
+	if len(fields) != 3 || !hasCreate || !hasRevision || !hasOperation {
+		return ArchivalAnnotationChange{}, invalid(p, "must have exactly the members create, revision and operation")
+	}
+	var c ArchivalAnnotationChange
+	if json.Unmarshal(create, &c.Create) != nil || json.Unmarshal(operation, &c.Operation) != nil {
+		return ArchivalAnnotationChange{}, invalid(p, "create and operation must be strings")
+	}
+	if !absoluteHTTPS(c.Create) || strings.ContainsAny(c.Create, "#?") {
+		return ArchivalAnnotationChange{}, invalid(p+".create", "must be an absolute https activity URI")
+	}
+	if origin := OriginOf(c.Create); origin == "" || origin != OriginOf(actorURI) {
+		return ArchivalAnnotationChange{}, invalid(p+".create", "must be on the actor's origin")
+	}
+	if c.Create == activityID {
+		return ArchivalAnnotationChange{}, invalid(p+".create", "must name an earlier activity, not this one")
+	}
+	token := string(bytes.TrimSpace(revision))
+	if !annotationRevisionToken.MatchString(token) {
+		return ArchivalAnnotationChange{}, invalid(p+".revision", "must be a canonical positive JSON integer")
+	}
+	n, err := strconv.ParseInt(token, 10, 64)
+	if err != nil || n < 2 || n > AnnotationChangeMaxRevision {
+		return ArchivalAnnotationChange{}, invalid(p+".revision", "must be from 2 to 2^53-1")
+	}
+	c.Revision = n
+	switch c.Operation {
+	case AnnotationChangeRevise, AnnotationChangeWithdraw:
+	default:
+		return ArchivalAnnotationChange{}, invalid(p+".operation", "must be revise or withdraw")
+	}
+	return c, nil
+}
 
 // ArchivalAnnotationMedia is the aa:annotationMedia object: the version of
 // the envelope's asset (§17.2.1: the object's URI, "/versions/" and its
@@ -469,6 +551,41 @@ func ValidateArchivalMembers(env *Envelope, negotiated bool) error {
 	event, hasEvent := env.Extra[MemberArchivalEvent]
 	annotation, hasAnnotation := env.Extra[MemberArchivalAnnotation]
 	media, hasMedia := env.Extra[MemberArchivalAnnotationMedia]
+	change, hasChange := env.Extra[MemberArchivalAnnotationChange]
+	// #1578: aa:annotationChange is legal only on aa:Annotation, with its
+	// media; a withdrawal carries no aa:annotation, a revision the whole
+	// new one (below).
+	if hasChange && env.Type != ActivityAAAnnotation {
+		if !negotiated {
+			return fmt.Errorf("%w: %s carries archival-1 members", ErrProfileNotNegotiated, env.Type)
+		}
+		return invalid(MemberArchivalAnnotationChange, "is allowed only on %s", ActivityAAAnnotation)
+	}
+	if hasChange {
+		if !negotiated {
+			return fmt.Errorf("%w: %s carries archival-1 members", ErrProfileNotNegotiated, env.Type)
+		}
+		c, err := ParseArchivalAnnotationChange(change, env.Actor, env.ID)
+		if err != nil {
+			return err
+		}
+		if c.Operation == AnnotationChangeWithdraw {
+			// A withdrawal names what it withdraws and the media it was made
+			// on; it carries no body and no other member.
+			if hasAnnotation || hasAsset || hasTomb || hasEvent {
+				return invalid(string(env.Type), "a withdrawal carries no %s or other member", MemberArchivalAnnotation)
+			}
+			if !hasMedia {
+				return invalid(string(env.Type), "requires %s beside %s", MemberArchivalAnnotationMedia, MemberArchivalAnnotationChange)
+			}
+			_, _, err := ParseArchivalAnnotationMedia(media, env.Object)
+			return err
+		}
+		// A revision carries the whole new aa:annotation: the checks below.
+		if !hasAnnotation {
+			return invalid(string(env.Type), "a revision requires %s", MemberArchivalAnnotation)
+		}
+	}
 	// #1578: aa:annotationMedia is aa:annotation's sibling on aa:Annotation
 	// only; anywhere else, or alone, it is refused like any other member.
 	if hasMedia && (env.Type != ActivityAAAnnotation || !hasAnnotation) {

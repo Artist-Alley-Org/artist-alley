@@ -8,9 +8,10 @@
 // # The first slice
 //
 // One new immutable annotation about a known local canvas is applied and
-// kept (federation_asset_annotations, migration 00137). Nothing is shown,
-// sent, edited or withdrawn here: display and the lifecycle (edits,
-// withdrawal) need their own protocol rules first. Local post whiteboards,
+// kept (federation_asset_annotations, migration 00137). Its revisions and
+// withdrawal by the same author (aa:annotationChange) are applied by
+// lifecycle.go into an append-only ledger (migration 00138); the create
+// row is never changed. Local post whiteboards,
 // local text-range annotations and comments are separate and untouched;
 // a comment Update or Delete naming an annotation's activity id reaches
 // only comment storage.
@@ -32,7 +33,8 @@
 //
 // Then in ONE transaction:
 //
-//  1. The activity's identity (peer, envelope id) under an advisory lock: the
+//  1. The annotation's identity (peer, author, envelope id) under the
+//     advisory lock its revisions and withdrawal take too: the
 //     same activity already kept with the same actor, asset, canvas, signed
 //     published time (to the nanosecond), member and media binding (the kept
 //     hash and version number, never the asset's media now) is a duplicate
@@ -129,6 +131,10 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 	if err := federation.ValidateArchivalMembers(env, true); err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
+	// A revision or a withdrawal of an earlier annotation (lifecycle.go).
+	if change, ok := env.Extra[federation.MemberArchivalAnnotationChange]; ok {
+		return s.applyChange(ctx, peerID, env, change)
+	}
 	raw := env.Extra[federation.MemberArchivalAnnotation]
 	a, err := federation.ParseArchivalAnnotation(raw)
 	if err != nil {
@@ -139,16 +145,9 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
-	// The same canonical https origin rule as the envelope's (OriginOf); a
-	// configured base that is not exactly its own canonical origin applies
-	// nothing.
-	base := strings.TrimRight(s.Origin(ctx), "/")
-	if base == "" || federation.OriginOf(base) != base {
-		return Result{}, fmt.Errorf("%w: this instance's origin is not a canonical https origin", ErrUnknownTarget)
-	}
-	assetID, ok := localAsset(base, env.Object)
-	if !ok {
-		return Result{}, fmt.Errorf("%w: the object is not an asset of this instance", ErrUnknownTarget)
+	base, assetID, err := s.localTarget(ctx, env.Object)
+	if err != nil {
+		return Result{}, err
 	}
 	canvas := presentation.AssetCanvasURI(base, assetID)
 	if a.Target.Source != canvas {
@@ -171,9 +170,9 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 
 	var out Result
 	err = pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
-		// 1. The activity's identity.
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 1578))`,
-			"annotation "+peerID.String()+" "+env.ID); err != nil {
+		// 1. The annotation's identity (peer, author, create id): the lock its
+		// revisions and withdrawal take too (lifecycle.go identityLock).
+		if err := identityLock(ctx, tx, peerID, env.Actor, env.ID); err != nil {
 			return err
 		}
 		// A replay is compared with what was kept, the media binding
@@ -206,71 +205,16 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 			}
 			return err
 		}
-		// 3. Local asset, its canvas and tier, profile and actor, under
-		// those locks.
-		var (
-			local, stored bool
-			tier          string
-			fileHash      *string
-			versionID     *uuid.UUID
-			instanceURL   string
-			caps          []string
-		)
-		if err := tx.QueryRow(ctx, `SELECT a.origin_server_id IS NULL, a.sensitivity, a.file_hash, a.current_version_id,
-		        EXISTS (SELECT 1 FROM storage_objects so WHERE so.hash = a.file_hash),
-		        p.instance_url, ARRAY(SELECT jsonb_array_elements_text(p.capabilities))
-		   FROM assets a, federation_peers p WHERE a.id = $1 AND p.id = $2`, assetID, peerID).
-			Scan(&local, &tier, &fileHash, &versionID, &stored, &instanceURL, &caps); err != nil {
+		// 3. Local asset, its canvas and tier, the media, profile and
+		// actor, under those locks (currentMedia).
+		fileHash, versionID, err := currentMedia(ctx, tx, assetID, peerID, env.Actor, mediaNumber, mediaHash)
+		if err != nil {
 			return err
-		}
-		if !local {
-			return fmt.Errorf("%w: the asset is not local", ErrUnknownTarget)
-		}
-		if fileHash == nil || *fileHash == "" || !stored || versionID == nil {
-			return fmt.Errorf("%w: the asset has no canvas now", ErrUnknownTarget)
-		}
-		if tier != "public" && tier != "team" {
-			return fmt.Errorf("%w: the asset's tier is not applied by this receiver", ErrUnshared)
-		}
-		// The bound media is the asset's current, sealed version of this
-		// asset, with that number and that original, which is the asset's
-		// backing file. A version moved since (even to the same bytes),
-		// other bytes, an unfinished version or another asset's version is
-		// refused; nothing is written and nothing is relabelled.
-		var (
-			vAsset  uuid.UUID
-			vNumber int64
-			vHash   string
-			vSealed bool
-		)
-		if err := tx.QueryRow(ctx, `SELECT asset_id, number, original_hash, sealed_at IS NOT NULL FROM asset_versions WHERE id = $1`,
-			*versionID).Scan(&vAsset, &vNumber, &vHash, &vSealed); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("%w: the asset's current version is not readable", ErrInvalid)
-			}
-			return err
-		}
-		if vAsset != assetID || !vSealed || vNumber != mediaNumber || vHash != mediaHash || *fileHash != mediaHash {
-			return fmt.Errorf("%w: the annotation's media is not the asset's current media", ErrInvalid)
-		}
-		if !slices.Contains(caps, federation.ProfileArchival1) {
-			return ErrProfile
-		}
-		if origin := federation.OriginOf(env.Actor); origin == "" || origin != federation.OriginOf(instanceURL) {
-			return fmt.Errorf("%w: the actor is not on the peer's origin", ErrUnshared)
 		}
 		// 4. The region, against the measured canvas.
-		var rx, ry, rw, rh *int
-		if region != nil {
-			cw, ch, ok, err := presentation.CanvasDimensionsTx(ctx, tx, assetID)
-			if err != nil {
-				return err
-			}
-			r := *region
-			if !ok || r[0]+r[2] > cw || r[1]+r[3] > ch {
-				return fmt.Errorf("%w: the region is not inside the measured canvas", ErrInvalid)
-			}
-			rx, ry, rw, rh = &r[0], &r[1], &r[2], &r[3]
+		rx, ry, rw, rh, err := checkRegion(ctx, tx, assetID, region)
+		if err != nil {
+			return err
 		}
 		// 5. The row.
 		err = tx.QueryRow(ctx, `INSERT INTO federation_asset_annotations
@@ -278,7 +222,7 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 			 published_nanos, motivation, body_value, body_language, selector_value, region_x, region_y, region_w, region_h, annotation)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
 			ON CONFLICT (peer_id, activity_uri) DO NOTHING RETURNING id`,
-			peerID, env.Actor, env.ID, assetID, canvas, *fileHash, versionID, env.Published, seconds, nanos,
+			peerID, env.Actor, env.ID, assetID, canvas, fileHash, versionID, env.Published, seconds, nanos,
 			a.Motivation, a.Body.Value, language, selector, rx, ry, rw, rh, []byte(raw)).Scan(&out.ID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrConflict
@@ -289,6 +233,106 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 		return Result{}, err
 	}
 	return out, nil
+}
+
+// currentMedia checks, inside tx and under the locks
+// AuthorizeInboundWrite took, that assetID is a local asset with a canvas
+// now (a backing original with its stored object and a current version), at
+// a tier this receiver applies (public or team), that the signed media
+// (mediaNumber, mediaHash) is exactly the asset's current sealed version of
+// this asset with that number and original, which is also its backing file,
+// that the peer still holds archival-1 and that actor is on the peer's
+// origin. It returns the backing file hash and the current version id, the
+// media binding a create or revision keeps (file header, step 3).
+func currentMedia(ctx context.Context, tx pgx.Tx, assetID, peerID uuid.UUID, actor string, mediaNumber int64, mediaHash string) (string, uuid.UUID, error) {
+	var (
+		local, stored bool
+		tier          string
+		fileHash      *string
+		versionID     *uuid.UUID
+		instanceURL   string
+		caps          []string
+	)
+	if err := tx.QueryRow(ctx, `SELECT a.origin_server_id IS NULL, a.sensitivity, a.file_hash, a.current_version_id,
+	        EXISTS (SELECT 1 FROM storage_objects so WHERE so.hash = a.file_hash),
+	        p.instance_url, ARRAY(SELECT jsonb_array_elements_text(p.capabilities))
+	   FROM assets a, federation_peers p WHERE a.id = $1 AND p.id = $2`, assetID, peerID).
+		Scan(&local, &tier, &fileHash, &versionID, &stored, &instanceURL, &caps); err != nil {
+		return "", uuid.Nil, err
+	}
+	if !local {
+		return "", uuid.Nil, fmt.Errorf("%w: the asset is not local", ErrUnknownTarget)
+	}
+	if fileHash == nil || *fileHash == "" || !stored || versionID == nil {
+		return "", uuid.Nil, fmt.Errorf("%w: the asset has no canvas now", ErrUnknownTarget)
+	}
+	if tier != "public" && tier != "team" {
+		return "", uuid.Nil, fmt.Errorf("%w: the asset's tier is not applied by this receiver", ErrUnshared)
+	}
+	// The bound media is the asset's current, sealed version of this
+	// asset, with that number and that original, which is the asset's
+	// backing file. A version moved since (even to the same bytes), other
+	// bytes, an unfinished version or another asset's version is refused;
+	// nothing is written and nothing is relabelled.
+	var (
+		vAsset  uuid.UUID
+		vNumber int64
+		vHash   string
+		vSealed bool
+	)
+	if err := tx.QueryRow(ctx, `SELECT asset_id, number, original_hash, sealed_at IS NOT NULL FROM asset_versions WHERE id = $1`,
+		*versionID).Scan(&vAsset, &vNumber, &vHash, &vSealed); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", uuid.Nil, fmt.Errorf("%w: the asset's current version is not readable", ErrInvalid)
+		}
+		return "", uuid.Nil, err
+	}
+	if vAsset != assetID || !vSealed || vNumber != mediaNumber || vHash != mediaHash || *fileHash != mediaHash {
+		return "", uuid.Nil, fmt.Errorf("%w: the annotation's media is not the asset's current media", ErrInvalid)
+	}
+	if !slices.Contains(caps, federation.ProfileArchival1) {
+		return "", uuid.Nil, ErrProfile
+	}
+	if origin := federation.OriginOf(actor); origin == "" || origin != federation.OriginOf(instanceURL) {
+		return "", uuid.Nil, fmt.Errorf("%w: the actor is not on the peer's origin", ErrUnshared)
+	}
+	return *fileHash, *versionID, nil
+}
+
+// checkRegion checks an xywh region against the asset's measured canvas
+// inside tx (presentation.CanvasDimensionsTx: the computed pixel dimensions
+// IIIF uses, never the placeholder size) and returns its four values; nil
+// is the whole canvas, which needs no dimensions (file header, step 4).
+func checkRegion(ctx context.Context, tx pgx.Tx, assetID uuid.UUID, region *[4]int) (x, y, w, h *int, err error) {
+	if region == nil {
+		return nil, nil, nil, nil, nil
+	}
+	cw, ch, ok, err := presentation.CanvasDimensionsTx(ctx, tx, assetID)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	r := *region
+	if !ok || r[0]+r[2] > cw || r[1]+r[3] > ch {
+		return nil, nil, nil, nil, fmt.Errorf("%w: the region is not inside the measured canvas", ErrInvalid)
+	}
+	return &r[0], &r[1], &r[2], &r[3], nil
+}
+
+// localTarget is this instance's canonical base URL and the asset the
+// envelope object names on it. The same canonical https origin rule as the
+// envelope's (OriginOf): a configured base that is not exactly its own
+// canonical origin applies nothing, and an object that is not exactly
+// `{base}/assets/{uuid}` is not a target here.
+func (s Service) localTarget(ctx context.Context, object string) (string, uuid.UUID, error) {
+	base := strings.TrimRight(s.Origin(ctx), "/")
+	if base == "" || federation.OriginOf(base) != base {
+		return "", uuid.Nil, fmt.Errorf("%w: this instance's origin is not a canonical https origin", ErrUnknownTarget)
+	}
+	assetID, ok := localAsset(base, object)
+	if !ok {
+		return "", uuid.Nil, fmt.Errorf("%w: the object is not an asset of this instance", ErrUnknownTarget)
+	}
+	return base, assetID, nil
 }
 
 // localAsset returns the asset id of objectURI when it is exactly
@@ -323,8 +367,10 @@ func (s Service) ApplyAnnotation(ctx context.Context, peerID uuid.UUID, env *fed
 		return federation.InboxStatusArchivalInvalid, err
 	case errors.Is(err, ErrProfile):
 		return federation.InboxStatusProfileNotNegotiated, err
-	case errors.Is(err, ErrConflict):
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrStale):
 		return federation.InboxStatusReplay, err
+	case errors.Is(err, ErrWithdrawn):
+		return federation.InboxStatusUnknownObject, err
 	}
 	return "", err
 }

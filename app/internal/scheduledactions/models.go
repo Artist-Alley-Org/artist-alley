@@ -539,6 +539,34 @@ type FederationAssetAnnotation struct {
 	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
 }
 
+// archival-1 (#1578, spec v1 §17.5 aa:annotationChange): the append-only lifecycle ledger of received canvas annotations. One row per accepted revision or withdrawal (or a withdrawal received before its create), named by the bound peer, the verified original author and the create activity id, with the asset, canvas and media binding of that create, the signed published time and, for a revision, the whole new annotation as checked. The create stays immutable; a view shows the latest accepted revision, or nothing once withdrawn.
+type FederationAssetAnnotationChange struct {
+	ID                pgtype.UUID        `json:"id"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ActorUri          string             `json:"actor_uri"`
+	CreateActivityUri string             `json:"create_activity_uri"`
+	ActivityUri       string             `json:"activity_uri"`
+	Revision          int64              `json:"revision"`
+	Operation         string             `json:"operation"`
+	AssetID           pgtype.UUID        `json:"asset_id"`
+	CanvasUri         string             `json:"canvas_uri"`
+	AssetFileHash     string             `json:"asset_file_hash"`
+	AssetVersionID    pgtype.UUID        `json:"asset_version_id"`
+	Published         pgtype.Timestamptz `json:"published"`
+	PublishedSeconds  int64              `json:"published_seconds"`
+	PublishedNanos    int32              `json:"published_nanos"`
+	Motivation        *string            `json:"motivation"`
+	BodyValue         *string            `json:"body_value"`
+	BodyLanguage      *string            `json:"body_language"`
+	SelectorValue     *string            `json:"selector_value"`
+	RegionX           *int32             `json:"region_x"`
+	RegionY           *int32             `json:"region_y"`
+	RegionW           *int32             `json:"region_w"`
+	RegionH           *int32             `json:"region_h"`
+	Annotation        []byte             `json:"annotation"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+}
+
 // What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset's withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.
 type FederationAssetAnnouncementClaim struct {
 	ActivityID    pgtype.UUID        `json:"activity_id"`

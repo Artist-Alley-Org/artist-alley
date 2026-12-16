@@ -1482,6 +1482,20 @@ $$;
 
 
 --
+-- Name: federation_asset_annotation_changes_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_asset_annotation_changes_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'remote annotation change %: the lifecycle ledger is append-only (#1578)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
 -- Name: federation_asset_annotations_immutable(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -5681,6 +5695,61 @@ CREATE INDEX federation_received_asset_revisions_order_idx ON public.federation_
 --
 
 COMMENT ON TABLE public.federation_received_asset_files IS 'The file set of a received asset record (#1574, spec v1 §17.2.2). Originals are fetched and verified (state verified only on a complete record); preservation and access entries are declared claims (not_transferred, #1597). declared_* are untrusted sender claims, never a path.';
+
+
+--
+-- Name: federation_asset_annotation_changes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_asset_annotation_changes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    create_activity_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    revision bigint NOT NULL,
+    operation text NOT NULL,
+    asset_id uuid NOT NULL,
+    canvas_uri text NOT NULL,
+    asset_file_hash text NOT NULL,
+    asset_version_id uuid NOT NULL,
+    published timestamp with time zone NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    motivation text,
+    body_value text,
+    body_language text,
+    selector_value text,
+    region_x integer,
+    region_y integer,
+    region_w integer,
+    region_h integer,
+    annotation jsonb,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_asset_annotation_changes_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_asset_annotation_changes_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_asset_annotation_changes_revision_key UNIQUE (peer_id, actor_uri, create_activity_uri, asset_version_id, revision),
+    CONSTRAINT federation_asset_annotation_changes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotation_changes_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotation_changes_revision_check CHECK (((revision >= 2) AND (revision <= '9007199254740991'::bigint))),
+    CONSTRAINT federation_asset_annotation_changes_operation_check CHECK ((operation = ANY (ARRAY['revise'::text, 'withdraw'::text]))),
+    CONSTRAINT federation_asset_annotation_changes_create_check CHECK (((create_activity_uri <> activity_uri) AND (create_activity_uri ~ '^https://'::text))),
+    CONSTRAINT federation_asset_annotation_changes_file_hash_check CHECK ((asset_file_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_asset_annotation_changes_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos < 1000000000))),
+    CONSTRAINT federation_asset_annotation_changes_body_check CHECK (COALESCE(
+        CASE operation
+            WHEN 'withdraw'::text THEN ((motivation IS NULL) AND (body_value IS NULL) AND (body_language IS NULL) AND (selector_value IS NULL) AND (region_x IS NULL) AND (region_y IS NULL) AND (region_w IS NULL) AND (region_h IS NULL) AND (annotation IS NULL))
+            ELSE ((motivation = ANY (ARRAY['commenting'::text, 'highlighting'::text, 'describing'::text, 'tagging'::text])) AND (body_value <> ''::text) AND (octet_length(body_value) <= 4096) AND (jsonb_typeof(annotation) = 'object'::text)
+                AND (((selector_value IS NULL) AND (region_x IS NULL) AND (region_y IS NULL) AND (region_w IS NULL) AND (region_h IS NULL)) OR ((selector_value IS NOT NULL) AND (selector_value ~ '^xywh='::text) AND (region_x >= 0) AND (region_y >= 0) AND (region_w > 0) AND (region_h > 0))))
+        END, false))
+);
+
+
+--
+-- Name: TABLE federation_asset_annotation_changes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_asset_annotation_changes IS 'archival-1 (#1578, spec v1 §17.5 aa:annotationChange): the append-only lifecycle ledger of received canvas annotations. One row per accepted revision or withdrawal (or a withdrawal received before its create), named by the bound peer, the verified original author and the create activity id, with the asset, canvas and media binding of that create, the signed published time and, for a revision, the whole new annotation as checked. The create stays immutable; a view shows the latest accepted revision, or nothing once withdrawn.';
 
 
 --
@@ -10773,6 +10842,13 @@ CREATE TRIGGER federation_dispatch_notify_trg AFTER INSERT ON public.activities 
 --
 
 CREATE TRIGGER federation_dispatch_work_schedule_trg AFTER INSERT ON public.activities FOR EACH ROW WHEN ((new.source = 'local'::text)) EXECUTE FUNCTION public.federation_dispatch_work_schedule();
+
+
+--
+-- Name: federation_asset_annotation_changes federation_asset_annotation_changes_append_only_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_asset_annotation_changes_append_only_trg BEFORE UPDATE ON public.federation_asset_annotation_changes FOR EACH ROW EXECUTE FUNCTION public.federation_asset_annotation_changes_append_only();
 
 
 --

@@ -407,6 +407,9 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		// ValidateArchivalMembers above has checked against the object.
 		allowed[MemberArchivalAnnotation] = true
 		allowed[MemberArchivalAnnotationMedia] = true
+		// #1578: the lifecycle extension (a revision or a withdrawal),
+		// checked by ValidateArchivalMembers above.
+		allowed[MemberArchivalAnnotationChange] = true
 	case ActivityAAProvenance:
 		// #1577, §17.4: applied only under archival-1 with
 		// original-transfer-1 (the receiver's registry gate), so

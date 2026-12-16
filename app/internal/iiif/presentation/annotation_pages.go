@@ -151,12 +151,36 @@ type CanvasAnnotationQuery struct {
 // $5 regions admitted, $6 width, $7 height): from a peer enabled and
 // connected now, a whole canvas always, a region only inside the admitted
 // size. Its placeholders are $1 to $7; a caller adds $8 and up.
-const eligibleAnnotationsSQL = `SELECT a.id, a.received_at, a.motivation, a.body_value, COALESCE(a.body_language, '') AS body_language,
-	       COALESCE(a.selector_value, '') AS selector_value
+//
+// #1578 lifecycle (migration 00138): each annotation is its create row (its
+// stable local id and received order), with the content of its latest
+// accepted revision when there is one (the highest revision of a revise row
+// of the same peer, author, create id, asset, canvas and media binding),
+// and it is left out entirely once a withdrawal of that same identity is
+// kept: no earlier body, no placeholder. The region rule applies to the
+// content shown.
+const eligibleAnnotationsSQL = `SELECT a.id, a.received_at,
+	       CASE WHEN r.id IS NULL THEN a.motivation ELSE r.motivation END AS motivation,
+	       CASE WHEN r.id IS NULL THEN a.body_value ELSE r.body_value END AS body_value,
+	       COALESCE(CASE WHEN r.id IS NULL THEN a.body_language ELSE r.body_language END, '') AS body_language,
+	       COALESCE(CASE WHEN r.id IS NULL THEN a.selector_value ELSE r.selector_value END, '') AS selector_value
 	  FROM federation_asset_annotations a
 	  JOIN federation_peers p ON p.id = a.peer_id AND p.enabled AND p.status = 'connected'
+	  LEFT JOIN LATERAL (SELECT c.id, c.motivation, c.body_value, c.body_language, c.selector_value,
+	                            c.region_x, c.region_y, c.region_w, c.region_h
+	                       FROM federation_asset_annotation_changes c
+	                      WHERE c.peer_id = a.peer_id AND c.actor_uri = a.actor_uri AND c.create_activity_uri = a.activity_uri
+	                        AND c.asset_id = a.asset_id AND c.canvas_uri = a.canvas_uri AND c.asset_file_hash = a.asset_file_hash
+	                        AND c.asset_version_id = a.asset_version_id AND c.operation = 'revise'
+	                      ORDER BY c.revision DESC LIMIT 1) r ON TRUE
 	 WHERE a.asset_id = $1 AND a.canvas_uri = $2 AND a.asset_file_hash = $3 AND a.asset_version_id = $4
-	   AND (a.selector_value IS NULL OR ($5 AND a.region_x + a.region_w <= $6 AND a.region_y + a.region_h <= $7))`
+	   AND NOT EXISTS (SELECT 1 FROM federation_asset_annotation_changes w
+	                    WHERE w.peer_id = a.peer_id AND w.actor_uri = a.actor_uri AND w.create_activity_uri = a.activity_uri
+	                      AND w.asset_id = a.asset_id AND w.canvas_uri = a.canvas_uri AND w.asset_file_hash = a.asset_file_hash
+	                      AND w.asset_version_id = a.asset_version_id AND w.operation = 'withdraw')
+	   AND (CASE WHEN r.id IS NULL THEN a.selector_value IS NULL ELSE r.selector_value IS NULL END
+	        OR ($5 AND CASE WHEN r.id IS NULL THEN a.region_x + a.region_w <= $6 AND a.region_y + a.region_h <= $7
+	                        ELSE r.region_x + r.region_w <= $6 AND r.region_y + r.region_h <= $7 END))`
 
 // errNoAnnotations is an answer of "attach nothing", not a failure.
 var errNoAnnotations = errors.New("presentation: no annotations may be attached")

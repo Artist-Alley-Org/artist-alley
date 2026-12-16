@@ -14,9 +14,12 @@
 // a local asset, in one transaction with the share, peer and asset checks
 // (annotations.Service.Apply). Nothing is fetched. An annotation kept, or
 // the same one already kept, marks the row processed; a refusal marks it
-// rejected with its §12.1 reason; a database failure is retried. Only new
-// annotations are applied: no edit or withdrawal of one exists yet, and a
-// comment Update or Delete never reaches this storage.
+// rejected with its §12.1 reason; a database failure is retried. An
+// aa:Annotation carrying aa:annotationChange (a revision or a withdrawal of
+// the same author's earlier annotation, its closed contract checked on the
+// verified plaintext like the rest) reaches the same receiver
+// (annotations lifecycle.go). A comment Update or Delete never reaches this
+// storage.
 
 package inbox
 

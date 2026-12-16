@@ -182,6 +182,23 @@ shown on media its author did not see. A replay is decided on the kept
 binding. Time selectors stay a wire contract the current receiver
 refuses (no verified duration).
 
+## Amendment 2026-12-16: an annotation's author may revise or withdraw it (#1578)
+
+A received canvas annotation keeps its first form unchanged: revisions and
+withdrawal arrive as further `aa:Annotation` activities carrying the closed
+`aa:annotationChange` (spec §17.5: the create's id, a revision number and
+revise or withdraw) and are kept in an append-only ledger beside it. The
+IIIF view shows each annotation under its create's stable id with its latest
+accepted revision, a revision only while its author could still annotate
+the same media, and leaves it out entirely once its author withdraws it,
+even after the share ended or the original was replaced. The author's
+revision numbers order revisions and withdrawals alike on the annotation's
+exact binding (its asset, canvas and media): a change at or below the
+highest one accepted there is stale and changes nothing, and an early
+withdrawal bound to other media never affects the actual create. A withdrawal never
+touches another author's annotation, and one that arrives first suppresses
+only that author's matching create.
+
 ## Reference
 
 - IIIF Image API 3.0 specification: https://iiif.io/api/image/3.0/

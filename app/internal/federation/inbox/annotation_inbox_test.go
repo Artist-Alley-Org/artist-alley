@@ -239,3 +239,64 @@ func TestAnnotationInbox_TheMediaSiblingIsRequired(t *testing.T) {
 		}
 	}
 }
+
+// #1578: a revision and a withdrawal (aa:annotationChange) reach the
+// receiver plain and sealed, their closed contract checked on the verified
+// content; an alternate spelling, a wrong operation or revision, a create on
+// another origin, a withdrawal carrying a body and a revision without one
+// are refused archival_invalid before the receiver.
+func TestAnnotationInbox_ChangesReachTheReceiver(t *testing.T) {
+	archival := []string{federation.ProfileArchival1}
+	asset := uuid.New()
+	member := annotationMember(decryptLocalBase, asset, "")
+	media := map[string]any{"version": decryptLocalBase + "/assets/" + asset.String() + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)}
+	create := "https://studio-b.example/activities/" + uuid.NewString()
+	change := func(rev any, op string) map[string]any {
+		return map[string]any{"create": create, "revision": rev, "operation": op}
+	}
+	for _, sealed := range []bool{true, false} {
+		for name, members := range map[string]map[string]any{
+			"a revision": {federation.MemberArchivalAnnotation: member, federation.MemberArchivalAnnotationMedia: media,
+				federation.MemberArchivalAnnotationChange: change(2, "revise")},
+			"a withdrawal": {federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: change(3, "withdraw")},
+		} {
+			recv := &recordingAnnotations{}
+			st, _ := dispatchMembers(t, archival, members, asset, sealed, recv)
+			calls := recv.calls()
+			if st.status != "processed" || len(calls) != 1 || len(calls[0].Extra[federation.MemberArchivalAnnotationChange]) == 0 {
+				t.Fatalf("sealed=%v %s: row %q %v, receiver %d", sealed, name, st.status, st.rejectReason, len(calls))
+			}
+		}
+		for name, members := range map[string]map[string]any{
+			"a withdrawal with a body": {federation.MemberArchivalAnnotation: member, federation.MemberArchivalAnnotationMedia: media,
+				federation.MemberArchivalAnnotationChange: change(2, "withdraw")},
+			"a revision without a body": {federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: change(2, "revise")},
+			"a change without media":    {federation.MemberArchivalAnnotationChange: change(2, "withdraw")},
+			"revision 1":                {federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: change(1, "withdraw")},
+			"a string revision":         {federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: change("2", "withdraw")},
+			"a fractional revision":     {federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: change(2.5, "withdraw")},
+			"operation delete":          {federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: change(2, "delete")},
+			"a capitalised member": {federation.MemberArchivalAnnotationMedia: media,
+				federation.MemberArchivalAnnotationChange: map[string]any{"Create": create, "revision": 2, "operation": "withdraw"}},
+			"a create on another origin": {federation.MemberArchivalAnnotationMedia: media,
+				federation.MemberArchivalAnnotationChange: map[string]any{"create": "https://studio-c.example/activities/x", "revision": 2, "operation": "withdraw"}},
+			"an extra member": {federation.MemberArchivalAnnotationMedia: media,
+				federation.MemberArchivalAnnotationChange: map[string]any{"create": create, "revision": 2, "operation": "withdraw", "reason": "x"}},
+		} {
+			recv := &recordingAnnotations{}
+			st, _ := dispatchMembers(t, archival, members, asset, sealed, recv)
+			if n := len(recv.calls()); n != 0 || st.status != "rejected" || st.rejectReason == nil ||
+				*st.rejectReason != string(federation.InboxStatusArchivalInvalid) {
+				t.Fatalf("sealed=%v %s: row %q %v, receiver %d", sealed, name, st.status, st.rejectReason, n)
+			}
+		}
+	}
+	// Without archival-1 the extension is a profile member like the others.
+	recv := &recordingAnnotations{}
+	st, _ := dispatchMembers(t, nil, map[string]any{federation.MemberArchivalAnnotationMedia: media,
+		federation.MemberArchivalAnnotationChange: change(2, "withdraw")}, asset, false, recv)
+	if n := len(recv.calls()); n != 0 || st.status != "rejected" || st.rejectReason == nil ||
+		(*st.rejectReason != string(federation.InboxStatusProfileNotNegotiated) && *st.rejectReason != string(federation.InboxStatusUnsupportedActivity)) {
+		t.Fatalf("without archival-1: row %q %v, receiver %d", st.status, st.rejectReason, n)
+	}
+}
