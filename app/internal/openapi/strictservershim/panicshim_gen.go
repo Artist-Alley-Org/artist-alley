@@ -1310,6 +1310,16 @@ func (*PanicShim) RetractOwnReceivedAssetComment(context.Context, openapi.Retrac
 	panic("PanicShim: RetractOwnReceivedAssetComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// GetOwnReceivedAssetComment panics by default; test shims override.
+func (*PanicShim) GetOwnReceivedAssetComment(context.Context, openapi.GetOwnReceivedAssetCommentRequestObject) (openapi.GetOwnReceivedAssetCommentResponseObject, error) {
+	panic("PanicShim: GetOwnReceivedAssetComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// EditOwnReceivedAssetComment panics by default; test shims override.
+func (*PanicShim) EditOwnReceivedAssetComment(context.Context, openapi.EditOwnReceivedAssetCommentRequestObject) (openapi.EditOwnReceivedAssetCommentResponseObject, error) {
+	panic("PanicShim: EditOwnReceivedAssetComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListReceivedAssets panics by default; test shims override.
 func (*PanicShim) ListReceivedAssets(context.Context, openapi.ListReceivedAssetsRequestObject) (openapi.ListReceivedAssetsResponseObject, error) {
 	panic("PanicShim: ListReceivedAssets called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

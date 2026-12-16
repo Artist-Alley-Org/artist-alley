@@ -300,3 +300,21 @@ func DeleteReceivedAssetComment(actor ActorContext, commentID, receivedAssetID, 
 	em.Activity.Payload[ReceivedAssetIDKey] = receivedAssetID
 	return em
 }
+
+// UpdateReceivedAssetComment builds the Emission for its author's edit of a
+// top-level comment on a received asset (#1608): UpdateComment for the
+// comment's local identity, naming its Create (createActivityURI),
+// addressed to that Create's recorded `to`, with the new text and a
+// published time the caller keeps strictly increasing per comment, and the
+// local received asset record (ReceivedAssetIDKey) in place of a post id:
+// no target_post_id is recorded. The caller adds the routing keys the
+// Create carried (target_peer_id, target_uri, TargetObjectKindKey), so the
+// outbox rechecks the asset's grant before it goes where the Create went.
+// On the wire it is the v1 Update of that Create (object_type "Note" and
+// content, object the Create's id).
+func UpdateReceivedAssetComment(actor ActorContext, commentID, receivedAssetID, createActivityURI string, to []string, body string, published time.Time) Emission {
+	em := UpdateComment(actor, commentID, "", createActivityURI, to, body, published)
+	delete(em.Activity.Payload, "target_post_id")
+	em.Activity.Payload[ReceivedAssetIDKey] = receivedAssetID
+	return em
+}

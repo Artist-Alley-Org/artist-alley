@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"sort"
 	"testing"
+	"time"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
@@ -130,5 +131,58 @@ func TestDeleteReceivedAssetComment(t *testing.T) {
 	post := DeleteComment(actor, "c-4", "p-1", create, []string{"https://a.example/users/alice"})
 	if post.Activity.Payload["target_post_id"] != "p-1" {
 		t.Fatalf("post comment Delete payload %v", post.Activity.Payload)
+	}
+}
+
+// An edit of a comment on a received asset (#1608) is the comment Update
+// naming its Create, to the Create's recorded `to`, with the new text, the
+// given published time, the comment's own identity and actor and the local
+// received record; it never names a post and fires no notification. On the
+// wire it is the v1 Update of that Create: object the Create's id, members
+// content and object_type only, even with the routing keys its handler adds.
+func TestUpdateReceivedAssetComment(t *testing.T) {
+	actor := ActorContext{UserRef: 7, Username: "bob", BaseURL: "https://b.example"}
+	create := "https://b.example/activities/c-create"
+	published := time.Date(2026, 12, 16, 9, 0, 0, 1000, time.UTC)
+	em := UpdateReceivedAssetComment(actor, "c-5", "rec-1", create, []string{"https://a.example/users/alice"}, "New text.", published)
+	a := em.Activity
+	if a.Type != federation.ActivityUpdate || a.ActorURI != "https://b.example/users/bob" || a.Object == nil ||
+		a.Object.Kind != activities.ObjectKindComment || a.Object.LocalID != "c-5" || a.Object.URI != "https://b.example/comments/c-5" ||
+		!a.Published.Equal(published) {
+		t.Fatalf("asset comment Update %+v object %+v", a, a.Object)
+	}
+	if !reflect.DeepEqual(a.To, []string{"https://a.example/users/alice"}) || len(em.Notifications) != 0 {
+		t.Fatalf("asset comment Update to %v notifications %+v", a.To, em.Notifications)
+	}
+	want := map[string]any{"object_type": "Note", "content": "New text.", "create_activity_uri": create, ReceivedAssetIDKey: "rec-1"}
+	if !reflect.DeepEqual(a.Payload, want) {
+		t.Fatalf("asset comment Update payload %v, want %v", a.Payload, want)
+	}
+	a.Payload["target_peer_id"] = "peer-1"
+	a.Payload["target_uri"] = "https://a.example/assets/1"
+	a.Payload[TargetObjectKindKey] = "asset"
+	raw, err := json.Marshal(a.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := federation.WireObject(federation.ActivityUpdate, string(activities.ObjectKindComment), a.Object.URI, raw)
+	if err != nil || obj != create {
+		t.Fatalf("wire object %q (%v), want %s", obj, err, create)
+	}
+	members, err := federation.WireMembers(federation.ActivityUpdate, string(activities.ObjectKindComment), raw, func(string) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for k := range members {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	if !reflect.DeepEqual(names, []string{"content", "object_type"}) {
+		t.Fatalf("wire members %v, want content and object_type only", names)
+	}
+	post := UpdateComment(actor, "c-6", "p-1", create, []string{"https://a.example/users/alice"}, "x", published)
+	if post.Activity.Payload["target_post_id"] != "p-1" {
+		t.Fatalf("post comment Update payload %v", post.Activity.Payload)
 	}
 }

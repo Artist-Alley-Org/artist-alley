@@ -10,11 +10,13 @@ package receivedassets
 // from its own shares whether it applies it (#1570). Nothing here is a
 // local comment row, a count or a setting of the asset: the commented
 // asset is another studio's, and only that studio keeps its comments.
-// Replies, edits and retractions of such a comment are not part of v1 here.
+// Replies are not part of v1 here; the author's own list and retraction are
+// in own_comment.go, and the author's read and edit in own_comment_edit.go.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -67,6 +69,52 @@ func AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID
 	live, comment, err := heldScope(ctx, tx, t, caller, held)
 	if err != nil {
 		return LikeTarget{}, CommentNotFound, err
+	}
+	if !live || !boundToItsOrigin(t, instanceURL) {
+		return LikeTarget{}, CommentNotFound, nil
+	}
+	if !comment {
+		return LikeTarget{}, CommentOutOfScope, nil
+	}
+	return t, CommentAllowed, nil
+}
+
+// ReadableCommentTarget is AuthorizeComment for a read, inside a read-only
+// transaction: the same record, rule and decision, taking no lock. The
+// record must be viewable by caller now, and one of the direct asset grants
+// of it from its peer must be live, cover the caller (peer-wide or bound to
+// the caller) and be unexpired by clock_timestamp(), else CommentNotFound;
+// one such grant must be at comment scope or above, else CommentOutOfScope;
+// the record, its announcing actor and the peer share one origin and the
+// actor is canonical (boundToItsOrigin), else CommentNotFound. Its answer
+// holds for the transaction's snapshot; anything recorded uses
+// AuthorizeComment.
+func ReadableCommentTarget(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (LikeTarget, CommentDecision, error) {
+	if caller <= 0 {
+		return LikeTarget{}, CommentNotFound, nil
+	}
+	t, ok, err := readViewable(ctx, tx, caller, id)
+	if err != nil || !ok {
+		return LikeTarget{}, CommentNotFound, err
+	}
+	var instanceURL string
+	var live, comment bool
+	err = tx.QueryRow(ctx, `SELECT p.instance_url,
+		       EXISTS (SELECT 1 FROM federation_inbound_grants g
+		         WHERE g.peer_id = $1 AND g.object_kind = 'asset' AND g.object_uri = $2 AND g.state = 'live'
+		           AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+		           AND ((g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL) OR g.recipient_user_ref = $3)),
+		       EXISTS (SELECT 1 FROM federation_inbound_grants g
+		         WHERE g.peer_id = $1 AND g.object_kind = 'asset' AND g.object_uri = $2 AND g.state = 'live'
+		           AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+		           AND ((g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL) OR g.recipient_user_ref = $3)
+		           AND g.scope IN ('comment', 'annotate', 'remix'))
+		  FROM federation_peers p WHERE p.id = $1`, t.PeerID, t.OriginAssetURI, caller).Scan(&instanceURL, &live, &comment)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LikeTarget{}, CommentNotFound, nil
+	}
+	if err != nil {
+		return LikeTarget{}, CommentNotFound, fmt.Errorf("receivedassets: readable comment target: %w", err)
 	}
 	if !live || !boundToItsOrigin(t, instanceURL) {
 		return LikeTarget{}, CommentNotFound, nil

@@ -1918,6 +1918,119 @@ paths:
               schema: { type: string }
         "401":
           $ref: "#/components/responses/Unauthorized"
+    get:
+      operationId: getOwnReceivedAssetComment
+      summary: The current text of one of my own comments on a received asset, for editing (#1608, proposed)
+      description: |
+        The current text of the caller's own comment record `id`, a
+        top-level comment on an asset another studio shared here that is
+        not retracted, so the caller can edit it with
+        `editOwnReceivedAssetComment`: the text of its newest recorded edit
+        (by the edits' signed published time, then their record), or else
+        the text it was posted with. Only `body` is returned: nothing of
+        the asset, its studio, the recipient the comment was addressed to
+        or any other user's contribution.
+
+        Gated like `editOwnReceivedAssetComment`, which it serves, from one
+        read-only consistent snapshot: it needs the `posts.comment`
+        capability (`system.admin` also passes that check and no other),
+        and the comment's own received record (as the comment was recorded,
+        never from the request, and never a newer version) must still be
+        viewable by the caller under the rule of `getReceivedAsset`, with a
+        live direct grant of the asset at `comment` scope or above covering
+        the caller, and with the same peer, asset and recipient the comment
+        was bound and addressed to. Every signed-in request whose record is
+        not the caller's own complete comment on a received asset, is
+        retracted or may not be edited now answers the same 404 as the
+        edit, which says nothing about the record or its asset. It records
+        nothing. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The comment's current text.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetCommentBody" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: editOwnReceivedAssetComment
+      summary: Edit one of my own comments on a received asset by its record id (#1608, proposed)
+      description: |
+        Records the caller's edit of their own comment record `id`, a
+        top-level comment on an asset another studio shared here that is
+        not retracted. The edit is the federation v1 `Update` of that
+        comment (spec v1 §7.5.5) carrying the new text, naming the `Create`
+        that carried the comment, with that `Create`'s recorded actor and
+        comment identity, and addressed to its recorded recipient, recorded
+        as the caller's activity in one transaction that holds the original
+        `Create`'s record (an edit and a retraction of one comment are
+        serialized). Its published time is strictly after the comment's
+        previous edit, so the asset's own studio applies edits in order.
+        Nothing is stored as a local comment and no notification is sent.
+
+        An edit adds content, so unlike a retraction it needs current
+        access: in that transaction, holding the peer, every grant of the
+        asset from it and the received record, the comment's own received
+        record (as the comment was recorded, never from the request, and
+        never a newer version) must be viewable by the caller under the
+        rule of `getReceivedAsset`, a direct grant of the asset it holds
+        must be live by the database clock, cover the caller and be at
+        `comment` scope or above, and the record must name the same peer,
+        asset and recipient the comment was bound and addressed to.
+        Delivery is asynchronous and not tied to this answer: the outbox
+        checks again that the peer is enabled, connected and the asset's
+        origin, that a live direct grant of the asset from it still covers
+        the caller at comment scope and that the recipient is an actor of
+        that origin, and sends the edit only to the recipients the `Create`
+        was queued for on that peer; if that no longer holds, nothing is
+        sent. That studio decides, from its own shares, whether it accepts
+        it.
+
+        Requires the `posts.comment` capability (Base default);
+        `system.admin` also passes that check and no other. The body is
+        validated like a new comment's. Every signed-in request whose
+        record is not the caller's own complete comment on a received
+        asset, is retracted or may not be edited now answers the same 404
+        and records nothing; that answer says nothing about the record or
+        its asset. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommentUpdate" }
+      responses:
+        "204":
+          description: No content. The edit is recorded as the caller's activity for asynchronous delivery; this answer does not say whether it has been sent or accepted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /federation/received-assets/{id}/original:
     parameters:
@@ -24243,6 +24356,13 @@ components:
       properties:
         id: { type: string, format: uuid, description: "The comment record's id, for `retractOwnReceivedAssetComment`. Not a received asset id." }
         recorded_at: { type: string, format: date-time }
+
+    OwnReceivedAssetCommentBody:
+      type: object
+      description: The current text of one of the caller's own comments on a received asset (#1608, proposed). Nothing else.
+      required: [body]
+      properties:
+        body: { type: string }
 
     OwnReceivedAssetCommentList:
       type: object

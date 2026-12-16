@@ -1349,3 +1349,248 @@ func TestResolver_CommentRecipient_ReceivedAssetNeedsADirectAssetGrantAtCommentS
 	end(direct)
 	skipped("asset comment, the direct grant ended", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
 }
+
+// An edit (Update) of a comment on a received asset (#1608: it carries its
+// Create's target_peer_id, target_uri and the asset kind) is rechecked like
+// the asset comment's Create when it is resolved: the bound peer usable and
+// the target's origin, a canonical recipient, and a live direct asset grant
+// of exactly the target from that peer covering the editor at comment scope;
+// a post grant of the same URI, a collection grant listing it or a view
+// grant does not authorise it. It then goes only where its Create went, on
+// the bound peer (the Create's row, with its target user and tier), never
+// to the sibling row. The same Update without the kind keeps the post edit
+// rule, and an Update naming the kind with no bound peer goes to nobody.
+func TestResolver_BoundCommentEdit_ReceivedAssetNeedsADirectAssetGrant(t *testing.T) {
+	r, pool, _, _, ref := newResolverFixture(t, false)
+	withReceivedGrants(r, pool)
+	ctx := context.Background()
+	host := "https://asset-edits-" + randHex(4) + ".example"
+	seed := func(instanceURL, enc string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+			    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+			 VALUES ($1, 'Asset Edit Peer', '', 'connected', $2, TRUE, 'connected', $3)
+			 RETURNING id`, instanceURL, enc, ref).Scan(&id); err != nil {
+			t.Fatalf("seed peer %s: %v", instanceURL, err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, id) })
+		return id
+	}
+	bound := seed(host, "e2e-encrypted")
+	sibling := seed(host+"/", "plaintext")
+	owner := host + "/users/alice"
+	editor := localActorURI(t, pool, ref)
+	asset := host + "/assets/" + uuid.NewString()
+	collection := host + "/collections/" + uuid.NewString()
+	grant := func(kind, object, scope string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'live') RETURNING id`,
+			bound, object+"#grant-"+randHex(6), owner, kind, object, scope).Scan(&id); err != nil {
+			t.Fatalf("seed %s %s grant: %v", kind, scope, err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The Create, as CreateReceivedAssetComment records it, with a delivery
+	// row to the bound peer (sealed to the owner, restricted) and one to the
+	// sibling (never followed for a bound edit).
+	create := dispatcherTestBase + "/activities/" + randHex(8)
+	var createID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+		 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+		         jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'target_uri', $7::text, 'target_peer_id', $8::text,
+		             'target_object_kind', 'asset', 'target_received_asset_id', $9::text))
+		 RETURNING id`, create, editor, ref, dispatcherTestBase+"/comments/"+randHex(8), uuid.NewString(), owner, asset, bound.String(), uuid.NewString(),
+	).Scan(&createID); err != nil {
+		t.Fatalf("seed the Create: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM activities WHERE id = $1`, createID) })
+	for _, row := range []struct {
+		peer         uuid.UUID
+		target, sens string
+	}{{bound, owner, "restricted"}, {sibling, "", "public"}} {
+		var target *string
+		if row.target != "" {
+			target = &row.target
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, sensitivity, status)
+			 VALUES ($1, $2, $3, $4, 'sent')`, createID, row.peer, target, row.sens); err != nil {
+			t.Fatalf("seed the Create's delivery row: %v", err)
+		}
+	}
+	resolve := func(kind, recipient string, bindTo uuid.UUID) outbox.Result {
+		t.Helper()
+		got, err := r.Resolve(ctx, outbox.Input{
+			Verb: string(federation.ActivityUpdate), TargetKind: "comment", TargetObjectKind: kind,
+			TargetURI: asset, TargetPeerID: bindTo, RecipientActor: recipient,
+			PriorActivityURI: create, PriorType: string(federation.ActivityCreate),
+			AuthorRef: ref, AuthorURI: editor,
+			Visibility: outbox.Visibility("public"), Sensitivity: outbox.SensitivityPublic,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	skipped := func(label string, got outbox.Result, want outbox.SkippedReason) {
+		t.Helper()
+		if got.Skipped != want || len(got.Recipients) != 0 {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want %q with none", label, got.Skipped, got.Recipients, want)
+		}
+	}
+	onlyBound := func(label string, got outbox.Result) {
+		t.Helper()
+		if got.Skipped != "" || len(got.Recipients) != 1 {
+			t.Fatalf("%s: %+v, want exactly the bound peer", label, got)
+		}
+		rec := got.Recipients[0]
+		if rec.PeerID != bound || rec.TargetUserURL != owner || rec.EncryptionTier != "e2e-encrypted" || rec.Sensitivity != outbox.SensitivityRestricted {
+			t.Fatalf("%s: the recipient %+v; want the Create's row on %v, sealed to %s, e2e-encrypted, restricted", label, rec, bound, owner)
+		}
+	}
+
+	skipped("no grant", resolve("asset", owner, bound), outbox.SkippedNoReceivedGrant)
+	post := grant("post", asset, "comment")
+	skipped("a post grant of the same URI", resolve("asset", owner, bound), outbox.SkippedNoReceivedGrant)
+	onlyBound("without the kind, the post edit rule (unchanged)", resolve("", owner, bound))
+	end(post)
+	coll := grant("collection", collection, "comment")
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_inbound_memberships (peer_id, container_uri, member_uri) VALUES ($1, $2, $3)`,
+		bound, collection, asset); err != nil {
+		t.Fatal(err)
+	}
+	skipped("a collection grant listing the asset", resolve("asset", owner, bound), outbox.SkippedNoReceivedGrant)
+	end(coll)
+	view := grant("asset", asset, "view")
+	skipped("a direct view grant only", resolve("asset", owner, bound), outbox.SkippedNoReceivedGrant)
+	end(view)
+
+	direct := grant("asset", asset, "comment")
+	onlyBound("a direct asset grant at comment scope", resolve("asset", owner, bound))
+	skipped("a recipient that is not a canonical actor", resolve("asset", host+"/actors/alice", bound), outbox.SkippedRecipientSetEmpty)
+	skipped("the kind with no bound peer", resolve("asset", owner, uuid.UUID{}), outbox.SkippedRecipientSetEmpty)
+	skipped("bound to the sibling (no grant from it)", resolve("asset", owner, sibling), outbox.SkippedNoReceivedGrant)
+	end(direct)
+	skipped("after the direct grant ended", resolve("asset", owner, bound), outbox.SkippedNoReceivedGrant)
+}
+
+// The edit of a comment on a received asset goes only to the Create's own
+// delivery row on the bound peer addressed to exactly its recorded canonical
+// recipient (the edit's RecipientActor), keeping that row's tier: a row of
+// the same Create on the same peer to another canonical actor, or a legacy
+// row with no target user, is never followed, and a Create with only such
+// rows has no route for the edit even under the correct direct asset grant.
+// The edit of a comment on a received post (no kind) keeps every row of its
+// Create on the bound peer, as before.
+func TestResolver_BoundCommentEdit_ReceivedAssetExactPriorRecipientOnly(t *testing.T) {
+	r, pool, _, _, ref := newResolverFixture(t, false)
+	withReceivedGrants(r, pool)
+	ctx := context.Background()
+	host := "https://asset-edit-rows-" + randHex(4) + ".example"
+	var bound uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+		    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+		 VALUES ($1, 'Asset Edit Rows Peer', '', 'connected', 'e2e-encrypted', TRUE, 'connected', $2)
+		 RETURNING id`, host, ref).Scan(&bound); err != nil {
+		t.Fatalf("seed peer: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, bound) })
+	owner, other := host+"/users/alice", host+"/users/bob"
+	editor := localActorURI(t, pool, ref)
+	asset := host + "/assets/" + uuid.NewString()
+	var grantID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+		 VALUES ($1, $2, $3, 'asset', $4, 'comment', 'live') RETURNING id`,
+		bound, asset+"#grant-"+randHex(6), owner, asset).Scan(&grantID); err != nil {
+		t.Fatalf("seed the direct comment grant: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, grantID)
+	})
+	// createWith records an asset comment Create addressed to owner with the
+	// given delivery rows on the bound peer (target "" is a row with none).
+	createWith := func(rows ...[2]string) string {
+		t.Helper()
+		create := dispatcherTestBase + "/activities/" + randHex(8)
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+			 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+			         jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'target_uri', $7::text, 'target_peer_id', $8::text,
+			             'target_object_kind', 'asset', 'target_received_asset_id', $9::text))
+			 RETURNING id`, create, editor, ref, dispatcherTestBase+"/comments/"+randHex(8), uuid.NewString(), owner, asset, bound.String(), uuid.NewString(),
+		).Scan(&id); err != nil {
+			t.Fatalf("seed the Create: %v", err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM activities WHERE id = $1`, id) })
+		for _, row := range rows {
+			var target *string
+			if row[0] != "" {
+				target = &row[0]
+			}
+			if _, err := pool.Exec(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, sensitivity, status)
+				 VALUES ($1, $2, $3, $4, 'sent')`, id, bound, target, row[1]); err != nil {
+				t.Fatalf("seed a delivery row: %v", err)
+			}
+		}
+		return create
+	}
+	resolve := func(kind, create string) outbox.Result {
+		t.Helper()
+		got, err := r.Resolve(ctx, outbox.Input{
+			Verb: string(federation.ActivityUpdate), TargetKind: "comment", TargetObjectKind: kind,
+			TargetURI: asset, TargetPeerID: bound, RecipientActor: owner,
+			PriorActivityURI: create, PriorType: string(federation.ActivityCreate),
+			AuthorRef: ref, AuthorURI: editor,
+			Visibility: outbox.Visibility("public"), Sensitivity: outbox.SensitivityPublic,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	targets := func(got outbox.Result) []string {
+		var out []string
+		for _, rec := range got.Recipients {
+			out = append(out, rec.TargetUserURL+"|"+string(rec.Sensitivity))
+		}
+		sort.Strings(out)
+		return out
+	}
+
+	// The exact row with a row to another actor and a legacy row beside it.
+	mixed := createWith([2]string{owner, "restricted"}, [2]string{other, "public"}, [2]string{"", "public"})
+	got := resolve("asset", mixed)
+	if got.Skipped != "" || len(got.Recipients) != 1 || got.Recipients[0].PeerID != bound || got.Recipients[0].TargetUserURL != owner ||
+		got.Recipients[0].Sensitivity != outbox.SensitivityRestricted || got.Recipients[0].EncryptionTier != "e2e-encrypted" {
+		t.Fatalf("the asset edit beside other rows: %+v, want only the exact row to %s, restricted, e2e-encrypted", got, owner)
+	}
+	if want := []string{host + "/users/alice|restricted", host + "/users/bob|public", "|public"}; !slices.Equal(targets(resolve("", mixed)), want) {
+		t.Fatalf("the post edit rule: %v, want every row on the bound peer %v", targets(resolve("", mixed)), want)
+	}
+	// A Create with only a row to another actor and a legacy row: no route,
+	// under the correct grant.
+	wrong := createWith([2]string{other, "public"}, [2]string{"", "public"})
+	if got := resolve("asset", wrong); got.Skipped != outbox.SkippedRecipientSetEmpty || len(got.Recipients) != 0 {
+		t.Fatalf("the asset edit with no exact prior row: %+v, want recipient_set_empty with none", got)
+	}
+	if n := len(resolve("", wrong).Recipients); n != 2 {
+		t.Fatalf("the post edit rule on the same rows: %d recipients, want 2", n)
+	}
+}

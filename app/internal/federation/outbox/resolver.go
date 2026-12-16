@@ -210,13 +210,15 @@ type Input struct {
 	TargetPeerID   uuid.UUID
 	RecipientActor string
 
-	// TargetObjectKind is the kind of a comment Create's target on its
-	// origin when its emitter named one (#1608: "asset" for a comment on a
-	// received asset, emit.TargetObjectKindKey); "" for every other
-	// activity, a comment on a post included. A comment on a received
-	// asset goes only to its bound peer (TargetPeerID), under a direct
+	// TargetObjectKind is the kind of a comment Create's or a comment
+	// Update's target on its origin when its emitter named one (#1608:
+	// "asset" for a comment on a received asset and its author's edit,
+	// emit.TargetObjectKindKey); "" for every other activity, a comment on
+	// a post and its edit included. A comment on a received asset, and its
+	// edit, goes only to its bound peer (TargetPeerID), under a direct
 	// asset grant of the target at comment scope, to a canonical actor of
-	// that peer's origin (boundCommentPeer); any other value refuses it.
+	// that peer's origin (boundCommentPeer), an edit only where its Create
+	// went (boundCommentEditRecipients); any other value refuses it.
 	TargetObjectKind string
 
 	// ObjectURI is the activity's own object URI: for a revision or a
@@ -477,9 +479,12 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 		return r.likeRecipient(ctx, in)
 	}
 	// An edit of a comment bound to a peer (#1608, a comment on a received
-	// post) is rechecked against that peer and its received comment grant
-	// before it goes where its Create went, on that peer only.
-	if in.Verb == string(federation.ActivityUpdate) && in.TargetKind == "comment" && in.TargetPeerID != (uuid.UUID{}) {
+	// post or asset) is rechecked against that peer and its received
+	// comment grant before it goes where its Create went, on that peer
+	// only. An edit naming a target kind is always bound: without its peer
+	// boundCommentPeer refuses it, never the unchecked follow-up path.
+	if in.Verb == string(federation.ActivityUpdate) && in.TargetKind == "comment" &&
+		(in.TargetPeerID != (uuid.UUID{}) || in.TargetObjectKind != "") {
 		return r.boundCommentEditRecipients(ctx, in)
 	}
 	// A follow-up (an Undo of a Like, a Delete or an Update of a comment)
@@ -834,13 +839,21 @@ func (r *Resolver) boundCommentPeer(ctx context.Context, in Input) (enc string, 
 
 // boundCommentEditRecipients addresses an edit (an Update) of a comment its
 // emitter bound to a peer (#1608: the edit of a comment on a received post
-// carries its Create's target_peer_id and target_uri). An edit adds content,
+// carries its Create's target_peer_id and target_uri; the edit of a comment
+// on a received asset also its target_object_kind, so boundCommentPeer holds
+// it to a direct asset grant at comment scope and a canonical recipient, as
+// it held the Create). An edit adds content,
 // so, like the Create, it first passes boundCommentPeer when it is resolved:
 // a grant that ended or a peer lost after the edit was accepted queues
 // nothing. Then it goes where its Create went (priorRecipients: the
 // Create's own delivery rows, each with its target user and tier) and only
 // on that bound peer: never to another peer, and never to anyone the Create
-// was not queued for.
+// was not queued for. The edit of a comment on a received asset (a target
+// kind named) goes only to the Create's row on that peer addressed to
+// exactly its recorded canonical recipient (in.RecipientActor): the asset
+// Create is queued to that one actor, so a row to another actor of the peer
+// or a row with no target user is never followed. The edit of a comment on
+// a received post keeps every row of its Create on the bound peer.
 func (r *Resolver) boundCommentEditRecipients(ctx context.Context, in Input) (Result, error) {
 	if _, skipped, err := r.boundCommentPeer(ctx, in); err != nil || skipped != "" {
 		return Result{Skipped: skipped}, err
@@ -851,9 +864,13 @@ func (r *Resolver) boundCommentEditRecipients(ctx context.Context, in Input) (Re
 	}
 	var out []Recipient
 	for _, rec := range res.Recipients {
-		if rec.PeerID == in.TargetPeerID {
-			out = append(out, rec)
+		if rec.PeerID != in.TargetPeerID {
+			continue
 		}
+		if in.TargetObjectKind != "" && (in.RecipientActor == "" || rec.TargetUserURL != in.RecipientActor) {
+			continue
+		}
+		out = append(out, rec)
 	}
 	if len(out) == 0 {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil

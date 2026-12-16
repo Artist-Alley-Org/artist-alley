@@ -135,8 +135,27 @@ var errMalformedOwnAssetComment = errors.New("receivedassets: own comment: the r
 // canonical actor of the target's origin) fails closed
 // (errMalformedOwnAssetComment): no identity or recipient is invented.
 func LockOwnAssetComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (OwnAssetCommentCreate, bool, error) {
+	return ownAssetComment(ctx, tx, caller, id, true)
+}
+
+// ReadOwnAssetComment is LockOwnAssetComment for a read: the same record,
+// rule, retraction check and validation, taking no lock, so it can run in a
+// read-only transaction. Its answer holds for that transaction's snapshot;
+// anything recorded must use LockOwnAssetComment.
+func ReadOwnAssetComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (OwnAssetCommentCreate, bool, error) {
+	return ownAssetComment(ctx, tx, caller, id, false)
+}
+
+// ownAssetComment is LockOwnAssetComment and ReadOwnAssetComment: lock is
+// whether the Create row is locked FOR NO KEY UPDATE before the retraction
+// is read.
+func ownAssetComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID, lock bool) (OwnAssetCommentCreate, bool, error) {
 	if caller <= 0 {
 		return OwnAssetCommentCreate{}, false, nil
+	}
+	forUpdate := ""
+	if lock {
+		forUpdate = "\n\t\t FOR NO KEY UPDATE"
 	}
 	var c OwnAssetCommentCreate
 	var to []byte
@@ -144,8 +163,7 @@ func LockOwnAssetComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.U
 	err := tx.QueryRow(ctx, `SELECT a.activity_uri, a.actor_uri, a.object_uri, a.object_local_id, a.to_uris,
 		       a.payload->>'`+emit.ReceivedAssetIDKey+`', a.payload->>'target_peer_id', a.payload->>'target_uri'
 		  FROM activities a
-		 WHERE a.id = $2 AND `+ownAssetCommentSQL+`
-		 FOR NO KEY UPDATE`, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &c.ObjectURI, &c.CommentID, &to, &c.RecordID, &peer, &c.TargetURI)
+		 WHERE a.id = $2 AND `+ownAssetCommentSQL+forUpdate, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &c.ObjectURI, &c.CommentID, &to, &c.RecordID, &peer, &c.TargetURI)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OwnAssetCommentCreate{}, false, nil
 	}

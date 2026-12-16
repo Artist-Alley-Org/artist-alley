@@ -3677,6 +3677,16 @@ func (s *apiServer) RetractOwnReceivedAssetComment(ctx context.Context, req open
 	return s.receivedAssets.RetractOwnReceivedAssetComment(ctx, req)
 }
 
+// #1608: the caller's read and edit of their own comment on a received
+// asset (receivedassets own_comment_edit.go).
+func (s *apiServer) GetOwnReceivedAssetComment(ctx context.Context, req openapi.GetOwnReceivedAssetCommentRequestObject) (openapi.GetOwnReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.GetOwnReceivedAssetComment(ctx, req)
+}
+
+func (s *apiServer) EditOwnReceivedAssetComment(ctx context.Context, req openapi.EditOwnReceivedAssetCommentRequestObject) (openapi.EditOwnReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.EditOwnReceivedAssetComment(ctx, req)
+}
+
 // #1575: a received version's IIIF manifest, under the viewing rule
 // (receivedassets manifest.go).
 func (s *apiServer) GetReceivedAssetManifest(ctx context.Context, req openapi.GetReceivedAssetManifestRequestObject) (openapi.GetReceivedAssetManifestResponseObject, error) {

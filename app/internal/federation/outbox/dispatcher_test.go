@@ -1548,3 +1548,172 @@ func TestDispatcher_ReceivedAssetComment_KindReadAndRecheckedAtResolution(t *tes
 	drain("A5")
 	skipped("A5 (the asset kind without a bound peer)", a5, outbox.SkippedRecipientSetEmpty)
 }
+
+// TestDispatcher_ReceivedAssetCommentEdit_KindReadAndRecheckedAtResolution
+// pins a received-asset comment edit's path through the dispatcher (#1608).
+// EditOwnReceivedAssetComment records the Update naming its Create with the
+// Create's bound peer, target and asset kind (local keys the dispatcher reads
+// for a comment Update too). It is queued only while a live direct asset
+// grant from that peer covers the editor at comment scope, and only to where
+// its Create went:
+//
+//	E1  the asset kind under a collection grant only     -> skipped (no_received_grant)
+//	E2  the same Update without the kind (the post rule) -> one row (the kind is what refuses E1)
+//	E3  a direct asset grant at comment scope            -> one row, the Create's peer and recipient
+//	E4  recorded under it, the grant revoked first       -> skipped (no_received_grant)
+func TestDispatcher_ReceivedAssetCommentEdit_KindReadAndRecheckedAtResolution(t *testing.T) {
+	f := newShareFixture(t)
+	ctx := context.Background()
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var marker uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+		 VALUES ($1, 'Update', 'https://outbox-test.example/users/alice', $2, '{}'::jsonb) RETURNING id`,
+		"https://outbox-test.example/activities/marker-"+randHex(8), f.ref,
+	).Scan(&marker); err != nil {
+		t.Fatalf("seed marker: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_dispatch_state SET last_dispatched_activity_id = $1 WHERE id = 1`, marker); err != nil {
+		t.Fatalf("park cursor: %v", err)
+	}
+	reg := cache.NewRegistry(f.pool, lg)
+	t.Cleanup(reg.Stop)
+	r := outbox.NewResolver(f.pool, reg, func(context.Context) bool { return true })
+	withReceivedGrants(r, f.pool)
+	spy := &auditSpy{}
+	d := outbox.NewDispatcher(outbox.DispatcherConfig{TickInterval: time.Hour, BatchSize: 100}, f.pool, r, lg)
+	d.SetSensitivityLookup(fixedSensitivity(outbox.SensitivityPublic))
+	d.SetSkippedAudit(spy.record)
+
+	var peerURL string
+	if err := f.pool.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1`, f.peer).Scan(&peerURL); err != nil {
+		t.Fatal(err)
+	}
+	asset := peerURL + "/assets/" + uuid.NewString()
+	collection := peerURL + "/collections/" + uuid.NewString()
+	author := peerURL + "/users/owner" + randHex(4)
+	actor := localActorURI(t, f.pool, f.ref)
+	record := uuid.NewString()
+	local := uuid.NewString()
+	// The Create, with its delivery row to the peer, sealed to the owner.
+	create := dispatcherTestBase + "/activities/" + randHex(8)
+	var createID uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+		 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+		         jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'comment_depth', 1, 'target_uri', $7::text,
+		             'target_peer_id', $8::text, 'target_object_kind', 'asset', 'target_received_asset_id', $9::text))
+		 RETURNING id`, create, actor, f.ref, dispatcherTestBase+"/comments/"+local, local, author, asset, f.peer.String(), record,
+	).Scan(&createID); err != nil {
+		t.Fatalf("seed the Create: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, sensitivity, status)
+		 VALUES ($1, $2, $3, 'restricted', 'sent')`, createID, f.peer, author); err != nil {
+		t.Fatalf("seed the Create's delivery row: %v", err)
+	}
+	// edit records the Update as EditOwnReceivedAssetComment records it;
+	// kind is the asset kind or "".
+	n := 0
+	edit := func(kind string) uuid.UUID {
+		t.Helper()
+		n++
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload, published_at)
+			 VALUES ($1, 'Update', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+			         jsonb_strip_nulls(jsonb_build_object('object_type', 'Note', 'content', 'Edited.', 'create_activity_uri', $7::text,
+			             'target_received_asset_id', $8::text, 'target_peer_id', $9::text, 'target_uri', $10::text,
+			             'target_object_kind', NULLIF($11::text, ''))), now() + make_interval(secs => $12))
+			 RETURNING id`,
+			dispatcherTestBase+"/activities/"+randHex(8), actor, f.ref, dispatcherTestBase+"/comments/"+local, local, author, create,
+			record, f.peer.String(), asset, kind, n,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed the edit: %v", err)
+		}
+		return id
+	}
+	grant := func(kind, object string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, $4, $5, 'comment', 'live') RETURNING id`,
+			f.peer, object+"#grant-"+randHex(6), author, kind, object,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", kind, err)
+		}
+		t.Cleanup(func() {
+			_, _ = f.pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatalf("end grant: %v", err)
+		}
+	}
+	rowsTo := func(activity uuid.UUID) [][2]string {
+		t.Helper()
+		rows, err := f.pool.Query(ctx, `SELECT peer_id::text, COALESCE(target_user_url, '') FROM federation_outbox WHERE activity_id = $1`, activity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out [][2]string
+		for rows.Next() {
+			var x [2]string
+			if err := rows.Scan(&x[0], &x[1]); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, x)
+		}
+		return out
+	}
+	drain := func(label string) {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			if p, _, _ := d.RunOnce(ctx); p == 0 {
+				return
+			}
+		}
+		t.Fatalf("%s: dispatcher did not drain", label)
+	}
+	skipped := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 0 {
+			t.Fatalf("%s: outbox rows %v, want none", label, got)
+		}
+		if e := spy.findByActivityID(activity.String()); e == nil || e.reason != string(outbox.SkippedNoReceivedGrant) {
+			t.Fatalf("%s: skip audit %+v, want reason %s", label, e, outbox.SkippedNoReceivedGrant)
+		}
+	}
+	queued := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 1 || got[0][0] != f.peer.String() || got[0][1] != author {
+			t.Fatalf("%s: outbox rows %v, want exactly one to %v for %s", label, got, f.peer, author)
+		}
+	}
+
+	coll := grant("collection", collection)
+	if _, err := f.pool.Exec(ctx, `INSERT INTO federation_inbound_memberships (peer_id, container_uri, member_uri) VALUES ($1, $2, $3)`,
+		f.peer, collection, asset); err != nil {
+		t.Fatal(err)
+	}
+	e1 := edit("asset")
+	e2 := edit("")
+	drain("E1, E2")
+	skipped("E1 (the asset kind, a collection grant only)", e1)
+	queued("E2 (no kind: the post rule admits the membership)", e2)
+	end(coll)
+
+	direct := grant("asset", asset)
+	e3 := edit("asset")
+	drain("E3")
+	queued("E3 (a direct asset grant at comment scope)", e3)
+
+	e4 := edit("asset")
+	end(direct)
+	drain("E4")
+	skipped("E4 (revoked between acceptance and resolution)", e4)
+}
