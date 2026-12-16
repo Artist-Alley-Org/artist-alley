@@ -1202,3 +1202,68 @@ func TestCreateReceivedPostComment_ReplyToTheVisibleConversation(t *testing.T) {
 	f.exec(`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1`, f.peerID)
 	refused("a reply after the revoke", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(parent)}, http.StatusNotFound)
 }
+
+// replaceGrantSQL is a routine signed replacement of the grant ($1 peer,
+// $2 grant), as an applied aa:Share superseding it writes it, in one
+// statement: the grant ends (superseded) and its live successor, in
+// exactly the grant's tuple, names it through aa:supersedes. The successor's
+// id is the grant's with "-successor".
+const replaceGrantSQL = `WITH ended AS (
+	UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'superseded', ended_at = now()
+	 WHERE peer_id = $1 AND grant_activity_uri = $2
+	 RETURNING peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, target_user_uri, recipient_user_ref)
+INSERT INTO federation_inbound_grants
+	(peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state, target_user_uri, recipient_user_ref, supersedes_activity_uri)
+SELECT peer_id, grant_activity_uri || '-successor', grantor_actor_uri, object_kind, object_uri, scope, 'live', target_user_uri, recipient_user_ref, grant_activity_uri
+  FROM ended`
+
+// The write decision is made only on grant rows its transaction holds. A
+// routine signed replacement of the grant commits while a comment's
+// (AuthorizeComment) or a Like's (AuthorizeLike) decision waits for the
+// post's grant rows: the held grant ends and its successor, committed after
+// the locking statement began, is not held, so although the second read
+// resolves the post through the successor, nothing is authorised (the
+// read's own answer). The post is readable through the successor at once,
+// and the next decision, which locks the successor, is allowed.
+func TestLockAuthorized_ReplacementAfterTheLockIsNotUsed(t *testing.T) {
+	for _, c := range []struct {
+		what   string
+		decide func(f *convFx, caller int64, id uuid.UUID) (bool, error)
+	}{
+		{"a comment", func(f *convFx, caller int64, id uuid.UUID) (bool, error) {
+			_, dec, err := f.authorizeComment(caller, id)
+			return dec == receivedposts.CommentAllowed, err
+		}},
+		{"a Like", func(f *convFx, caller int64, id uuid.UUID) (bool, error) {
+			_, ok, err := f.authorizeLike(caller, id)
+			return ok, err
+		}},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			f := newConvFx(t, "NULL")
+			caller, id := f.commenter(), f.receivedID()
+			var allowed bool
+			f.blockedOnGrants(c.what, func() error {
+				var err error
+				allowed, err = c.decide(f, caller, id)
+				return err
+			}, func() bool { return true }, replaceGrantSQL)
+			if allowed {
+				t.Fatalf("%s was authorised on a successor its transaction did not hold", c.what)
+			}
+			var state, successor string
+			if err := f.pool.QueryRow(context.Background(), `SELECT g.state, n.state FROM federation_inbound_grants g
+				 JOIN federation_inbound_grants n ON n.peer_id = g.peer_id AND n.grant_activity_uri = g.grant_activity_uri || '-successor'
+				 WHERE g.peer_id = $1 AND g.grant_activity_uri = $2`, f.peerID, f.grant).Scan(&state, &successor); err != nil || state != "ended" || successor != "live" {
+				t.Fatalf("fixture not established: grant %s, successor %s (%v)", state, successor, err)
+			}
+			if st, conv := f.readable(caller, id); st != http.StatusOK || !conv {
+				t.Fatalf("the post through its successor: %d conversation %v, want 200 and visible", st, conv)
+			}
+			ok, err := c.decide(f, caller, id)
+			if err != nil || !ok {
+				t.Fatalf("the next decision, holding the successor: allowed %v (%v)", ok, err)
+			}
+		})
+	}
+}

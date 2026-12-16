@@ -61,6 +61,15 @@ const (
 // statement once those locks are held, as lockGrant judges it. The post's
 // own origin, its author's and the peer's must agree (validated at
 // receipt; checked again here, failing closed).
+//
+// The decision is made only on grant rows this transaction holds: the
+// grant the snapshot arrived under and the current (effective) grant the
+// second read resolves must both be among the rows the locking statement
+// returned, which stay locked FOR SHARE until commit. A successor committed
+// after that statement began (a routine signed replacement of the grant)
+// is not among them even when the second read selects it, so it
+// authorises nothing here: the request gets the read's own answer, and the
+// next request locks the successor and decides on it.
 func (s Service) lockAuthorized(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (authorizedPost, bool, error) {
 	before, err := s.Authorized(ctx, tx, caller, &id, 1)
 	if err != nil || len(before) == 0 {
@@ -75,10 +84,9 @@ func (s Service) lockAuthorized(ctx context.Context, tx pgx.Tx, caller int64, id
 	if err != nil {
 		return authorizedPost{}, false, fmt.Errorf("receivedposts: lock peer: %w", err)
 	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM federation_inbound_grants
-		 WHERE peer_id = $1 AND object_kind = $2 AND object_uri = $3
-		 ORDER BY grant_activity_uri FOR SHARE`, p.peerID, string(federation.ShareObjectKindPost), p.objectURI); err != nil {
-		return authorizedPost{}, false, fmt.Errorf("receivedposts: lock grants: %w", err)
+	held, err := lockPostGrants(ctx, tx, p.peerID, p.objectURI)
+	if err != nil {
+		return authorizedPost{}, false, err
 	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM federation_received_posts WHERE id = $1 FOR SHARE`, p.id); err != nil {
 		return authorizedPost{}, false, fmt.Errorf("receivedposts: lock received post: %w", err)
@@ -88,11 +96,40 @@ func (s Service) lockAuthorized(ctx context.Context, tx pgx.Tx, caller int64, id
 		return authorizedPost{}, false, err
 	}
 	p = after[0]
+	if !held[p.grantURI] || !held[p.effectiveGrant] {
+		return authorizedPost{}, false, nil
+	}
 	ok, err := liveAndSameOrigin(ctx, tx, p, instanceURL)
 	if err != nil || !ok {
 		return authorizedPost{}, false, err
 	}
 	return p, true, nil
+}
+
+// lockPostGrants takes every grant of the post objectURI received from
+// peer FOR SHARE, in grant_activity_uri order, and returns the grant
+// activity ids it holds until the transaction ends: the only grants
+// lockAuthorized decides on.
+func lockPostGrants(ctx context.Context, tx pgx.Tx, peer uuid.UUID, objectURI string) (map[string]bool, error) {
+	rows, err := tx.Query(ctx, `SELECT grant_activity_uri FROM federation_inbound_grants
+		 WHERE peer_id = $1 AND object_kind = $2 AND object_uri = $3
+		 ORDER BY grant_activity_uri FOR SHARE`, peer, string(federation.ShareObjectKindPost), objectURI)
+	if err != nil {
+		return nil, fmt.Errorf("receivedposts: lock grants: %w", err)
+	}
+	defer rows.Close()
+	held := map[string]bool{}
+	for rows.Next() {
+		var uri string
+		if err := rows.Scan(&uri); err != nil {
+			return nil, fmt.Errorf("receivedposts: lock grants: %w", err)
+		}
+		held[uri] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("receivedposts: lock grants: %w", err)
+	}
+	return held, nil
 }
 
 // liveAndSameOrigin is the last check of a received post readable under

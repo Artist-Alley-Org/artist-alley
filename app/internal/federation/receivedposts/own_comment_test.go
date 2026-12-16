@@ -886,3 +886,34 @@ func TestGetOwnReceivedPostComment_CurrentTextOnly(t *testing.T) {
 	}
 	refused("after the retraction")
 }
+
+// The own-comment edit goes through the same write gate: a routine signed
+// replacement of the grant committed while the edit waits for the post's
+// grant rows is not held by the edit's transaction, so the edit is the
+// uniform 404 and records nothing; the next edit holds the successor and
+// records one Update.
+func TestEditOwnReceivedPostComment_ReplacementAfterTheLockIsNotUsed(t *testing.T) {
+	f := newOwnCommentFx(t)
+	caller, id := f.commenter(), f.receivedID()
+	create, mine := f.comment(caller, id, "Text.")
+	ctx := f.as(caller, "posts.comment")
+	var a answer
+	f.blockedOnGrants("the edit", func() error {
+		var err error
+		a, err = f.edit(ctx, mine, "Edited during the replacement.")
+		return err
+	}, func() bool { return true }, replaceGrantSQL)
+	if a.status != http.StatusNotFound || a.cache != "no-store" {
+		t.Fatalf("an edit waiting while the grant is replaced: %+v, want 404 no-store", a)
+	}
+	if got := f.edits(create); len(got) != 0 {
+		t.Fatalf("the refused edit recorded %d Updates", len(got))
+	}
+	a, err := f.edit(ctx, mine, "Edited under the successor.")
+	if err != nil || a.status != http.StatusNoContent {
+		t.Fatalf("the next edit: %+v (%v), want 204", a, err)
+	}
+	if got := f.edits(create); len(got) != 1 || got[0].content != "Edited under the successor." {
+		t.Fatalf("Updates after the next edit: %+v", got)
+	}
+}
