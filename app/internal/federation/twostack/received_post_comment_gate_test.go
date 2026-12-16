@@ -670,3 +670,186 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		}
 	})
 }
+
+// #1608: a user of B replies, through B's own API, to a comment A's author
+// made on a post A shared with B, and A applies it as a reply to that
+// comment, on two production servers.
+//
+// A's author comments on the post through A's real comment API; A's
+// conversation-1 sender delivers it to B under the exact peer-wide share,
+// and B's received post shows it with A's own Create id. carol (B) posts
+// POST /federation/received-posts/{id}/comments with that id as
+// in_reply_to. B records her ordinary v1 comment Create, bound to A, with
+// that id as its inReplyTo and no conversation-1 member, and sends it to A
+// alone (no third recipient). A's inbox resolves the parent by its own
+// stored delivery of that Create to B and applies carol's comment as the
+// child of its author's comment. A parent B does not show (an unknown id,
+// the post itself) is the ordinary 404 and records nothing; after a revoke
+// a reply is 404 and under a view regrant 403, recording nothing either.
+//
+// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
+// conversation-1; the TEST-ONLY key bootstrap of the comment gate.
+func TestTwoStack_ReceivedPostReply(t *testing.T) {
+	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
+	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
+	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
+	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	c := newCluster(t)
+	ctx := context.Background()
+	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
+	var adminName string
+	if err := c.a.pool.QueryRow(ctx, `SELECT username FROM "user" WHERE ref = $1`, c.a.admin).Scan(&adminName); err != nil {
+		t.Fatal(err)
+	}
+	adminURIOnA := c.a.url + "/users/" + adminName
+	carol, carolURI, carolTok := userOnB(t, c, "carol", true)
+	// TEST-ONLY key bootstrap, as the comment gate's.
+	cacheRemoteKey(t, c.b, peerAonB, adminURIOnA, encKey(t, c.a, c.a.admin))
+	cacheRemoteKey(t, c.a, peerBonA, carolURI, encKey(t, c.b, carol))
+	c.runWorkers(c.a)
+	c.runWorkers(c.b)
+	bCommentsBefore := c.countRows(c.b, `SELECT count(*) FROM comments`)
+
+	post := publicPostOnA(t, c)
+	postURI := c.a.url + "/posts/" + post.String()
+	shareID := shareOnA(t, c, post, peerBonA, "comment")
+	received := receivedPostOnB(t, c, peerAonB, postURI)
+	commentsPath := "/federation/received-posts/" + received.String() + "/comments"
+	notFound := `{"error":"received post not found"}`
+
+	// A's author comments; A delivers it to B under exactly this share,
+	// peer-wide, and B's conversation shows it by A's Create id.
+	parentID, parentCreate := commentOnA(t, c, post, nil, "Thanks for looking; the dusk pass is next.")
+	outboxOnA(t, c, parentCreate, "sent")
+	if n := c.countRows(c.a, `SELECT count(*) FROM federation_conversation_deliveries d
+		 JOIN federation_outbox o ON o.id = d.outbox_id JOIN activities a ON a.id = d.activity_id
+		 WHERE a.activity_uri = $1 AND d.peer_id = $2 AND d.share_id = $3 AND o.conversation_share_id = $3
+		   AND o.target_user_url IS NULL AND o.status = 'sent'`, parentCreate, peerBonA, shareID); n != 1 {
+		t.Fatalf("A holds %d sent peer-wide deliveries of its comment to B under the share, want 1", n)
+	}
+	eventually(t, "B's conversation shows A's comment", func() bool {
+		_, ok := commentOnB(t, c, received, parentCreate)
+		return ok
+	})
+
+	recorded := func() (int, int) {
+		return c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Create'`, carol),
+			c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+				 WHERE a.actor_user_ref = $1`, carol)
+	}
+	refused := func(t *testing.T, what string, body map[string]any, wantStatus int, wantBody string) {
+		t.Helper()
+		acts, rows := recorded()
+		st, raw, cc := onBAs(t, c, carolTok, http.MethodPost, commentsPath, body)
+		if st != wantStatus || cc != "no-store" || (wantBody != "" && strings.TrimSpace(string(raw)) != wantBody) {
+			t.Fatalf("%s: %d (Cache-Control %q) %s, want %d no-store %s", what, st, cc, raw, wantStatus, wantBody)
+		}
+		if a, r := recorded(); a != acts || r != rows {
+			t.Fatalf("%s recorded something on B: activities %d -> %d, outbox rows %d -> %d", what, acts, a, rows, r)
+		}
+	}
+
+	t.Run("carol replies to A's comment through B's API and A applies it as that comment's child", func(t *testing.T) {
+		st, raw, cc := onBAs(t, c, carolTok, http.MethodPost, commentsPath, map[string]any{
+			"body": "  Looking forward to it.  ", "in_reply_to": parentCreate})
+		var created struct {
+			ActivityURI string `json:"activity_uri"`
+			Content     string `json:"content"`
+		}
+		if st != http.StatusCreated || cc != "no-store" || json.Unmarshal(raw, &created) != nil || created.Content != "Looking forward to it." {
+			t.Fatalf("reply: %d (Cache-Control %q) %s", st, cc, raw)
+		}
+		reply := created.ActivityURI
+		// B: carol's Create names exactly A's Create id, bound to A and
+		// addressed to the post's author alone.
+		var payload []byte
+		var to, cc2, boundPeer, parentOnWire string
+		if err := c.b.pool.QueryRow(ctx, `SELECT payload, to_uris::text, cc_uris::text, payload->>'target_peer_id', payload->>'in_reply_to_uri'
+			 FROM activities WHERE activity_uri = $1 AND actor_user_ref = $2 AND activity_type = 'Create' AND object_kind = 'comment'`, reply, carol).
+			Scan(&payload, &to, &cc2, &boundPeer, &parentOnWire); err != nil {
+			t.Fatal(err)
+		}
+		if parentOnWire != parentCreate || boundPeer != peerAonB.String() || to != `["`+adminURIOnA+`"]` || cc2 != "[]" {
+			t.Fatalf("B recorded in_reply_to_uri %s, peer %s, to %s, cc %s", parentOnWire, boundPeer, to, cc2)
+		}
+		wire, err := federation.WireMembers(federation.ActivityCreate, "comment", payload, func(string) bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		var inReplyTo string
+		if json.Unmarshal(wire[federation.MemberInReplyTo], &inReplyTo) != nil || inReplyTo != parentCreate {
+			t.Fatalf("the wire inReplyTo: %v", wire)
+		}
+		for name := range wire {
+			if strings.Contains(name, "audience") || strings.Contains(name, "peer") {
+				t.Fatalf("the wire members carry %q: %v", name, wire)
+			}
+		}
+		// Sent to A alone.
+		eventually(t, "B sends the reply to A", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+				 WHERE a.activity_uri = $1 AND o.peer_id = $2 AND o.status = 'sent'`, reply, peerAonB) == 1
+		})
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1`, reply); n != 1 {
+			t.Fatalf("%d outbox rows for the reply, want 1 (A)", n)
+		}
+		// A: applied as carol's reply to its author's comment, from B, with
+		// no conversation-1 member on what it received (the stored envelope
+		// is sealed to the post's author, so its inReplyTo is read from the
+		// applied row below).
+		if got := settledOnA(t, c, reply); got != "processed" {
+			t.Fatalf("A: %s", got)
+		}
+		var fromPeer uuid.UUID
+		var audience bool
+		if err := c.a.pool.QueryRow(ctx, `SELECT peer_id, envelope_json ? 'aa:audience' FROM federation_inbox WHERE activity_uri = $1`, reply).
+			Scan(&fromPeer, &audience); err != nil || fromPeer != peerBonA || audience {
+			t.Fatalf("A's inbox row: peer %s (%v), aa:audience %v", fromPeer, err, audience)
+		}
+		var kind, actor, body string
+		var targetID, fromPeerRow uuid.UUID
+		var parent, root *uuid.UUID
+		var depth int
+		var author *int64
+		if err := c.a.pool.QueryRow(ctx, `SELECT target_kind, target_id, parent_id, root_id, depth, peer_id, actor_uri, author_user_ref, body
+			 FROM comments WHERE activity_uri = $1`, reply).Scan(&kind, &targetID, &parent, &root, &depth, &fromPeerRow, &actor, &author, &body); err != nil {
+			t.Fatalf("reply row on A: %v", err)
+		}
+		if kind != "post" || targetID != post || parent == nil || *parent != parentID || root == nil || *root != parentID || depth != 1 ||
+			fromPeerRow != peerBonA || actor != carolURI || author != nil || body != "Looking forward to it." {
+			t.Fatalf("A's row: %s %s parent %v root %v depth %d peer %s actor %s author %v body %q", kind, targetID, parent, root, depth, fromPeerRow, actor, author, body)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM comments`); n != bCommentsBefore {
+			t.Fatalf("B wrote %d local comments", n-bCommentsBefore)
+		}
+	})
+
+	t.Run("a parent B does not show is the ordinary 404 and records nothing", func(t *testing.T) {
+		refused(t, "an unknown Create id", map[string]any{"body": "x", "in_reply_to": c.a.url + "/activities/" + uuid.NewString()}, http.StatusNotFound, notFound)
+		refused(t, "the post as the parent", map[string]any{"body": "x", "in_reply_to": postURI}, http.StatusNotFound, notFound)
+		refused(t, "an empty in_reply_to", map[string]any{"body": "x", "in_reply_to": ""}, http.StatusBadRequest, "")
+	})
+
+	t.Run("after a revoke a reply is 404, under a view regrant 403; nothing is recorded", func(t *testing.T) {
+		if st := c.api(c.a, http.MethodDelete, "/admin/federation/shares/"+shareID.String(), nil, nil); st != http.StatusNoContent {
+			t.Fatalf("revoke: %d", st)
+		}
+		eventually(t, "B ends the grant", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND object_uri = $2 AND state = 'live'`,
+				peerAonB, postURI) == 0
+		})
+		refused(t, "revoked", map[string]any{"body": "after the revoke", "in_reply_to": parentCreate}, http.StatusNotFound, notFound)
+		shareOnA(t, c, post, peerBonA, "view")
+		eventually(t, "B shows the post again under the view regrant", func() bool {
+			st, _, _ := onBAs(t, c, carolTok, http.MethodGet, "/federation/received-posts/"+received.String(), nil)
+			return st == http.StatusOK
+		})
+		refused(t, "view regrant", map[string]any{"body": "under view", "in_reply_to": parentCreate}, http.StatusForbidden, "")
+		if n := c.countRows(c.a, `SELECT count(*) FROM comments WHERE target_kind = 'post' AND target_id = $1`, post); n != 2 {
+			t.Fatalf("%d comments on A's post, want its author's and carol's reply", n)
+		}
+		if a, r := recorded(); a != 1 || r != 1 {
+			t.Fatalf("B recorded %d comment Creates with %d outbox rows for carol, want 1 and 1", a, r)
+		}
+	})
+}

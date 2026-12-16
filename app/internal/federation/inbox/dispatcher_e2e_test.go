@@ -48,6 +48,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -411,7 +412,15 @@ func (fx *pairedFixture) buildLikeEnvelope() (envelopeJSON []byte, activityURI s
 	return signEnvelopeWith(fx.t, b, fx.actorPriv), activityURI
 }
 
+// buildCommentEnvelope builds bob's signed top-level comment Create on
+// Alice's post.
 func (fx *pairedFixture) buildCommentEnvelope(body string) (envelopeJSON []byte, activityURI string) {
+	return fx.buildReplyEnvelope(body, "")
+}
+
+// buildReplyEnvelope is buildCommentEnvelope with inReplyTo, when not
+// empty, naming the parent of a reply (spec v1 §7.5.5).
+func (fx *pairedFixture) buildReplyEnvelope(body, inReplyTo string) (envelopeJSON []byte, activityURI string) {
 	activityURI = fx.senderBaseURL + "/activities/" + uuid.NewString()
 	env := map[string]any{
 		"@context":  federation.ContextV1,
@@ -428,6 +437,9 @@ func (fx *pairedFixture) buildCommentEnvelope(body string) (envelopeJSON []byte,
 			"publicKey": fx.senderActor + "#main-key",
 			"value":     "AAAAAAAAAAAA",
 		},
+	}
+	if inReplyTo != "" {
+		env["inReplyTo"] = inReplyTo
 	}
 	b, _ := json.Marshal(env)
 	return signEnvelopeWith(fx.t, b, fx.actorPriv), activityURI
@@ -812,4 +824,257 @@ func (r *readerWrapper) Read(p []byte) (int, error) {
 	n := copy(p, r.data[r.pos:])
 	r.pos += n
 	return n, nil
+}
+
+// conversationParent is a comment of Alice's on a post of the receiver,
+// recorded as the local comment handler records it (a comments row and a
+// local Create naming it), optionally with a conversation delivery of that
+// Create to a peer.
+type conversationParent struct {
+	commentID uuid.UUID
+	create    string // the Create's activity id, <local base>/activities/<uuid>
+	activity  uuid.UUID
+}
+
+// replyFixture extends the paired fixture with what a conversation
+// delivery of the receiver needs: the peer-wide share's id, a named share
+// of the same post to bob and one to carol, a second post with its own
+// peer-wide share, and a second, unrelated peer.
+type replyFixture struct {
+	*pairedFixture
+	peerWide, namedBob, namedCarol uuid.UUID
+	otherPost, otherPostShare      uuid.UUID
+	otherPeer, otherPeerShare      uuid.UUID
+	carol                          string
+}
+
+func newReplyFixture(t *testing.T) *replyFixture {
+	t.Helper()
+	fx := &replyFixture{pairedFixture: newPairedFixture(t)}
+	ctx := context.Background()
+	fx.carol = fx.senderBaseURL + "/users/carol"
+	if err := fx.pool.QueryRow(ctx, `SELECT id FROM federation_shares WHERE peer_id = $1 AND object_id = $2 AND target_user_url IS NULL`,
+		fx.senderPeerID, fx.postID).Scan(&fx.peerWide); err != nil {
+		t.Fatalf("the fixture's peer-wide share: %v", err)
+	}
+	var acts []uuid.UUID
+	share := func(post uuid.UUID, peerID uuid.UUID, target *string) uuid.UUID {
+		t.Helper()
+		var act, id uuid.UUID
+		if err := fx.pool.QueryRow(ctx, `INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+			 VALUES ($1, 'aa:Share', $2, $3, '{}'::jsonb) RETURNING id`,
+			fx.localBaseURL+"/activities/"+uuid.NewString(), fx.localBaseURL+"/users/alice", fx.postOwnerRef).Scan(&act); err != nil {
+			t.Fatalf("share activity: %v", err)
+		}
+		acts = append(acts, act)
+		if err := fx.pool.QueryRow(ctx, `INSERT INTO federation_shares (grantor_user_ref, object_kind, object_id, peer_id, target_user_url, scope, granted_activity_id)
+			 VALUES ($1, 'post', $2, $3, $4, 'comment', $5) RETURNING id`, fx.postOwnerRef, post, peerID, target, act).Scan(&id); err != nil {
+			t.Fatalf("share: %v", err)
+		}
+		return id
+	}
+	fx.otherPost = uuid.New()
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO posts (id, author_user_ref, title, description, visibility) VALUES ($1, $2, 'Another post', 'test fixture', 'org-only')`,
+		fx.otherPost, fx.postOwnerRef); err != nil {
+		t.Fatalf("seed the other post: %v", err)
+	}
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+		    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+		 VALUES ($1, 'Studio C', 'k', 'connected', 'plaintext', TRUE, 'connected', $2) RETURNING id`,
+		"https://studio-c-"+randHex(4)+".example", fx.postOwnerRef).Scan(&fx.otherPeer); err != nil {
+		t.Fatalf("seed the other peer: %v", err)
+	}
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = fx.pool.Exec(c, `DELETE FROM federation_shares WHERE peer_id = ANY($1)`, []uuid.UUID{fx.senderPeerID, fx.otherPeer})
+		_, _ = fx.pool.Exec(c, `DELETE FROM federation_outbox WHERE peer_id = ANY($1)`, []uuid.UUID{fx.senderPeerID, fx.otherPeer})
+		_, _ = fx.pool.Exec(c, `DELETE FROM activities WHERE id = ANY($1) OR (actor_user_ref = $2 AND object_kind = 'comment')`, acts, fx.postOwnerRef)
+		_, _ = fx.pool.Exec(c, `DELETE FROM comments WHERE author_user_ref = $1 OR peer_id = $2`, fx.postOwnerRef, fx.senderPeerID)
+		_, _ = fx.pool.Exec(c, `DELETE FROM federation_peers WHERE id = $1`, fx.otherPeer)
+		_, _ = fx.pool.Exec(c, `DELETE FROM posts WHERE id = $1`, fx.otherPost)
+	})
+	bob, carol := fx.senderActor, fx.carol
+	fx.namedBob = share(fx.postID, fx.senderPeerID, &bob)
+	fx.namedCarol = share(fx.postID, fx.senderPeerID, &carol)
+	fx.otherPostShare = share(fx.otherPost, fx.senderPeerID, nil)
+	fx.otherPeerShare = share(fx.postID, fx.otherPeer, nil)
+	return fx
+}
+
+// parent records Alice's comment on post and its local Create.
+func (fx *replyFixture) parent(post uuid.UUID) conversationParent {
+	fx.t.Helper()
+	ctx := context.Background()
+	p := conversationParent{commentID: uuid.New(), create: fx.localBaseURL + "/activities/" + uuid.NewString()}
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO comments (id, target_kind, target_id, root_id, depth, author_user_ref, body)
+		 VALUES ($1, 'post', $2, $1, 0, $3, 'A note from the author.')`, p.commentID, post, fx.postOwnerRef); err != nil {
+		fx.t.Fatalf("parent comment: %v", err)
+	}
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, payload)
+		 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, '{}'::jsonb) RETURNING id`,
+		p.create, fx.localBaseURL+"/users/alice", fx.postOwnerRef, fx.localBaseURL+"/comments/"+p.commentID.String(), p.commentID.String()).Scan(&p.activity); err != nil {
+		fx.t.Fatalf("parent Create: %v", err)
+	}
+	return p
+}
+
+// deliver stores a conversation delivery of p's Create to peerID under
+// share, linked to its own outbox row with status and recipient target
+// (nil: the peer as a whole), as the conversation resolver queues it.
+func (fx *replyFixture) deliver(p conversationParent, peerID, share uuid.UUID, target *string, status string) {
+	fx.t.Helper()
+	ctx := context.Background()
+	var outbox uuid.UUID
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, status, conversation_share_id)
+		 VALUES ($1, $2, $3, $4, $5) RETURNING id`, p.activity, peerID, target, status, share).Scan(&outbox); err != nil {
+		fx.t.Fatalf("outbox row: %v", err)
+	}
+	if _, err := fx.pool.Exec(ctx, `INSERT INTO federation_conversation_deliveries (activity_id, peer_id, share_id, audience_activity_uri, outbox_id)
+		 VALUES ($1, $2, $3, $4, $5)`, p.activity, peerID, share, fx.localBaseURL+"/activities/"+uuid.NewString(), outbox); err != nil {
+		fx.t.Fatalf("conversation delivery: %v", err)
+	}
+}
+
+// reply delivers bob's reply naming parentURI, runs the dispatcher once and
+// returns the inbox row's status (with its refusal reason) and the reply's
+// comments row, if any: its parent, root and depth.
+func (fx *replyFixture) reply(parentURI string) (status string, parent, root *uuid.UUID, depth int, stored bool) {
+	fx.t.Helper()
+	envelope, activityURI := fx.buildReplyEnvelope("A reply from Studio B.", parentURI)
+	if rr := fx.deliverToInbox(envelope); rr.Code != http.StatusAccepted {
+		fx.t.Fatalf("inbox POST: %d %s", rr.Code, rr.Body.String())
+	}
+	fx.dispatcher.RunOnce(context.Background())
+	return fx.settled(activityURI)
+}
+
+func (fx *replyFixture) settled(activityURI string) (status string, parent, root *uuid.UUID, depth int, stored bool) {
+	fx.t.Helper()
+	ctx := context.Background()
+	var reason *string
+	if err := fx.pool.QueryRow(ctx, `SELECT status, reject_reason FROM federation_inbox WHERE activity_uri = $1`, activityURI).Scan(&status, &reason); err != nil {
+		fx.t.Fatalf("inbox row: %v", err)
+	}
+	if reason != nil {
+		status += "/" + *reason
+	}
+	err := fx.pool.QueryRow(ctx, `SELECT parent_id, root_id, depth FROM comments WHERE activity_uri = $1`, activityURI).Scan(&parent, &root, &depth)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		fx.t.Fatal(err)
+	}
+	return status, parent, root, depth, err == nil
+}
+
+// TestE2E_RemoteReply_ToDeliveredConversationCreate: a reply from a peer
+// may name, as its parent, the Create id this instance delivered one of
+// its own comments under through conversation-1 (#1608), and only that:
+// the Create of a live local comment on exactly the reply's target, with a
+// stored conversation delivery to the authenticated peer, linked to its
+// sent outbox row under a share of that target whose recipient is the
+// peer as a whole or exactly the reply's actor. The reply is then that
+// comment's child. A delivery still queued is retried (no row); every other
+// case is refused as unknown_object and writes nothing. The direct
+// /comments/{uuid} parent is unchanged and needs no delivery.
+func TestE2E_RemoteReply_ToDeliveredConversationCreate(t *testing.T) {
+	fx := newReplyFixture(t)
+	bob, carol := fx.senderActor, fx.carol
+	child := func(t *testing.T, what, parentURI string, want uuid.UUID) {
+		t.Helper()
+		status, parent, root, depth, stored := fx.reply(parentURI)
+		if status != "processed" || !stored || parent == nil || *parent != want || root == nil || *root != want || depth != 1 {
+			t.Fatalf("%s: %s, stored %v, parent %v root %v depth %d, want processed as the child of %s", what, status, stored, parent, root, depth, want)
+		}
+	}
+	refused := func(t *testing.T, what, parentURI string) {
+		t.Helper()
+		status, _, _, _, stored := fx.reply(parentURI)
+		if status != "rejected/unknown_object" || stored {
+			t.Fatalf("%s: %s, stored %v, want rejected/unknown_object and no comment", what, status, stored)
+		}
+	}
+
+	t.Run("a peer-wide delivery, sent", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.peerWide, nil, "sent")
+		child(t, "peer-wide", p.create, p.commentID)
+	})
+	t.Run("a named delivery to exactly the reply's actor", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.namedBob, &bob, "sent")
+		child(t, "named bob", p.create, p.commentID)
+	})
+	t.Run("a named delivery to another actor of the same peer", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.namedCarol, &carol, "sent")
+		refused(t, "named carol", p.create)
+	})
+	t.Run("a delivery to another peer only", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.otherPeer, fx.otherPeerShare, nil, "sent")
+		refused(t, "other peer", p.create)
+	})
+	t.Run("no delivery at all", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		refused(t, "undelivered", p.create)
+	})
+	t.Run("a delivery under a share of another post", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.otherPostShare, nil, "sent")
+		refused(t, "another post's share", p.create)
+	})
+	t.Run("a delivered comment on another post", func(t *testing.T) {
+		p := fx.parent(fx.otherPost)
+		fx.deliver(p, fx.senderPeerID, fx.otherPostShare, nil, "sent")
+		refused(t, "parent on another post", p.create)
+	})
+	t.Run("a delivered comment since deleted", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.peerWide, nil, "sent")
+		if _, err := fx.pool.Exec(context.Background(), `UPDATE comments SET deleted_at = now() WHERE id = $1`, p.commentID); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, "deleted parent", p.create)
+	})
+	t.Run("a delivery that failed", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.peerWide, nil, "failed")
+		refused(t, "failed delivery", p.create)
+	})
+	t.Run("an unknown Create id and a local non-comment Create", func(t *testing.T) {
+		refused(t, "unknown id", fx.localBaseURL+"/activities/"+uuid.NewString())
+		var shareCreate string
+		if err := fx.pool.QueryRow(context.Background(), `SELECT a.activity_uri FROM activities a JOIN federation_shares s ON s.granted_activity_id = a.id WHERE s.id = $1`,
+			fx.peerWide).Scan(&shareCreate); err != nil {
+			t.Fatal(err)
+		}
+		refused(t, "the share's own aa:Share", shareCreate)
+	})
+	t.Run("a delivery still queued is retried, then applied once sent", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		fx.deliver(p, fx.senderPeerID, fx.peerWide, nil, "queued")
+		envelope, activityURI := fx.buildReplyEnvelope("A reply racing the acknowledgement.", p.create)
+		if rr := fx.deliverToInbox(envelope); rr.Code != http.StatusAccepted {
+			t.Fatalf("inbox POST: %d", rr.Code)
+		}
+		fx.dispatcher.RunOnce(context.Background())
+		var attempts int
+		var lastErr string
+		if err := fx.pool.QueryRow(context.Background(), `SELECT dispatch_attempts, last_error FROM federation_inbox WHERE activity_uri = $1`, activityURI).Scan(&attempts, &lastErr); err != nil {
+			t.Fatal(err)
+		}
+		if status, _, _, _, stored := fx.settled(activityURI); status != "pending" || stored || attempts != 1 || !strings.Contains(lastErr, "not yet recorded as sent") {
+			t.Fatalf("queued: %s, stored %v, attempts %d (%q), want pending, retried, no comment", status, stored, attempts, lastErr)
+		}
+		if _, err := fx.pool.Exec(context.Background(), `UPDATE federation_outbox SET status = 'sent', sent_at = now() WHERE activity_id = $1`, p.activity); err != nil {
+			t.Fatal(err)
+		}
+		fx.dispatcher.RunOnce(context.Background())
+		if status, parent, _, depth, stored := fx.settled(activityURI); status != "processed" || !stored || parent == nil || *parent != p.commentID || depth != 1 {
+			t.Fatalf("once sent: %s, stored %v, parent %v depth %d", status, stored, parent, depth)
+		}
+	})
+	t.Run("v1: the direct /comments/{uuid} parent needs no delivery", func(t *testing.T) {
+		p := fx.parent(fx.postID)
+		child(t, "direct comment URI", fx.localBaseURL+"/comments/"+p.commentID.String(), p.commentID)
+	})
 }

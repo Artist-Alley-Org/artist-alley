@@ -18,13 +18,16 @@ import (
 
 // CommentTarget is a received post a caller may comment on now, bound
 // from the received record and never from a request: the peer the
-// snapshot came from, the post's URI on that peer and its author there.
+// snapshot came from, the post's URI on that peer and its author there,
+// and the grant the record arrived under, whose conversation the record
+// shows (GrantURI).
 type CommentTarget struct {
 	ReceivedID uuid.UUID
 	PeerID     uuid.UUID
 	ObjectURI  string
 	AuthorURI  string
 	Title      string
+	GrantURI   string
 }
 
 // CommentDecision is AuthorizeComment's answer.
@@ -145,7 +148,38 @@ func commentDecision(p authorizedPost) (CommentTarget, CommentDecision) {
 	if !p.commentsEnabled {
 		return CommentTarget{}, CommentsDisabled
 	}
-	return CommentTarget{ReceivedID: p.id, PeerID: p.peerID, ObjectURI: p.objectURI, AuthorURI: p.author, Title: p.title}, CommentAllowed
+	return CommentTarget{ReceivedID: p.id, PeerID: p.peerID, ObjectURI: p.objectURI, AuthorURI: p.author, Title: p.title, GrantURI: p.grantURI}, CommentAllowed
+}
+
+// LockConversationParent reports, inside tx, whether parentURI is the
+// Create id of a comment the conversation of target shows now, exactly as
+// GetReceivedPost reads it: delivered by target's peer, associated with
+// target's received record under the grant that record arrived under, and
+// not deleted. target is AuthorizeComment's allowed answer in the same
+// transaction, which holds the peer, the post's grants and the received
+// post. The association is then read FOR SHARE (its own row only), so a
+// concurrent deletion of that comment under this record either committed
+// before, and is seen, or waits until the reply is recorded. Anything else
+// (an unknown id, a comment of another peer, post, record or grant, or a
+// deleted one) is false, all alike.
+func (s Service) LockConversationParent(ctx context.Context, tx pgx.Tx, target CommentTarget, parentURI string) (bool, error) {
+	if parentURI == "" || target.GrantURI == "" {
+		return false, nil
+	}
+	var one int
+	err := tx.QueryRow(ctx, `SELECT 1
+		 FROM federation_received_comment_associations a
+		 JOIN federation_received_post_comments c ON c.id = a.comment_id
+		 WHERE a.received_post_id = $1 AND c.peer_id = $2 AND a.grant_activity_uri = $3
+		   AND a.deleted_at IS NULL AND c.activity_uri = $4
+		 FOR SHARE OF a`, target.ReceivedID, target.PeerID, target.GrantURI, parentURI).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("receivedposts: conversation parent: %w", err)
+	}
+	return true, nil
 }
 
 // ReadableCommentTarget is AuthorizeComment for a read: the same decision

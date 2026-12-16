@@ -1042,3 +1042,163 @@ func sameIDs(a, b []uuid.UUID) bool {
 	}
 	return true
 }
+
+// replyFx posts through the handler on the conversation fixture.
+type replyFx struct{ *ownCommentFx }
+
+// post is one CreateReceivedPostComment of received post id by who, with
+// caps: the written answer.
+func (f replyFx) post(who int64, id uuid.UUID, body openapi.ReceivedPostCommentCreate, caps ...string) answer {
+	f.t.Helper()
+	resp, err := f.h.CreateReceivedPostComment(f.as(who, caps...), openapi.CreateReceivedPostCommentRequestObject{Id: id, Body: &body})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return written(f.t, resp.VisitCreateReceivedPostCommentResponse)
+}
+
+// applied applies env (a conversation Create of the fixture's peer) and
+// returns its Create id.
+func (f replyFx) applied(env *federation.Envelope) string {
+	f.t.Helper()
+	if dec, err := f.svc.ApplyComment(context.Background(), f.peerID, env); err != nil || !dec.Applied {
+		f.t.Fatalf("the conversation comment did not apply: %+v %v", dec, err)
+	}
+	return env.ID
+}
+
+// A reply on a received post (#1608) names its parent by the Create id the
+// record's conversation shows, and only such a parent: one delivered by
+// the record's peer, associated with exactly this record under the grant it
+// arrived under, and not deleted. The reply is the caller's v1 comment
+// Create with the parent's exact id as in_reply_to_uri (the wire
+// inReplyTo), bound to the record's peer, addressed to the post's author
+// alone and with no conversation-1 member. Every other parent (unknown, of
+// another post's record, an older record's association hidden by a
+// successor's own snapshot, deleted) is the same 404 as an unknown post and
+// records nothing; an empty in_reply_to is a 400. The comment rule decides
+// first: below comment scope is 403 and a revoke 404, whatever the parent.
+// A named grant takes its own user's reply only. Without in_reply_to the
+// comment stays top-level.
+func TestCreateReceivedPostComment_ReplyToTheVisibleConversation(t *testing.T) {
+	f := replyFx{newOwnCommentFx(t)}
+	ctx := context.Background()
+	caller, id := f.commenter(), f.receivedID()
+	parent := f.applied(f.convFx.comment())
+	str := func(s string) *string { return &s }
+
+	refused := func(what string, who int64, rec uuid.UUID, body openapi.ReceivedPostCommentCreate, want int) {
+		t.Helper()
+		before := f.activityCount(caller, who)
+		if a := f.post(who, rec, body, "posts.comment"); a.status != want || a.cache != "no-store" {
+			t.Fatalf("%s: %+v, want %d no-store", what, a, want)
+		}
+		if n := f.activityCount(caller, who); n != before {
+			t.Fatalf("%s recorded %d activities", what, n-before)
+		}
+	}
+
+	// The reply: recorded with the parent's exact id, bound and addressed
+	// as a top-level comment is.
+	a := f.post(caller, id, openapi.ReceivedPostCommentCreate{Body: "  Agreed, the dusk light works.  ", InReplyTo: str(parent)}, "posts.comment")
+	var created struct {
+		ActivityURI string `json:"activity_uri"`
+		Content     string `json:"content"`
+	}
+	if a.status != http.StatusCreated || a.cache != "no-store" || json.Unmarshal([]byte(a.body), &created) != nil || created.Content != "Agreed, the dusk light works." {
+		t.Fatalf("reply: %+v", a)
+	}
+	var payload []byte
+	var to, cc string
+	if err := f.pool.QueryRow(ctx, `SELECT payload, to_uris::text, cc_uris::text FROM activities
+		 WHERE activity_uri = $1 AND actor_user_ref = $2 AND activity_type = 'Create' AND object_kind = 'comment'`,
+		created.ActivityURI, caller).Scan(&payload, &to, &cc); err != nil {
+		t.Fatal(err)
+	}
+	var p map[string]any
+	if err := json.Unmarshal(payload, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p["in_reply_to_uri"] != parent || p["target_peer_id"] != f.peerID.String() || p["target_uri"] != f.convFx.post || p["target_post_id"] != id.String() {
+		t.Fatalf("the reply's payload: %s", payload)
+	}
+	if to != `["`+f.origin+`/users/alice"]` || cc != "[]" {
+		t.Fatalf("the reply is addressed to %s, cc %s: want the post's author alone", to, cc)
+	}
+	wire, err := federation.WireMembers(federation.ActivityCreate, "comment", payload, func(string) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inReplyTo string
+	if err := json.Unmarshal(wire[federation.MemberInReplyTo], &inReplyTo); err != nil || inReplyTo != parent || len(wire) != 3 ||
+		wire[federation.MemberContent] == nil || wire[federation.MemberObjectType] == nil {
+		t.Fatalf("the reply's wire members: %v, want exactly object_type, content and inReplyTo %s", wire, parent)
+	}
+
+	// No in_reply_to: top-level, as before.
+	if a := f.post(caller, id, openapi.ReceivedPostCommentCreate{Body: "A top-level note."}, "posts.comment"); a.status != http.StatusCreated {
+		t.Fatalf("top-level: %+v", a)
+	}
+	var topLevelParent *string
+	if err := f.pool.QueryRow(ctx, `SELECT payload->>'in_reply_to_uri' FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Create'
+		 ORDER BY published_at DESC, id DESC LIMIT 1`, caller).Scan(&topLevelParent); err != nil || topLevelParent != nil {
+		t.Fatalf("the top-level comment names a parent: %v (%v)", topLevelParent, err)
+	}
+
+	refused("an empty in_reply_to", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str("")}, http.StatusBadRequest)
+	refused("an unknown parent", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(f.origin + "/activities/" + uuid.NewString())}, http.StatusNotFound)
+	refused("the post's own URI as the parent", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(f.convFx.post)}, http.StatusNotFound)
+	refused("an unknown record", caller, uuid.New(), openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(parent)}, http.StatusNotFound)
+
+	// A comment of the same peer on another post's record, under that
+	// record's own grant.
+	otherGrant, otherPost := f.origin+"/activities/"+uuid.NewString(), f.origin+"/posts/"+uuid.NewString()
+	f.exec(`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+		 VALUES ($1, $2, $3, 'post', $4, 'comment', 'live')`, f.peerID, otherGrant, f.origin+"/users/alice", otherPost)
+	f.exec(`INSERT INTO federation_received_posts (peer_id, grant_activity_uri, object_uri, author_actor_uri, title, description, sensitivity,
+		  comments_enabled, published_at, updated_at, logical_digest)
+		 VALUES ($1, $2, $3, $4, 'Elsewhere', 'Another post.', 'public', TRUE, now(), now(), 'fixture')`, f.peerID, otherGrant, otherPost, f.origin+"/users/alice")
+	elsewhere := f.convFx.comment()
+	elsewhere.Object = otherPost
+	audience, _ := json.Marshal(otherGrant)
+	elsewhere.Extra[federation.MemberAudience] = audience
+	refused("a comment of another post's record", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(f.applied(elsewhere))}, http.StatusNotFound)
+
+	// The comment rule decides first.
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'view' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	refused("a reply below comment scope", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(parent)}, http.StatusForbidden)
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'comment' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+
+	// A named grant: its user's reply, nobody else's.
+	other := f.commenter()
+	var callerName string
+	if err := f.pool.QueryRow(ctx, `SELECT username FROM "user" WHERE ref = $1`, caller).Scan(&callerName); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE federation_inbound_grants SET target_user_uri = $3, recipient_user_ref = $4 WHERE peer_id = $1 AND grant_activity_uri = $2`,
+		f.peerID, f.grant, receiverBase+"/users/"+callerName, caller)
+	if a := f.post(caller, id, openapi.ReceivedPostCommentCreate{Body: "Named reply.", InReplyTo: str(parent)}, "posts.comment"); a.status != http.StatusCreated {
+		t.Fatalf("the named grant's own user: %+v", a)
+	}
+	refused("another user under the named grant", other, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(parent)}, http.StatusNotFound)
+	f.exec(`UPDATE federation_inbound_grants SET target_user_uri = NULL, recipient_user_ref = NULL WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+
+	// A parent its author has since deleted (the peer's Delete, applied).
+	gone := f.applied(f.convFx.comment())
+	if ok, refusedBy, _ := f.convFx.apply(f.followUp(gone, f.origin+"/users/alice", f.grant, "", time.Now().UTC().Add(time.Second))); !ok || refusedBy != "" {
+		t.Fatalf("the parent's Delete did not apply: %q", refusedBy)
+	}
+	if _, deleted, _ := f.row(gone); !deleted {
+		t.Fatal("fixture not established: the parent is not deleted")
+	}
+	refused("a deleted parent", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(gone)}, http.StatusNotFound)
+
+	// A successor's own snapshot: its record shows only its own grant's
+	// conversation, so the earlier record's comment is not its parent.
+	_, current := f.successor(f.grant, "comment", true)
+	refused("an earlier record's comment on the successor's record", caller, current, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(parent)}, http.StatusNotFound)
+
+	// A revoke: 404, whatever the parent.
+	f.exec(`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1`, f.peerID)
+	refused("a reply after the revoke", caller, id, openapi.ReceivedPostCommentCreate{Body: "x", InReplyTo: str(parent)}, http.StatusNotFound)
+}

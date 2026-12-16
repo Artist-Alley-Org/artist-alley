@@ -221,16 +221,26 @@ const commentsDisabled = "comments_disabled"
 // recorded; the decision it carries becomes the response.
 var errCommentRefused = errors.New("receivedposts: comment refused")
 
-// CreateReceivedPostComment records the caller's top-level comment on a
-// received post and leaves it to the outbox to send to the post's own
-// peer (#1608).
+// CreateReceivedPostComment records the caller's comment on a received
+// post, top-level or a reply to a comment of its conversation, and leaves
+// it to the outbox to send to the post's own peer (#1608).
 //
 // The gate order is CreatePostComment's: 401 anonymous, 403 no
-// capability, 400 empty body, then, in the recording transaction,
-// AuthorizeComment: 404 not readable (the read's own answer), 403 below
-// comment scope, 409 comments disabled. Nothing about the comment's
-// target comes from the request: the actor is the session's user and the
-// peer, the target and its author are the received record's.
+// capability, 400 empty body (or an empty in_reply_to), then, in the
+// recording transaction, AuthorizeComment: 404 not readable (the read's
+// own answer), 403 below comment scope, 409 comments disabled. Nothing
+// about the comment's target comes from the request: the actor is the
+// session's user and the peer, the target and its author are the
+// received record's.
+//
+// A reply's in_reply_to is only looked up, never trusted: once the
+// comment is allowed, LockConversationParent must find it, in the same
+// transaction, among the comments this record's conversation shows (the
+// record's peer and own grant, not deleted), and holds that association
+// until the reply is recorded. Otherwise the answer is the same 404 as an
+// unknown post and nothing is recorded; a reply is never recorded as a
+// top-level comment instead. The parent's exact id becomes the Create's
+// in_reply_to_uri, the v1 wire inReplyTo (spec v1 §7.5.5).
 //
 // The comment is the federation v1 comment Create the comment gate
 // (#1604) sends, built by the same emitter and recorded by the same
@@ -259,6 +269,15 @@ func (h *Handler) CreateReceivedPostComment(ctx context.Context, req openapi.Cre
 	if utf8.RuneCountInString(body) > maxCommentRunes {
 		return createCommentResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "body is too long"}}, nil
 	}
+	// The parent is named exactly as the conversation shows it: never
+	// trimmed or rewritten, and present only for a reply.
+	var parentURI string
+	if req.Body.InReplyTo != nil {
+		if *req.Body.InReplyTo == "" {
+			return createCommentResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "in_reply_to must not be empty"}}, nil
+		}
+		parentURI = *req.Body.InReplyTo
+	}
 	if h.Activities == nil || h.BaseURL == nil {
 		return nil, errors.New("receivedposts: comment recording is not wired")
 	}
@@ -278,14 +297,28 @@ func (h *Handler) CreateReceivedPostComment(ctx context.Context, req openapi.Cre
 			decision = d
 			return activities.EmissionInput{}, errCommentRefused
 		}
-		em := emit.CreateComment(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base}, emit.CommentRef{
+		ref := emit.CommentRef{
 			ID:            uuid.NewString(),
 			PostID:        target.ReceivedID.String(),
 			PostTitle:     target.Title,
 			PostAuthorURI: target.AuthorURI,
 			Body:          body,
 			TargetURI:     target.ObjectURI,
-		})
+		}
+		if parentURI != "" {
+			ok, err := h.Service.LockConversationParent(ctx, tx, target, parentURI)
+			if err != nil {
+				return activities.EmissionInput{}, err
+			}
+			if !ok {
+				decision = CommentNotFound
+				return activities.EmissionInput{}, errCommentRefused
+			}
+			// A reply (the received conversation keeps no depth of its
+			// own), to exactly the parent's Create id on the wire.
+			ref.ParentURI, ref.Depth = parentURI, 1
+		}
+		em := emit.CreateComment(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base}, ref)
 		// Bound to the peer the post came from, as AuthorizeComment
 		// authorised it: the internal target_peer_id the dispatcher reads
 		// (as for a Like, #1611), never a wire member.
