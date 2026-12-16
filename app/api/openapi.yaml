@@ -1354,6 +1354,49 @@ paths:
               schema: { type: string }
         "401":
           $ref: "#/components/responses/Unauthorized"
+    get:
+      operationId: getOwnReceivedPostComment
+      summary: The current text of one of my own comments on a received post, for editing (#1608, proposed)
+      description: |
+        The current text of the caller's own comment record `id`, a
+        comment on a post another studio shared here that is not
+        retracted, so the caller can edit it with
+        `editOwnReceivedPostComment`: the text of its newest recorded edit
+        (by the edits' signed published time, then their record), or else
+        the text it was posted with. Only `body` is returned: nothing of
+        the post, its studio, the author it was addressed to or any other
+        user's contribution.
+
+        Gated like `editOwnReceivedPostComment`, which it serves: it
+        needs the `posts.comment` capability (`system.admin` also passes
+        that check and no other), and the comment's own received post
+        must still be one the caller may comment on now, with the same
+        peer, post and author the comment was bound and addressed to.
+        Every signed-in request whose record is not the caller's own
+        comment on a received post, is retracted or may not be edited now
+        answers the same 404 as the edit, which says nothing about the
+        record or its post. It records nothing. Every answer, refusals
+        included, is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The comment's current text.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedPostCommentBody" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
     patch:
       operationId: editOwnReceivedPostComment
       summary: Edit one of my own comments on a received post by its record id (#1608, proposed)
@@ -23856,6 +23899,13 @@ components:
       properties:
         id: { type: string, format: uuid, description: "The comment record's id, for `retractOwnReceivedPostComment`. Not a received post id." }
         recorded_at: { type: string, format: date-time }
+
+    OwnReceivedPostCommentBody:
+      type: object
+      description: The current text of one of the caller's own comments on a received post (#1608, proposed). Nothing else.
+      required: [body]
+      properties:
+        body: { type: string }
 
     OwnReceivedPostCommentList:
       type: object

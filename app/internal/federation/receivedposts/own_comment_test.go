@@ -6,6 +6,7 @@ package receivedposts_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -744,4 +745,144 @@ func TestEditOwnReceivedPostComment_SerializedWithRetraction(t *testing.T) {
 	if n := f.deletesOf(create); n != 1 {
 		t.Fatalf("%d Deletes, want 1", n)
 	}
+}
+
+// read asks the handler for the current text of record rec as ctx's caller.
+func (f *ownCommentFx) read(ctx context.Context, rec uuid.UUID) (answer, error) {
+	f.t.Helper()
+	resp, err := f.h.GetOwnReceivedPostComment(ctx, openapi.GetOwnReceivedPostCommentRequestObject{Id: rec})
+	if err != nil {
+		return answer{}, err
+	}
+	return written(f.t, resp.VisitGetOwnReceivedPostCommentResponse), nil
+}
+
+// The text for the editor is the caller's own comment's current text and
+// nothing else: the text it was posted with, then that of its newest edit
+// (newest by published time, then by record id at a tie), never another
+// comment's text. It is gated like the edit: 401 signed out, 403 without
+// posts.comment, and the same 404 as the edit for an unknown id, another
+// user's record, a comment on a local post, a Create bound to another peer,
+// after a downgrade to view, an expiry, a revoke or a retraction. Reading
+// records nothing and needs no activities writer.
+func TestGetOwnReceivedPostComment_CurrentTextOnly(t *testing.T) {
+	f := newOwnCommentFx(t)
+	caller, other, id := f.commenter(), f.commenter(), f.receivedID()
+	create, mine := f.comment(caller, id, "  Posted text.  ")
+	_, theirs := f.comment(other, id, "Their text.")
+	local := f.localComment(caller)
+	ctx := f.as(caller, "posts.comment")
+	text := func(what string, want string) {
+		t.Helper()
+		a, err := f.read(ctx, mine)
+		if err != nil || a.status != http.StatusOK || a.cache != "no-store" {
+			t.Fatalf("%s: %+v (%v), want 200 no-store", what, a, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(a.body), &got); err != nil || len(got) != 1 || got["body"] != want {
+			t.Fatalf("%s: %s, want exactly {\"body\": %q}", what, a.body, want)
+		}
+	}
+	createRow := f.rowText(mine)
+
+	if a, err := f.read(context.Background(), mine); err != nil || a.status != http.StatusUnauthorized || a.cache != "no-store" {
+		t.Fatalf("signed out: %+v (%v), want 401 no-store", a, err)
+	}
+	if a, err := f.read(f.as(caller), mine); err != nil || a.status != http.StatusForbidden || a.cache != "no-store" {
+		t.Fatalf("no posts.comment: %+v (%v), want 403 no-store", a, err)
+	}
+	text("the posted text", "Posted text.")
+
+	// The refusal is the edit's own, for every kind of record that is not
+	// the caller's own editable comment.
+	editRefusal, err := f.edit(ctx, uuid.New(), "x")
+	if err != nil || editRefusal.status != http.StatusNotFound {
+		t.Fatalf("the edit's refusal: %+v (%v)", editRefusal, err)
+	}
+	bad := emit.CreateComment(f.actor(caller, receiverBase), emit.CommentRef{ID: uuid.NewString(), PostID: id.String(),
+		PostTitle: "Harbour", PostAuthorURI: f.origin + "/users/alice", Body: "Bound elsewhere.", TargetURI: f.post})
+	bad.Activity.Payload["target_peer_id"] = uuid.NewString()
+	elsewhere := f.record(bad)
+	for _, tc := range []struct {
+		what string
+		rec  uuid.UUID
+	}{{"an unknown record id", uuid.New()}, {"another user's record", theirs}, {"a comment on a local post", local}, {"a Create bound to another peer", elsewhere}} {
+		a, err := f.read(ctx, tc.rec)
+		if err != nil || a != editRefusal {
+			t.Fatalf("%s: %+v (%v), want the edit's refusal %+v", tc.what, a, err, editRefusal)
+		}
+	}
+	for _, leak := range []string{"Their text.", "Bound elsewhere.", f.origin, f.post} {
+		if strings.Contains(editRefusal.body, leak) {
+			t.Fatalf("the refusal discloses %q", leak)
+		}
+	}
+
+	// The newest edit's text, each time.
+	for _, body := range []string{"First edit.", "Second edit."} {
+		if a, err := f.edit(ctx, mine, body); err != nil || a.status != http.StatusNoContent {
+			t.Fatalf("edit %q: %+v (%v)", body, a, err)
+		}
+		text("after an edit", body)
+	}
+	// Two recorded edits at one published time: the one with the greater
+	// record id is the newest.
+	var cLocal string
+	if err := f.pool.QueryRow(context.Background(), `SELECT object_local_id FROM activities WHERE id = $1`, mine).Scan(&cLocal); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	tieA := f.record(emit.UpdateComment(f.actor(caller, receiverBase), cLocal, id.String(), create, []string{f.origin + "/users/alice"}, "Tie A.", at))
+	tieB := f.record(emit.UpdateComment(f.actor(caller, receiverBase), cLocal, id.String(), create, []string{f.origin + "/users/alice"}, "Tie B.", at))
+	want := "Tie A."
+	if bytes.Compare(tieB[:], tieA[:]) > 0 {
+		want = "Tie B."
+	}
+	text("two edits at one published time", want)
+	// Another comment's newer edit never stands in.
+	if _, err := f.edit(f.as(other, "posts.comment"), theirs, "Their newer edit."); err != nil {
+		t.Fatal(err)
+	}
+	text("after another user's edit", want)
+
+	// Reading records nothing and changes nothing, and needs no writer.
+	n := f.activityCount(caller, other)
+	for i := 0; i < 3; i++ {
+		f.read(ctx, mine)
+	}
+	if f.activityCount(caller, other) != n || f.rowText(mine) != createRow {
+		t.Fatal("reading recorded or changed something")
+	}
+	reader := &receivedposts.Handler{Service: f.svc}
+	if resp, err := reader.GetOwnReceivedPostComment(ctx, openapi.GetOwnReceivedPostCommentRequestObject{Id: mine}); err != nil {
+		t.Fatalf("a handler with no writer: %v", err)
+	} else if a := written(t, resp.VisitGetOwnReceivedPostCommentResponse); a.status != http.StatusOK || !strings.Contains(a.body, want) {
+		t.Fatalf("a handler with no writer: %+v", a)
+	}
+
+	// Without current access to the post, and after a retraction: the edit's refusal.
+	grant := func(set string) {
+		t.Helper()
+		f.exec(`UPDATE federation_inbound_grants SET `+set+` WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	}
+	refused := func(what string) {
+		t.Helper()
+		if a, err := f.read(ctx, mine); err != nil || a != editRefusal {
+			t.Fatalf("%s: %+v (%v), want the edit's refusal", what, a, err)
+		}
+	}
+	grant(`scope = 'view'`)
+	refused("a grant downgraded to view")
+	grant(`scope = 'comment'`)
+	grant(`expires_at = clock_timestamp() - interval '1 second'`)
+	refused("an expired grant")
+	grant(`expires_at = NULL`)
+	grant(`state = 'ended', end_reason = 'revoked', ended_at = now()`)
+	refused("a revoked grant")
+	grant(`state = 'live', end_reason = NULL, ended_at = NULL`)
+	text("with access restored", want)
+	if a, err := f.retract(ctx, mine); err != nil || a.status != http.StatusNoContent {
+		t.Fatalf("retraction: %+v (%v)", a, err)
+	}
+	refused("after the retraction")
 }

@@ -3630,6 +3630,10 @@ func (s *apiServer) EditOwnReceivedPostComment(ctx context.Context, req openapi.
 	return s.receivedPosts.EditOwnReceivedPostComment(ctx, req)
 }
 
+func (s *apiServer) GetOwnReceivedPostComment(ctx context.Context, req openapi.GetOwnReceivedPostCommentRequestObject) (openapi.GetOwnReceivedPostCommentResponseObject, error) {
+	return s.receivedPosts.GetOwnReceivedPostComment(ctx, req)
+}
+
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {
 	return s.receivedAssets.GetReceivedAsset(ctx, req)
 }

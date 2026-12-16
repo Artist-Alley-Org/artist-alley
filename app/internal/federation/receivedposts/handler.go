@@ -30,9 +30,8 @@ import (
 // author's own contributions: GET /federation/received-post-contributions/likes,
 // DELETE /federation/received-post-contributions/likes/{id},
 // GET /federation/received-post-contributions/comments,
-// DELETE /federation/received-post-contributions/comments/{id} and
-// PATCH /federation/received-post-contributions/comments/{id} (#1608,
-// proposed). Every
+// DELETE, PATCH and GET /federation/received-post-contributions/comments/{id}
+// (#1608, proposed). Every
 // answer, refusals included, is Cache-Control: no-store: each is decided
 // on its request, a cached refusal would hide a later regrant and a
 // cached answer would outlive its grant.
@@ -355,6 +354,10 @@ func (r likeResponse) VisitRetractOwnReceivedPostCommentResponse(w http.Response
 }
 
 func (r likeResponse) VisitEditOwnReceivedPostCommentResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+func (r likeResponse) VisitGetOwnReceivedPostCommentResponse(w http.ResponseWriter) error {
 	return r.write(w)
 }
 
@@ -852,8 +855,7 @@ func (h *Handler) EditOwnReceivedPostComment(ctx context.Context, req openapi.Ed
 		if err != nil {
 			return activities.EmissionInput{}, err
 		}
-		if d != CommentAllowed || target.PeerID != c.PeerID || target.ObjectURI != c.TargetURI ||
-			len(c.To) != 1 || c.To[0] != target.AuthorURI {
+		if !BoundToTarget(c, target, d) {
 			return activities.EmissionInput{}, errEditRefused
 		}
 		if base == "" {
@@ -881,6 +883,57 @@ func (h *Handler) EditOwnReceivedPostComment(ctx context.Context, req openapi.Ed
 		return nil, err
 	}
 	return likeResponse{status: http.StatusNoContent}, nil
+}
+
+// GetOwnReceivedPostComment answers the current text of the caller's own
+// comment record id on a received post (#1608), for the editor, and
+// nothing else: 200 {body}.
+//
+// It is gated exactly like EditOwnReceivedPostComment, as a read: 401
+// anonymous, 403 without posts.comment (system.admin also passes), then, in
+// one read-only repeatable-read transaction and taking no lock, the caller's
+// own comment Create that is not retracted (ReadOwnComment) whose own
+// received record the caller may comment on now with the exact peer, post
+// and author the comment was bound and addressed to (ReadableCommentTarget,
+// BoundToTarget). Anything else is the same 404 as the edit's, saying
+// nothing about the record or its post. Only then is the text read
+// (OwnCommentBody): the newest edit naming that Create, or its own content.
+// It records nothing and needs no activities writer or public base URL.
+func (h *Handler) GetOwnReceivedPostComment(ctx context.Context, req openapi.GetOwnReceivedPostCommentRequestObject) (openapi.GetOwnReceivedPostCommentResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	if !caller.Can(capPostsComment) && !caller.Can(capSystemAdmin) {
+		return likeResponse{http.StatusForbidden, openapi.ForbiddenJSONResponse{Error: "posts.comment capability required"}}, nil
+	}
+	id := uuid.UUID(req.Id)
+	var body string
+	var found bool
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
+		c, ok, err := h.Service.ReadOwnComment(ctx, tx, caller.UserRef, id)
+		if err != nil || !ok {
+			return err
+		}
+		post, err := uuid.Parse(c.PostID)
+		if err != nil {
+			return nil
+		}
+		target, d, err := h.Service.ReadableCommentTarget(ctx, tx, caller.UserRef, post)
+		if err != nil || !BoundToTarget(c, target, d) {
+			return err
+		}
+		body, err = h.Service.OwnCommentBody(ctx, tx, caller.UserRef, c)
+		found = err == nil
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return likeResponse{http.StatusNotFound, ownCommentNotFound}, nil
+	}
+	return likeResponse{http.StatusOK, openapi.OwnReceivedPostCommentBody{Body: body}}, nil
 }
 
 func jsonString(raw json.RawMessage, out *string) error {

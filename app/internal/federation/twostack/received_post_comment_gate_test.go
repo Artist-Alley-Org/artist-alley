@@ -27,8 +27,10 @@
 // soft-deleting bob's comment. Before that, while the comment grant is
 // live, bob edits his comment by record id (PATCH .../comments/{id}): B
 // records a v1 Update bound to the Create and sends it to A alone, where it
-// is applied, twice in published order; an edit under the view regrant and
-// one after the retraction are refused and record nothing. A snapshot that takes no comments (409) cannot be
+// is applied, twice in published order, and GET of the record answers its
+// current text each time (403 without posts.comment); an edit or a read
+// under the view regrant, and after the retraction, is refused and records
+// nothing. A snapshot that takes no comments (409) cannot be
 // produced here: A sends aa:post only for a post that takes comments
 // (outbox conversation.go), so that refusal is covered by the receivedposts
 // service test.
@@ -346,6 +348,24 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		if n := updates(); n != before {
 			t.Fatalf("the refusals recorded %d Updates", n-before)
 		}
+		// readText is GET of the record: 200 no-store, exactly its current
+		// text, nothing recorded.
+		readText := func(t *testing.T, what, want string) {
+			t.Helper()
+			n := updates()
+			st, raw, cc := onBAs(t, c, bobTok, http.MethodGet, path, nil)
+			var got map[string]any
+			if st != http.StatusOK || cc != "no-store" || json.Unmarshal(raw, &got) != nil || len(got) != 1 || got["body"] != want {
+				t.Fatalf("%s: %d (%q) %s, want exactly {\"body\": %q}", what, st, cc, raw, want)
+			}
+			if updates() != n {
+				t.Fatalf("%s recorded something", what)
+			}
+		}
+		readText(t, "the posted text", "Lovely harbour.")
+		if st, raw, _ := onBAs(t, c, plainTok, http.MethodGet, path, nil); st != http.StatusForbidden {
+			t.Fatalf("plain's read: %d %s, want 403", st, raw)
+		}
 
 		var prev time.Time
 		for i, text := range []string{"Lovely harbour, at dusk.", "Lovely harbour, at dawn."} {
@@ -399,6 +419,7 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 			if body != text || !edited {
 				t.Fatalf("A's comment: %q edited %v, want %q edited", body, edited, text)
 			}
+			readText(t, "after the edit", text)
 		}
 		if n := c.countRows(c.b, `SELECT count(*) FROM comments`); n != bCommentsBefore {
 			t.Fatalf("B wrote %d local comments", n-bCommentsBefore)
@@ -505,6 +526,9 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		}
 		if n := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Update'`, bob); n != updatesBefore {
 			t.Fatalf("an edit under the view regrant recorded %d Updates", n-updatesBefore)
+		}
+		if st, _, cc := onBAs(t, c, bobTok, http.MethodGet, own+"/"+createID.String(), nil); st != http.StatusNotFound || cc != "no-store" {
+			t.Fatalf("a read under the view regrant: %d (%q), want 404 no-store", st, cc)
 		}
 
 		// Every share of the post ends on A, through A's real API.
@@ -637,6 +661,9 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		}
 		if st, _, _ := onBAs(t, c, bobTok, http.MethodPatch, own+"/"+createID.String(), map[string]any{"body": "after the retraction"}); st != http.StatusNotFound {
 			t.Fatalf("an edit after the retraction: %d, want 404", st)
+		}
+		if st, _, _ := onBAs(t, c, bobTok, http.MethodGet, own+"/"+createID.String(), nil); st != http.StatusNotFound {
+			t.Fatalf("a read after the retraction: %d, want 404", st)
 		}
 		if n := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Update'`, bob); n != updatesBefore {
 			t.Fatalf("an edit after the retraction recorded %d Updates", n-updatesBefore)

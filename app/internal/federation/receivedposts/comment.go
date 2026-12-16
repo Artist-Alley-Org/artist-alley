@@ -85,20 +85,30 @@ func (s Service) lockAuthorized(ctx context.Context, tx pgx.Tx, caller int64, id
 		return authorizedPost{}, false, err
 	}
 	p = after[0]
-	var live bool
-	err = tx.QueryRow(ctx, `SELECT state = 'live' AND (expires_at IS NULL OR expires_at > clock_timestamp())
-		 FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2`, p.peerID, p.effectiveGrant).Scan(&live)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return authorizedPost{}, false, nil
-	}
-	if err != nil {
-		return authorizedPost{}, false, fmt.Errorf("receivedposts: grant clock: %w", err)
-	}
-	origin := federation.OriginOf(instanceURL)
-	if !live || origin == "" || federation.OriginOf(p.objectURI) != origin || federation.OriginOf(p.author) != origin {
-		return authorizedPost{}, false, nil
+	ok, err := liveAndSameOrigin(ctx, tx, p, instanceURL)
+	if err != nil || !ok {
+		return authorizedPost{}, false, err
 	}
 	return p, true, nil
+}
+
+// liveAndSameOrigin is the last check of a received post readable under
+// the read rule (p): its current grant is live and has not expired, judged
+// by clock_timestamp() in its own statement, and the post, its author and
+// its peer (instanceURL) share one origin (validated at receipt; checked
+// again here, failing closed).
+func liveAndSameOrigin(ctx context.Context, tx pgx.Tx, p authorizedPost, instanceURL string) (bool, error) {
+	var live bool
+	err := tx.QueryRow(ctx, `SELECT state = 'live' AND (expires_at IS NULL OR expires_at > clock_timestamp())
+		 FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2`, p.peerID, p.effectiveGrant).Scan(&live)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("receivedposts: grant clock: %w", err)
+	}
+	origin := federation.OriginOf(instanceURL)
+	return live && origin != "" && federation.OriginOf(p.objectURI) == origin && federation.OriginOf(p.author) == origin, nil
 }
 
 // AuthorizeComment decides, inside tx (the transaction that records the
@@ -118,16 +128,52 @@ func (s Service) AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, 
 	if !ok {
 		return CommentTarget{}, CommentNotFound, nil
 	}
+	t, d := commentDecision(p)
+	return t, d, nil
+}
+
+// commentDecision is whether the caller may comment on p, a received post
+// readable by the caller now: its conversation must be readable and the
+// snapshot must take comments.
+func commentDecision(p authorizedPost) (CommentTarget, CommentDecision) {
 	// A grant bound to one user is read only by that user (authorizedSQL),
 	// so its conversation, and with it the comment action, is that
 	// user's alone; a named view grant shows no conversation (#1608).
 	if !p.conversation {
-		return CommentTarget{}, CommentOutOfScope, nil
+		return CommentTarget{}, CommentOutOfScope
 	}
 	if !p.commentsEnabled {
-		return CommentTarget{}, CommentsDisabled, nil
+		return CommentTarget{}, CommentsDisabled
 	}
-	return CommentTarget{ReceivedID: p.id, PeerID: p.peerID, ObjectURI: p.objectURI, AuthorURI: p.author, Title: p.title}, CommentAllowed, nil
+	return CommentTarget{ReceivedID: p.id, PeerID: p.peerID, ObjectURI: p.objectURI, AuthorURI: p.author, Title: p.title}, CommentAllowed
+}
+
+// ReadableCommentTarget is AuthorizeComment for a read: the same decision
+// on received post id for caller (the read rule with its successor chain,
+// the current grant live and not expired, one origin, the conversation
+// readable and the snapshot taking comments), taking no lock, so it can run
+// in a read-only transaction. Its answer holds for that transaction's
+// snapshot; anything recorded must use AuthorizeComment.
+func (s Service) ReadableCommentTarget(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (CommentTarget, CommentDecision, error) {
+	posts, err := s.Authorized(ctx, tx, caller, &id, 1)
+	if err != nil || len(posts) == 0 {
+		return CommentTarget{}, CommentNotFound, err
+	}
+	p := posts[0]
+	var instanceURL string
+	err = tx.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1`, p.peerID).Scan(&instanceURL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CommentTarget{}, CommentNotFound, nil
+	}
+	if err != nil {
+		return CommentTarget{}, CommentNotFound, fmt.Errorf("receivedposts: read peer: %w", err)
+	}
+	ok, err := liveAndSameOrigin(ctx, tx, p, instanceURL)
+	if err != nil || !ok {
+		return CommentTarget{}, CommentNotFound, err
+	}
+	t, d := commentDecision(p)
+	return t, d, nil
 }
 
 // ownReceivedCommentSQL selects, as activities a, caller's ($1) own
@@ -236,8 +282,26 @@ var errMalformedOwnComment = errors.New("receivedposts: own comment: the recorde
 // record whose metadata is missing or malformed fails closed
 // (errMalformedOwnComment): no identity is invented for it.
 func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (OwnCommentCreate, bool, error) {
+	return s.ownComment(ctx, tx, caller, id, true)
+}
+
+// ReadOwnComment is LockOwnComment for a read: the same record, rule,
+// retraction check and validation, taking no lock, so it can run in a
+// read-only transaction. Its answer holds for that transaction's snapshot;
+// anything recorded must use LockOwnComment.
+func (s Service) ReadOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (OwnCommentCreate, bool, error) {
+	return s.ownComment(ctx, tx, caller, id, false)
+}
+
+// ownComment is LockOwnComment and ReadOwnComment: lock is whether the
+// Create row is locked FOR NO KEY UPDATE before the retraction is read.
+func (s Service) ownComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID, lock bool) (OwnCommentCreate, bool, error) {
 	if caller <= 0 {
 		return OwnCommentCreate{}, false, nil
+	}
+	forUpdate := ""
+	if lock {
+		forUpdate = "\n\t\t FOR NO KEY UPDATE"
 	}
 	var c OwnCommentCreate
 	var objectURI, localID *string
@@ -246,13 +310,12 @@ func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id
 	err := tx.QueryRow(ctx, `SELECT a.activity_uri, a.actor_uri, a.object_uri, a.object_local_id, a.to_uris,
 		       a.payload->>'target_peer_id', a.payload->>'target_post_id', a.payload->>'target_uri'
 		  FROM activities a
-		 WHERE a.id = $2 AND `+ownReceivedCommentSQL+`
-		 FOR NO KEY UPDATE`, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &objectURI, &localID, &to, &peer, &post, &c.TargetURI)
+		 WHERE a.id = $2 AND `+ownReceivedCommentSQL+forUpdate, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &objectURI, &localID, &to, &peer, &post, &c.TargetURI)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OwnCommentCreate{}, false, nil
 	}
 	if err != nil {
-		return OwnCommentCreate{}, false, fmt.Errorf("receivedposts: lock own comment: %w", err)
+		return OwnCommentCreate{}, false, fmt.Errorf("receivedposts: own comment: %w", err)
 	}
 	var retracted bool
 	if err := tx.QueryRow(ctx, `SELECT `+ownCommentRetractedSQL+` FROM activities a WHERE a.id = $1`, id).Scan(&retracted); err != nil {
@@ -274,4 +337,39 @@ func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id
 	}
 	c.ObjectURI, c.CommentID, c.PostID, c.PeerID = *objectURI, *localID, post, peerID
 	return c, true, nil
+}
+
+// BoundToTarget is whether own comment c may be edited on target, the
+// decision on c's own received record: commenting is allowed now, and the
+// snapshot names exactly the peer and post URI c was bound to and the
+// author c was addressed to (its single `to`). The edit and the read of the
+// text to edit use it alike.
+func BoundToTarget(c OwnCommentCreate, target CommentTarget, d CommentDecision) bool {
+	return d == CommentAllowed && target.PeerID == c.PeerID && target.ObjectURI == c.TargetURI &&
+		len(c.To) == 1 && c.To[0] == target.AuthorURI
+}
+
+// OwnCommentBody is the current text of own comment c, inside tx: the
+// content of the newest local Update its actor recorded of that comment
+// naming exactly its Create (newest by published time, then id, the order
+// edits are signed in), or else the Create's own content. Only c's own
+// records are read.
+func (s Service) OwnCommentBody(ctx context.Context, tx pgx.Tx, caller int64, c OwnCommentCreate) (string, error) {
+	var body *string
+	err := tx.QueryRow(ctx, `SELECT COALESCE(
+		  (SELECT u.payload->>'content' FROM activities u
+		    WHERE u.source = 'local' AND u.activity_type = 'Update' AND u.object_kind = 'comment'
+		      AND u.actor_user_ref = $1 AND u.object_local_id = $2 AND u.payload->>'create_activity_uri' = $3
+		    ORDER BY u.published_at DESC, u.id DESC LIMIT 1),
+		  (SELECT a.payload->>'content' FROM activities a
+		    WHERE a.source = 'local' AND a.activity_type = 'Create' AND a.object_kind = 'comment'
+		      AND a.actor_user_ref = $1 AND a.object_local_id = $2 AND a.activity_uri = $3))`,
+		caller, c.CommentID, c.ActivityURI).Scan(&body)
+	if err != nil {
+		return "", fmt.Errorf("receivedposts: own comment body: %w", err)
+	}
+	if body == nil {
+		return "", errMalformedOwnComment
+	}
+	return *body, nil
 }

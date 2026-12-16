@@ -1335,6 +1335,11 @@ func (*PanicShim) RetractOwnReceivedPostComment(context.Context, openapi.Retract
 	panic("PanicShim: RetractOwnReceivedPostComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// GetOwnReceivedPostComment panics by default; test shims override.
+func (*PanicShim) GetOwnReceivedPostComment(context.Context, openapi.GetOwnReceivedPostCommentRequestObject) (openapi.GetOwnReceivedPostCommentResponseObject, error) {
+	panic("PanicShim: GetOwnReceivedPostComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // EditOwnReceivedPostComment panics by default; test shims override.
 func (*PanicShim) EditOwnReceivedPostComment(context.Context, openapi.EditOwnReceivedPostCommentRequestObject) (openapi.EditOwnReceivedPostCommentResponseObject, error) {
 	panic("PanicShim: EditOwnReceivedPostComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
