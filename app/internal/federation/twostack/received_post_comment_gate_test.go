@@ -853,3 +853,165 @@ func TestTwoStack_ReceivedPostReply(t *testing.T) {
 		}
 	})
 }
+
+// #1608: a user of B replies, through B's own API, to a comment that dana, a
+// member of A who is not the post's author, made on a post A shared with B.
+// A applies the reply as the child of dana's comment and notifies as a local
+// reply does: the post's author gets the existing comment_on_my_post once
+// and dana exactly one reply_to_my_comment on her exact comment, with no
+// local actor and only the remote actor's metadata. B sending the same
+// Create again (a transport retry) changes nothing on A.
+//
+// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
+// conversation-1; the TEST-ONLY key bootstrap of the comment gate.
+func TestTwoStack_ReceivedPostReplyNotifiesTheParentAuthor(t *testing.T) {
+	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
+	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
+	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
+	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	c := newCluster(t)
+	ctx := context.Background()
+	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
+	var adminName string
+	if err := c.a.pool.QueryRow(ctx, `SELECT username FROM "user" WHERE ref = $1`, c.a.admin).Scan(&adminName); err != nil {
+		t.Fatal(err)
+	}
+	adminURIOnA := c.a.url + "/users/" + adminName
+	carol, carolURI, carolTok := userOnB(t, c, "carol", true)
+	// TEST-ONLY key bootstrap, as the comment gate's.
+	cacheRemoteKey(t, c.b, peerAonB, adminURIOnA, encKey(t, c.a, c.a.admin))
+	cacheRemoteKey(t, c.a, peerBonA, carolURI, encKey(t, c.b, carol))
+	c.runWorkers(c.a)
+	c.runWorkers(c.b)
+
+	// dana: an approved member of A with the Base role (posts.comment), her
+	// actor keys and an API token of her own.
+	danaName := "dana" + uuid.NewString()[:6]
+	var dana int64
+	if err := c.a.pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'Dana', 1) RETURNING ref`, danaName).Scan(&dana); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := users.NewHandler(c.a.pool, c.logger, nil).EnsureActorKeyMaterial(ctx, dana, c.a.url, danaName); err != nil {
+		t.Fatal(err)
+	}
+	if tag, err := c.a.pool.Exec(ctx, `INSERT INTO user_roles (user_ref, role_id) SELECT $1, id FROM roles WHERE name = 'Base'`, dana); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("grant dana the Base role: %v", err)
+	}
+	danaTok, err := auth.NewAPIToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.a.pool.Exec(ctx, `INSERT INTO api_tokens (user_ref, name, token_hash) VALUES ($1, 'twostack member', $2)`,
+		dana, auth.HashAPIToken(danaTok)); err != nil {
+		t.Fatal(err)
+	}
+
+	post := publicPostOnA(t, c)
+	postURI := c.a.url + "/posts/" + post.String()
+	shareOnA(t, c, post, peerBonA, "comment")
+	received := receivedPostOnB(t, c, peerAonB, postURI)
+
+	// dana comments on the admin's post through A's real comment API.
+	b, _ := json.Marshal(map[string]any{"body": "Dana's note on the harbour series."})
+	req, _ := http.NewRequest(http.MethodPost, c.a.url+"/api/v1/posts/"+post.String()+"/comments", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+danaTok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Transport: c.tr, Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	var made struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if resp.StatusCode != http.StatusCreated || json.Unmarshal(raw, &made) != nil {
+		t.Fatalf("dana's comment: %d %s", resp.StatusCode, raw)
+	}
+	parentID := made.ID
+	var parentCreate string
+	if err := c.a.pool.QueryRow(ctx, `SELECT activity_uri FROM activities WHERE activity_type = 'Create' AND object_kind = 'comment'
+		 AND object_local_id = $1 AND actor_user_ref = $2`, parentID.String(), dana).Scan(&parentCreate); err != nil {
+		t.Fatal(err)
+	}
+	outboxOnA(t, c, parentCreate, "sent")
+	eventually(t, "B's conversation shows dana's comment", func() bool {
+		_, ok := commentOnB(t, c, received, parentCreate)
+		return ok
+	})
+
+	notices := func(recipient int64, verb string) int {
+		return c.countRows(c.a, `SELECT count(*) FROM notifications WHERE recipient_user_ref = $1 AND verb = $2`, recipient, verb)
+	}
+	ownerBefore := notices(c.a.admin, "comment_on_my_post")
+	if n := notices(dana, "reply_to_my_comment"); n != 0 {
+		t.Fatalf("dana holds %d reply notifications before any reply", n)
+	}
+	var reply string
+
+	t.Run("carol replies to dana's comment: the owner's notice once, dana's reply notice once", func(t *testing.T) {
+		st, raw, _ := onBAs(t, c, carolTok, http.MethodPost, "/federation/received-posts/"+received.String()+"/comments", map[string]any{
+			"body": "Lovely note, Dana.", "in_reply_to": parentCreate})
+		var created struct {
+			ActivityURI string `json:"activity_uri"`
+		}
+		if st != http.StatusCreated || json.Unmarshal(raw, &created) != nil {
+			t.Fatalf("reply: %d %s", st, raw)
+		}
+		reply = created.ActivityURI
+		if got := settledOnA(t, c, reply); got != "processed" {
+			t.Fatalf("A: %s", got)
+		}
+		var replyID uuid.UUID
+		var parent *uuid.UUID
+		if err := c.a.pool.QueryRow(ctx, `SELECT id, parent_id FROM comments WHERE activity_uri = $1`, reply).Scan(&replyID, &parent); err != nil ||
+			parent == nil || *parent != parentID {
+			t.Fatalf("A's reply row: parent %v (%v), want dana's %s", parent, err, parentID)
+		}
+		if n := notices(c.a.admin, "comment_on_my_post"); n != ownerBefore+1 {
+			t.Fatalf("the post owner's comment_on_my_post: %d -> %d, want one more", ownerBefore, n)
+		}
+		if n := notices(c.a.admin, "reply_to_my_comment"); n != 0 {
+			t.Fatalf("the post owner got %d reply notifications", n)
+		}
+		var actor *int64
+		var kind, target, actorURI, commentID, remote string
+		if err := c.a.pool.QueryRow(ctx, `SELECT actor_user_ref, target_kind, target_id, payload->>'actor_uri', payload->>'comment_id', payload->>'is_remote'
+			 FROM notifications WHERE recipient_user_ref = $1 AND verb = 'reply_to_my_comment'`, dana).
+			Scan(&actor, &kind, &target, &actorURI, &commentID, &remote); err != nil {
+			t.Fatalf("dana's reply notification: %v", err)
+		}
+		if actor != nil || kind != "comment" || target != parentID.String() || actorURI != carolURI || commentID != replyID.String() || remote != "true" {
+			t.Fatalf("dana's notification: actor %v target %s %s actor_uri %s comment %s remote %s", actor, kind, target, actorURI, commentID, remote)
+		}
+		if n := c.countRows(c.a, `SELECT count(*) FROM notifications WHERE recipient_user_ref = $1 AND verb = 'reply_to_my_comment'
+			 AND payload ? 'content'`, dana); n != 0 {
+			t.Fatal("dana's notification carries the reply's text")
+		}
+	})
+
+	t.Run("B sends the same Create again: A changes nothing", func(t *testing.T) {
+		var before time.Time
+		if err := c.b.pool.QueryRow(ctx, `UPDATE federation_outbox SET status = 'queued', next_attempt_at = now()
+			WHERE activity_id = (SELECT id FROM activities WHERE activity_uri = $1) RETURNING last_attempt_at`, reply).Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = c.b.pool.Exec(ctx, `SELECT pg_notify('federation_outbox_pending', '')`)
+		eventually(t, "B delivers the reply again", func() bool {
+			var st string
+			var last time.Time
+			_ = c.b.pool.QueryRow(ctx, `SELECT o.status, o.last_attempt_at FROM federation_outbox o
+				JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1`, reply).Scan(&st, &last)
+			return st == "sent" && last.After(before)
+		})
+		if n := c.countRows(c.a, `SELECT count(*) FROM comments WHERE activity_uri = $1`, reply); n != 1 {
+			t.Fatalf("%d rows of the reply on A after the retry", n)
+		}
+		if n := notices(dana, "reply_to_my_comment"); n != 1 {
+			t.Fatalf("dana's reply notifications after the retry: %d, want 1", n)
+		}
+		if n := notices(c.a.admin, "comment_on_my_post"); n != ownerBefore+1 {
+			t.Fatalf("the post owner's notices after the retry: %d, want %d", n, ownerBefore+1)
+		}
+	})
+}

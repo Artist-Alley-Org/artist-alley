@@ -527,7 +527,10 @@ type RemoteCommentInput struct {
 
 // InsertRemoteComment persists an inbound Create(Note) from a remote
 // actor as a comment, in one transaction with its authorisation, and
-// after commit fires the post-author notification.
+// after commit fires the post-author notification and, for a reply to a
+// local member's comment who is not the post's author, the parent
+// author's reply notification (reply_to_my_comment), as a local reply
+// does.
 //
 // The write takes lockRemoteActor first (#1572), like every inbound Like,
 // Undo and Delete of the same actor. A Delete that arrived first left a
@@ -558,6 +561,11 @@ func (h *Handler) InsertRemoteComment(ctx context.Context, in RemoteCommentInput
 	var rowID uuid.UUID
 	var retracted bool
 	var edited *pendingEdit
+	// The reply's parent as the locked lookup read it: its id and its local
+	// author (nil for a remote comment), for the reply notification after
+	// the commit.
+	var parentRow pgtype.UUID
+	var parentAuthor *int64
 	err = pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
 		if err := lockRemoteActor(ctx, tx, in.PeerID, in.ActorURI); err != nil {
 			return err
@@ -593,22 +601,25 @@ func (h *Handler) InsertRemoteComment(ctx context.Context, in RemoteCommentInput
 		// Resolve parent_id / root_id / depth. Top-level comments
 		// have parent_id NULL + root_id = self + depth 0. A parent is
 		// read FOR SHARE: it must be a live comment on this target
-		// until the reply commits.
+		// until the reply commits. The same locked read gives the
+		// parent's local author (NULL for a remote comment), whom the
+		// reply notifies after the commit.
 		rootID := newID
 		depth := int32(0)
 		parentPG := pgtype.UUID{}
 		if in.ParentID != nil || in.ParentActivityURI != "" {
 			var parentID, parentRoot pgtype.UUID
 			var parentDepth int32
+			var parentAuthorRef *int64
 			var err error
 			if in.ParentID != nil {
-				err = tx.QueryRow(ctx, `SELECT id, root_id, depth FROM comments
+				err = tx.QueryRow(ctx, `SELECT id, root_id, depth, author_user_ref FROM comments
 					WHERE id = $1 AND target_kind = $2 AND target_id = $3 AND deleted_at IS NULL
-					FOR SHARE`, *in.ParentID, in.TargetKind, in.TargetID).Scan(&parentID, &parentRoot, &parentDepth)
+					FOR SHARE`, *in.ParentID, in.TargetKind, in.TargetID).Scan(&parentID, &parentRoot, &parentDepth, &parentAuthorRef)
 			} else {
-				err = tx.QueryRow(ctx, `SELECT id, root_id, depth FROM comments
+				err = tx.QueryRow(ctx, `SELECT id, root_id, depth, author_user_ref FROM comments
 					WHERE activity_uri = $1 AND target_kind = $2 AND target_id = $3 AND deleted_at IS NULL
-					FOR SHARE`, in.ParentActivityURI, in.TargetKind, in.TargetID).Scan(&parentID, &parentRoot, &parentDepth)
+					FOR SHARE`, in.ParentActivityURI, in.TargetKind, in.TargetID).Scan(&parentID, &parentRoot, &parentDepth, &parentAuthorRef)
 			}
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrRemoteParentNotFound
@@ -619,6 +630,7 @@ func (h *Handler) InsertRemoteComment(ctx context.Context, in RemoteCommentInput
 			parentPG = parentID
 			rootID = uuid.UUID(parentRoot.Bytes)
 			depth = parentDepth + 1
+			parentRow, parentAuthor = parentID, parentAuthorRef
 		}
 		row, err := New(tx).InsertRemoteComment(ctx, InsertRemoteCommentParams{
 			ID:          pgtype.UUID{Bytes: newID, Valid: true},
@@ -668,6 +680,23 @@ func (h *Handler) InsertRemoteComment(ctx context.Context, in RemoteCommentInput
 				"is_remote":     true,
 			}
 			_ = h.notifier.Notify(ctx, authorRef, nil, notifications.VerbCommentOnMyPost, in.TargetKind, in.TargetID.String(), payload)
+			// A reply also notifies its parent's author, by the rule a
+			// local reply follows (emit.CreateComment): only a local
+			// author (a remote comment has none) who is not the post's
+			// author, already notified above. The target is the exact
+			// parent the locked lookup read, as a local reply's is.
+			if parentRow.Valid && parentAuthor != nil && *parentAuthor != 0 && *parentAuthor != authorRef {
+				parent := uuid.UUID(parentRow.Bytes).String()
+				reply := map[string]any{
+					"target_kind":   "comment",
+					"target_id":     parent,
+					"comment_id":    newID.String(),
+					"actor_uri":     in.ActorURI,
+					"actor_peer_id": in.PeerID.String(),
+					"is_remote":     true,
+				}
+				_ = h.notifier.Notify(ctx, *parentAuthor, nil, notifications.VerbReplyToMyComment, "comment", parent, reply)
+			}
 		}
 	}
 	return rowID, false, nil

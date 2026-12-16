@@ -785,6 +785,186 @@ func TestE2E_RemoteLikeAndComment_CanonicalPreferences(t *testing.T) {
 	})
 }
 
+// TestE2E_RemoteReply_NotifiesTheLocalParentAuthor: a remote reply to a
+// comment on a local post notifies the parent's author as a local reply
+// does (#1608), through the real dispatcher, social handler and a real
+// notifications.Writer. A reply to dana's comment (dana, a local member who
+// is not the post's author) gives the post's owner the existing
+// comment_on_my_post and dana exactly one reply_to_my_comment on her exact
+// comment, with no local actor and only the remote metadata (no text). A
+// retried delivery adds nothing. A reply to the post owner's own comment,
+// to a remote comment, to a deleted parent (refused) or one whose Create
+// was already deleted (tombstoned) gives no reply notification.
+func TestE2E_RemoteReply_NotifiesTheLocalParentAuthor(t *testing.T) {
+	fx := newPairedFixture(t)
+	ctx := context.Background()
+	reg := cache.NewRegistry(fx.pool, fx.logger)
+	t.Cleanup(reg.Stop)
+	fx.socialH.SetNotifier(writerNotifier{w: notifications.NewWriter(fx.pool, fx.logger, nil, nil, nil, reg)})
+
+	var dana int64
+	if err := fx.pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'Dana', 1) RETURNING ref`,
+		"dana-"+randHex(4)).Scan(&dana); err != nil {
+		t.Fatal(err)
+	}
+	// Local comments on the post: dana's, and the post owner's own.
+	localComment := func(author int64, body string) uuid.UUID {
+		id := uuid.New()
+		if _, err := fx.pool.Exec(ctx, `INSERT INTO comments (id, target_kind, target_id, root_id, depth, author_user_ref, body)
+			VALUES ($1, 'post', $2, $1, 0, $3, $4)`, id, fx.postID, author, body); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	danaComment := localComment(dana, "Dana's comment.")
+	ownerComment := localComment(fx.postOwnerRef, "The owner's comment.")
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = fx.pool.Exec(c, `DELETE FROM comments WHERE target_id = $1`, fx.postID)
+		_, _ = fx.pool.Exec(c, `DELETE FROM notifications WHERE recipient_user_ref = $1`, dana)
+		_, _ = fx.pool.Exec(c, `DELETE FROM federation_remote_comment_tombstones WHERE peer_id = $1`, fx.senderPeerID)
+		_, _ = fx.pool.Exec(c, `DELETE FROM "user" WHERE ref = $1`, dana)
+	})
+	commentURI := func(id uuid.UUID) string { return fx.localBaseURL + "/comments/" + id.String() }
+	count := func(recipient int64, verb string) int {
+		var n int
+		if err := fx.pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE recipient_user_ref = $1 AND verb = $2`, recipient, verb).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	replies := func() int {
+		var n int
+		if err := fx.pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE verb = $1 AND recipient_user_ref = ANY($2)`,
+			notifications.VerbReplyToMyComment, []int64{dana, fx.postOwnerRef}).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// deliver posts env to the inbox (202, or 200 for a replay) and runs
+	// one dispatch pass.
+	deliver := func(t *testing.T, env []byte) {
+		t.Helper()
+		if rr := fx.deliverToInbox(env); rr.Code != http.StatusAccepted && rr.Code != http.StatusOK {
+			t.Fatalf("inbox POST: %d body=%s", rr.Code, rr.Body.String())
+		}
+		fx.dispatcher.RunOnce(ctx)
+	}
+	status := func(activity string) string {
+		var st string
+		var reason *string
+		if err := fx.pool.QueryRow(ctx, `SELECT status, reject_reason FROM federation_inbox WHERE activity_uri = $1`, activity).Scan(&st, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if reason != nil {
+			st += "/" + *reason
+		}
+		return st
+	}
+
+	t.Run("a reply to dana's comment: the owner's notice and exactly one reply notice for dana", func(t *testing.T) {
+		ownerBefore := count(fx.postOwnerRef, notifications.VerbCommentOnMyPost)
+		env, uri := fx.buildReplyEnvelope("A reply to Dana.", commentURI(danaComment))
+		deliver(t, env)
+		if got := status(uri); got != "processed" {
+			t.Fatalf("the reply: %s", got)
+		}
+		var replyID uuid.UUID
+		var parent *uuid.UUID
+		if err := fx.pool.QueryRow(ctx, `SELECT id, parent_id FROM comments WHERE activity_uri = $1`, uri).Scan(&replyID, &parent); err != nil ||
+			parent == nil || *parent != danaComment {
+			t.Fatalf("the reply row: parent %v (%v), want %s", parent, err, danaComment)
+		}
+		if n := count(fx.postOwnerRef, notifications.VerbCommentOnMyPost); n != ownerBefore+1 {
+			t.Fatalf("the owner's comment_on_my_post: %d -> %d, want one more", ownerBefore, n)
+		}
+		if n := count(fx.postOwnerRef, notifications.VerbReplyToMyComment); n != 0 {
+			t.Fatalf("the owner got %d reply notifications", n)
+		}
+		var actor *int64
+		var kind, target string
+		var payload map[string]any
+		if err := fx.pool.QueryRow(ctx, `SELECT actor_user_ref, target_kind, target_id, payload FROM notifications
+			WHERE recipient_user_ref = $1 AND verb = $2`, dana, notifications.VerbReplyToMyComment).Scan(&actor, &kind, &target, &payload); err != nil {
+			t.Fatalf("dana's reply notification: %v", err)
+		}
+		if actor != nil || kind != "comment" || target != danaComment.String() {
+			t.Fatalf("dana's notification: actor %v target %s %s, want no local actor and comment %s", actor, kind, target, danaComment)
+		}
+		want := map[string]any{"target_kind": "comment", "target_id": danaComment.String(), "comment_id": replyID.String(),
+			"actor_uri": fx.senderActor, "actor_peer_id": fx.senderPeerID.String(), "is_remote": true}
+		if len(payload) != len(want) {
+			t.Fatalf("dana's payload %v, want exactly %v", payload, want)
+		}
+		for k, v := range want {
+			if payload[k] != v {
+				t.Fatalf("dana's payload %s = %v, want %v (payload %v)", k, payload[k], v, payload)
+			}
+		}
+
+		// A retried delivery of the same Create adds nothing.
+		deliver(t, env)
+		if n := count(dana, notifications.VerbReplyToMyComment); n != 1 {
+			t.Fatalf("dana's reply notifications after a retry: %d, want 1", n)
+		}
+		if n := count(fx.postOwnerRef, notifications.VerbCommentOnMyPost); n != ownerBefore+1 {
+			t.Fatalf("the owner's notifications after a retry: %d, want %d", n, ownerBefore+1)
+		}
+		var rows int
+		_ = fx.pool.QueryRow(ctx, `SELECT count(*) FROM comments WHERE activity_uri = $1`, uri).Scan(&rows)
+		if rows != 1 {
+			t.Fatalf("%d rows of the reply after a retry", rows)
+		}
+	})
+
+	t.Run("the owner's own comment, a remote comment, a deleted parent and a tombstoned Create give no reply notice", func(t *testing.T) {
+		before := replies()
+		danaBefore := count(dana, notifications.VerbReplyToMyComment)
+		// The post's owner is notified once, by the existing notice.
+		ownerBefore := count(fx.postOwnerRef, notifications.VerbCommentOnMyPost)
+		env, uri := fx.buildReplyEnvelope("To the owner.", commentURI(ownerComment))
+		deliver(t, env)
+		if got := status(uri); got != "processed" {
+			t.Fatalf("the reply to the owner's comment: %s", got)
+		}
+		if n := count(fx.postOwnerRef, notifications.VerbCommentOnMyPost); n != ownerBefore+1 {
+			t.Fatalf("the owner's notices for a reply to their own comment: %d -> %d, want one more", ownerBefore, n)
+		}
+		// A remote parent (bob's own top-level comment) has no local author.
+		top, topURI := fx.buildCommentEnvelope("Bob's top-level comment.")
+		deliver(t, top)
+		env, uri = fx.buildReplyEnvelope("Bob replies to himself.", topURI)
+		deliver(t, env)
+		if got := status(uri); got != "processed" {
+			t.Fatalf("the reply to a remote comment: %s", got)
+		}
+		// A Create whose Delete arrived first records nothing and notifies no one.
+		env, uri = fx.buildReplyEnvelope("Deleted before it arrived.", commentURI(danaComment))
+		if _, err := fx.pool.Exec(ctx, `INSERT INTO federation_remote_comment_tombstones (peer_id, actor_uri, create_activity_uri, delete_activity_uri)
+			VALUES ($1, $2, $3, $4)`, fx.senderPeerID, fx.senderActor, uri, fx.senderBaseURL+"/activities/"+uuid.NewString()); err != nil {
+			t.Fatal(err)
+		}
+		deliver(t, env)
+		var stored int
+		_ = fx.pool.QueryRow(ctx, `SELECT count(*) FROM comments WHERE activity_uri = $1`, uri).Scan(&stored)
+		if stored != 0 {
+			t.Fatalf("the tombstoned reply stored %d rows", stored)
+		}
+		// A reply to a deleted parent is refused.
+		if _, err := fx.pool.Exec(ctx, `UPDATE comments SET deleted_at = now() WHERE id = $1`, danaComment); err != nil {
+			t.Fatal(err)
+		}
+		env, uri = fx.buildReplyEnvelope("Too late.", commentURI(danaComment))
+		deliver(t, env)
+		if got := status(uri); !strings.HasPrefix(got, "rejected") {
+			t.Fatalf("the reply to a deleted parent: %s", got)
+		}
+		if n := replies(); n != before || count(dana, notifications.VerbReplyToMyComment) != danaBefore {
+			t.Fatalf("reply notifications: %d -> %d, want none added", before, n)
+		}
+	})
+}
+
 // --- small helpers --------------------------------------------------------
 
 func openInboxTestPool(t *testing.T) *pgxpool.Pool {
