@@ -802,3 +802,42 @@ func TestValidateMembers_Provenance(t *testing.T) {
 		t.Errorf("sealed aa:AssetVersion: %q, want archival_invalid (unchanged)", got)
 	}
 }
+
+// #1577: an aa:Provenance of an asset is federated, sent only with
+// archival-1 and original-transfer-1, and projects only the aa:event the
+// delivery worker built: none of its local record's keys.
+func TestWireMembers_AssetProvenance(t *testing.T) {
+	event := json.RawMessage(`{"id":"https://studio-a.example/assets/a/events/e","eventType":"transfer","dateTime":"2026-12-16T00:00:00.123456Z",` +
+		`"outcome":"success","object":{"asset":"https://studio-a.example/assets/a","contentUri":"cas://` + strings.Repeat("ab", 32) + `"},` +
+		`"agents":[{"role":"executing-program","actor":"https://studio-a.example/federation/instance"}]}`)
+	local := map[string]any{"transfer_event_id": "e", "share_id": "s", "target_peer_id": "p", "announcement_activity_id": "x",
+		"object_hash": strings.Repeat("ab", 32), "sensitivity": "public", "event_uri": "https://studio-a.example/assets/a/events/e"}
+	payload, _ := json.Marshal(local)
+	both := func(token string) bool {
+		return token == federation.ProfileArchival1 || token == federation.ProfileOriginalTransfer1
+	}
+	if !federation.Federated(federation.ActivityAAProvenance, "asset", payload) || federation.Federated(federation.ActivityAAProvenance, "post", payload) {
+		t.Fatal("aa:Provenance is federated about an asset only")
+	}
+	if _, err := federation.WireMembers(federation.ActivityAAProvenance, "asset", payload, both); !errors.Is(err, federation.ErrNotFederated) {
+		t.Fatalf("no built aa:event: %v", err)
+	}
+	local[federation.ProvenanceEventMemberKey] = event
+	payload, _ = json.Marshal(local)
+	out, err := federation.WireMembers(federation.ActivityAAProvenance, "asset", payload, both)
+	if err != nil {
+		t.Fatalf("project: %v", err)
+	}
+	if len(out) != 1 || !bytes.Equal(out[federation.MemberArchivalEvent], event) {
+		t.Fatalf("projected %v", out)
+	}
+	only := func(token string) bool { return token == federation.ProfileArchival1 }
+	if _, err := federation.WireMembers(federation.ActivityAAProvenance, "asset", payload, only); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+		t.Fatalf("without original-transfer-1: %v", err)
+	}
+	local[federation.ProvenanceEventMemberKey] = json.RawMessage(`{"id":"x"}`)
+	payload, _ = json.Marshal(local)
+	if _, err := federation.WireMembers(federation.ActivityAAProvenance, "asset", payload, both); !errors.Is(err, federation.ErrNotFederated) {
+		t.Fatalf("a malformed aa:event: %v", err)
+	}
+}

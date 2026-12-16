@@ -6,8 +6,11 @@
 // the facts of that request to a TransferRecorder, which keeps them as this
 // instance's own transfer event (federation_origin_transfer_events,
 // migration 00135; production: OriginTransferEvents below). That row is the
-// sender's own PREMIS `transfer` record, the local source a later slice
-// projects to the peer as aa:Provenance; nothing sends it yet.
+// sender's own PREMIS `transfer` record. The same statement writes the
+// obligation to tell that peer about it (federation_origin_provenance_work,
+// migration 00136), which assetsend.ProvenanceWork decides later: the event
+// and its obligation commit together, and an event recorded before 00136
+// has none.
 //
 // Only checked facts of the actual request are recorded: the asset, its
 // owner, the peer and the share the #1573 decision allowed, the key the
@@ -79,20 +82,24 @@ type OriginTransferEvents struct{ DB TransferDB }
 
 var _ TransferRecorder = OriginTransferEvents{}
 
-// RecordOriginTransfer writes one event and returns its id. An empty
+// RecordOriginTransfer writes one event and, in the same statement, its
+// pending provenance obligation, and returns the event's id. An empty
 // RequesterActorURI (the peer's instance key) is stored as NULL. The
 // database refuses an incomplete copy (bytes_sent must equal size_bytes), a
-// class other than original and a malformed hash.
+// class other than original and a malformed hash, and then writes neither.
 func (e OriginTransferEvents) RecordOriginTransfer(ctx context.Context, t OriginTransfer) (uuid.UUID, error) {
 	var actor *string
 	if t.RequesterActorURI != "" {
 		actor = &t.RequesterActorURI
 	}
 	var id uuid.UUID
-	err := e.DB.QueryRow(ctx, `INSERT INTO federation_origin_transfer_events
+	err := e.DB.QueryRow(ctx, `WITH ev AS (
+		INSERT INTO federation_origin_transfer_events
 		(asset_id, owner_user_ref, peer_id, share_id, signer_key_id, requester_actor_uri, byte_class,
 		 object_hash, size_bytes, bytes_sent, started_at, completed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id),
+		work AS (INSERT INTO federation_origin_provenance_work (transfer_event_id) SELECT id FROM ev)
+		SELECT id FROM ev`,
 		t.AssetID, t.OwnerUserRef, t.PeerID, t.ShareID, t.SignerKeyID, actor, t.ByteClass,
 		t.SHA256, t.Size, t.BytesSent, t.StartedAt, t.CompletedAt).Scan(&id)
 	return id, err

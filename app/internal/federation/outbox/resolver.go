@@ -455,6 +455,12 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	if in.Verb == string(federation.ActivityUpdate) && in.TargetKind == "asset" {
 		return r.assetVersionRecipient(ctx, in)
 	}
+	// An aa:Provenance of an origin transfer (#1577) goes to the one peer
+	// the bytes went to, named by its emitter, through the share they were
+	// allowed under, never to any other audience.
+	if in.Verb == string(federation.ActivityAAProvenance) {
+		return r.assetProvenanceRecipient(ctx, in)
+	}
 	// An asset's withdrawal (#1575) goes to the one peer it was announced
 	// to, named by its emitter.
 	if in.Verb == string(federation.ActivityDelete) && in.TargetKind == "asset" {
@@ -658,6 +664,58 @@ func (r *Resolver) assetVersionRecipient(ctx context.Context, in Input) (Result,
 		return Result{Skipped: SkippedProfileNotNegotiated}, nil
 	}
 	return Result{Recipients: []Recipient{{PeerID: id, EncryptionTier: encryption}}}, nil
+}
+
+// assetProvenanceRecipient addresses an aa:Provenance (#1577) to the one
+// peer its emitter named (TargetPeerID, the peer the transfer went to),
+// read live through the share it names: that share is still an
+// unrevoked, unexpired, peer-wide original-file grant of exactly this asset
+// TO THAT PEER, the asset public or team, the peer enabled and connected,
+// with archival-1 and original-transfer-1 (profile_not_negotiated
+// otherwise, audited per peer). Anything else has no recipient: a share of
+// another peer, or a peer or share recreated since, never stands in. The
+// delivery worker checks everything again (assetsend.Source.
+// ProvenanceMember).
+func (r *Resolver) assetProvenanceRecipient(ctx context.Context, in Input) (Result, error) {
+	if in.ShareID == (uuid.UUID{}) || in.TargetPeerID == (uuid.UUID{}) || in.TargetKind != "asset" {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if in.Sensitivity != SensitivityPublic && in.Sensitivity != SensitivityTeam {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	var (
+		encryption string
+		grants     bool
+		usable     bool
+		profiles   bool
+	)
+	err := r.pool.QueryRow(ctx, `
+		SELECT p.encryption_policy,
+		       (s.object_kind = 'asset' AND s.object_id = $3 AND s.allow_original AND s.target_user_url IS NULL
+		        AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())),
+		       (p.enabled AND p.status = 'connected'),
+		       (p.capabilities ? $4 AND p.capabilities ? $5)
+		  FROM federation_shares s
+		  JOIN federation_peers p ON p.id = s.peer_id
+		 WHERE s.id = $1 AND s.peer_id = $2
+	`, in.ShareID, in.TargetPeerID, in.TargetID, federation.ProfileArchival1, federation.ProfileOriginalTransfer1).
+		Scan(&encryption, &grants, &usable, &profiles)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Result{Skipped: SkippedShareNotFound}, nil
+	}
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve asset provenance recipient: %w", err)
+	}
+	if !grants || !usable {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if !profiles {
+		if r.emissionSkippedForPeer != nil {
+			r.emissionSkippedForPeer(ctx, in.TargetPeerID, SkippedProfileNotNegotiated, in.Verb)
+		}
+		return Result{Skipped: SkippedProfileNotNegotiated}, nil
+	}
+	return Result{Recipients: []Recipient{{PeerID: in.TargetPeerID, EncryptionTier: encryption}}}, nil
 }
 
 // assetWithdrawalRecipient addresses an asset's withdrawal (#1575) to the

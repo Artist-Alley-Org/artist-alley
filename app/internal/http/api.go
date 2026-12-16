@@ -210,7 +210,8 @@ type apiServer struct {
 	inboxDispatcher   *inbox.Dispatcher
 	outboxDispatcher  *outbox.Dispatcher
 	outboxDelivery    *outbox.Worker
-	metadataWork      *assetsend.MetadataWorkRunner // #1577: processes queued metadata work under Server.Run
+	metadataWork      *assetsend.MetadataWorkRunner   // #1577: processes queued metadata work under Server.Run
+	provenanceWork    *assetsend.ProvenanceWorkRunner // #1577: decides origin transfer provenance obligations under Server.Run
 	outboxAdmin       *outbox.AdminHandler
 	userKeysSweeper   *userkeys.Sweeper
 	keyHistorySweeper *remote.KeyHistorySweeper // #1581 stale-lifetime sweep (ADR 0105 proposed); inert unless the history switch is JSON true
@@ -1632,6 +1633,18 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// page's transaction, and the origin before each page.
 	s.metadataWork = &assetsend.MetadataWorkRunner{
 		Work:   assetsend.MetadataWork{Pool: pool, Writer: s.activities},
+		Origin: baseURLFn,
+		Logger: logger,
+	}
+	// #1577: an aa:Provenance's aa:event, built at send from the origin's
+	// transfer event after every live check, for its one peer; and the
+	// local processor of the obligations the CAS route writes with each
+	// completed transfer. Both act only toward a peer with archival-1 and
+	// original-transfer-1, which no production peer has: the profiles are
+	// not advertised.
+	s.outboxDelivery.SetAssetProvenanceMember(assetsend.Source{Pool: pool}.ProvenanceMember)
+	s.provenanceWork = &assetsend.ProvenanceWorkRunner{
+		Work:   assetsend.ProvenanceWork{Pool: pool, Writer: s.activities},
 		Origin: baseURLFn,
 		Logger: logger,
 	}

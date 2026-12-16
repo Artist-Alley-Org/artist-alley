@@ -11,9 +11,9 @@
 // archival-1 and original-transfer-1 (archivalGate, newCASGate) before the
 // real handshake; and MANUAL WIRE ENVELOPES: every aa:Provenance here is built
 // and signed by the test with A's real actor key and A's instance key, held
-// only in test memory (never printed, persisted or exported). No production
-// code sends aa:Provenance yet, so this is receiver evidence, not sender
-// emission.
+// only in test memory (never printed, persisted or exported). This is
+// receiver evidence; A's own sender, which also tells B about each transfer,
+// settles before any claim is counted (asset_provenance_sender_gate_test.go).
 
 package twostack_test
 
@@ -202,6 +202,10 @@ func TestTwoStack_AssetProvenance(t *testing.T) {
 	member := g.memberOnB()
 	o, _, _, id := g.importedOnB()
 	other, _, otherAnn, otherID := g.importedOnB()
+	// A's own sender (asset_provenance_sender_gate_test.go) tells B about
+	// each transfer; the claims below are counted after it settled.
+	g.provenanceSettled(o)
+	g.provenanceSettled(other)
 	version := g.versionOnB(id)
 
 	t.Run("a claim about the live asset is kept apart from what B observed", func(t *testing.T) {

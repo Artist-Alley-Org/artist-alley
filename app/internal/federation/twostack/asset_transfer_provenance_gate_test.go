@@ -5,9 +5,10 @@
 // two real servers. A uploads, seals, grants and announces an asset; B's
 // worker fetches the original through A's signed CAS route and verifies it.
 // A keeps exactly one transfer event for that completed GET, with the facts
-// of A's decision; B's own ingestion and fixity record is B's, unchanged by
-// it, and nothing is sent. (HEAD, refusals and short copies record nothing:
-// cas/transfer_test.go.)
+// of A's decision, and the obligation to tell B about it; B's own ingestion
+// and fixity record is B's, unchanged by it. (HEAD, refusals and short copies
+// record nothing: cas/transfer_test.go. Sending the event:
+// asset_provenance_sender_gate_test.go.)
 //
 // Test-only, labelled where installed: the TEST-ONLY ADVERTISEMENT of
 // archival-1 and original-transfer-1 (archivalGate, newCASGate) before the
@@ -69,7 +70,11 @@ func TestTwoStack_AssetTransferIsRecordedByTheOrigin(t *testing.T) {
 	if n := g.countOnB(`SELECT count(*) FROM federation_origin_transfer_events WHERE asset_id = $1`, o.asset); n != 0 {
 		t.Fatalf("B, the receiver, kept %d origin events about A's asset", n)
 	}
-	if n := g.countOnB(`SELECT count(*) FROM federation_received_asset_provenance WHERE origin_asset_uri = $1`, g.a.url+"/assets/"+o.asset.String()); n != 0 {
-		t.Fatalf("B holds %d peer claims: nothing is sent yet", n)
+	// A wrote the obligation to tell B with the event; sending it is
+	// asset_provenance_sender_gate_test.go's.
+	var obligations int
+	if err := g.a.pool.QueryRow(ctx, `SELECT count(*) FROM federation_origin_provenance_work w
+		JOIN federation_origin_transfer_events e ON e.id = w.transfer_event_id WHERE e.asset_id = $1`, o.asset).Scan(&obligations); err != nil || obligations != 1 {
+		t.Fatalf("A's obligations for the event: %d (%v)", obligations, err)
 	}
 }

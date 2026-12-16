@@ -772,6 +772,19 @@ type FederationMetadataWork struct {
 	CreatedAt   pgtype.Timestamptz
 }
 
+// archival-1 origin (#1577, spec v1 §17.4, ADR 0101): the obligation to send one aa:Provenance for one origin transfer event, inserted with the event; pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send: the live peer, share, asset and announcement are checked again.
+type FederationOriginProvenanceWork struct {
+	TransferEventID pgtype.UUID
+	State           string
+	Attempts        int32
+	NextAttemptAt   pgtype.Timestamptz
+	LastReason      *string
+	ActivityID      pgtype.UUID
+	Reason          *string
+	CreatedAt       pgtype.Timestamptz
+	DecidedAt       pgtype.Timestamptz
+}
+
 // archival-1 origin (#1577, spec v1 §17.4, ADR 0101): one immutable row per completed signed GET of the original file route, written after the whole body was copied: the asset (the row goes with it), snapshots of its owner, the peer and the share the CAS decision allowed (no foreign key: history, not a live permission), the signer, the validated hash and size, and the bytes written. This instance's own transfer record, not proof of receipt or fixity; nothing sends it yet.
 type FederationOriginTransferEvent struct {
 	ID                pgtype.UUID

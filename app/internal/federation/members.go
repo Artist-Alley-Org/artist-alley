@@ -1001,14 +1001,15 @@ func walkJSONValue(dec *json.Decoder) error {
 // aa:AssetVersion of an asset (#1574, federation/assetsend), and a Delete
 // (its withdrawal) or an Update (its flags) of an asset (#1575), and an
 // Update of a post whose local record holds a valid public revision
-// capture (#1608, PostRevisionCapture; any other post Update stays local).
-// Everything else stays local until a receiver applies it (spec v1 §7.6,
-// §12.3 activity_not_federated).
+// capture (#1608, PostRevisionCapture; any other post Update stays local),
+// and an aa:Provenance of an asset (#1577, federation/assetsend: the origin's
+// transfer event about it). Everything else stays local until a receiver
+// applies it (spec v1 §7.6, §12.3 activity_not_federated).
 func Federated(t ActivityType, objectKind string, payload []byte) bool {
 	switch t {
 	case ActivityLike, ActivityAAShare, ActivityAAUnshare:
 		return true
-	case ActivityAAAssetVersion:
+	case ActivityAAAssetVersion, ActivityAAProvenance:
 		return objectKind == "asset"
 	case ActivityCreate:
 		return objectKind == "comment"
@@ -1129,7 +1130,10 @@ func WireObject(t ActivityType, objectKind, objectURI string, payload []byte) (s
 // AssetVersionMemberKey, sent only to a peer with archival-1 and
 // original-transfer-1); aa:post and aa:audience for a revision of a post
 // (#1608: the aa:post the delivery worker copied from the record's
-// capture, only under conversation-1, never the capture key itself).
+// capture, only under conversation-1, never the capture key itself);
+// aa:event for an aa:Provenance (#1577: the member the delivery worker
+// built from the origin's transfer event, ProvenanceEventMemberKey, sent
+// only to a peer with archival-1 and original-transfer-1).
 // Every other payload member (operator notes, local ids, titles kept for
 // notifications) stays local. A type
 // Federated refuses, a payload missing a required member, or a member
@@ -1147,7 +1151,7 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		// queued; a row queued earlier is closed here.
 		return nil, fmt.Errorf("%w: %w: %s is sent only with %s", ErrNotFederated, ErrProfileNotNegotiated, t, ProfileShareLifecycle1)
 	}
-	if (t == ActivityAAAssetVersion || ((t == ActivityDelete || t == ActivityUpdate) && objectKind == "asset")) &&
+	if (t == ActivityAAAssetVersion || t == ActivityAAProvenance || ((t == ActivityDelete || t == ActivityUpdate) && objectKind == "asset")) &&
 		(!has(ProfileArchival1) || !has(ProfileOriginalTransfer1)) {
 		// §16.3, as for the share types: never sent to a peer without
 		// both profiles, never stripped to fit one.
@@ -1209,6 +1213,14 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 	switch t {
 	case ActivityAAAssetVersion:
 		if err := copyAs(AssetVersionMemberKey, MemberArchivalAsset, true); err != nil {
+			return nil, err
+		}
+	case ActivityAAProvenance:
+		// #1577: the aa:event the delivery worker built from the origin's
+		// transfer event (ProvenanceEventMemberKey); the local record's own
+		// keys (the event, share and announcement ids, the tier, the bytes)
+		// are never projected.
+		if err := copyAs(ProvenanceEventMemberKey, MemberArchivalEvent, true); err != nil {
 			return nil, err
 		}
 	case ActivityLike:
@@ -1437,6 +1449,8 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		}
 	case ActivityAAAssetVersion:
 		_, err = ParseArchivalAsset(out[MemberArchivalAsset])
+	case ActivityAAProvenance:
+		_, err = ParseArchivalEvent(out[MemberArchivalEvent])
 	case ActivityDelete:
 		if objectKind == "asset" {
 			_, err = ParseArchivalTombstone(out[MemberArchivalTombstone])
@@ -1459,6 +1473,11 @@ const AssetVersionMemberKey = "asset"
 // asset Delete's built aa:tombstone member under before WireMembers
 // projects it (#1575). The stored local record never holds it.
 const AssetTombstoneMemberKey = "tombstone"
+
+// ProvenanceEventMemberKey is the payload key the delivery worker puts an
+// aa:Provenance's built aa:event member under before WireMembers projects
+// it (#1577). The stored local record never holds it.
+const ProvenanceEventMemberKey = "event"
 
 // MetadataCaptureKey is the local record key of a metadata Update's
 // captured snapshot (#1577, assetsend.RecordMetadataUpdate): the capture's

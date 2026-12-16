@@ -181,6 +181,10 @@ type Worker struct {
 	// assetsend.Source.MetadataUpdateMembers). Unwired, no metadata
 	// Update is sent.
 	assetMetadataUpdateMembers AssetMetadataUpdateMembersFunc
+	// assetProvenanceMember builds an aa:Provenance's aa:event at send time
+	// from the origin's transfer event (#1577, assetsend.Source.
+	// ProvenanceMember). Unwired, no aa:Provenance is sent.
+	assetProvenanceMember AssetVersionMemberFunc
 	// conversationMembers builds the conversation-1 members of one
 	// delivery (#1608, §16.8). nil sends every activity as before.
 	conversationMembers ConversationMembersFunc
@@ -259,6 +263,9 @@ func (w *Worker) SetAssetFlagUpdateMember(f AssetVersionMemberFunc) { w.assetFla
 // and error contract as AssetVersionMemberFunc. Boot wires
 // assetsend.Source.MetadataUpdateMembers.
 type AssetMetadataUpdateMembersFunc func(ctx context.Context, activityID, peerID uuid.UUID, objectURI string, payload []byte) (asset, metadata json.RawMessage, err error)
+
+// SetAssetProvenanceMember wires the aa:Provenance aa:event source (#1577).
+func (w *Worker) SetAssetProvenanceMember(f AssetVersionMemberFunc) { w.assetProvenanceMember = f }
 
 // SetAssetMetadataUpdateMembers wires the source of a metadata Update's
 // members (#1577).
@@ -1212,6 +1219,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	isAssetVersion := federation.ActivityType(activityType) == federation.ActivityAAAssetVersion
 	isAssetWithdrawal := federation.ActivityType(activityType) == federation.ActivityDelete && kind == "asset"
 	isAssetFlagUpdate := federation.ActivityType(activityType) == federation.ActivityUpdate && kind == "asset"
+	isAssetProvenance := federation.ActivityType(activityType) == federation.ActivityAAProvenance
 	// #1577: a local record holding a metadata capture (any value, even
 	// null or malformed) is a metadata Update. It is built by its own
 	// source or refused; it never falls back to a flags-only Update.
@@ -1244,6 +1252,31 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 				return nil, false, err
 			}
 			isAssetFlagUpdate = false
+		}
+	}
+	if isAssetProvenance {
+		// #1577: the aa:event is built now from the origin's transfer
+		// event, after every live check (assetsend.Source.ProvenanceMember),
+		// for this one peer; the local record never holds it.
+		if w.assetProvenanceMember == nil {
+			return nil, false, fmt.Errorf("%w: aa:Provenance: no member source wired", federation.ErrNotFederated)
+		}
+		member, err := w.assetProvenanceMember(ctx, activityID, peerID, env.Object, payload)
+		if err != nil {
+			return nil, false, err
+		}
+		local := map[string]json.RawMessage{}
+		if len(payload) > 0 {
+			if err := json.Unmarshal(payload, &local); err != nil {
+				return nil, false, fmt.Errorf("%w: aa:Provenance payload: %v", federation.ErrNotFederated, err)
+			}
+		}
+		if _, ok := local[federation.ProvenanceEventMemberKey]; ok {
+			return nil, false, fmt.Errorf("%w: aa:Provenance: the local record holds a built member", federation.ErrNotFederated)
+		}
+		local[federation.ProvenanceEventMemberKey] = member
+		if payload, err = json.Marshal(local); err != nil {
+			return nil, false, err
 		}
 	}
 	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate {
@@ -1375,9 +1408,9 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
-	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate {
+	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate || isAssetProvenance {
 		// The member names the envelope object and matches §17.2 (or
-		// §17.3), as the receiver will check (§17.1).
+		// §17.3, or §17.4), as the receiver will check (§17.1).
 		if err := federation.ValidateArchivalMembers(env, true); err != nil {
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}

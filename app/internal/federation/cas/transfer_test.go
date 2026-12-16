@@ -121,6 +121,13 @@ func TestCASTransfer_CompletedGETIsRecorded(t *testing.T) {
 	if m := fx.lastServed(t); m["transfer_event_id"] != e.id.String() || m["transfer_record_error"] != nil || m["copy_error"] != nil {
 		t.Fatalf("served audit %v", m)
 	}
+	// The obligation to tell the peer was written with the event, pending
+	// (migration 00136; deciding it is assetsend's).
+	var state string
+	if err := fx.pool.QueryRow(context.Background(), `SELECT state FROM federation_origin_provenance_work WHERE transfer_event_id = $1`, e.id).
+		Scan(&state); err != nil || state != "pending" {
+		t.Fatalf("the obligation: %q (%v)", state, err)
+	}
 	// Immutable.
 	if _, err := fx.pool.Exec(context.Background(), `UPDATE federation_origin_transfer_events SET bytes_sent = bytes_sent WHERE id = $1`, e.id); err == nil ||
 		!strings.Contains(err.Error(), "immutable") {
@@ -241,6 +248,11 @@ func TestCASTransfer_TheTableKeepsOnlyACompleteOriginalCopy(t *testing.T) {
 	}
 	if len(fx.events(t)) != 0 {
 		t.Fatal("an invalid event was kept")
+	}
+	var orphans int
+	if err := fx.pool.QueryRow(context.Background(), `SELECT count(*) FROM federation_origin_provenance_work w
+		JOIN federation_origin_transfer_events e ON e.id = w.transfer_event_id WHERE e.asset_id = $1`, fx.asset).Scan(&orphans); err != nil || orphans != 0 {
+		t.Fatalf("obligations without an event: %d (%v)", orphans, err)
 	}
 	if _, err := store.RecordOriginTransfer(context.Background(), ok); err != nil {
 		t.Fatalf("a complete copy: %v", err)

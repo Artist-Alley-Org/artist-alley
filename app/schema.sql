@@ -1684,6 +1684,23 @@ $$;
 
 
 --
+-- Name: federation_origin_provenance_work_decided(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_provenance_work_decided() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF OLD.state <> 'pending' THEN
+        RAISE EXCEPTION 'origin provenance work %: a decided row never changes (#1577)', OLD.transfer_event_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: federation_origin_transfer_events_immutable(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2950,7 +2967,7 @@ CREATE TABLE public.activities (
     source text DEFAULT 'local'::text NOT NULL,
     published_at timestamp with time zone DEFAULT now() NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT activities_activity_type_check CHECK ((activity_type = ANY (ARRAY['Create'::text, 'Update'::text, 'Delete'::text, 'Follow'::text, 'Accept'::text, 'Reject'::text, 'Undo'::text, 'Like'::text, 'Announce'::text, 'Block'::text, 'Add'::text, 'Remove'::text, 'aa:Share'::text, 'aa:Unshare'::text, 'aa:RevokeShare'::text, 'aa:Approve'::text, 'aa:RequestChanges'::text, 'aa:MarkReviewed'::text, 'aa:Annotation'::text, 'aa:WorkflowTransition'::text, 'aa:AssetVersion'::text, 'aa:Subscribe'::text, 'aa:Mention'::text]))),
+    CONSTRAINT activities_activity_type_check CHECK ((activity_type = ANY (ARRAY['Create'::text, 'Update'::text, 'Delete'::text, 'Follow'::text, 'Accept'::text, 'Reject'::text, 'Undo'::text, 'Like'::text, 'Announce'::text, 'Block'::text, 'Add'::text, 'Remove'::text, 'aa:Share'::text, 'aa:Unshare'::text, 'aa:RevokeShare'::text, 'aa:Approve'::text, 'aa:RequestChanges'::text, 'aa:MarkReviewed'::text, 'aa:Annotation'::text, 'aa:WorkflowTransition'::text, 'aa:AssetVersion'::text, 'aa:Subscribe'::text, 'aa:Mention'::text, 'aa:Provenance'::text]))),
     CONSTRAINT activities_object_kind_check CHECK (((object_kind IS NULL) OR (object_kind = ANY (ARRAY['post'::text, 'comment'::text, 'asset'::text, 'user'::text, 'collection'::text, 'workspace'::text, 'brand_kit'::text, 'message'::text, 'activity'::text])))),
     CONSTRAINT activities_source_check CHECK (((source = 'local'::text) OR (source ~~ 'https://%'::text)))
 );
@@ -4402,6 +4419,40 @@ COMMENT ON TABLE public.federation_metadata_work IS 'Durable local obligations t
 
 
 --
+-- Name: federation_origin_provenance_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_origin_provenance_work (
+    transfer_event_id uuid NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_reason text,
+    activity_id uuid,
+    reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp with time zone,
+    CONSTRAINT federation_origin_provenance_work_pkey PRIMARY KEY (transfer_event_id),
+    CONSTRAINT federation_origin_provenance_work_event_fkey FOREIGN KEY (transfer_event_id) REFERENCES public.federation_origin_transfer_events(id) ON DELETE CASCADE,
+    CONSTRAINT federation_origin_provenance_work_activity_key UNIQUE (activity_id),
+    CONSTRAINT federation_origin_provenance_work_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'recorded'::text, 'declined'::text]))),
+    CONSTRAINT federation_origin_provenance_work_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT federation_origin_provenance_work_decision_check CHECK (CASE state
+        WHEN 'pending'::text THEN ((decided_at IS NULL) AND (activity_id IS NULL) AND (reason IS NULL))
+        WHEN 'recorded'::text THEN ((decided_at IS NOT NULL) AND (activity_id IS NOT NULL) AND (reason IS NULL))
+        ELSE ((decided_at IS NOT NULL) AND (activity_id IS NULL) AND (reason IS NOT NULL) AND (reason <> ''::text))
+    END)
+);
+
+
+--
+-- Name: TABLE federation_origin_provenance_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_origin_provenance_work IS 'archival-1 origin (#1577, spec v1 §17.4, ADR 0101): the obligation to send one aa:Provenance for one origin transfer event, inserted with the event; pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send: the live peer, share, asset and announcement are checked again.';
+
+
+--
 -- Name: federation_origin_transfer_events; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4430,6 +4481,13 @@ CREATE TABLE public.federation_origin_transfer_events (
     CONSTRAINT federation_origin_transfer_events_signer_check CHECK (((signer_key_id <> ''::text) AND ((requester_actor_uri IS NULL) OR (requester_actor_uri <> ''::text)))),
     CONSTRAINT federation_origin_transfer_events_time_check CHECK ((completed_at >= started_at))
 );
+
+
+--
+-- Name: federation_origin_provenance_work_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_origin_provenance_work_due_idx ON public.federation_origin_provenance_work USING btree (next_attempt_at, transfer_event_id) WHERE (state = 'pending'::text);
 
 
 --
@@ -10690,6 +10748,13 @@ CREATE TRIGGER federation_metadata_share_changed AFTER INSERT OR DELETE OR UPDAT
 --
 
 CREATE TRIGGER federation_metadata_value_changed AFTER INSERT OR DELETE OR UPDATE ON public.asset_field_value FOR EACH ROW EXECUTE FUNCTION public.federation_metadata_value_changed();
+
+
+--
+-- Name: federation_origin_provenance_work federation_origin_provenance_work_decided_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_provenance_work_decided_trg BEFORE UPDATE ON public.federation_origin_provenance_work FOR EACH ROW EXECUTE FUNCTION public.federation_origin_provenance_work_decided();
 
 
 --
