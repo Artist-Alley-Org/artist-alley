@@ -51,6 +51,9 @@
 //
 // HEAD runs the same decision and answers with headers only.
 //
+// A GET whose whole body was written is kept as this instance's transfer
+// event (#1577, transfer.go), after the body; nothing else is.
+//
 // The grant is checked when the request starts. A revoke during a
 // transfer stops later requests; bytes already sent are not recalled.
 package cas
@@ -143,6 +146,12 @@ type Deps struct {
 	Audit     Auditor
 	Clock     func() time.Time
 	Logger    *slog.Logger
+	// Transfers keeps what a completed original GET sent (#1577,
+	// transfer.go). nil records nothing.
+	Transfers TransferRecorder
+	// TransferTimeout bounds one RecordOriginTransfer call; zero means
+	// TransferRecordTimeout (transfer.go).
+	TransferTimeout time.Duration
 }
 
 // Handler serves original files to paired peers.
@@ -155,6 +164,9 @@ func NewHandler(d Deps) *Handler {
 	}
 	if d.Clock == nil {
 		d.Clock = time.Now
+	}
+	if d.TransferTimeout <= 0 {
+		d.TransferTimeout = TransferRecordTimeout
 	}
 	return &Handler{d: d}
 }
@@ -265,7 +277,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	meta["share_id"] = dec.Share.ID.String()
 
-	h.serveObject(ctx, w, r, "original file not served", hash, size, false, meta)
+	// #1577: a GET that wrote the whole body is recorded, after it, with the
+	// facts of this decision. Never on HEAD, a refusal, an unavailable object
+	// or a short copy (serve calls done only for a complete GET).
+	started := h.d.Clock()
+	done := func(sent int64) {
+		if h.d.Transfers == nil {
+			return
+		}
+		// The writer accepted every byte, so the record may finish after the
+		// request is canceled, but never for longer than TransferTimeout:
+		// the handler has not returned, and the final buffered bytes wait
+		// for it. A timeout is a record failure like any other.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.d.TransferTimeout)
+		id, err := h.d.Transfers.RecordOriginTransfer(rctx, OriginTransfer{
+			AssetID: assetID, OwnerUserRef: dec.OwnerUserRef, PeerID: s.peer.ID, ShareID: dec.Share.ID,
+			SignerKeyID: s.keyID, RequesterActorURI: s.actorURI, ByteClass: ClassOriginal,
+			SHA256: hash, Size: size, BytesSent: sent, StartedAt: started, CompletedAt: h.d.Clock(),
+		})
+		cancel()
+		if err != nil {
+			// The body is already written; the response cannot change.
+			meta["transfer_record_error"] = err.Error()
+			h.logErr(ctx, "federation.cas.transfer.unrecorded", err)
+			return
+		}
+		meta["transfer_event_id"] = id.String()
+	}
+	h.serve(ctx, w, r, "original file not served", hash, size, false, meta, done)
 }
 
 // preflightBytes bounds serveObject's read before the status is committed.
@@ -283,7 +322,16 @@ const preflightBytes = 32 << 10
 // in a bare EOF, is recorded in the served audit with the bytes actually sent
 // and a copy_error. Shared by the original route (no preflight) and the
 // access-copy route (preflight); message is the route's fixed error text.
+// The access-copy route records no transfer event.
 func (h *Handler) serveObject(ctx context.Context, w http.ResponseWriter, r *http.Request, message, hash string, size int64, preflight bool, meta map[string]any) {
+	h.serve(ctx, w, r, message, hash, size, preflight, meta, nil)
+}
+
+// serve is serveObject with done, which, when set, runs only after a GET
+// wrote every byte (no copy error, sent == size) and before the served
+// audit, so what it adds to meta is in that row. It never runs on HEAD, on
+// an unavailable object or on a short or failed copy.
+func (h *Handler) serve(ctx context.Context, w http.ResponseWriter, r *http.Request, message, hash string, size int64, preflight bool, meta map[string]any, done func(sent int64)) {
 	unavailable := func() {
 		w.Header().Del("Content-Length")
 		w.Header().Del("Repr-Digest")
@@ -338,6 +386,8 @@ func (h *Handler) serveObject(ctx context.Context, w http.ResponseWriter, r *htt
 		meta["copy_error"] = copyErr.Error()
 	case sent < size:
 		meta["copy_error"] = fmt.Sprintf("short copy: %d of %d bytes", sent, size)
+	case done != nil:
+		done(sent)
 	}
 	h.audit(ctx, audit.EventFederationCASServed, meta)
 }

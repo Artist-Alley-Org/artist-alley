@@ -128,6 +128,11 @@ type fixture struct {
 	hash      string
 	body      []byte
 	limiter   *inbox.PeerRateLimiter
+	// bytes wraps the real storage service (hookBytes, access_test.go), and
+	// transfers keeps each completed original GET in the real table
+	// (#1577, transfer_test.go).
+	bytes     *hookBytes
+	transfers *recordingTransfers
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -169,13 +174,16 @@ func newFixture(t *testing.T) *fixture {
 	fx.asset = fx.addAsset("public", fx.hash)
 
 	fx.limiter = inbox.NewPeerRateLimiter(1000, 1000)
+	fx.bytes = &hookBytes{inner: svc}
+	fx.transfers = &recordingTransfers{store: cas.OriginTransferEvents{DB: pool}}
 	h := cas.NewHandler(cas.Deps{
 		Lookup:    dbPeerLookup{pool: pool},
 		ActorKeys: actorKeys{fx.aliceURI: pub},
 		Policy:    fx.reg,
-		Bytes:     svc,
+		Bytes:     fx.bytes,
 		Limiter:   fx.limiter,
 		Audit:     audit.NewRecorder(pool, logger),
+		Transfers: fx.transfers,
 	})
 	r := chi.NewRouter()
 	h.Mount(r)

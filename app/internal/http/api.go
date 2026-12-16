@@ -1651,6 +1651,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		Bytes:     storageSvc,
 		Audit:     auditRec,
 		Logger:    logger,
+		// #1577: a completed original GET is kept as this instance's
+		// transfer event (federation_origin_transfer_events).
+		Transfers: cas.OriginTransferEvents{DB: pool},
 	})
 	// #72 receiver, called by the #1574 asset worker below. Every fetch
 	// and reuse is authorised against the inbound grant record (#1571),

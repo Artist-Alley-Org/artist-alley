@@ -451,6 +451,10 @@ var nonReferenceKindColumns = map[string]string{
 	// token, not a reference; the row cascades with its received record and
 	// its peer.
 	"federation_received_asset_provenance.event_type": "PREMIS event type token (sender claim); cascades with its received record and peer",
+	// #1577: this instance's own record of a completed original transfer to
+	// a peer: a PREMIS event token ('transfer'), not a reference; its asset,
+	// owner, peer and share are cascading FKs.
+	"federation_origin_transfer_events.event_type": "PREMIS event type token ('transfer'); asset, owner, peer and share are cascading FKs",
 	// #1608 (00123, 00129): what a sealed inbox row's receipt evidence is
 	// about (share / revision / retraction / comment) and the kind of a
 	// sealed comment's identity ('comment'): constrained discriminators,

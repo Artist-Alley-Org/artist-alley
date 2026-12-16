@@ -772,6 +772,25 @@ type FederationMetadataWork struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
+// archival-1 origin (#1577, spec v1 §17.4, ADR 0101): one immutable row per completed signed GET of the original file route, written after the whole body was copied: the asset (the row goes with it), snapshots of its owner, the peer and the share the CAS decision allowed (no foreign key: history, not a live permission), the signer, the validated hash and size, and the bytes written. This instance's own transfer record, not proof of receipt or fixity; nothing sends it yet.
+type FederationOriginTransferEvent struct {
+	ID                pgtype.UUID        `json:"id"`
+	EventType         string             `json:"event_type"`
+	AssetID           pgtype.UUID        `json:"asset_id"`
+	OwnerUserRef      int64              `json:"owner_user_ref"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ShareID           pgtype.UUID        `json:"share_id"`
+	SignerKeyID       string             `json:"signer_key_id"`
+	RequesterActorUri *string            `json:"requester_actor_uri"`
+	ByteClass         string             `json:"byte_class"`
+	ObjectHash        string             `json:"object_hash"`
+	SizeBytes         int64              `json:"size_bytes"`
+	BytesSent         int64              `json:"bytes_sent"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	RecordedAt        pgtype.Timestamptz `json:"recorded_at"`
+}
+
 // Per-recipient outbound queue. Derived from activities ledger via the dispatcher (Phase 1.22.D-b). Idempotent on (activity_id, peer_id, target_user_url) so the dispatcher is re-runnable. Sender-side emission refusal for restricted/embargo content (until 1.22.I ships X25519) is enforced at the dispatcher; refused activities never get an outbox row, they emit federation.emission.skipped audit instead.
 type FederationOutbox struct {
 	ID                 pgtype.UUID        `json:"id"`

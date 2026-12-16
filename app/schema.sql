@@ -1684,6 +1684,20 @@ $$;
 
 
 --
+-- Name: federation_origin_transfer_events_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_transfer_events_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'origin transfer event %: an event is immutable (#1577)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
 -- Name: federation_outbox_dispatch_notify(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -4385,6 +4399,51 @@ CREATE TABLE public.federation_metadata_work (
 --
 
 COMMENT ON TABLE public.federation_metadata_work IS 'Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): ''asset'' rows (send asset_id''s current metadata to its peers, from peer_cursor on) and ''all'' rows (add an ''asset'' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.';
+
+
+--
+-- Name: federation_origin_transfer_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_origin_transfer_events (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    event_type text DEFAULT 'transfer'::text NOT NULL,
+    asset_id uuid NOT NULL,
+    owner_user_ref bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    share_id uuid NOT NULL,
+    signer_key_id text NOT NULL,
+    requester_actor_uri text,
+    byte_class text NOT NULL,
+    object_hash text NOT NULL,
+    size_bytes bigint NOT NULL,
+    bytes_sent bigint NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    completed_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_origin_transfer_events_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_origin_transfer_events_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_origin_transfer_events_event_type_check CHECK ((event_type = 'transfer'::text)),
+    CONSTRAINT federation_origin_transfer_events_byte_class_check CHECK ((byte_class = 'original'::text)),
+    CONSTRAINT federation_origin_transfer_events_hash_check CHECK ((object_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_origin_transfer_events_size_check CHECK (((size_bytes >= 0) AND (bytes_sent = size_bytes))),
+    CONSTRAINT federation_origin_transfer_events_signer_check CHECK (((signer_key_id <> ''::text) AND ((requester_actor_uri IS NULL) OR (requester_actor_uri <> ''::text)))),
+    CONSTRAINT federation_origin_transfer_events_time_check CHECK ((completed_at >= started_at))
+);
+
+
+--
+-- Name: federation_origin_transfer_events_asset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_origin_transfer_events_asset_idx ON public.federation_origin_transfer_events USING btree (asset_id, completed_at);
+
+
+--
+-- Name: TABLE federation_origin_transfer_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_origin_transfer_events IS 'archival-1 origin (#1577, spec v1 §17.4, ADR 0101): one immutable row per completed signed GET of the original file route, written after the whole body was copied: the asset (the row goes with it), snapshots of its owner, the peer and the share the CAS decision allowed (no foreign key: history, not a live permission), the signer, the validated hash and size, and the bytes written. This instance''s own transfer record, not proof of receipt or fixity; nothing sends it yet.';
 
 
 --
@@ -10631,6 +10690,13 @@ CREATE TRIGGER federation_metadata_share_changed AFTER INSERT OR DELETE OR UPDAT
 --
 
 CREATE TRIGGER federation_metadata_value_changed AFTER INSERT OR DELETE OR UPDATE ON public.asset_field_value FOR EACH ROW EXECUTE FUNCTION public.federation_metadata_value_changed();
+
+
+--
+-- Name: federation_origin_transfer_events federation_origin_transfer_events_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_transfer_events_immutable_trg BEFORE UPDATE ON public.federation_origin_transfer_events FOR EACH ROW EXECUTE FUNCTION public.federation_origin_transfer_events_immutable();
 
 
 --
