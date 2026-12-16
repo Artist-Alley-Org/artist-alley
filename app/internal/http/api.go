@@ -3725,6 +3725,24 @@ func (s *apiServer) CreateReceivedAssetComment(ctx context.Context, req openapi.
 	return s.receivedAssets.CreateReceivedAssetComment(ctx, req)
 }
 
+// #1578: the caller's own annotations of received assets, one of them, its
+// revision and its withdrawal (receivedassets own_annotation_http.go).
+func (s *apiServer) ListOwnReceivedAssetAnnotations(ctx context.Context, req openapi.ListOwnReceivedAssetAnnotationsRequestObject) (openapi.ListOwnReceivedAssetAnnotationsResponseObject, error) {
+	return s.receivedAssets.ListOwnReceivedAssetAnnotations(ctx, req)
+}
+
+func (s *apiServer) GetOwnReceivedAssetAnnotation(ctx context.Context, req openapi.GetOwnReceivedAssetAnnotationRequestObject) (openapi.GetOwnReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.GetOwnReceivedAssetAnnotation(ctx, req)
+}
+
+func (s *apiServer) ReviseOwnReceivedAssetAnnotation(ctx context.Context, req openapi.ReviseOwnReceivedAssetAnnotationRequestObject) (openapi.ReviseOwnReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.ReviseOwnReceivedAssetAnnotation(ctx, req)
+}
+
+func (s *apiServer) WithdrawOwnReceivedAssetAnnotation(ctx context.Context, req openapi.WithdrawOwnReceivedAssetAnnotationRequestObject) (openapi.WithdrawOwnReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.WithdrawOwnReceivedAssetAnnotation(ctx, req)
+}
+
 // #1608: the caller's own comments on received assets, and the retraction
 // of one (receivedassets own_comment.go).
 func (s *apiServer) ListOwnReceivedAssetComments(ctx context.Context, req openapi.ListOwnReceivedAssetCommentsRequestObject) (openapi.ListOwnReceivedAssetCommentsResponseObject, error) {

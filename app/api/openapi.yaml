@@ -1901,6 +1901,213 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /federation/received-asset-contributions/annotations:
+    get:
+      operationId: listOwnReceivedAssetAnnotations
+      summary: My own annotations of received assets that are not withdrawn (#1578, proposed)
+      description: |
+        The caller's own canvas annotations of assets other studios shared
+        here, as `createReceivedAssetAnnotation` recorded them, that are not
+        withdrawn on this instance, so the caller can revise one with
+        `reviseOwnReceivedAssetAnnotation` or withdraw it with
+        `withdrawOwnReceivedAssetAnnotation`. This is the author's own list of
+        contributions, not access to the assets: it is answered from the
+        caller's own recorded activities alone (an annotation whose create was
+        recorded by this exact local user under this instance's own actor for
+        that user, with no change of its own), whether or not the received
+        record is still viewable, its share is still live or its peer is still
+        connected. A withdrawn annotation is not listed.
+
+        Each item is the annotation's own text and selection as the caller
+        last recorded them (the newest recorded revision, else the create),
+        its local revision number, and two facts read now from the caller's
+        own access, never stored: `received_asset_id`, the received record it
+        was made on, only while the caller can still view that record; and
+        `can_revise`, whether a revision would be recorded now (the checks of
+        `reviseOwnReceivedAssetAnnotation`, read in a read-only snapshot),
+        with `original_size` only then, only when the verified original was
+        measured, and only while the caller may receive that original (the
+        rule of `downloadReceivedAssetOriginal`). No studio, peer, actor, recipient, grant, asset URI or other
+        user's contribution is returned. Recorded is a local fact: nothing
+        here says whether a revision was sent, delivered or accepted.
+
+        Newest first by `recorded_at` (when the create was recorded), then
+        `id`; the order is stable. Cursor-paginated: when more remain,
+        `next_cursor` is set; pass it as `cursor` for the older entries. Needs
+        no capability beyond being signed in. Every answer, refusals included,
+        is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own annotations of received assets that are not withdrawn, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotationList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-asset-contributions/annotations/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own annotation records (its create), as `listOwnReceivedAssetAnnotations` returns it. It is not a received asset id.
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getOwnReceivedAssetAnnotation
+      summary: One of my own annotations of a received asset, as I last recorded it (#1578, proposed)
+      description: |
+        The caller's own annotation record `id`, shaped as an item of
+        `listOwnReceivedAssetAnnotations`, read in one read-only snapshot. A
+        withdrawn annotation answers only its id, when it was recorded, its
+        local revision and `withdrawn`: never its text or selection, a
+        received record or an edit. Every signed-in request whose `id` is not
+        the caller's own annotation record answers the same 404, which says
+        nothing about the record. It records nothing. Needs no capability
+        beyond being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The caller's own annotation as last recorded on this instance.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotation" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: reviseOwnReceivedAssetAnnotation
+      summary: Revise one of my own annotations of a received asset by its record id (#1578, proposed)
+      description: |
+        Records the caller's revision of their own annotation record `id`:
+        a new `aa:Annotation` carrying the whole new annotation and the
+        `aa:annotationChange` (spec v1 §17.5) that names the original create,
+        with the next local revision number, bound entirely to that create as
+        recorded (the received record, the asset on its studio, the studio,
+        the recipient and the exact media). Nothing about the target comes
+        from the request.
+
+        `expected_revision` is the revision the caller last read (1 is the
+        create). When another revision or the withdrawal was recorded since,
+        the answer is 409 and nothing is recorded: read the annotation again
+        and revise the current revision. Concurrent revisions of one
+        annotation are decided one at a time and never take the same number.
+
+        A revision adds content, so it needs what a new annotation needs
+        now, in the recording transaction: the record (the one the create was
+        made on, never a newer version) viewable by the caller, a live direct
+        grant of the asset at `annotate` scope or above, the peer enabled,
+        connected and with archival-1, the record's media still exactly the
+        create's, and mature content only for a viewer who may see it; and,
+        before anything is recorded, the two transport facts this instance
+        knows (it can seal deliveries, the record's peer advertises
+        end-to-end encryption). A rectangle must lie inside this instance's
+        measurement of the verified original (400 otherwise). The rectangle
+        belongs to the original: while the caller may not receive the
+        original, a revision must keep the rectangle already recorded (or
+        the whole image) exactly, and any other `region`, including none in
+        place of one, is refused with 400 and nothing is recorded. Every
+        signed-in request whose `id` is not the caller's own annotation
+        record, is withdrawn or may not be revised now answers the same 404
+        and records nothing.
+
+        A 202 says only that the revision is recorded on this instance for
+        asynchronous dispatch: it is sealed to the create's recipient or not
+        sent, and the delivery worker checks it again before every attempt;
+        sending, delivery and acceptance are not implied. Requires the
+        `posts.comment` capability; `system.admin` also passes that check and
+        no other. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotationRevision" }
+      responses:
+        "202":
+          description: The revision is recorded on this instance as the caller's activity, for asynchronous dispatch. Sending, delivery and acceptance are not implied.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotationRevised" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+    delete:
+      operationId: withdrawOwnReceivedAssetAnnotation
+      summary: Withdraw one of my own annotations of a received asset by its record id (#1578, proposed)
+      description: |
+        Records the withdrawal of the caller's own annotation record `id`: a
+        new `aa:Annotation` carrying the create's media and an
+        `aa:annotationChange` of operation `withdraw` naming that create, and
+        no text, bound to the create as recorded. It needs no grant, no
+        viewable record, no current media and no capability beyond being
+        signed in, so the author can withdraw after the share has ended or the
+        record was superseded or withdrawn. Once recorded, no revision of the
+        annotation is recorded or sent, and nothing of it still queued is sent
+        after it.
+
+        Uniform and repeat-safe: every signed-in request answers 204 with no
+        content, whether the withdrawal was recorded now, was recorded
+        before, or the `id` is not the caller's own annotation record, and
+        only the first records anything. The 204 acknowledges the request on
+        this instance; delivery is asynchronous and not implied. Every answer
+        is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own annotation record, if it was one, is withdrawn on this instance and its withdrawal recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /federation/received-asset-contributions/comments:
     get:
       operationId: listOwnReceivedAssetComments
@@ -24547,6 +24754,59 @@ components:
       properties:
         id: { type: string, format: uuid, description: "The comment record's id, for `retractOwnReceivedPostComment`. Not a received post id." }
         recorded_at: { type: string, format: date-time }
+
+    OwnReceivedAssetAnnotation:
+      type: object
+      description: One of the caller's own annotations of a received asset, as the caller last recorded it on this instance (#1578, proposed). No studio, peer, actor, recipient, grant or asset URI.
+      required: [id, recorded_at, revision, withdrawn, can_revise]
+      properties:
+        id: { type: string, format: uuid, description: "The annotation record's id (its create), for the operations on `/federation/received-asset-contributions/annotations/{id}`. Not a received asset id." }
+        recorded_at: { type: string, format: date-time, description: When the create was recorded. }
+        revision: { type: integer, format: int64, minimum: 1, description: "The newest revision recorded on this instance (1 is the create). A local fact: not whether it was sent or accepted." }
+        withdrawn: { type: boolean, description: "True once the withdrawal is recorded on this instance. A withdrawn annotation has no text, selection, received record or edit." }
+        body: { type: string, description: The text as last recorded. Absent once withdrawn. }
+        motivation: { type: string, description: "The W3C motivation as last recorded: commenting, highlighting, describing or tagging. Absent once withdrawn." }
+        language: { type: string, description: "The BCP 47 tag as last recorded, when one was given." }
+        region:
+          $ref: "#/components/schemas/ReceivedAssetAnnotationRegion"
+        received_asset_id: { type: string, format: uuid, description: "The received record the annotation was made on, only while the caller can still view it and the annotation is not withdrawn." }
+        can_revise: { type: boolean, description: "Whether a revision would be recorded now (read in a read-only snapshot; the revision checks again)." }
+        original_size:
+          $ref: "#/components/schemas/OwnReceivedAssetAnnotationOriginalSize"
+
+    OwnReceivedAssetAnnotationOriginalSize:
+      type: object
+      description: The verified original's measured size in pixels, given only while a revision is possible and the caller may receive that original, for a rectangle inside it.
+      required: [width, height]
+      properties:
+        width: { type: integer, format: int32, minimum: 1 }
+        height: { type: integer, format: int32, minimum: 1 }
+
+    OwnReceivedAssetAnnotationList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedAssetAnnotation" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedAssetAnnotationRevision:
+      type: object
+      required: [expected_revision, annotation]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1, description: "The revision the caller last read (1 is the create)." }
+        annotation:
+          $ref: "#/components/schemas/ReceivedAssetAnnotationCreate"
+
+    OwnReceivedAssetAnnotationRevised:
+      type: object
+      description: A revision recorded on this instance for asynchronous dispatch. Sending, delivery and acceptance are not implied.
+      required: [id, revision, activity_uri]
+      properties:
+        id: { type: string, format: uuid }
+        revision: { type: integer, format: int64, minimum: 2 }
+        activity_uri: { type: string, description: "The id of the recorded revision, stable across delivery attempts." }
 
     OwnReceivedAssetComment:
       type: object

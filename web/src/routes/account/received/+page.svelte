@@ -152,7 +152,7 @@
 <header class="mb-6">
   <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
     <h2 class="text-2xl font-semibold">{t('account.received.title')}</h2>
-    <!-- The caller's own likes and comments on received assets, each withdrawable even after an asset is gone from this list. -->
+    <!-- The caller's own likes, comments and annotations on received assets, each withdrawable even after an asset is gone from this list. -->
     <div class="flex flex-wrap gap-2">
       <a
         href="/account/received/my-likes"
@@ -167,6 +167,13 @@
         data-testid="received-my-comments-link"
       >
         {t('account.received_posts.my_comments_link')}
+      </a>
+      <a
+        href="/account/received/my-annotations"
+        class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+        data-testid="received-my-annotations-link"
+      >
+        {t('account.received.my_annotations_link')}
       </a>
     </div>
   </div>

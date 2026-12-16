@@ -68,31 +68,9 @@ func (h *Handler) CreateReceivedAssetAnnotation(ctx context.Context, req openapi
 	if req.Body == nil {
 		return annotationBadRequest("missing body"), nil
 	}
-	text := strings.TrimSpace(req.Body.Body)
-	if text == "" {
-		return annotationBadRequest("body is required"), nil
-	}
-	if len(text) > maxAnnotationBytes {
-		return annotationBadRequest("body is too long"), nil
-	}
-	in := AnnotationInput{Text: text}
-	if m := req.Body.Motivation; m != nil {
-		if !m.Valid() {
-			return annotationBadRequest("unknown motivation"), nil
-		}
-		in.Motivation = string(*m)
-	}
-	if l := req.Body.Language; l != nil {
-		if !annotationLanguage.MatchString(*l) || len(*l) > 35 {
-			return annotationBadRequest("language must be a BCP 47 tag"), nil
-		}
-		in.Language = *l
-	}
-	if r := req.Body.Region; r != nil {
-		if r.X < 0 || r.Y < 0 || r.W < 1 || r.H < 1 {
-			return annotationBadRequest("region needs non-negative x and y and a positive w and h"), nil
-		}
-		in.Region = &AnnotationRegion{X: r.X, Y: r.Y, W: r.W, H: r.H}
+	in, msg := annotationInputFrom(*req.Body)
+	if msg != "" {
+		return annotationBadRequest(msg), nil
 	}
 	id := uuid.UUID(req.Id)
 	ready, err := h.sealedRouteReady(ctx, id)
@@ -119,6 +97,42 @@ func (h *Handler) CreateReceivedAssetAnnotation(ctx context.Context, req openapi
 		Body:    openapi.ReceivedAssetAnnotationRecorded{ReceivedAssetId: id, ActivityUri: uri, Status: openapi.Recorded},
 		Headers: openapi.CreateReceivedAssetAnnotation202ResponseHeaders{CacheControl: noStore()},
 	}, nil
+}
+
+// annotationInputFrom validates a request's annotation, as the create and
+// the author's revision (own_annotation_http.go) both take it: the text
+// trimmed, then 1 to 4096 bytes of UTF-8; a known motivation; a BCP 47
+// language tag of at most 35 characters; a rectangle with non-negative
+// offsets and a positive size. msg is the 400 text of the first fault, ""
+// when there is none.
+func annotationInputFrom(body openapi.ReceivedAssetAnnotationCreate) (in AnnotationInput, msg string) {
+	text := strings.TrimSpace(body.Body)
+	if text == "" {
+		return AnnotationInput{}, "body is required"
+	}
+	if len(text) > maxAnnotationBytes {
+		return AnnotationInput{}, "body is too long"
+	}
+	in = AnnotationInput{Text: text}
+	if m := body.Motivation; m != nil {
+		if !m.Valid() {
+			return AnnotationInput{}, "unknown motivation"
+		}
+		in.Motivation = string(*m)
+	}
+	if l := body.Language; l != nil {
+		if !annotationLanguage.MatchString(*l) || len(*l) > 35 {
+			return AnnotationInput{}, "language must be a BCP 47 tag"
+		}
+		in.Language = *l
+	}
+	if r := body.Region; r != nil {
+		if r.X < 0 || r.Y < 0 || r.W < 1 || r.H < 1 {
+			return AnnotationInput{}, "region needs non-negative x and y and a positive w and h"
+		}
+		in.Region = &AnnotationRegion{X: r.X, Y: r.Y, W: r.W, H: r.H}
+	}
+	return in, ""
 }
 
 // annotationInvalidMessage is the 400 text for a refusal of the request

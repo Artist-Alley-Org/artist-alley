@@ -1300,6 +1300,26 @@ func (*PanicShim) GetFederationPeersVisible(context.Context, openapi.GetFederati
 	panic("PanicShim: GetFederationPeersVisible called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// ListOwnReceivedAssetAnnotations panics by default; test shims override.
+func (*PanicShim) ListOwnReceivedAssetAnnotations(context.Context, openapi.ListOwnReceivedAssetAnnotationsRequestObject) (openapi.ListOwnReceivedAssetAnnotationsResponseObject, error) {
+	panic("PanicShim: ListOwnReceivedAssetAnnotations called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// WithdrawOwnReceivedAssetAnnotation panics by default; test shims override.
+func (*PanicShim) WithdrawOwnReceivedAssetAnnotation(context.Context, openapi.WithdrawOwnReceivedAssetAnnotationRequestObject) (openapi.WithdrawOwnReceivedAssetAnnotationResponseObject, error) {
+	panic("PanicShim: WithdrawOwnReceivedAssetAnnotation called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetOwnReceivedAssetAnnotation panics by default; test shims override.
+func (*PanicShim) GetOwnReceivedAssetAnnotation(context.Context, openapi.GetOwnReceivedAssetAnnotationRequestObject) (openapi.GetOwnReceivedAssetAnnotationResponseObject, error) {
+	panic("PanicShim: GetOwnReceivedAssetAnnotation called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// ReviseOwnReceivedAssetAnnotation panics by default; test shims override.
+func (*PanicShim) ReviseOwnReceivedAssetAnnotation(context.Context, openapi.ReviseOwnReceivedAssetAnnotationRequestObject) (openapi.ReviseOwnReceivedAssetAnnotationResponseObject, error) {
+	panic("PanicShim: ReviseOwnReceivedAssetAnnotation called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListOwnReceivedAssetComments panics by default; test shims override.
 func (*PanicShim) ListOwnReceivedAssetComments(context.Context, openapi.ListOwnReceivedAssetCommentsRequestObject) (openapi.ListOwnReceivedAssetCommentsResponseObject, error) {
 	panic("PanicShim: ListOwnReceivedAssetComments called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

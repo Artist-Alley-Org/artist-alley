@@ -32,7 +32,13 @@
 //   - after the share ends, or the record is superseded on B, a revision is
 //     refused on B and the author's withdrawal is still delivered and hides
 //     the annotation on A;
-//   - every delivery that reaches A is sealed to the owner.
+//   - every delivery that reaches A is sealed to the owner;
+//   - the author's own routes over B's normal HTTP API (#1578): the private
+//     list and one annotation, a revision with the expected revision (a
+//     stale one answers 409 and records nothing), another user denied, a
+//     withdrawal after the share ended (repeat-safe), every answer no-store,
+//     A's manifest following under the same item id, and the author's
+//     comments and likes lists unchanged.
 //
 // Test-only, labelled where installed: archival-1 advertised for the gate
 // (archivalGate); the TEST-ONLY key bootstrap of the comment gate; A's inbox
@@ -73,8 +79,8 @@ func TestTwoStack_ReceivedAssetAnnotationLifecycleSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	ownerOnA := c.a.url + "/users/" + ownerName
-	annRef, annURI, _ := userOnB(t, c, "lca", true)
-	beaRef, beaURI, _ := userOnB(t, c, "lcb", true)
+	annRef, annURI, annTok := userOnB(t, c, "lca", true)
+	beaRef, beaURI, beaTok := userOnB(t, c, "lcb", true)
 	// TEST-ONLY key bootstrap, as the comment gate's.
 	cacheRemoteKey(t, c.b, g.peerAonB, ownerOnA, encKey(t, c.a, c.a.admin))
 	cacheRemoteKey(t, c.a, g.peerBonA, annURI, encKey(t, c.b, annRef))
@@ -580,5 +586,127 @@ func TestTwoStack_ReceivedAssetAnnotationLifecycleSender(t *testing.T) {
 		if ids, _ := shown(o2); len(ids) != 0 {
 			t.Fatalf("after the withdrawal A shows %v", ids)
 		}
+	})
+	t.Run("the author's own annotation routes over B's HTTP API", func(t *testing.T) {
+		o, id, share := receive()
+		const contributions = "/federation/received-asset-contributions/annotations"
+		call := func(what, tok, method, path string, body any, want int) []byte {
+			t.Helper()
+			st, raw, cc := onBAs(t, c, tok, method, path, body)
+			if st != want || cc != "no-store" {
+				t.Fatalf("%s: %d (Cache-Control %q) %s, want %d no-store", what, st, cc, raw, want)
+			}
+			return raw
+		}
+		type ownItem struct {
+			ID              string  `json:"id"`
+			Revision        int64   `json:"revision"`
+			Withdrawn       bool    `json:"withdrawn"`
+			Body            *string `json:"body"`
+			CanRevise       bool    `json:"can_revise"`
+			ReceivedAssetID *string `json:"received_asset_id"`
+		}
+		raw := call("the create", annTok, http.MethodPost, "/federation/received-assets/"+id+"/annotations", map[string]any{"body": "lc-http-one-1578"}, http.StatusAccepted)
+		var created struct {
+			ActivityURI string `json:"activity_uri"`
+		}
+		if err := json.Unmarshal(raw, &created); err != nil {
+			t.Fatal(err)
+		}
+		create := created.ActivityURI
+		delivered(create, "processed")
+		ids, _ := shown(o)
+		if len(ids) != 1 {
+			t.Fatalf("after the create A shows %v", ids)
+		}
+		item := ids[0]
+
+		var list struct {
+			Items []ownItem `json:"items"`
+		}
+		if err := json.Unmarshal(call("the list", annTok, http.MethodGet, contributions, nil, http.StatusOK), &list); err != nil {
+			t.Fatal(err)
+		}
+		var mine ownItem
+		for _, it := range list.Items {
+			if it.Body != nil && *it.Body == "lc-http-one-1578" {
+				mine = it
+			}
+		}
+		if mine.ID == "" || mine.Revision != 1 || !mine.CanRevise || mine.ReceivedAssetID == nil || *mine.ReceivedAssetID != id {
+			t.Fatalf("the list: %+v", list.Items)
+		}
+		one := contributions + "/" + mine.ID
+
+		// Another user: denied, and nothing recorded.
+		before := annotationsOnB()
+		call("another user's read", beaTok, http.MethodGet, one, nil, http.StatusNotFound)
+		call("another user's revision", beaTok, http.MethodPatch, one, map[string]any{"expected_revision": 1, "annotation": map[string]any{"body": "not yours"}}, http.StatusNotFound)
+		call("another user's withdrawal", beaTok, http.MethodDelete, one, nil, http.StatusNoContent)
+		if n := annotationsOnB(); n != before {
+			t.Fatalf("another user's requests recorded %d", n-before)
+		}
+
+		raw = call("the revision", annTok, http.MethodPatch, one, map[string]any{"expected_revision": 1, "annotation": map[string]any{"body": "lc-http-two-1578"}}, http.StatusAccepted)
+		var revised struct {
+			Revision    int64  `json:"revision"`
+			ActivityURI string `json:"activity_uri"`
+		}
+		if err := json.Unmarshal(raw, &revised); err != nil || revised.Revision != 2 {
+			t.Fatalf("the revision answered %s", raw)
+		}
+		delivered(revised.ActivityURI, "processed")
+		if ids, values := shown(o); len(ids) != 1 || ids[0] != item || values[0] != "lc-http-two-1578" {
+			t.Fatalf("after the revision A shows %v %v, want %s", ids, values, item)
+		}
+		before = annotationsOnB()
+		call("a stale revision", annTok, http.MethodPatch, one, map[string]any{"expected_revision": 1, "annotation": map[string]any{"body": "lc-http-stale"}}, http.StatusConflict)
+		if n := annotationsOnB(); n != before {
+			t.Fatalf("a stale revision recorded %d", n-before)
+		}
+
+		// The share ends: no revision; the withdrawal still goes and hides it on A.
+		g.revoke(share)
+		eventually(t, "B ends the grant", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND object_uri = $2 AND state = 'live'`,
+				g.peerAonB, c.a.url+"/assets/"+o.asset.String()) == 0
+		})
+		call("a revision after the share ended", annTok, http.MethodPatch, one, map[string]any{"expected_revision": 2, "annotation": map[string]any{"body": "lc-http-late"}}, http.StatusNotFound)
+		var after ownItem
+		if err := json.Unmarshal(call("the read after the share ended", annTok, http.MethodGet, one, nil, http.StatusOK), &after); err != nil ||
+			after.CanRevise || after.ReceivedAssetID != nil || after.Body == nil || *after.Body != "lc-http-two-1578" {
+			t.Fatalf("after the share ended: %+v", after)
+		}
+		call("the withdrawal", annTok, http.MethodDelete, one, nil, http.StatusNoContent)
+		var w string
+		if err := c.b.pool.QueryRow(ctx, `SELECT activity_uri FROM activities WHERE actor_user_ref = $1
+			 AND payload->'canvas_annotation_change'->>'create' = $2 AND payload->'canvas_annotation_change'->>'operation' = 'withdraw'`, annRef, create).Scan(&w); err != nil {
+			t.Fatal(err)
+		}
+		delivered(w, "processed")
+		if ids, _ := shown(o); len(ids) != 0 {
+			t.Fatalf("after the withdrawal A shows %v", ids)
+		}
+		before = annotationsOnB()
+		call("the withdrawal again", annTok, http.MethodDelete, one, nil, http.StatusNoContent)
+		if n := annotationsOnB(); n != before {
+			t.Fatalf("withdrawing again recorded %d", n-before)
+		}
+		raw = call("the withdrawn read", annTok, http.MethodGet, one, nil, http.StatusOK)
+		var gone ownItem
+		if err := json.Unmarshal(raw, &gone); err != nil || !gone.Withdrawn || gone.Revision != 3 || gone.Body != nil || bytes.Contains(raw, []byte("lc-http")) {
+			t.Fatalf("the withdrawn annotation reads back as %s", raw)
+		}
+		if raw := call("the list after the withdrawal", annTok, http.MethodGet, contributions, nil, http.StatusOK); bytes.Contains(raw, []byte(mine.ID)) {
+			t.Fatalf("the withdrawn annotation is still listed: %s", raw)
+		}
+		// The author's comments and likes lists are unchanged by annotations.
+		for _, other := range []string{"/federation/received-asset-contributions/comments", "/federation/received-asset-contributions/likes"} {
+			if raw := call(other, annTok, http.MethodGet, other, nil, http.StatusOK); bytes.Contains(raw, []byte(mine.ID)) || !bytes.Contains(raw, []byte(`"items":[]`)) {
+				t.Fatalf("%s: %s", other, raw)
+			}
+		}
+		sealed(revised.ActivityURI, "lc-http-two-1578")
+		sealed(w, "")
 	})
 }
