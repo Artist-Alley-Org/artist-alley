@@ -263,20 +263,23 @@ const activeLikeSQL = `SELECT l.id, l.like_activity_uri, l.recipient_uri
 	    ON l.peer_id = r.peer_id AND l.origin_asset_uri = r.origin_asset_uri
 	 WHERE r.id = $2 AND l.actor_user_ref = $1 AND l.withdrawn_at IS NULL`
 
-// LockActiveLike finds, inside tx, caller's Like that is not withdrawn of
-// the asset received record id is a version of and locks it FOR UPDATE; ok
-// false when there is none. The record may be in any state (complete,
-// superseded, withdrawn, its grant ended), so a Like can be withdrawn after
-// the share has ended or the record was withdrawn; it never reads or locks
-// another user's Like. A concurrent withdrawal of the same Like waits on
-// the row lock and then finds none.
-func LockActiveLike(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (ActiveLike, bool, error) {
+// lockLike runs query (activeLikeSQL or ownLikeSQL: caller $1, key $2, the
+// Like row as l) FOR UPDATE OF l: caller's one Like row that is not
+// withdrawn that query names, locked until tx ends; ok false when there is
+// none. Neither query reads a grant, and neither reads or locks another
+// user's Like: with activeLikeSQL the received record may be in any state
+// (complete, superseded, withdrawn, its grant ended), and ownLikeSQL reads
+// no received record at all, so a Like can be withdrawn after the share has
+// ended. Both name the same Like row, so a concurrent withdrawal of the same
+// Like, through either, waits on the row lock, reads the row again and
+// finds none.
+func lockLike(ctx context.Context, tx pgx.Tx, query string, caller int64, key uuid.UUID) (ActiveLike, bool, error) {
 	if caller <= 0 {
 		return ActiveLike{}, false, nil
 	}
 	var l ActiveLike
-	err := tx.QueryRow(ctx, activeLikeSQL+`
-		 FOR UPDATE OF l`, caller, id).Scan(&l.id, &l.LikeActivityURI, &l.RecipientURI)
+	err := tx.QueryRow(ctx, query+`
+		 FOR UPDATE OF l`, caller, key).Scan(&l.id, &l.LikeActivityURI, &l.RecipientURI)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ActiveLike{}, false, nil
 	}
@@ -286,8 +289,8 @@ func LockActiveLike(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) 
 	return l, true, nil
 }
 
-// WithdrawLike marks l, locked by LockActiveLike in tx, withdrawn by the
-// Undo undoActivityURI.
+// WithdrawLike marks l, locked by lockLike in tx, withdrawn by the Undo
+// undoActivityURI.
 func WithdrawLike(ctx context.Context, tx pgx.Tx, l ActiveLike, undoActivityURI string) error {
 	tag, err := tx.Exec(ctx, `UPDATE federation_received_asset_likes
 		   SET withdrawn_at = now(), undo_activity_uri = $2
@@ -441,23 +444,45 @@ func (h *Handler) UnlikeReceivedAsset(ctx context.Context, req openapi.UnlikeRec
 	if caller == nil || caller.UserRef <= 0 {
 		return openapi.UnlikeReceivedAsset401JSONResponse{UnauthorizedJSONResponse: unauthorized()}, nil
 	}
-	id := uuid.UUID(req.Id)
 	done := openapi.UnlikeReceivedAsset204Response{Headers: openapi.UnlikeReceivedAsset204ResponseHeaders{CacheControl: noStore()}}
+	if err := h.withdrawLike(ctx, caller, activeLikeSQL, uuid.UUID(req.Id)); err != nil {
+		return nil, err
+	}
+	return done, nil
+}
+
+// withdrawLike withdraws caller's own Like that query (activeLikeSQL, keyed
+// by a received record, or ownLikeSQL, keyed by the Like record itself)
+// selects for key, if there is one that is not withdrawn: the federation v1
+// Undo of that Like (#1572), built by the same emitter, whose object is the
+// Like's activity id and whose `to` is the recipient the Like was addressed
+// to, both as recorded with the Like. It is recorded in the activity
+// transaction that locks the Like row (lockLike) and marks it withdrawn, so
+// the row stays locked until its one Undo and the withdrawn marker commit
+// together, and the outbox sends it to exactly the recipients the Like was
+// queued for (Resolver.priorRecipients), with no grant needed. When there
+// is none, nothing is recorded and nil is returned.
+//
+// The activities writer and a public origin are needed only to withdraw a
+// Like that exists: with nothing to withdraw, an unwired recorder or an
+// unset base URL still succeeds and records nothing; with a Like to
+// withdraw, either fails the request with nothing recorded.
+func (h *Handler) withdrawLike(ctx context.Context, caller *auth.Identity, query string, key uuid.UUID) error {
 	if h.Activities == nil || h.SiteBaseURL == nil {
 		// No recorder: a no-op is still a no-op; a Like to withdraw is a
 		// wiring fault.
 		var found bool
-		if err := h.Pool.QueryRow(ctx, `SELECT EXISTS (`+activeLikeSQL+`)`, caller.UserRef, id).Scan(&found); err != nil {
-			return nil, fmt.Errorf("receivedassets: like lookup: %w", err)
+		if err := h.Pool.QueryRow(ctx, `SELECT EXISTS (`+query+`)`, caller.UserRef, key).Scan(&found); err != nil {
+			return fmt.Errorf("receivedassets: like lookup: %w", err)
 		}
 		if found {
-			return nil, errRecorderNotWired
+			return errRecorderNotWired
 		}
-		return done, nil
+		return nil
 	}
 	base := h.SiteBaseURL(ctx)
 	err := h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
-		like, ok, err := LockActiveLike(ctx, tx, caller.UserRef, id)
+		like, ok, err := lockLike(ctx, tx, query, caller.UserRef, key)
 		if err != nil {
 			return activities.EmissionInput{}, err
 		}
@@ -475,7 +500,7 @@ func (h *Handler) UnlikeReceivedAsset(ctx context.Context, req openapi.UnlikeRec
 		return activities.EmissionInput{Activity: em.Activity}, nil
 	})
 	if err != nil && !errors.Is(err, errLikeUnchanged) {
-		return nil, err
+		return err
 	}
-	return done, nil
+	return nil
 }

@@ -370,7 +370,7 @@ func noStore() *string {
 const PathPrefix = "/api/v1/federation/received-assets"
 
 // ContributionsPathPrefix is where the caller's own contributions on
-// received assets are served (own_comment.go, #1608).
+// received assets are served (own_comment.go and own_like.go, #1608).
 const ContributionsPathPrefix = "/api/v1/federation/received-asset-contributions"
 
 // NoStore sets Cache-Control: no-store on EVERY answer under

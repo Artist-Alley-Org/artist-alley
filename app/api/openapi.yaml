@@ -2032,6 +2032,107 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /federation/received-asset-contributions/likes:
+    get:
+      operationId: listOwnReceivedAssetLikes
+      summary: My own Likes of received assets that I can still withdraw (#1608, proposed)
+      description: |
+        The caller's own authored Likes of assets other studios shared here
+        that are not withdrawn, as `likeReceivedAsset` recorded them, so the
+        caller can withdraw one with `withdrawOwnReceivedAssetLike` after
+        the asset itself is gone from view (ADR 0108, "Retracting one's own
+        contribution"). This is the author's own list of contributions, not
+        access to the assets: it is answered from the caller's Like records
+        alone, whether or not a received record of the asset is still held
+        or viewable, superseded or withdrawn, or its share is still live.
+        Likes of received posts (`listOwnReceivedPostLikes`) are not listed.
+
+        Each item is only the opaque id of the Like record and when it was
+        recorded. No asset, record, URI, actor, peer, recipient or share
+        detail is returned, no count, and never another user's Like.
+
+        Newest first by `liked_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own Likes of received assets that are not withdrawn, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetLikeList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-asset-contributions/likes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own Like records, as `listOwnReceivedAssetLikes` returns it. It is not a received asset id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: withdrawOwnReceivedAssetLike
+      summary: Withdraw one of my own Likes of a received asset by its record id (#1608, proposed)
+      description: |
+        Withdraws the caller's own Like record `id` when it is not
+        withdrawn. As `unlikeReceivedAsset` does, the withdrawal is the
+        federation v1 `Undo` of that Like (spec v1 §7.5.4), naming the
+        Like's id and addressed to the recipient it was sent to, both as
+        recorded with the Like, and recorded as the caller's activity in
+        the transaction that holds that Like record and marks it withdrawn;
+        concurrent withdrawals of one Like, through either operation,
+        record one `Undo`. Delivery is asynchronous and not tied to this
+        answer: the outbox sends it to exactly the recipients the Like was
+        queued for, at their recorded tier, while each is still enabled and
+        connected. It reads no received record and needs no grant, so it
+        works after the share has ended or when no received record of the
+        asset is held any more; it adds no reader and carries no content.
+        Only that record is withdrawn: a Like recorded later for the same
+        asset is never withdrawn by an earlier record's id.
+
+        Uniform: every signed-in request with nothing to withdraw answers
+        204 with no content, whether the record was already withdrawn,
+        does not exist or belongs to another user, and records nothing;
+        that answer does not need a configured activities writer or public
+        base URL. A withdrawal that matches the caller's own Like needs
+        both; without them nothing is recorded and the request fails.
+        Needs no capability beyond being signed in. Every answer is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own Like record, if it was one that was not withdrawn, is now withdrawn and its Undo recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /federation/received-assets/{id}/original:
     parameters:
       - name: id
@@ -24371,6 +24472,23 @@ components:
         items:
           type: array
           items: { $ref: "#/components/schemas/OwnReceivedAssetComment" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedAssetLike:
+      type: object
+      description: One of the caller's own Likes of a received asset that is not withdrawn (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, liked_at]
+      properties:
+        id: { type: string, format: uuid, description: "The Like record's id, for `withdrawOwnReceivedAssetLike`. Not a received asset id." }
+        liked_at: { type: string, format: date-time }
+
+    OwnReceivedAssetLikeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedAssetLike" }
         next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
 
     OwnReceivedPostCommentBody:

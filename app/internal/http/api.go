@@ -3677,6 +3677,16 @@ func (s *apiServer) RetractOwnReceivedAssetComment(ctx context.Context, req open
 	return s.receivedAssets.RetractOwnReceivedAssetComment(ctx, req)
 }
 
+// #1608: the caller's own Likes of received assets, and the withdrawal of
+// one by its Like record id (receivedassets own_like.go).
+func (s *apiServer) ListOwnReceivedAssetLikes(ctx context.Context, req openapi.ListOwnReceivedAssetLikesRequestObject) (openapi.ListOwnReceivedAssetLikesResponseObject, error) {
+	return s.receivedAssets.ListOwnReceivedAssetLikes(ctx, req)
+}
+
+func (s *apiServer) WithdrawOwnReceivedAssetLike(ctx context.Context, req openapi.WithdrawOwnReceivedAssetLikeRequestObject) (openapi.WithdrawOwnReceivedAssetLikeResponseObject, error) {
+	return s.receivedAssets.WithdrawOwnReceivedAssetLike(ctx, req)
+}
+
 // #1608: the caller's read and edit of their own comment on a received
 // asset (receivedassets own_comment_edit.go).
 func (s *apiServer) GetOwnReceivedAssetComment(ctx context.Context, req openapi.GetOwnReceivedAssetCommentRequestObject) (openapi.GetOwnReceivedAssetCommentResponseObject, error) {
