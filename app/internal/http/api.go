@@ -708,6 +708,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		Cache:      s.iiifManifestCache,
 		Counter:    s.iiifCounter,
 		Logger:     logger,
+		// #1578: the configured origin the annotation receiver names
+		// canvases on, so only the canonical canvas carries annotations.
+		CanonicalBase: sysconfigBaseURLFn(sysCfg),
 	}
 	s.iiifContentSearchHandler = &contentsearch.Handler{
 		Pool: pool,

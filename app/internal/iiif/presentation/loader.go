@@ -77,6 +77,8 @@ func (l *Loader) LoadAsset(ctx context.Context, id uuid.UUID, caller visibility.
 		origin      *uuid.UUID
 		pageCount   *int32
 		fileExt     *string
+		fileHash    *string
+		versionID   *uuid.UUID
 	)
 	pred, err := visibility.Filter(ctx, visibility.EntityAsset, caller)
 	if err != nil {
@@ -88,11 +90,11 @@ func (l *Loader) LoadAsset(ctx context.Context, id uuid.UUID, caller visibility.
 	err = l.Pool.QueryRow(ctx, `
 		SELECT id, title, description, sensitivity, owner_user_ref,
 		       origin_server_id, page_count, file_extension,
-		       created_at, updated_at
+		       created_at, updated_at, file_hash, current_version_id
 		  FROM assets
 		 WHERE id = $1`+frag,
 		append([]any{id}, predArgs...)...).Scan(&ref.ID, &ref.Title, &ref.Description, &sensitivity, &owner,
-		&origin, &pageCount, &fileExt, &ref.CreatedAt, &ref.UpdatedAt)
+		&origin, &pageCount, &fileExt, &ref.CreatedAt, &ref.UpdatedAt, &fileHash, &versionID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return EntityRef{}, ErrNotFound
@@ -101,6 +103,11 @@ func (l *Loader) LoadAsset(ctx context.Context, id uuid.UUID, caller visibility.
 	}
 	ref.Kind = EntityAsset
 	ref.Sensitivity = Sensitivity(sensitivity)
+	// #1578: the backing media read with this row, for the annotation
+	// projection only (never serialized).
+	if fileHash != nil && versionID != nil {
+		ref.media = assetMedia{hash: *fileHash, version: *versionID}
+	}
 	ref.OwnerUserRef = owner
 	ref.OriginServerID = origin
 	if pageCount != nil {
@@ -125,6 +132,7 @@ func (l *Loader) LoadAsset(ctx context.Context, id uuid.UUID, caller visibility.
 	// placeholder canvas rather than failing the manifest.
 	if w, h, ok, derr := l.loadPixelDims(ctx, id, gate); derr == nil && ok {
 		ref.Width, ref.Height = w, h
+		ref.media.dimsAdmitted = true
 	}
 
 	// GPS from the canonical field-value system (per pre-audit

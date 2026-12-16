@@ -5,7 +5,8 @@
 // A uploads an image and grants it to B at `annotate`; B's grantee annotates
 // A's canonical canvas, and A's production inbox and dispatcher keep the
 // annotation (federation_asset_annotations) after A's share, peer and asset
-// checks, apart from A's comments.
+// checks, apart from A's comments, and A's private IIIF manifest of the
+// asset shows them to its owner as canvas commentary.
 //
 // Test-only, labelled where installed: the TEST-ONLY ADVERTISEMENT of
 // archival-1 and original-transfer-1 (archivalGate, newCASGate) before the
@@ -156,6 +157,26 @@ func (g *annGate) settledOnA(id string) (status, reason string) {
 	return "", ""
 }
 
+// manifestOnA fetches A's IIIF manifest of o over TLS, as A's admin when
+// authenticated, and returns the status, Cache-Control and body.
+func (g *annGate) manifestOnA(o original, authenticated bool) (int, string, []byte) {
+	g.t.Helper()
+	req, err := http.NewRequest(http.MethodGet, g.a.url+"/iiif/3/asset/"+o.asset.String()+"/manifest.json", nil)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	if authenticated {
+		req.Header.Set("Authorization", "Bearer "+g.a.token)
+	}
+	resp, err := (&http.Client{Transport: g.tr, Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header.Get("Cache-Control"), raw
+}
+
 func (g *annGate) annotationsOnA(o original) int {
 	g.t.Helper()
 	var n int
@@ -223,6 +244,35 @@ func TestTwoStack_AssetAnnotationIsKeptByTheOrigin(t *testing.T) {
 	}
 	if n := g.annotationsOnA(o); n != 2 {
 		t.Fatalf("A kept %d annotations", n)
+	}
+
+	// #1578: A's own private manifest shows both to A's owner, as IIIF
+	// commentary under the canvas, and nothing to an anonymous reader.
+	var m struct {
+		Items []struct {
+			ID          string `json:"id"`
+			Annotations []struct {
+				Items []struct {
+					Body   map[string]any  `json:"body"`
+					Target json.RawMessage `json:"target"`
+				} `json:"items"`
+			} `json:"annotations"`
+		} `json:"items"`
+	}
+	status, cache, raw := g.manifestOnA(o, true)
+	if status != http.StatusOK || cache != "private, no-store" || json.Unmarshal(raw, &m) != nil || len(m.Items) != 1 ||
+		m.Items[0].ID != g.canvas(o) || len(m.Items[0].Annotations) != 1 || len(m.Items[0].Annotations[0].Items) != 2 ||
+		m.Items[0].Annotations[0].Items[0].Body["value"] != "the horizon is tilted" || m.Items[0].Annotations[0].Items[1].Body["value"] != "the sky" {
+		t.Fatalf("A's manifest for its owner: %d %s %s", status, cache, raw)
+	}
+	if bytes.Contains(raw, []byte(g.b.url)) || bytes.Contains(raw, []byte(g.actor)) {
+		t.Fatal("A's manifest names B or its actor")
+	}
+	// A private install refuses an anonymous reader outright (401); a
+	// public one would serve the manifest without annotations.
+	if status, _, raw := g.manifestOnA(o, false); (status != http.StatusUnauthorized && status != http.StatusOK) ||
+		bytes.Contains(raw, []byte(`"annotations"`)) || bytes.Contains(raw, []byte("the horizon is tilted")) {
+		t.Fatalf("A's anonymous manifest: %d %s", status, raw)
 	}
 
 	// A region past the measured canvas: refused, nothing kept.

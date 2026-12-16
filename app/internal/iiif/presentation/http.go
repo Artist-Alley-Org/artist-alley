@@ -47,12 +47,17 @@ type Handler struct {
 	Cache      *Cache
 	Counter    Counter
 	Logger     *slog.Logger
+	// CanonicalBase returns this instance's configured origin, the base the
+	// federated annotation receiver names canvases on (#1578). Nil, or an
+	// empty answer, attaches no annotations.
+	CanonicalBase func(ctx context.Context) string
 }
 
 // Mount attaches the routes to r. Chi routes stay raw (per
 // B-1..B-5 pattern; no strict-server shim).
 func (h *Handler) Mount(r chi.Router) {
 	r.Get("/iiif/3/asset/{id}/manifest.json", h.serveAssetManifest)
+	r.Get("/iiif/3/asset/{id}/annotations/federated/page.json", h.serveAnnotationPage)
 	r.Get("/iiif/3/collection/{id}/manifest.json", h.serveCollectionManifest)
 }
 
@@ -83,14 +88,102 @@ func (h *Handler) serveAssetManifest(w http.ResponseWriter, r *http.Request) {
 	e, err := h.Loader.LoadAsset(r.Context(), id, caller)
 	var m *Manifest
 	if err == nil {
-		m, err = rb.BuildAssetManifest(h.applyFederation(r.Context(), e), isAnon)
+		e = h.applyFederation(r.Context(), e)
+		m, err = rb.BuildAssetManifest(e, isAnon)
 	}
 	if err != nil {
 		h.mapError(w, err, EntityAsset, start)
 		return
 	}
+	// #1578: the first page of the canvas's federated annotations, for an
+	// authenticated reader of its content, bound to the media this
+	// manifest was built from (annotation_pages.go). Nothing is attached on
+	// any refusal or failure; the manifest is served as is.
+	if !isAnon && len(m.Items) == 1 {
+		if page, ok := h.annotationPage(r, e, m.Items[0], uuid.Nil); ok && len(page.Items) > 0 {
+			m.Items[0].Annotations = []CommentaryPage{page}
+		}
+	}
 	h.record(EntityAsset, http.StatusOK, time.Since(start))
 	writeManifest(w, m, false)
+}
+
+// annotationPage reads the page after cursor of the federated annotations
+// of canvas, the one canvas of the manifest built from e for this request
+// (LoadCanvasAnnotations, bound to e's media). ok is false when nothing may
+// be attached; a database failure is logged as a constant event and also
+// attaches nothing.
+func (h *Handler) annotationPage(r *http.Request, e EntityRef, canvas Canvas, after uuid.UUID) (CommentaryPage, bool) {
+	if h.CanonicalBase == nil || h.Loader == nil {
+		return CommentaryPage{}, false
+	}
+	base := strings.TrimRight(h.CanonicalBase(r.Context()), "/")
+	if base == "" {
+		return CommentaryPage{}, false
+	}
+	rows, more, attach, err := h.Loader.LoadCanvasAnnotations(r.Context(), CanvasAnnotationQuery{
+		Entity: e, Caller: callerFrom(r), Caps: capsFrom(r.Context()), Mature: visibility.MatureFromContext(r.Context()),
+		CanonicalCanvas: AssetCanvasURI(base, e.ID), ManifestCanvas: canvas.ID, After: after,
+	})
+	if err != nil {
+		if h.Logger != nil {
+			h.Logger.LogAttrs(r.Context(), slog.LevelWarn, "iiif.presentation.annotations_unavailable")
+		}
+		return CommentaryPage{}, false
+	}
+	if !attach {
+		return CommentaryPage{}, false
+	}
+	return BuildCommentaryPage(PublicBaseURL(r), e.ID, canvas.ID, after, rows, more), true
+}
+
+// serveAnnotationPage serves a page of an asset's federated annotations
+// (#1578): the first, or the one after the `after` cursor (an annotation's
+// local id). It builds the manifest exactly as serveAssetManifest does
+// (LoadAsset, BuildAssetManifest) and reads under the same gate, bound to
+// that manifest's media: an anonymous caller, a hidden asset, a stub, a
+// refused content plane, another canvas, changed media or a cursor that
+// names no eligible annotation is not_found. Never cached.
+func (h *Handler) serveAnnotationPage(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	after := uuid.Nil
+	var aerr error
+	if v := r.URL.Query().Get("after"); v != "" || r.URL.Query().Has("after") {
+		after, aerr = uuid.Parse(v)
+		if aerr == nil && after == uuid.Nil {
+			aerr = errors.New("nil cursor")
+		}
+	}
+	caller := callerFrom(r)
+	if err != nil || aerr != nil || caller.IsAnonymous {
+		h.record(EntityAsset, http.StatusNotFound, time.Since(start))
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	e, err := h.Loader.LoadAsset(r.Context(), id, caller)
+	var m *Manifest
+	if err == nil {
+		e = h.applyFederation(r.Context(), e)
+		m, err = h.Builder.ForRequest(PublicBaseURL(r)).BuildAssetManifest(e, false)
+	}
+	if err != nil {
+		h.mapError(w, err, EntityAsset, start)
+		return
+	}
+	var page CommentaryPage
+	ok := len(m.Items) == 1
+	if ok {
+		page, ok = h.annotationPage(r, e, m.Items[0], after)
+	}
+	if !ok || (after != uuid.Nil && len(page.Items) == 0) {
+		h.record(EntityAsset, http.StatusNotFound, time.Since(start))
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	page.Context = PresentationContext
+	h.record(EntityAsset, http.StatusOK, time.Since(start))
+	writeManifest(w, page, false)
 }
 
 func (h *Handler) serveCollectionManifest(w http.ResponseWriter, r *http.Request) {
