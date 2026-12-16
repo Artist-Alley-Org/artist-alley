@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Kenneth Blossom
+
+// #1578: an aa:Annotation reaches the annotation receiver through the real
+// dispatcher, sealed (decrypted with the recipient's key, then its members
+// checked on the verified plaintext) or plain, only from a peer with
+// archival-1; a member that does not fit §17.5, or the wrong profile, is
+// refused before the receiver runs. The receiver itself
+// (annotations.Service) is tested against PostgreSQL in its own package.
+
+package inbox_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
+)
+
+// recordingAnnotations is an AnnotationReceiver that keeps what it was
+// given and answers status, err.
+type recordingAnnotations struct {
+	mu     sync.Mutex
+	envs   []*federation.Envelope
+	status federation.InboxStatus
+	err    error
+}
+
+func (r *recordingAnnotations) ApplyAnnotation(_ context.Context, _ uuid.UUID, env *federation.Envelope) (federation.InboxStatus, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.envs = append(r.envs, env)
+	return r.status, r.err
+}
+
+func (r *recordingAnnotations) calls() []*federation.Envelope {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]*federation.Envelope(nil), r.envs...)
+}
+
+// annotationDispatcher is newDecryptFx's dispatcher with the real
+// AnnotationHandler over recv, for a peer holding caps.
+func annotationDispatcher(t *testing.T, fx *decryptFx, caps []string, recv inbox.AnnotationReceiver) *inbox.Dispatcher {
+	t.Helper()
+	var d *inbox.Dispatcher
+	handler := func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, url string, row inbox.FederationInbox) (inbox.DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		return inbox.AnnotationHandler(d)(ctx, env, peerID, url, row)
+	}
+	d = inbox.NewDispatcher(
+		inbox.DispatcherConfig{Interval: time.Hour, BatchSize: 100, MaxAttempts: 5},
+		inbox.New(fx.pool),
+		func(_ context.Context, id uuid.UUID) (inbox.PeerInfo, error) {
+			return inbox.PeerInfo{ID: id, InstanceURL: "https://studio-b.example", Enabled: true, Connected: true, Capabilities: caps}, nil
+		},
+		map[federation.ActivityType]inbox.HandlerFn{federation.ActivityAAAnnotation: handler},
+		fx.logger,
+	)
+	d.SetRawPool(fx.pool)
+	d.SetSenderEncKey(func(_ context.Context, actorURI string) ([]byte, int32, error) {
+		if actorURI != fx.senderActor {
+			return nil, 0, errors.New("synthetic: unknown sender")
+		}
+		return fx.senderPub, 1, nil
+	})
+	d.SetRecipientUserRef(exactUserRef(fx.pool, new(int)))
+	d.SetLocalBaseURL(func(context.Context) string { return decryptLocalBase })
+	d.SetAudit(fx.auditRec)
+	d.SetAnnotationReceiver(recv)
+	return d
+}
+
+// annotationMember is a §17.5 annotation on asset's canonical canvas at
+// origin.
+func annotationMember(origin string, asset uuid.UUID, selector string) map[string]any {
+	target := map[string]any{"source": origin + "/iiif/3/asset/" + asset.String() + "/manifest.json/canvas/1"}
+	if selector != "" {
+		target["selector"] = map[string]any{"type": "FragmentSelector", "conformsTo": "http://www.w3.org/TR/media-frags/", "value": selector}
+	}
+	return map[string]any{"type": "Annotation", "motivation": "commenting",
+		"body": map[string]any{"type": "TextualBody", "value": "the horizon is tilted", "format": "text/plain", "language": "en"}, "target": target}
+}
+
+// dispatchAnnotation stores an aa:Annotation about a local asset, sealed
+// when sealed is set, and dispatches it.
+func dispatchAnnotation(t *testing.T, caps []string, member map[string]any, asset uuid.UUID, sealed bool, recv *recordingAnnotations) inboxRowState {
+	t.Helper()
+	st, _ := dispatchAnnotationOutcome(t, caps, member, asset, sealed, recv)
+	return st
+}
+
+// dispatchAnnotationOutcome is dispatchAnnotation with the outcome
+// DispatchRow returned, read before any other dispatcher could take a row
+// left pending.
+func dispatchAnnotationOutcome(t *testing.T, caps []string, member map[string]any, asset uuid.UUID, sealed bool, recv *recordingAnnotations) (inboxRowState, inbox.DispatchOutcome) {
+	t.Helper()
+	fx := newDecryptFx(t)
+	d := annotationDispatcher(t, fx, caps, recv)
+	env := &federation.Envelope{
+		Context: federation.ContextV1, Type: federation.ActivityAAAnnotation, ID: "https://studio-b.example/activities/" + uuid.NewString(),
+		Actor: fx.senderActor, Object: decryptLocalBase + "/assets/" + asset.String(), Published: time.Now().UTC(),
+		To:        []string{fx.recipientURI},
+		Signature: &federation.Signature{Type: federation.SignatureAlgEd25519, PublicKey: fx.senderActor + "#main-key", Value: "AAAAAAAAAAAA"},
+	}
+	raw, err := json.Marshal(member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sealed {
+		plaintext, _ := json.Marshal(map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw})
+		nonce, ct := fx.encryptPayload(plaintext, fetchUserCurrentPub(t, fx.pool, fx.recipientRef))
+		env.Encryption = &federation.EncryptionBlock{Algorithm: federation.EncryptionAlgNaClBoxV1,
+			SenderKeyID: fx.senderActor + "#encryption-key", SenderKeyVersion: 1,
+			RecipientKeyID: fx.recipientURI + "#encryption-key", RecipientKeyVersion: 1,
+			Nonce: federation.Base64Bytes(nonce), Ciphertext: federation.Base64Bytes(ct)}
+	} else {
+		env.Extra = map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw}
+	}
+	body, err := env.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, row := fx.insertInbox(body, "", federation.ActivityAAAnnotation)
+	outcome := d.DispatchRow(context.Background(), row)
+	return fx.readRow(id), outcome
+}
+
+func TestAnnotationInbox_SealedAndPlainReachTheReceiver(t *testing.T) {
+	archival := []string{federation.ProfileArchival1}
+	for _, sealed := range []bool{true, false} {
+		recv := &recordingAnnotations{}
+		asset := uuid.New()
+		member := annotationMember(decryptLocalBase, asset, "xywh=10,20,30,40")
+		st := dispatchAnnotation(t, archival, member, asset, sealed, recv)
+		got := recv.calls()
+		if st.status != "processed" || len(got) != 1 {
+			t.Fatalf("sealed=%v: row %q, receiver called %d times", sealed, st.status, len(got))
+		}
+		var kept map[string]any
+		if err := json.Unmarshal(got[0].Extra[federation.MemberArchivalAnnotation], &kept); err != nil ||
+			kept["body"].(map[string]any)["value"] != "the horizon is tilted" || got[0].Encryption != nil {
+			t.Fatalf("sealed=%v: the receiver got %v (%v)", sealed, kept, err)
+		}
+	}
+}
+
+func TestAnnotationInbox_RefusedBeforeTheReceiver(t *testing.T) {
+	archival := []string{federation.ProfileArchival1}
+	asset := uuid.New()
+	cases := []struct {
+		name   string
+		caps   []string
+		member map[string]any
+		sealed bool
+		want   federation.InboxStatus
+	}{
+		{"canvas on another origin, sealed", archival, annotationMember("https://elsewhere.example", asset, ""), true, federation.InboxStatusArchivalInvalid},
+		{"canvas on another origin, plain", archival, annotationMember("https://elsewhere.example", asset, ""), false, federation.InboxStatusArchivalInvalid},
+		{"no text body, sealed", archival, func() map[string]any {
+			m := annotationMember(decryptLocalBase, asset, "")
+			m["body"] = map[string]any{"type": "TextualBody", "value": "", "format": "text/plain"}
+			return m
+		}(), true, federation.InboxStatusArchivalInvalid},
+		{"without archival-1, sealed", nil, annotationMember(decryptLocalBase, asset, ""), true, federation.InboxStatusUnsupportedActivity},
+		{"without archival-1, plain", nil, annotationMember(decryptLocalBase, asset, ""), false, federation.InboxStatusUnsupportedActivity},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			recv := &recordingAnnotations{}
+			st := dispatchAnnotation(t, c.caps, c.member, asset, c.sealed, recv)
+			if n := len(recv.calls()); n != 0 {
+				t.Fatalf("the receiver ran %d times", n)
+			}
+			if st.status != "rejected" || st.rejectReason == nil {
+				t.Fatalf("row %q, want rejected %s", st.status, c.want)
+			}
+			if *st.rejectReason != string(c.want) && !(c.caps == nil && *st.rejectReason == string(federation.InboxStatusProfileNotNegotiated)) {
+				t.Fatalf("rejected %s, want %s", *st.rejectReason, c.want)
+			}
+		})
+	}
+}
+
+// A refusal by the receiver is the row's reason; a failure is retried.
+func TestAnnotationInbox_ReceiverOutcomes(t *testing.T) {
+	archival := []string{federation.ProfileArchival1}
+	asset := uuid.New()
+	refused := &recordingAnnotations{status: federation.InboxStatusUnsharedObject, err: errors.New("no share")}
+	if st := dispatchAnnotation(t, archival, annotationMember(decryptLocalBase, asset, ""), asset, false, refused); st.status != "rejected" ||
+		st.rejectReason == nil || *st.rejectReason != string(federation.InboxStatusUnsharedObject) {
+		t.Fatalf("refused: %q %v", st.status, st.rejectReason)
+	}
+	failing := &recordingAnnotations{err: errors.New("database unavailable")}
+	if _, outcome := dispatchAnnotationOutcome(t, archival, annotationMember(decryptLocalBase, asset, ""), asset, false, failing); outcome != inbox.OutcomeFailed ||
+		len(failing.calls()) != 1 {
+		t.Fatalf("a failure: outcome %v after %d calls, want failed (retried)", outcome, len(failing.calls()))
+	}
+}

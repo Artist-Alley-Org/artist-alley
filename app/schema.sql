@@ -1482,6 +1482,20 @@ $$;
 
 
 --
+-- Name: federation_asset_annotations_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_asset_annotations_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'remote annotation %: a received annotation is immutable (#1578)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
 -- Name: federation_dispatch_notify(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -5670,6 +5684,52 @@ COMMENT ON TABLE public.federation_received_asset_files IS 'The file set of a re
 
 
 --
+-- Name: federation_asset_annotations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_asset_annotations (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    asset_id uuid NOT NULL,
+    canvas_uri text NOT NULL,
+    asset_file_hash text NOT NULL,
+    asset_version_id uuid,
+    published timestamp with time zone NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    motivation text NOT NULL,
+    body_value text NOT NULL,
+    body_language text,
+    selector_value text,
+    region_x integer,
+    region_y integer,
+    region_w integer,
+    region_h integer,
+    annotation jsonb NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_asset_annotations_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_asset_annotations_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_asset_annotations_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotations_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotations_motivation_check CHECK ((motivation = ANY (ARRAY['commenting'::text, 'highlighting'::text, 'describing'::text, 'tagging'::text]))),
+    CONSTRAINT federation_asset_annotations_body_check CHECK (((body_value <> ''::text) AND (octet_length(body_value) <= 4096))),
+    CONSTRAINT federation_asset_annotations_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos < 1000000000))),
+    CONSTRAINT federation_asset_annotations_region_check CHECK (COALESCE((((selector_value IS NULL) AND (region_x IS NULL) AND (region_y IS NULL) AND (region_w IS NULL) AND (region_h IS NULL)) OR ((selector_value IS NOT NULL) AND (region_x IS NOT NULL) AND (region_y IS NOT NULL) AND (region_w IS NOT NULL) AND (region_h IS NOT NULL) AND (selector_value ~ '^xywh='::text) AND (region_x >= 0) AND (region_y >= 0) AND (region_w > 0) AND (region_h > 0))), false)),
+    CONSTRAINT federation_asset_annotations_file_hash_check CHECK ((asset_file_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_asset_annotations_annotation_check CHECK ((jsonb_typeof(annotation) = 'object'::text))
+);
+
+
+--
+-- Name: TABLE federation_asset_annotations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_asset_annotations IS 'archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee''s W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.';
+
+
+--
 -- Name: federation_asset_announcement_claims; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5693,6 +5753,13 @@ CREATE TABLE public.federation_asset_announcement_claims (
 --
 
 COMMENT ON TABLE public.federation_asset_announcement_claims IS 'What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset''s withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.';
+
+
+--
+-- Name: federation_asset_annotations_asset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_asset_annotations_asset_idx ON public.federation_asset_annotations USING btree (asset_id, received_at);
 
 
 --
@@ -10706,6 +10773,13 @@ CREATE TRIGGER federation_dispatch_notify_trg AFTER INSERT ON public.activities 
 --
 
 CREATE TRIGGER federation_dispatch_work_schedule_trg AFTER INSERT ON public.activities FOR EACH ROW WHEN ((new.source = 'local'::text)) EXECUTE FUNCTION public.federation_dispatch_work_schedule();
+
+
+--
+-- Name: federation_asset_annotations federation_asset_annotations_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_asset_annotations_immutable_trg BEFORE UPDATE ON public.federation_asset_annotations FOR EACH ROW EXECUTE FUNCTION public.federation_asset_annotations_immutable();
 
 
 --

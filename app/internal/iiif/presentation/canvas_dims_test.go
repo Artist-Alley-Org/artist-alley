@@ -6,6 +6,8 @@ package presentation
 import (
 	"math"
 	"testing"
+
+	"github.com/google/uuid"
 )
 
 // TestCanvasDims_Boundaries pins the pair rule at its edges (#196). The
@@ -38,5 +40,20 @@ func TestCanvasDims_Boundaries(t *testing.T) {
 		if ok != tc.ok || w != tc.ww || h != tc.hh {
 			t.Errorf("%s: got (%d, %d, %v), want (%d, %d, %v)", tc.name, w, h, ok, tc.ww, tc.hh, tc.ok)
 		}
+	}
+}
+
+// #1578: AssetCanvasURI names exactly the canvas the manifest of a local
+// asset carries.
+func TestAssetCanvasURI_IsTheManifestCanvas(t *testing.T) {
+	id := uuid.New()
+	b := NewBuilder(BuilderConfig{SiteBaseURL: "https://studio-a.example/"})
+	m, err := b.BuildAssetManifest(EntityRef{ID: id, Title: "Harbour"}, false)
+	if err != nil || len(m.Items) != 1 {
+		t.Fatalf("manifest: %v", err)
+	}
+	if got := AssetCanvasURI("https://studio-a.example/", id); got != m.Items[0].ID ||
+		got != "https://studio-a.example/iiif/3/asset/"+id.String()+"/manifest.json/canvas/1" {
+		t.Fatalf("AssetCanvasURI %s, manifest canvas %s", got, m.Items[0].ID)
 	}
 }

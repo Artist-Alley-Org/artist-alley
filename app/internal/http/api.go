@@ -75,6 +75,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/featured"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/annotations"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/cas"
@@ -1709,6 +1710,10 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// #1577: an origin's aa:Provenance, kept as that peer's claim about the
 	// exact received record (assetingest.Service.ApplyProvenance).
 	s.inboxDispatcher.SetAssetProvenanceReceiver(s.assetIngest)
+	// #1578: a peer grantee's annotation on a local asset's canvas, kept
+	// after the share, peer and asset checks. Applied only for a peer with
+	// archival-1, which is not advertised.
+	s.inboxDispatcher.SetAnnotationReceiver(annotations.Service{Pool: pool, Shares: s.sharesRegistry, Origin: baseURLFn})
 	// #1574 slice 3: a grant row recorded for a peer and asset wakes,
 	// exactly, the records of that peer and asset waiting for their grant
 	// (assetingest.WakeAwaiting in the grant's transaction), then the

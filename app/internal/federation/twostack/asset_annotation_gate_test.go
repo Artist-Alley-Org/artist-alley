@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Kenneth Blossom
+
+// #1578 (spec v1 §17.5): the annotation receiver between two real servers.
+// A uploads an image and grants it to B at `annotate`; B's grantee annotates
+// A's canonical canvas, and A's production inbox and dispatcher keep the
+// annotation (federation_asset_annotations) after A's share, peer and asset
+// checks, apart from A's comments.
+//
+// Test-only, labelled where installed: the TEST-ONLY ADVERTISEMENT of
+// archival-1 and original-transfer-1 (archivalGate, newCASGate) before the
+// real handshake; and MANUAL WIRE ENVELOPES: every aa:Annotation here is
+// built and signed by the test with B's real actor key and B's instance key,
+// held only in test memory (never printed, persisted or exported). No
+// production code sends aa:Annotation yet.
+
+package twostack_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/httpsig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/identity"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
+)
+
+// annGate is an archival gate with B's signing keys, in memory only.
+type annGate struct {
+	*casGate
+	actor     string
+	actorPEM  []byte
+	instKey   ed25519.PrivateKey
+	instKeyID string
+}
+
+func newAnnGate(t *testing.T) *annGate {
+	t.Helper()
+	ctx := context.Background()
+	g := &annGate{casGate: archivalGate(t)}
+	g.runWorkers(g.a)
+	g.runWorkers(g.b)
+	var username string
+	if err := g.b.pool.QueryRow(ctx, `SELECT username FROM "user" WHERE ref = $1`, g.b.admin).Scan(&username); err != nil {
+		t.Fatalf("B's admin: %v", err)
+	}
+	g.actor = g.b.url + "/users/" + username
+	km, err := users.NewHandler(g.b.pool, g.logger, nil).EnsureActorKeyMaterial(ctx, g.b.admin, g.b.url, username)
+	if err != nil {
+		t.Fatalf("B's actor key material: %v", err)
+	}
+	if g.actorPEM, err = km.DecryptSigningPrivateKey(); err != nil {
+		t.Fatalf("B's actor key: %v", err)
+	}
+	id, err := identity.NewManager(g.b.pool, g.logger).Load(ctx)
+	if err != nil {
+		t.Fatalf("B's identity: %v", err)
+	}
+	g.instKey, g.instKeyID = id.PrivateKey(), g.b.url+"/federation/instance#main-key"
+	return g
+}
+
+func (g *annGate) canvas(o original) string {
+	return g.a.url + "/iiif/3/asset/" + o.asset.String() + "/manifest.json/canvas/1"
+}
+
+func annotationOf(source, selector, text string) map[string]any {
+	target := map[string]any{"source": source}
+	if selector != "" {
+		target["selector"] = map[string]any{"type": "FragmentSelector", "conformsTo": "http://www.w3.org/TR/media-frags/", "value": selector}
+	}
+	return map[string]any{"type": "Annotation", "motivation": "commenting",
+		"body": map[string]any{"type": "TextualBody", "value": text, "format": "text/plain"}, "target": target}
+}
+
+// sign builds and signs an envelope of t about object as actor with B's
+// actor key, carrying extra.
+func (g *annGate) sign(t federation.ActivityType, actor, object string, extra map[string]any) (*federation.Envelope, []byte) {
+	g.t.Helper()
+	env := &federation.Envelope{Context: federation.ContextV1, Type: t, ID: g.b.url + "/activities/" + uuid.NewString(), Actor: actor,
+		Object: object, Published: time.Now().UTC(), Extra: map[string]json.RawMessage{}}
+	for k, v := range extra {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		env.Extra[k] = raw
+	}
+	if err := env.Sign(g.actorPEM, actor+"#main-key"); err != nil {
+		g.t.Fatalf("setup: sign: %v", err)
+	}
+	body, err := env.Marshal()
+	if err != nil {
+		g.t.Fatalf("setup: marshal: %v", err)
+	}
+	return env, body
+}
+
+func (g *annGate) annotate(o original, selector, text string) (*federation.Envelope, []byte) {
+	return g.sign(federation.ActivityAAAnnotation, g.actor, g.a.url+"/assets/"+o.asset.String(),
+		map[string]any{federation.MemberArchivalAnnotation: annotationOf(g.canvas(o), selector, text)})
+}
+
+// post delivers body to A's inbox, HTTP-signed with B's instance key.
+func (g *annGate) post(body []byte) int {
+	g.t.Helper()
+	req, err := http.NewRequest(http.MethodPost, g.a.url+"/federation/inbox", bytes.NewReader(body))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/activity+json")
+	req.Header.Set("Host", req.URL.Host)
+	if err := httpsig.SignAndAttach(req, body, g.instKeyID, g.instKey); err != nil {
+		g.t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: g.tr, Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	return resp.StatusCode
+}
+
+// settledOnA waits for A's inbox row of id to leave pending.
+func (g *annGate) settledOnA(id string) (status, reason string) {
+	g.t.Helper()
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		var r *string
+		err := g.a.pool.QueryRow(context.Background(), `SELECT status, reject_reason FROM federation_inbox WHERE peer_id = $1 AND activity_uri = $2`,
+			g.peerBonA, id).Scan(&status, &r)
+		if err == nil && status != "pending" {
+			if r != nil {
+				reason = *r
+			}
+			return status, reason
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			g.t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	g.t.Fatalf("A's inbox row %s never settled", id)
+	return "", ""
+}
+
+func (g *annGate) annotationsOnA(o original) int {
+	g.t.Helper()
+	var n int
+	if err := g.a.pool.QueryRow(context.Background(), `SELECT count(*) FROM federation_asset_annotations WHERE asset_id = $1`, o.asset).Scan(&n); err != nil {
+		g.t.Fatal(err)
+	}
+	return n
+}
+
+// measuredOnA waits for A's preview pipeline to record o's canvas.
+func (g *annGate) measuredOnA(o original) (w, h int) {
+	g.t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for time.Now().Before(deadline) {
+		err := g.a.pool.QueryRow(context.Background(), `SELECT
+		    (SELECT value_num::int FROM asset_field_value WHERE asset_id = $1 AND field_id = (SELECT id FROM field_definition WHERE code = 'pixel_width')),
+		    (SELECT value_num::int FROM asset_field_value WHERE asset_id = $1 AND field_id = (SELECT id FROM field_definition WHERE code = 'pixel_height'))`,
+			o.asset).Scan(&w, &h)
+		if err == nil && w > 0 && h > 0 {
+			return w, h
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	g.t.Fatal("A never measured the canvas")
+	return 0, 0
+}
+
+func TestTwoStack_AssetAnnotationIsKeptByTheOrigin(t *testing.T) {
+	g := newAnnGate(t)
+	ctx := context.Background()
+	o := g.uploadAsset(pngBytes(t))
+	w, h := g.measuredOnA(o)
+	share := g.grantWith(o, map[string]any{"scope": "annotate"})
+
+	// The whole canvas, and a region inside it.
+	whole, body := g.annotate(o, "", "the horizon is tilted")
+	if st := g.post(body); st != http.StatusAccepted {
+		t.Fatalf("receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(whole.ID); st != "processed" {
+		t.Fatalf("whole canvas: %s %s", st, reason)
+	}
+	region, body2 := g.annotate(o, "xywh=0,0,"+itoa(int64(w))+","+itoa(int64(h/2)), "the sky")
+	if st := g.post(body2); st != http.StatusAccepted {
+		t.Fatalf("receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(region.ID); st != "processed" {
+		t.Fatalf("region: %s %s", st, reason)
+	}
+	var actor, canvas, text, mediaHash string
+	var x, rw *int32
+	var mediaVersion *uuid.UUID
+	if err := g.a.pool.QueryRow(ctx, `SELECT actor_uri, canvas_uri, body_value, region_x, region_w, asset_file_hash, asset_version_id
+		FROM federation_asset_annotations WHERE peer_id = $1 AND activity_uri = $2`, g.peerBonA, region.ID).
+		Scan(&actor, &canvas, &text, &x, &rw, &mediaHash, &mediaVersion); err != nil {
+		t.Fatalf("A's row: %v", err)
+	}
+	var currentVersion uuid.UUID
+	if err := g.a.pool.QueryRow(ctx, `SELECT current_version_id FROM assets WHERE id = $1`, o.asset).Scan(&currentVersion); err != nil {
+		t.Fatal(err)
+	}
+	if actor != g.actor || canvas != g.canvas(o) || text != "the sky" || x == nil || *x != 0 || rw == nil || int(*rw) != w ||
+		mediaHash != o.hash || mediaVersion == nil || *mediaVersion != currentVersion {
+		t.Fatalf("A's row: %s %s %q %v %v %s %v", actor, canvas, text, x, rw, mediaHash, mediaVersion)
+	}
+	if n := g.annotationsOnA(o); n != 2 {
+		t.Fatalf("A kept %d annotations", n)
+	}
+
+	// A region past the measured canvas: refused, nothing kept.
+	out, body3 := g.annotate(o, "xywh=0,0,"+itoa(int64(w+1))+",1", "too wide")
+	if st := g.post(body3); st != http.StatusAccepted {
+		t.Fatalf("receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(out.ID); st != "rejected" || reason != string(federation.InboxStatusArchivalInvalid) {
+		t.Fatalf("out of bounds: %s %s", st, reason)
+	}
+	// The exact redelivery is a replay at receipt.
+	if st := g.post(body); st == http.StatusAccepted {
+		t.Fatalf("redelivery accepted again: %d", st)
+	}
+	// Another actor's name over B's admin key fails authentication.
+	_, forged := g.sign(federation.ActivityAAAnnotation, g.b.url+"/users/nobody-"+uuid.NewString()[:6], g.a.url+"/assets/"+o.asset.String(),
+		map[string]any{federation.MemberArchivalAnnotation: annotationOf(g.canvas(o), "", "forged")})
+	if st := g.post(forged); st == http.StatusAccepted {
+		t.Fatalf("a forged actor accepted: %d", st)
+	}
+	if n := g.annotationsOnA(o); n != 2 {
+		t.Fatalf("A kept %d annotations after the refusals", n)
+	}
+
+	// A comment Delete naming the annotation's id reaches comments only.
+	del, body4 := g.sign(federation.ActivityDelete, g.actor, whole.ID, map[string]any{"object_type": "Note"})
+	if st := g.post(body4); st != http.StatusAccepted {
+		t.Fatalf("comment Delete receipt: %d", st)
+	}
+	g.settledOnA(del.ID)
+	var still int
+	if err := g.a.pool.QueryRow(ctx, `SELECT count(*) FROM federation_asset_annotations WHERE peer_id = $1 AND activity_uri = $2 AND body_value = $3`,
+		g.peerBonA, whole.ID, "the horizon is tilted").Scan(&still); err != nil || still != 1 {
+		t.Fatalf("the annotation after a comment Delete naming it: %d (%v)", still, err)
+	}
+
+	// A lower scope, and an ended grant, refuse.
+	lower := g.uploadAsset(pngBytes(t))
+	g.grantWith(lower, map[string]any{"scope": "comment"})
+	low, body5 := g.annotate(lower, "", "only commenting")
+	if st := g.post(body5); st != http.StatusAccepted {
+		t.Fatalf("receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(low.ID); st != "rejected" || reason != string(federation.InboxStatusUnsharedObject) {
+		t.Fatalf("comment scope: %s %s", st, reason)
+	}
+	g.revoke(share)
+	ended, body6 := g.annotate(o, "", "after the revocation")
+	if st := g.post(body6); st != http.StatusAccepted {
+		t.Fatalf("receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(ended.ID); st != "rejected" || reason != string(federation.InboxStatusUnsharedObject) {
+		t.Fatalf("ended grant: %s %s", st, reason)
+	}
+	if n := g.annotationsOnA(o); n != 2 || g.annotationsOnA(lower) != 0 {
+		t.Fatalf("A kept %d and %d annotations", n, g.annotationsOnA(lower))
+	}
+}

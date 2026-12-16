@@ -209,6 +209,9 @@ type Dispatcher struct {
 	// assetProvenance keeps aa:Provenance events as peer claims (#1577).
 	// See handler_provenance.go.
 	assetProvenance AssetProvenanceReceiver
+	// annotations keeps aa:Annotation on local canvases (#1578). See
+	// handler_annotation.go.
+	annotations AnnotationReceiver
 
 	// wake is signalled by the LISTEN goroutine on every
 	// federation_inbox_pending notification. Buffered=1 so the

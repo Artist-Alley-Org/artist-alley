@@ -34,6 +34,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -785,6 +786,25 @@ func (a *ArchivalAnnotation) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ArchivalXYWH parses an aa:annotation selector value of the xywh= form
+// (§17.5: integer canvas pixels, width and height above zero). ok is false
+// for a time selector or anything else (#1578).
+func ArchivalXYWH(v string) (x, y, w, h int, ok bool) {
+	m := xywhPattern.FindStringSubmatch(v)
+	if m == nil {
+		return 0, 0, 0, 0, false
+	}
+	n := [4]int{}
+	for i := range n {
+		v, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return 0, 0, 0, 0, false
+		}
+		n[i] = v
+	}
+	return n[0], n[1], n[2], n[3], n[2] > 0 && n[3] > 0
 }
 
 func timeOrdered(v string) bool {

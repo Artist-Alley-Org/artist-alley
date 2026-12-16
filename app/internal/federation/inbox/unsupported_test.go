@@ -236,7 +236,7 @@ func unappliedCatalogueTypes() []federation.ActivityType {
 func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAssetVersionAndProvenance_AndRegistryMatches(t *testing.T) {
 	want := []federation.ActivityType{federation.ActivityCreate, federation.ActivityLike,
 		federation.ActivityUndo, federation.ActivityDelete, federation.ActivityUpdate, federation.ActivityAAShare, federation.ActivityAAUnshare,
-		federation.ActivityAAAssetVersion, federation.ActivityAAProvenance}
+		federation.ActivityAAAssetVersion, federation.ActivityAAProvenance, federation.ActivityAAAnnotation}
 	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
 	if got := inbox.AppliedActivityTypes(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("applied set: got %v want %v — update docs/spec/federation/v1.md D3 and §7 with any change", got, want)
@@ -255,9 +255,15 @@ func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAsse
 	// #1574: aa:AssetVersion only under archival-1 AND original-transfer-1;
 	// #1577: aa:Provenance under the same two (a claim is kept only with a
 	// record received under them).
+	// #1578: aa:Annotation under archival-1 alone (§17.5).
 	gated := inbox.ProfileGatedActivityTypes()
 	assetProfiles := []string{federation.ProfileArchival1, federation.ProfileOriginalTransfer1}
-	if len(gated) != 4 || !reflect.DeepEqual(gated[federation.ActivityAAShare], []string{federation.ProfileShareLifecycle1}) ||
+	if !reflect.DeepEqual(gated[federation.ActivityAAAnnotation], []string{federation.ProfileArchival1}) ||
+		inbox.Applies(federation.ActivityAAAnnotation, nil) || inbox.Applies(federation.ActivityAAAnnotation, []string{federation.ProfileOriginalTransfer1}) ||
+		!inbox.Applies(federation.ActivityAAAnnotation, []string{federation.ProfileArchival1}) {
+		t.Errorf("aa:Annotation gated under %v, want archival-1 alone", gated[federation.ActivityAAAnnotation])
+	}
+	if len(gated) != 5 || !reflect.DeepEqual(gated[federation.ActivityAAShare], []string{federation.ProfileShareLifecycle1}) ||
 		!reflect.DeepEqual(gated[federation.ActivityAAUnshare], []string{federation.ProfileShareLifecycle1}) ||
 		!reflect.DeepEqual(gated[federation.ActivityAAAssetVersion], assetProfiles) ||
 		!reflect.DeepEqual(gated[federation.ActivityAAProvenance], assetProfiles) {

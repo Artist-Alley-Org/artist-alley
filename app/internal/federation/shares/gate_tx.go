@@ -123,7 +123,7 @@ func lockedShares(tx pgx.Tx) shareLoader {
 
 // Inbound write verbs and the targets they apply to (#1570). A like is
 // a `view` reaction (spec v1 §7.5.1 scope ladder); a comment needs
-// `comment`. Only these target kinds hold likes or comments; any other
+// `comment`; an annotation of an asset's canvas needs `annotate` (#1578). Only these target kinds hold likes or comments; any other
 // kind has no such target here.
 var inboundWriteTargets = map[federation.ActivityType]struct {
 	scope federation.ShareScope
@@ -135,6 +135,11 @@ var inboundWriteTargets = map[federation.ActivityType]struct {
 	federation.ActivityCreate: {federation.ShareScopeComment, map[federation.ShareObjectKind]string{
 		federation.ShareObjectKindPost: "posts", federation.ShareObjectKindAsset: "assets",
 		federation.ShareObjectKindCollection: "collections",
+	}},
+	// #1578: a peer grantee's W3C Web Annotation on a local asset's
+	// canvas (spec v1 §17.5) needs `annotate`; only an asset has a canvas.
+	federation.ActivityAAAnnotation: {federation.ShareScopeAnnotate, map[federation.ShareObjectKind]string{
+		federation.ShareObjectKindAsset: "assets",
 	}},
 }
 

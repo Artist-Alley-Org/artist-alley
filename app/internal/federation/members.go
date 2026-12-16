@@ -196,6 +196,19 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			}
 			return checkProvenanceObject(env)
 		}
+		// #1578, §17.5: an aa:Annotation sealed whole, likewise: its
+		// required aa:annotation is inside the ciphertext, and only the
+		// profile, the applied type and the outer identity are decided
+		// here; the member is validated on the verified plaintext.
+		if env.Type == ActivityAAAnnotation && len(env.Extra) == 0 {
+			if !negotiated {
+				return fmt.Errorf("%w: %s is an archival-1 activity", ErrProfileNotNegotiated, env.Type)
+			}
+			if !applied(env.Type) {
+				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+			}
+			return checkAnnotationObject(env, mc.LocalOrigin)
+		}
 		if err := ValidateArchivalMembers(env, negotiated); err != nil {
 			return err
 		}
@@ -381,6 +394,16 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return fmt.Errorf("%w: aa:AssetVersion object is not on the actor's origin", ErrInvalidMember)
 		}
 		allowed[MemberArchivalAsset] = true
+	case ActivityAAAnnotation:
+		// #1578, §17.5: applied only under archival-1 (the receiver's
+		// registry gate), so ValidateArchivalMembers above has required
+		// aa:annotation and checked that its canvas is on the object's
+		// origin. A peer annotates the receiver's asset: the object is
+		// not on the actor's origin (and is on this instance's, when known).
+		if err := checkAnnotationObject(env, mc.LocalOrigin); err != nil {
+			return err
+		}
+		allowed[MemberArchivalAnnotation] = true
 	case ActivityAAProvenance:
 		// #1577, §17.4: applied only under archival-1 with
 		// original-transfer-1 (the receiver's registry gate), so
@@ -479,6 +502,23 @@ func checkProvenanceObject(env *Envelope) error {
 	}
 	if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
 		return fmt.Errorf("%w: aa:Provenance object is not on the actor's origin", ErrInvalidMember)
+	}
+	return nil
+}
+
+// checkAnnotationObject: an aa:Annotation names, as its object, an asset
+// of another origin than the actor's (the annotated asset is the
+// receiver's), at localOrigin when it is known (§17.5).
+func checkAnnotationObject(env *Envelope, localOrigin string) error {
+	origin := OriginOf(env.Object)
+	if env.Object == "" || origin == "" {
+		return fmt.Errorf("%w: aa:Annotation requires an https object", ErrInvalidMember)
+	}
+	if origin == OriginOf(env.Actor) {
+		return fmt.Errorf("%w: aa:Annotation object is on the actor's own origin", ErrInvalidMember)
+	}
+	if local := OriginOf(localOrigin); local != "" && origin != local {
+		return fmt.Errorf("%w: aa:Annotation object is not on this instance", ErrInvalidMember)
 	}
 	return nil
 }

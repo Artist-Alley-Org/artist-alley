@@ -841,3 +841,54 @@ func TestWireMembers_AssetProvenance(t *testing.T) {
 		t.Fatalf("a malformed aa:event: %v", err)
 	}
 }
+
+// #1578: aa:Annotation, plain and sealed: archival-1 required, the canvas on
+// the object's origin, the object an asset of the receiver, never of the
+// actor's own origin, and only aa:annotation beside the base members.
+func TestValidateMembers_AssetAnnotation(t *testing.T) {
+	archival := func(token string) bool { return token == federation.ProfileArchival1 }
+	applied := func(t federation.ActivityType) bool { return t == federation.ActivityAAAnnotation }
+	mc := federation.MemberContext{Negotiated: archival, Applied: applied, LocalOrigin: "https://studio-a.example"}
+	asset := "https://studio-a.example/assets/0b8f3e2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b"
+	member := func(source string) json.RawMessage {
+		return json.RawMessage(`{"type":"Annotation","motivation":"highlighting","body":{"type":"TextualBody","value":"look","format":"text/plain"},` +
+			`"target":{"source":"` + source + `","selector":{"type":"FragmentSelector","conformsTo":"http://www.w3.org/TR/media-frags/","value":"xywh=1,2,3,4"}}}`)
+	}
+	canvas := "https://studio-a.example/iiif/3/asset/0b8f3e2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b/manifest.json/canvas/1"
+	plain := func(actor, object string, extra map[string]json.RawMessage) *federation.Envelope {
+		return &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: actor, Object: object, Extra: extra}
+	}
+	bob := "https://studio-b.example/users/bob"
+	cases := []struct {
+		name string
+		env  *federation.Envelope
+		mc   federation.MemberContext
+		want error
+	}{
+		{"conforming", plain(bob, asset, map[string]json.RawMessage{federation.MemberArchivalAnnotation: member(canvas)}), mc, nil},
+		{"canvas on another origin", plain(bob, asset, map[string]json.RawMessage{federation.MemberArchivalAnnotation: member("https://elsewhere.example/c/1")}), mc, federation.ErrArchivalInvalid},
+		{"object on the actor's own origin", plain("https://studio-a.example/users/eve", asset, map[string]json.RawMessage{federation.MemberArchivalAnnotation: member(canvas)}), mc, federation.ErrInvalidMember},
+		{"object not on this instance", plain(bob, "https://studio-c.example/assets/x", map[string]json.RawMessage{federation.MemberArchivalAnnotation: member("https://studio-c.example/c/1")}), mc, federation.ErrInvalidMember},
+		{"a member beside it", plain(bob, asset, map[string]json.RawMessage{federation.MemberArchivalAnnotation: member(canvas), "content": json.RawMessage(`"x"`)}), mc, federation.ErrUnknownField},
+		{"no member", plain(bob, asset, nil), mc, federation.ErrArchivalInvalid},
+		{"without archival-1", plain(bob, asset, map[string]json.RawMessage{federation.MemberArchivalAnnotation: member(canvas)}),
+			federation.MemberContext{Applied: applied, LocalOrigin: mc.LocalOrigin}, federation.ErrProfileNotNegotiated},
+		{"sealed", &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: bob, Object: asset, Encryption: &federation.EncryptionBlock{}}, mc, nil},
+		{"sealed without archival-1", &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: bob, Object: asset, Encryption: &federation.EncryptionBlock{}},
+			federation.MemberContext{Applied: applied, LocalOrigin: mc.LocalOrigin}, federation.ErrProfileNotNegotiated},
+		{"sealed about the actor's own asset", &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: "https://studio-a.example/users/eve", Object: asset,
+			Encryption: &federation.EncryptionBlock{}}, mc, federation.ErrInvalidMember},
+	}
+	for _, c := range cases {
+		err := federation.ValidateMembers(c.env, c.mc)
+		if (c.want == nil) != (err == nil) || (c.want != nil && !errors.Is(err, c.want)) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
+	}
+	if x, y, w, h, ok := federation.ArchivalXYWH("xywh=1,2,3,4"); !ok || x != 1 || y != 2 || w != 3 || h != 4 {
+		t.Errorf("xywh: %d %d %d %d %v", x, y, w, h, ok)
+	}
+	if _, _, _, _, ok := federation.ArchivalXYWH("t=1,2"); ok {
+		t.Error("a time selector parsed as a region")
+	}
+}

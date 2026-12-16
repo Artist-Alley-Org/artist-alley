@@ -438,6 +438,27 @@ func (l *Loader) loadPixelDims(ctx context.Context, assetID uuid.UUID, readable 
 	return w, h, ok, nil
 }
 
+// CanvasDimensionsTx reads assetID's measured canvas dimensions inside the
+// caller's transaction (#1578): the same COMPUTED pixel_width /
+// pixel_height values, under the same canvasDims rule, that size the
+// manifest's canvas (loadPixelDims), and never the placeholder size. ok is
+// false unless both are present and valid. No read gate applies: the
+// caller is the instance checking a region against its own canvas, and the
+// values are never handed out.
+func CanvasDimensionsTx(ctx context.Context, tx pgx.Tx, assetID uuid.UUID) (w, h int, ok bool, err error) {
+	const one = `(SELECT afv.value_num FROM asset_field_value afv
+	                WHERE afv.asset_id = $1
+	                  AND afv.field_id = (SELECT id FROM field_definition WHERE code = %s LIMIT 1)
+	                LIMIT 1)`
+	var rawW, rawH *float64
+	if err := tx.QueryRow(ctx, `SELECT `+fmt.Sprintf(one, "$2")+`, `+fmt.Sprintf(one, "$3"),
+		assetID, pixeldims.Width, pixeldims.Height).Scan(&rawW, &rawH); err != nil {
+		return 0, 0, false, err
+	}
+	w, h, ok = canvasDims(rawW, rawH)
+	return w, h, ok, nil
+}
+
 // canvasDims turns a recorded (width, height) pair into canvas
 // dimensions, or ok=false. A pair or nothing, like pixeldims.Sane: each
 // side must be present, finite, a whole number and within

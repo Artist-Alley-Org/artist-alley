@@ -514,6 +514,31 @@ type FeaturedItem struct {
 	BandID pgtype.UUID
 }
 
+// archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee's W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.
+type FederationAssetAnnotation struct {
+	ID               pgtype.UUID
+	PeerID           pgtype.UUID
+	ActorUri         string
+	ActivityUri      string
+	AssetID          pgtype.UUID
+	CanvasUri        string
+	AssetFileHash    string
+	AssetVersionID   pgtype.UUID
+	Published        pgtype.Timestamptz
+	PublishedSeconds int64
+	PublishedNanos   int32
+	Motivation       string
+	BodyValue        string
+	BodyLanguage     *string
+	SelectorValue    *string
+	RegionX          *int32
+	RegionY          *int32
+	RegionW          *int32
+	RegionH          *int32
+	Annotation       []byte
+	ReceivedAt       pgtype.Timestamptz
+}
+
 // What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset's withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.
 type FederationAssetAnnouncementClaim struct {
 	ActivityID    pgtype.UUID

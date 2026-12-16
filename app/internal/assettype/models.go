@@ -514,6 +514,31 @@ type FeaturedItem struct {
 	BandID pgtype.UUID `json:"band_id"`
 }
 
+// archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee's W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.
+type FederationAssetAnnotation struct {
+	ID               pgtype.UUID        `json:"id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	ActorUri         string             `json:"actor_uri"`
+	ActivityUri      string             `json:"activity_uri"`
+	AssetID          pgtype.UUID        `json:"asset_id"`
+	CanvasUri        string             `json:"canvas_uri"`
+	AssetFileHash    string             `json:"asset_file_hash"`
+	AssetVersionID   pgtype.UUID        `json:"asset_version_id"`
+	Published        pgtype.Timestamptz `json:"published"`
+	PublishedSeconds int64              `json:"published_seconds"`
+	PublishedNanos   int32              `json:"published_nanos"`
+	Motivation       string             `json:"motivation"`
+	BodyValue        string             `json:"body_value"`
+	BodyLanguage     *string            `json:"body_language"`
+	SelectorValue    *string            `json:"selector_value"`
+	RegionX          *int32             `json:"region_x"`
+	RegionY          *int32             `json:"region_y"`
+	RegionW          *int32             `json:"region_w"`
+	RegionH          *int32             `json:"region_h"`
+	Annotation       []byte             `json:"annotation"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+}
+
 // What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset's withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.
 type FederationAssetAnnouncementClaim struct {
 	ActivityID    pgtype.UUID        `json:"activity_id"`

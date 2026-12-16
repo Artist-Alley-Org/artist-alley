@@ -88,6 +88,10 @@ var appliedHandlers = map[federation.ActivityType]func(*Dispatcher) HandlerFn{
 	// #1577: an origin's preservation event about an asset received from
 	// it, kept as that peer's claim (handler_provenance.go).
 	federation.ActivityAAProvenance: ProvenanceHandler,
+	// #1578: a peer grantee's W3C Web Annotation on a local asset's canvas
+	// (handler_annotation.go). New annotations only, on an image's whole
+	// canvas or an xywh= region: no time selector, edit or withdrawal.
+	federation.ActivityAAAnnotation: AnnotationHandler,
 }
 
 // profileGated maps an applied type to the profiles its sender must
@@ -99,6 +103,8 @@ var profileGated = map[federation.ActivityType][]string{
 	federation.ActivityAAAssetVersion: {federation.ProfileArchival1, federation.ProfileOriginalTransfer1},
 	// #1577: a claim is kept only with a record received under both.
 	federation.ActivityAAProvenance: {federation.ProfileArchival1, federation.ProfileOriginalTransfer1},
+	// #1578: §17.5 annotations are archival-1.
+	federation.ActivityAAAnnotation: {federation.ProfileArchival1},
 }
 
 // profileAllows reports whether a peer with these negotiated
