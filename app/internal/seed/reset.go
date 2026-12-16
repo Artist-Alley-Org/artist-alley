@@ -447,6 +447,17 @@ var nonReferenceKindColumns = map[string]string{
 	// with (aa:AssetVersion or Update), not a reference; the row cascades
 	// with its peer.
 	"federation_received_asset_revisions.activity_type": "type of the received activity (aa:AssetVersion / Update); cascades with its peer",
+	// #1577: a peer's preservation event claim (spec §17.4): a PREMIS event
+	// token, not a reference; the row cascades with its received record and
+	// its peer.
+	"federation_received_asset_provenance.event_type": "PREMIS event type token (sender claim); cascades with its received record and peer",
+	// #1608 (00123, 00129): what a sealed inbox row's receipt evidence is
+	// about (share / revision / retraction / comment) and the kind of a
+	// sealed comment's identity ('comment'): constrained discriminators,
+	// not references. Each row's inbox_id is a real FK to federation_inbox
+	// with ON DELETE CASCADE, and neither names a local polymorphic row.
+	"federation_inbox_sealed_post_evidence.kind":    "sealed receipt evidence type (share / revision / retraction / comment); inbox_id is a cascading FK",
+	"federation_inbox_conversation_identities.kind": "sealed comment identity kind ('comment'); inbox_id is a cascading FK",
 	// #1574 slice 2: the transfer and fixity event ledger. Snapshots with
 	// no foreign key by design (migration 00089): kept across content
 	// resets, removed only by the retention sweep.

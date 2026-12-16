@@ -2052,6 +2052,40 @@ $$;
 
 
 --
+-- Name: federation_received_asset_provenance_file_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_provenance_file_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.content_hash IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.federation_received_asset_files f
+         WHERE f.received_asset_id = NEW.received_asset_id AND f.object_hash = NEW.content_hash
+           AND (NEW.file_position IS NULL OR f."position" = NEW.file_position)) THEN
+        RAISE EXCEPTION 'received asset provenance: the content is not that file of record % (#1577)', NEW.received_asset_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_provenance_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_provenance_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'received asset provenance %: a peer claim is immutable (#1577)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
 -- Name: federation_received_asset_revisions_immutable(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -5411,6 +5445,58 @@ CREATE TABLE public.federation_received_asset_metadata (
 --
 
 COMMENT ON TABLE public.federation_received_asset_metadata IS 'The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance''s recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.';
+
+
+--
+-- Name: federation_received_asset_provenance; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_provenance (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    published timestamp with time zone NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    origin_asset_uri text NOT NULL,
+    received_asset_id uuid NOT NULL,
+    version_uri text,
+    content_hash text,
+    file_position integer,
+    event_id text NOT NULL,
+    event_type text NOT NULL,
+    event_date_time timestamp with time zone NOT NULL,
+    outcome text NOT NULL,
+    event jsonb NOT NULL,
+    grant_id uuid NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_asset_provenance_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_asset_provenance_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_received_asset_provenance_event_key UNIQUE (peer_id, event_id),
+    CONSTRAINT federation_received_asset_provenance_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_provenance_received_asset_id_fkey FOREIGN KEY (received_asset_id) REFERENCES public.federation_received_assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_provenance_file_fkey FOREIGN KEY (received_asset_id, file_position) REFERENCES public.federation_received_asset_files(received_asset_id, "position") ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_provenance_event_type_check CHECK ((event_type = ANY (ARRAY['ingestion'::text, 'fixity-check'::text, 'format-identification'::text, 'virus-check'::text, 'migration'::text, 'replication'::text, 'transfer'::text, 'deaccession'::text]))),
+    CONSTRAINT federation_received_asset_provenance_outcome_check CHECK ((outcome = ANY (ARRAY['success'::text, 'failure'::text, 'warning'::text]))),
+    CONSTRAINT federation_received_asset_provenance_content_check CHECK ((((file_position IS NULL) OR (content_hash IS NOT NULL)) AND ((content_hash IS NULL) OR (content_hash ~ '^[0-9a-f]{64}$'::text)))),
+    CONSTRAINT federation_received_asset_provenance_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos <= 999999999))),
+    CONSTRAINT federation_received_asset_provenance_event_check CHECK ((jsonb_typeof(event) = 'object'::text))
+);
+
+
+--
+-- Name: federation_received_asset_provenance_record_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_asset_provenance_record_idx ON public.federation_received_asset_provenance USING btree (received_asset_id);
+
+
+--
+-- Name: TABLE federation_received_asset_provenance; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_provenance IS 'archival-1 receiver (#1577, spec v1 §17.4, ADR 0101): a preservation event a peer sent about an asset received from it, kept as that peer''s claim, associated with the exact received record and actor (and its bytes, with the file when unique), never copied into this instance''s own fixity results, ledger or history, and granting no read. Immutable; one per (peer, activity) and per (peer, event id).';
 
 
 --
@@ -10612,6 +10698,20 @@ CREATE TRIGGER federation_received_asset_files_write_check_trg BEFORE INSERT OR 
 --
 
 CREATE TRIGGER federation_received_asset_metadata_immutable_trg BEFORE UPDATE ON public.federation_received_asset_metadata FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_metadata_immutable();
+
+
+--
+-- Name: federation_received_asset_provenance federation_received_asset_provenance_file_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_provenance_file_check_trg BEFORE INSERT ON public.federation_received_asset_provenance FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_provenance_file_check();
+
+
+--
+-- Name: federation_received_asset_provenance federation_received_asset_provenance_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_provenance_immutable_trg BEFORE UPDATE ON public.federation_received_asset_provenance FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_provenance_immutable();
 
 
 --

@@ -1690,6 +1690,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.inboxDispatcher.SetAssetWithdrawer(s.assetIngest)
 	// #1575: an origin's Update of its asset's mature and aiProvenance.
 	s.inboxDispatcher.SetAssetFlagUpdater(s.assetIngest)
+	// #1577: an origin's aa:Provenance, kept as that peer's claim about the
+	// exact received record (assetingest.Service.ApplyProvenance).
+	s.inboxDispatcher.SetAssetProvenanceReceiver(s.assetIngest)
 	// #1574 slice 3: a grant row recorded for a peer and asset wakes,
 	// exactly, the records of that peer and asset waiting for their grant
 	// (assetingest.WakeAwaiting in the grant's transaction), then the

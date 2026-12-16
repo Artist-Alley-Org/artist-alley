@@ -932,6 +932,29 @@ type FederationReceivedAssetMetadatum struct {
 	ReceivedAt               pgtype.Timestamptz `json:"received_at"`
 }
 
+// archival-1 receiver (#1577, spec v1 §17.4, ADR 0101): a preservation event a peer sent about an asset received from it, kept as that peer's claim, associated with the exact received record and actor (and its bytes, with the file when unique), never copied into this instance's own fixity results, ledger or history, and granting no read. Immutable; one per (peer, activity) and per (peer, event id).
+type FederationReceivedAssetProvenance struct {
+	ID               pgtype.UUID        `json:"id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	ActivityUri      string             `json:"activity_uri"`
+	ActorUri         string             `json:"actor_uri"`
+	Published        pgtype.Timestamptz `json:"published"`
+	PublishedSeconds int64              `json:"published_seconds"`
+	PublishedNanos   int32              `json:"published_nanos"`
+	OriginAssetUri   string             `json:"origin_asset_uri"`
+	ReceivedAssetID  pgtype.UUID        `json:"received_asset_id"`
+	VersionUri       *string            `json:"version_uri"`
+	ContentHash      *string            `json:"content_hash"`
+	FilePosition     *int32             `json:"file_position"`
+	EventID          string             `json:"event_id"`
+	EventType        string             `json:"event_type"`
+	EventDateTime    pgtype.Timestamptz `json:"event_date_time"`
+	Outcome          string             `json:"outcome"`
+	Event            []byte             `json:"event"`
+	GrantID          pgtype.UUID        `json:"grant_id"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+}
+
 // An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion or flag Update, ordered by the activity's signed published, then its URI. The flags shown are the greatest row's. Read by nothing that decides access.
 type FederationReceivedAssetRevision struct {
 	ID             pgtype.UUID        `json:"id"`

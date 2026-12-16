@@ -932,6 +932,29 @@ type FederationReceivedAssetMetadatum struct {
 	ReceivedAt               pgtype.Timestamptz
 }
 
+// archival-1 receiver (#1577, spec v1 §17.4, ADR 0101): a preservation event a peer sent about an asset received from it, kept as that peer's claim, associated with the exact received record and actor (and its bytes, with the file when unique), never copied into this instance's own fixity results, ledger or history, and granting no read. Immutable; one per (peer, activity) and per (peer, event id).
+type FederationReceivedAssetProvenance struct {
+	ID               pgtype.UUID
+	PeerID           pgtype.UUID
+	ActivityUri      string
+	ActorUri         string
+	Published        pgtype.Timestamptz
+	PublishedSeconds int64
+	PublishedNanos   int32
+	OriginAssetUri   string
+	ReceivedAssetID  pgtype.UUID
+	VersionUri       *string
+	ContentHash      *string
+	FilePosition     *int32
+	EventID          string
+	EventType        string
+	EventDateTime    pgtype.Timestamptz
+	Outcome          string
+	Event            []byte
+	GrantID          pgtype.UUID
+	ReceivedAt       pgtype.Timestamptz
+}
+
 // An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion or flag Update, ordered by the activity's signed published, then its URI. The flags shown are the greatest row's. Read by nothing that decides access.
 type FederationReceivedAssetRevision struct {
 	ID             pgtype.UUID

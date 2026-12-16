@@ -3,16 +3,17 @@
 
 // Profile archival-1 (docs/spec/federation/v1.md §17; #1513).
 //
-// Pure, side-effect-free validators for the three archival-1 envelope
-// members and the receiver's byte-stream fixity check. Nothing in the
-// reference implementation emits these members (WireMembers projects
-// none of them), and the profile is not advertised (peer.CapArchival1 is
-// deliberately absent from KnownCapabilities). Since #1580 the inbox
-// calls ValidateArchivalMembers through ValidateMembers, before storing
-// and again after decryption, so every peer's archival-1 member or
-// aa:Provenance is refused with profile_not_negotiated. The byte fetch
-// that feeds VerifyFileFixity is #72, and applying a received asset or
-// tombstone is #1574 / #1575; they reuse these validators.
+// Pure, side-effect-free validators for the archival-1 envelope members
+// and the receiver's byte-stream fixity check. The profile is not
+// advertised (peer.CapArchival1 is deliberately absent from
+// KnownCapabilities). Since #1580 the inbox calls ValidateArchivalMembers
+// through ValidateMembers, before storing and again after decryption, so
+// a peer without the profile has every archival-1 member and aa:Provenance
+// refused with profile_not_negotiated. The byte fetch that feeds
+// VerifyFileFixity is #72; receiving an asset, its withdrawal and its flag
+// Updates are #1574 / #1575, and keeping a peer's aa:Provenance event as
+// that peer's claim is #1577 (assetingest.Service.ApplyProvenance); they
+// reuse these validators.
 //
 // Every validator is strict: unknown keys are rejected at every level
 // (§3.2), so a member either matches archival-1 exactly or fails with
@@ -850,6 +851,12 @@ func VerifyFileFixity(f ArchivalFile, r io.Reader) error {
 		}
 	}
 	return nil
+}
+
+// ArchivalContentHash returns the lowercase sha256 hex of a cas:// content
+// URI (§17.2), or an ErrArchivalInvalid error when uri is not one.
+func ArchivalContentHash(uri string) (string, error) {
+	return casHashOf("contentUri", uri)
 }
 
 // --- helpers --------------------------------------------------------------

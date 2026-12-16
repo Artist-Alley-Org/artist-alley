@@ -196,6 +196,10 @@ func AssetRejectStatus(reason string) federation.InboxStatus {
 	case "activity_conflict":
 		// The id was recorded with another payload.
 		return federation.InboxStatusReplay
+	case "provenance_refused":
+		// #1577: a claim that matches no received record held under a live
+		// grant, for whatever reason, is one opaque refusal.
+		return federation.InboxStatusUnsharedObject
 	}
 	return federation.InboxStatusError
 }

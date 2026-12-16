@@ -225,3 +225,17 @@ func TestArchivalIdentification_OnlyTheDefinedMembers(t *testing.T) {
 		}
 	}
 }
+
+// TestArchivalContentHash (#1577): the hash of a cas:// content URI, the
+// same rule the members apply (§17.2); anything else is archival_invalid.
+func TestArchivalContentHash(t *testing.T) {
+	h := strings.Repeat("ab", 32)
+	if got, err := federation.ArchivalContentHash("cas://" + h); err != nil || got != h {
+		t.Fatalf("cas URI: %q %v", got, err)
+	}
+	for _, bad := range []string{"", "cas://" + strings.ToUpper(h), "cas://" + h[:62], "https://example.org/" + h, "cas://" + h + "/x"} {
+		if _, err := federation.ArchivalContentHash(bad); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%q: %v, want ErrArchivalInvalid", bad, err)
+		}
+	}
+}

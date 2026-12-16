@@ -181,6 +181,21 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		if names := sortedNames(env.Extra); len(names) > 0 {
 			return fmt.Errorf("%w: %s in clear beside an encryption block", ErrInvalidMember, quoteMember(names[0]))
 		}
+		// #1577, §17.4: an aa:Provenance sealed whole carries its required
+		// aa:event inside the ciphertext, so no clear member can satisfy
+		// ValidateArchivalMembers. Here only what is in clear is decided:
+		// the profile, the applied type and the outer identity (the asset
+		// is on the actor's origin). The dispatcher validates aa:event, like
+		// every member, on the verified plaintext before any handler writes.
+		if env.Type == ActivityAAProvenance && len(env.Extra) == 0 {
+			if !negotiated {
+				return fmt.Errorf("%w: %s is an archival-1 activity", ErrProfileNotNegotiated, env.Type)
+			}
+			if !applied(env.Type) {
+				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+			}
+			return checkProvenanceObject(env)
+		}
 		if err := ValidateArchivalMembers(env, negotiated); err != nil {
 			return err
 		}
@@ -366,6 +381,16 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return fmt.Errorf("%w: aa:AssetVersion object is not on the actor's origin", ErrInvalidMember)
 		}
 		allowed[MemberArchivalAsset] = true
+	case ActivityAAProvenance:
+		// #1577, §17.4: applied only under archival-1 with
+		// original-transfer-1 (the receiver's registry gate), so
+		// ValidateArchivalMembers above has required aa:event and checked
+		// that its object.asset names the envelope object. A peer speaks
+		// only about its own assets: the object is on the actor's origin.
+		if err := checkProvenanceObject(env); err != nil {
+			return err
+		}
+		allowed[MemberArchivalEvent] = true
 	default:
 		// An applied type with no activity members defined carries
 		// none: only the base set is allowed. A handler that needs
@@ -442,6 +467,18 @@ func checkPriorActivityObject(env *Envelope) error {
 	if sender == "" || err != nil || env.Object == "" || originOf(env.Object) != sender ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || env.Object == env.ID {
 		return fmt.Errorf("%w: the %s object must be another activity URI on the actor's origin", ErrInvalidMember, env.Type)
+	}
+	return nil
+}
+
+// checkProvenanceObject: an aa:Provenance names an asset of the actor's own
+// origin as its object (§17.4: the event's object.asset equals it).
+func checkProvenanceObject(env *Envelope) error {
+	if env.Object == "" {
+		return fmt.Errorf("%w: aa:Provenance requires object", ErrInvalidMember)
+	}
+	if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
+		return fmt.Errorf("%w: aa:Provenance object is not on the actor's origin", ErrInvalidMember)
 	}
 	return nil
 }

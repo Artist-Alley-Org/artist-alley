@@ -29,6 +29,8 @@
 // aa:AssetVersion is applied only under archival-1 AND
 // original-transfer-1 (#1574): the record it announces is received by
 // fetching its original files, which only original-transfer-1 permits.
+// aa:Provenance (#1577) has the same gate: the claim it carries is kept
+// only with a record received that way.
 //
 // When aa:Add lands (#882), it MUST apply the same asset gate the HTTP
 // path applies (collections.Handler.mayCollectAsset): the ROW plane
@@ -83,6 +85,9 @@ var appliedHandlers = map[federation.ActivityType]func(*Dispatcher) HandlerFn{
 	// #1574: scheduled for the asset receiver (handler_asset.go); the
 	// dispatcher never fetches a file itself.
 	federation.ActivityAAAssetVersion: AssetVersionHandler,
+	// #1577: an origin's preservation event about an asset received from
+	// it, kept as that peer's claim (handler_provenance.go).
+	federation.ActivityAAProvenance: ProvenanceHandler,
 }
 
 // profileGated maps an applied type to the profiles its sender must
@@ -92,6 +97,8 @@ var profileGated = map[federation.ActivityType][]string{
 	federation.ActivityAAShare:        {federation.ProfileShareLifecycle1},
 	federation.ActivityAAUnshare:      {federation.ProfileShareLifecycle1},
 	federation.ActivityAAAssetVersion: {federation.ProfileArchival1, federation.ProfileOriginalTransfer1},
+	// #1577: a claim is kept only with a record received under both.
+	federation.ActivityAAProvenance: {federation.ProfileArchival1, federation.ProfileOriginalTransfer1},
 }
 
 // profileAllows reports whether a peer with these negotiated

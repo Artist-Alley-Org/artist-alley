@@ -710,3 +710,95 @@ func TestParseEncryptionPublicKeys_SharesEnvelopeEntryCheck(t *testing.T) {
 		}
 	}
 }
+
+// provenanceEnvelope is the conformance vector's aa:Provenance (§17.4),
+// with mutate applied to its decoded members.
+func provenanceEnvelope(t *testing.T, mutate func(*federation.Envelope)) *federation.Envelope {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(conformanceDir, "archival-1", "provenance_fixity_event_roundtrip.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Envelope json.RawMessage `json:"envelope"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	env, err := federation.Unmarshal(v.Envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mutate != nil {
+		mutate(env)
+	}
+	return env
+}
+
+// TestValidateMembers_Provenance (#1577, §17.4): under archival-1 and
+// original-transfer-1, with aa:Provenance applied, the plaintext carries
+// exactly aa:event about an asset of the actor's origin. A sealed
+// aa:Provenance has its member inside the ciphertext: at admission only the
+// profile, the applied type and the outer identity are decided, and the
+// verified plaintext is validated whole afterwards.
+func TestValidateMembers_Provenance(t *testing.T) {
+	both := []string{federation.ProfileArchival1, federation.ProfileOriginalTransfer1}
+	applied := []string{string(federation.ActivityAAProvenance)}
+	sealed := func(env *federation.Envelope) {
+		env.Extra = map[string]json.RawMessage{}
+		env.Encryption = &federation.EncryptionBlock{}
+	}
+	cases := []struct {
+		name       string
+		mutate     func(*federation.Envelope)
+		negotiated []string
+		applied    []string
+		want       federation.InboxStatus
+	}{
+		{"valid event", nil, both, applied, ""},
+		{"another member beside aa:event", func(e *federation.Envelope) { e.Extra["aa:note"] = json.RawMessage(`"x"`) }, both, applied, federation.InboxStatusUnknownField},
+		{"object on another origin", func(e *federation.Envelope) { e.Actor = "https://studio-b.example/users/bob" }, both, applied, federation.InboxStatusInvalidMember},
+		{"event about another asset", func(e *federation.Envelope) {
+			e.Object = "https://studio-a.example/assets/00000000-0000-4000-8000-000000000001"
+		}, both, applied, federation.InboxStatusArchivalInvalid},
+		{"not applied", nil, both, nil, federation.InboxStatusUnsupportedActivity},
+		{"not negotiated", nil, nil, applied, federation.InboxStatusProfileNotNegotiated},
+		{"bare, no aa:event", func(e *federation.Envelope) { e.Extra = map[string]json.RawMessage{} }, both, applied, federation.InboxStatusArchivalInvalid},
+		{"sealed: header only", sealed, both, applied, ""},
+		{"sealed: not negotiated", sealed, nil, applied, federation.InboxStatusProfileNotNegotiated},
+		{"sealed: not applied", sealed, both, nil, federation.InboxStatusUnsupportedActivity},
+		{"sealed: object on another origin", func(e *federation.Envelope) {
+			sealed(e)
+			e.Actor = "https://studio-b.example/users/bob"
+		}, both, applied, federation.InboxStatusInvalidMember},
+		{"sealed: no object", func(e *federation.Envelope) {
+			sealed(e)
+			e.Object = ""
+		}, both, applied, federation.InboxStatusInvalidMember},
+		{"sealed: aa:event in clear beside the encryption block", func(e *federation.Envelope) {
+			e.Encryption = &federation.EncryptionBlock{}
+		}, both, applied, federation.InboxStatusInvalidMember},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			env := provenanceEnvelope(t, c.mutate)
+			if got := memberReason(federation.ValidateMembers(env, memberCtx(c.negotiated, c.applied))); got != string(c.want) {
+				t.Errorf("reason %q, want %q", got, c.want)
+			}
+		})
+	}
+	// The verified plaintext of a sealed aa:Provenance (the dispatcher
+	// clears the encryption block after opening it) is validated whole: a
+	// member that the header could not show is refused there.
+	opened := provenanceEnvelope(t, func(e *federation.Envelope) { e.Extra["aa:note"] = json.RawMessage(`"x"`) })
+	if got := memberReason(federation.ValidateMembers(opened, memberCtx(both, applied))); got != string(federation.InboxStatusUnknownField) {
+		t.Errorf("opened plaintext with an extra member: %q, want unknown_field", got)
+	}
+	// Unrelated verbs keep their sealed admission: a sealed aa:AssetVersion
+	// is still refused for its missing member (no change here).
+	av := &federation.Envelope{Type: federation.ActivityAAAssetVersion, Actor: "https://studio-a.example/users/alice",
+		Object: "https://studio-a.example/assets/x", Extra: map[string]json.RawMessage{}, Encryption: &federation.EncryptionBlock{}}
+	if got := memberReason(federation.ValidateMembers(av, memberCtx(both, []string{string(federation.ActivityAAAssetVersion)}))); got != string(federation.InboxStatusArchivalInvalid) {
+		t.Errorf("sealed aa:AssetVersion: %q, want archival_invalid (unchanged)", got)
+	}
+}

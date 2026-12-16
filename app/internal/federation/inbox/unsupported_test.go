@@ -233,10 +233,10 @@ func unappliedCatalogueTypes() []federation.ActivityType {
 
 // --- the applied set (no database) ------------------------------------
 
-func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAndAssetVersion_AndRegistryMatches(t *testing.T) {
+func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAssetVersionAndProvenance_AndRegistryMatches(t *testing.T) {
 	want := []federation.ActivityType{federation.ActivityCreate, federation.ActivityLike,
 		federation.ActivityUndo, federation.ActivityDelete, federation.ActivityUpdate, federation.ActivityAAShare, federation.ActivityAAUnshare,
-		federation.ActivityAAAssetVersion}
+		federation.ActivityAAAssetVersion, federation.ActivityAAProvenance}
 	sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
 	if got := inbox.AppliedActivityTypes(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("applied set: got %v want %v — update docs/spec/federation/v1.md D3 and §7 with any change", got, want)
@@ -252,23 +252,28 @@ func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAndA
 		t.Errorf("BuildRegistry keys %v != applied set %v (a stub or extra entry crept in)", keys, want)
 	}
 	// #1571: the share types are applied only under share-lifecycle-1;
-	// #1574: aa:AssetVersion only under archival-1 AND original-transfer-1.
+	// #1574: aa:AssetVersion only under archival-1 AND original-transfer-1;
+	// #1577: aa:Provenance under the same two (a claim is kept only with a
+	// record received under them).
 	gated := inbox.ProfileGatedActivityTypes()
 	assetProfiles := []string{federation.ProfileArchival1, federation.ProfileOriginalTransfer1}
-	if len(gated) != 3 || !reflect.DeepEqual(gated[federation.ActivityAAShare], []string{federation.ProfileShareLifecycle1}) ||
+	if len(gated) != 4 || !reflect.DeepEqual(gated[federation.ActivityAAShare], []string{federation.ProfileShareLifecycle1}) ||
 		!reflect.DeepEqual(gated[federation.ActivityAAUnshare], []string{federation.ProfileShareLifecycle1}) ||
-		!reflect.DeepEqual(gated[federation.ActivityAAAssetVersion], assetProfiles) {
-		t.Errorf("profile-gated set %v, want aa:Share and aa:Unshare under %s, aa:AssetVersion under %v",
+		!reflect.DeepEqual(gated[federation.ActivityAAAssetVersion], assetProfiles) ||
+		!reflect.DeepEqual(gated[federation.ActivityAAProvenance], assetProfiles) {
+		t.Errorf("profile-gated set %v, want aa:Share and aa:Unshare under %s, aa:AssetVersion and aa:Provenance under %v",
 			gated, federation.ProfileShareLifecycle1, assetProfiles)
 	}
-	for _, caps := range [][]string{nil, {federation.ProfileArchival1}, {federation.ProfileOriginalTransfer1},
-		{federation.ProfileShareLifecycle1, federation.ProfileArchival1}} {
-		if inbox.Applies(federation.ActivityAAAssetVersion, caps) {
-			t.Errorf("aa:AssetVersion applied with only %v", caps)
+	for _, v := range []federation.ActivityType{federation.ActivityAAAssetVersion, federation.ActivityAAProvenance} {
+		for _, caps := range [][]string{nil, {federation.ProfileArchival1}, {federation.ProfileOriginalTransfer1},
+			{federation.ProfileShareLifecycle1, federation.ProfileArchival1}} {
+			if inbox.Applies(v, caps) {
+				t.Errorf("%s applied with only %v", v, caps)
+			}
 		}
-	}
-	if !inbox.Applies(federation.ActivityAAAssetVersion, assetProfiles) {
-		t.Errorf("aa:AssetVersion not applied with %v", assetProfiles)
+		if !inbox.Applies(v, assetProfiles) {
+			t.Errorf("%s not applied with %v", v, assetProfiles)
+		}
 	}
 	lifecycle := []string{federation.ProfileShareLifecycle1}
 	for _, v := range []federation.ActivityType{federation.ActivityAAShare, federation.ActivityAAUnshare, federation.ActivityAARevokeShare} {
@@ -281,9 +286,10 @@ func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAndA
 	}
 	for _, v := range []federation.ActivityType{
 		federation.ActivityAnnounce, federation.ActivityRemove, federation.ActivityReject,
-		federation.ActivityAAAssetVersion, federation.ActivityFollow, federation.ActivityAccept, federation.ActivityAdd,
+		federation.ActivityAAAssetVersion, federation.ActivityAAProvenance, federation.ActivityFollow, federation.ActivityAccept, federation.ActivityAdd,
 	} {
-		// aa:AssetVersion needs archival-1 and original-transfer-1 (above).
+		// aa:AssetVersion and aa:Provenance need archival-1 and
+		// original-transfer-1 (above).
 		if inbox.Applies(v, lifecycle) {
 			t.Errorf("%s reported as applied; no real handler exists", v)
 		}
@@ -1047,7 +1053,8 @@ var collectionAndReviewVerbs = []federation.ActivityType{
 
 // issue1579CapabilitySets are the negotiated sets the refusal is checked
 // under: none; exactly what this release advertises
-// (peer.KnownCapabilities, whose only profile is share-lifecycle-1); and
+// (peer.KnownCapabilities: share-lifecycle-1 and, in the #1608 private
+// review candidate, conversation-1); and
 // an injected test-only set holding every profile token the federation
 // package defines. The injected set is deliberately larger than anything
 // this release advertises or negotiates; it shows that no profile token

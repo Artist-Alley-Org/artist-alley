@@ -206,6 +206,9 @@ type Dispatcher struct {
 	assetWithdrawer AssetWithdrawer
 	// assetFlagUpdater applies asset Updates with aa:asset (#1575).
 	assetFlagUpdater AssetFlagUpdater
+	// assetProvenance keeps aa:Provenance events as peer claims (#1577).
+	// See handler_provenance.go.
+	assetProvenance AssetProvenanceReceiver
 
 	// wake is signalled by the LISTEN goroutine on every
 	// federation_inbox_pending notification. Buffered=1 so the
