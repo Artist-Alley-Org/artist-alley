@@ -89,8 +89,9 @@ var appliedHandlers = map[federation.ActivityType]func(*Dispatcher) HandlerFn{
 	// it, kept as that peer's claim (handler_provenance.go).
 	federation.ActivityAAProvenance: ProvenanceHandler,
 	// #1578: a peer grantee's W3C Web Annotation on a local asset's canvas
-	// (handler_annotation.go). New annotations only, on an image's whole
-	// canvas or an xywh= region: no time selector, edit or withdrawal.
+	// (handler_annotation.go): a create, on an image's whole canvas or an
+	// xywh= region (no time selector), and its author's revision or
+	// withdrawal of it (aa:annotationChange, annotations lifecycle.go).
 	federation.ActivityAAAnnotation: AnnotationHandler,
 }
 
