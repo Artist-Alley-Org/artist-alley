@@ -255,6 +255,16 @@ func TestDispatch_Provenance_GoesToTheAssetReceiver(t *testing.T) {
 			t.Fatal("processed without a receiver")
 		}
 	})
+	t.Run("archival-1 dropped since receipt: profile_not_negotiated, the receiver never called", func(t *testing.T) {
+		p := &fakeProvenance{res: inbox.AssetScheduled{RecordID: uuid.New()}}
+		row, id := stored(t)
+		if out := dispatcher(p, []string{federation.ProfileOriginalTransfer1}).DispatchRow(context.Background(), row); out != inbox.OutcomeRejected {
+			t.Fatalf("dispatch: %v", out)
+		}
+		if r := reload(t, id); reasonOf(r) != string(federation.InboxStatusProfileNotNegotiated) || p.count() != 0 {
+			t.Fatalf("reason %q calls %d", reasonOf(r), p.count())
+		}
+	})
 	t.Run("a profile dropped since receipt: unsupported, the receiver never called", func(t *testing.T) {
 		p := &fakeProvenance{res: inbox.AssetScheduled{RecordID: uuid.New()}}
 		row, id := stored(t)

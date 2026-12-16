@@ -6,9 +6,11 @@ package inbox_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -280,6 +282,32 @@ func TestDispatch_AssetVersion_SchedulesWithoutTransferring(t *testing.T) {
 		if r.RejectReason == nil || *r.RejectReason != string(federation.InboxStatusUnsupportedActivity) || s.count() != 0 {
 			t.Fatalf("reason %v, scheduler calls %d", r.RejectReason, s.count())
 		}
+	})
+	// §16.3 (#1574): a row stored while the peer had archival-1, dispatched
+	// after the profile is gone from its stored intersection, ends
+	// profile_not_negotiated before anything is scheduled; with archival-1
+	// but without original-transfer-1 the secondary gate stays unsupported.
+	t.Run("archival-1 gone since receipt: profile_not_negotiated, nothing scheduled", func(t *testing.T) {
+		for name, c := range map[string]struct {
+			caps   []string
+			reason federation.InboxStatus
+		}{
+			"no profile":               {nil, federation.InboxStatusProfileNotNegotiated},
+			"original-transfer-1 only": {[]string{federation.ProfileOriginalTransfer1}, federation.InboxStatusProfileNotNegotiated},
+			"archival-1 only":          {[]string{federation.ProfileArchival1}, federation.InboxStatusUnsupportedActivity},
+		} {
+			caps = assetProfiles
+			s := &fakeScheduler{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "pending"}}
+			row, id := stored(t)
+			caps = c.caps
+			if out := dispatcher(s).DispatchRow(context.Background(), row); out != inbox.OutcomeRejected {
+				t.Fatalf("%s: dispatch %v", name, out)
+			}
+			if r := reload(t, id); r.Status != "rejected" || r.RejectReason == nil || *r.RejectReason != string(c.reason) || s.count() != 0 {
+				t.Fatalf("%s: row %s %v, scheduler calls %d", name, r.Status, r.RejectReason, s.count())
+			}
+		}
+		caps = assetProfiles
 	})
 }
 
@@ -596,4 +624,73 @@ func TestDispatch_AssetFlagUpdate_GoesToTheAssetReceiver(t *testing.T) {
 			t.Fatal("processed without a receiver")
 		}
 	})
+}
+
+// sealedArchivalEnvelope is an envelope of typ from the fixture peer about
+// one of its assets whose members are sealed whole: an encryption block and
+// nothing else in clear. Its ciphertext is never opened at receipt.
+func (fx *fixture) sealedArchivalEnvelope(typ federation.ActivityType) []byte {
+	fx.t.Helper()
+	return fx.shareEnvelope(typ, "", "", map[string]any{"encryption": map[string]any{
+		"algorithm": federation.EncryptionAlgNaClBoxV1, "sender_key_id": fx.peerURL + "/users/alice#encryption-key", "sender_key_version": 1,
+		"recipient_key_id": shareLocal + "/users/bob#encryption-key", "recipient_key_version": 1,
+		"nonce": "bm9ubm9ubm9ubm9ubm9ubm9ubm9ubm9u", "ciphertext": "Y2lwaGVydGV4dA==",
+	}})
+}
+
+// §16.3 (#1574): from a peer without archival-1, aa:AssetVersion,
+// aa:Provenance and aa:Annotation are refused profile_not_negotiated on the
+// single and the batch path, plain with no member in clear and sealed
+// whole: 422, the reject audit, and no row stored (no pending and no
+// unsupported record). A genuinely unsupported type still gets its
+// recorded unsupported_activity answer. The registry's archival-1 gate is
+// exactly federation.ArchivalGated.
+func TestInbox_ArchivalOnlyTypes_RefusedWithoutArchival1(t *testing.T) {
+	for typ, profiles := range inbox.ProfileGatedActivityTypes() {
+		if slices.Contains(profiles, federation.ProfileArchival1) != federation.ArchivalGated(typ) {
+			t.Errorf("%s gated under %v but ArchivalGated %v", typ, profiles, federation.ArchivalGated(typ))
+		}
+	}
+	for _, typ := range []federation.ActivityType{federation.ActivityAAAssetVersion, federation.ActivityAAProvenance, federation.ActivityAAAnnotation} {
+		if _, gated := inbox.ProfileGatedActivityTypes()[typ]; !gated {
+			t.Errorf("%s is not profile-gated", typ)
+		}
+	}
+	fx := newFixture(t)
+	for _, caps := range [][]string{nil, {federation.ProfileOriginalTransfer1}, {federation.ProfileShareLifecycle1}} {
+		fx.withProfiles(caps...)
+		for _, typ := range []federation.ActivityType{federation.ActivityAAAssetVersion, federation.ActivityAAProvenance, federation.ActivityAAAnnotation} {
+			for name, env := range map[string]func() []byte{
+				"plain, no member": func() []byte { return fx.shareEnvelope(typ, "", "", nil) },
+				"sealed whole":     func() []byte { return fx.sealedArchivalEnvelope(typ) },
+			} {
+				what := fmt.Sprintf("%v %s %s", caps, typ, name)
+				single := env()
+				rr := fx.postSingle(single)
+				if rr.Code != http.StatusUnprocessableEntity {
+					t.Fatalf("%s: status %d (%s), want 422", what, rr.Code, rr.Body.String())
+				}
+				assertReasonInBody(t, rr.Body.Bytes(), federation.InboxStatusProfileNotNegotiated)
+				if e := fx.rejects.last(); e == nil || e.reason != federation.InboxStatusProfileNotNegotiated || e.activityURI != activityIDOf(t, single) {
+					t.Fatalf("%s: audit %+v", what, e)
+				}
+				if n := fx.countRows(activityIDOf(t, single)); n != 0 {
+					t.Fatalf("%s: %d rows stored", what, n)
+				}
+				batched := env()
+				if res := fx.postBatch(batched); len(res) != 1 || res[0].Status != "rejected" || res[0].Reason != string(federation.InboxStatusProfileNotNegotiated) {
+					t.Fatalf("%s: batch %+v", what, res)
+				}
+				if n := fx.countRows(activityIDOf(t, batched)); n != 0 {
+					t.Fatalf("%s: batch stored %d rows", what, n)
+				}
+			}
+		}
+	}
+	fx.withProfiles()
+	follow := fx.shareEnvelope(federation.ActivityFollow, "", "", nil)
+	if rr := fx.postSingle(follow); rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("Follow: %d (%s)", rr.Code, rr.Body.String())
+	}
+	fx.assertStoredUnsupported(activityIDOf(t, follow), follow)
 }

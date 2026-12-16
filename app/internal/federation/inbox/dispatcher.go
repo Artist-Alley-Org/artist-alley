@@ -47,6 +47,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -500,10 +501,27 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 		return OutcomeFailed
 	}
 
+	// §16.3: an archival-only verb (federation.ArchivalGated) stored while
+	// the peer had archival-1 is refused with profile_not_negotiated once
+	// its CURRENT stored intersection lacks the profile: terminal, before
+	// any decryption, scheduling, fetch or receiver call.
+	if federation.ArchivalGated(verb) && !slices.Contains(peer.Capabilities, federation.ProfileArchival1) {
+		if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(federation.InboxStatusProfileNotNegotiated)),
+			LastError:    row.ActivityType + " is an archival-1 activity; the peer no longer has archival-1",
+		}); err != nil {
+			d.markFailed(ctx, row, "mark profile not negotiated: "+err.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
+	}
+
 	// A profile-gated verb (#1571: aa:Share / aa:Unshare need
 	// share-lifecycle-1) is unsupported for a peer whose CURRENT stored
 	// intersection lacks the profile, even if a row was stored while it
-	// had it: never applied, terminal.
+	// had it: never applied, terminal. So is an archival-only verb whose
+	// peer has archival-1 but not original-transfer-1.
 	if !profileAllows(verb, peer.Capabilities) {
 		if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
 			ID:           row.ID,

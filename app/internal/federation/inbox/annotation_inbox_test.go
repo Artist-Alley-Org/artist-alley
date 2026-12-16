@@ -300,12 +300,13 @@ func TestAnnotationInbox_ChangesReachTheReceiver(t *testing.T) {
 			}
 		}
 	}
-	// Without archival-1 the extension is a profile member like the others.
+	// Without archival-1 the extension is a profile member like the others,
+	// and the type itself is an archival-1 activity: profile_not_negotiated.
 	recv := &recordingAnnotations{}
 	st, _ := dispatchMembers(t, nil, map[string]any{federation.MemberArchivalAnnotationMedia: media,
 		federation.MemberArchivalAnnotationChange: change(2, "withdraw")}, asset, false, recv)
 	if n := len(recv.calls()); n != 0 || st.status != "rejected" || st.rejectReason == nil ||
-		(*st.rejectReason != string(federation.InboxStatusProfileNotNegotiated) && *st.rejectReason != string(federation.InboxStatusUnsupportedActivity)) {
+		*st.rejectReason != string(federation.InboxStatusProfileNotNegotiated) {
 		t.Fatalf("without archival-1: row %q %v, receiver %d", st.status, st.rejectReason, n)
 	}
 }
@@ -416,5 +417,39 @@ func TestAnnotationInbox_ARevisionBeforeItsCreateIsRetried(t *testing.T) {
 	}
 	if st := fx.readRow(id); st.status != "failed" || st.rejectReason != nil {
 		t.Fatalf("a revision whose create never came: row %q %v", st.status, st.rejectReason)
+	}
+}
+
+// §16.3 (#1574): an aa:Annotation row stored sealed while the peer had
+// archival-1, dispatched after the profile is gone, ends
+// profile_not_negotiated before it is opened: its ciphertext is replaced by
+// bytes that could not be decrypted, and the answer is still the profile's,
+// with no receiver call.
+func TestAnnotationInbox_ArchivalGoneSinceReceiptIsNotOpened(t *testing.T) {
+	asset := uuid.New()
+	media := map[string]any{"version": decryptLocalBase + "/assets/" + asset.String() + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)}
+	members := map[string]any{federation.MemberArchivalAnnotation: annotationMember(decryptLocalBase, asset, ""), federation.MemberArchivalAnnotationMedia: media}
+	for _, caps := range [][]string{nil, {federation.ProfileOriginalTransfer1}} {
+		fx := newDecryptFx(t)
+		recv := &recordingAnnotations{}
+		d := annotationDispatcher(t, fx, caps, recv)
+		id, row := storeMembers(t, fx, members, asset, true)
+		var env map[string]json.RawMessage
+		if err := json.Unmarshal(row.EnvelopeJson, &env); err != nil {
+			t.Fatal(err)
+		}
+		var enc map[string]any
+		if err := json.Unmarshal(env["encryption"], &enc); err != nil {
+			t.Fatal(err)
+		}
+		enc["ciphertext"] = "bm90LWEtY2lwaGVydGV4dA=="
+		env["encryption"], _ = json.Marshal(enc)
+		row.EnvelopeJson, _ = json.Marshal(env)
+		if out := d.DispatchRow(context.Background(), row); out != inbox.OutcomeRejected {
+			t.Fatalf("%v: outcome %v", caps, out)
+		}
+		if st := fx.readRow(id); st.rejectReason == nil || *st.rejectReason != string(federation.InboxStatusProfileNotNegotiated) || len(recv.calls()) != 0 {
+			t.Fatalf("%v: row %q %v, receiver %d", caps, st.status, st.rejectReason, len(recv.calls()))
+		}
 	}
 }

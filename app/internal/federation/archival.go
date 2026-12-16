@@ -74,6 +74,22 @@ const (
 	AnnotationChangeWithdraw = "withdraw"
 )
 
+// ArchivalGated reports whether t is an activity type only archival-1
+// carries (§16.3, §17): aa:AssetVersion, aa:Provenance and aa:Annotation.
+// From a peer whose stored intersection lacks archival-1 such an envelope
+// is refused with profile_not_negotiated, sealed or not and with or without
+// a member in clear (ValidateMembers at receipt, and the inbox dispatcher
+// again for a row stored while the peer had the profile). With archival-1
+// every other gate and member check applies unchanged: the inbox registry
+// still needs original-transfer-1 for aa:AssetVersion and aa:Provenance.
+func ArchivalGated(t ActivityType) bool {
+	switch t {
+	case ActivityAAAssetVersion, ActivityAAProvenance, ActivityAAAnnotation:
+		return true
+	}
+	return false
+}
+
 // AnnotationChangeMaxRevision is the largest revision a JSON number holds
 // exactly (2^53-1).
 const AnnotationChangeMaxRevision = 1<<53 - 1

@@ -97,7 +97,10 @@ var appliedHandlers = map[federation.ActivityType]func(*Dispatcher) HandlerFn{
 
 // profileGated maps an applied type to the profiles its sender must
 // have negotiated with this receiver, all of them. The verb is the
-// normalized one.
+// normalized one. The types that need archival-1 are exactly
+// federation.ArchivalGated: without archival-1 they are refused with
+// profile_not_negotiated (§16.3, at receipt and at dispatch); with
+// archival-1 but without another profile listed here, unsupported.
 var profileGated = map[federation.ActivityType][]string{
 	federation.ActivityAAShare:        {federation.ProfileShareLifecycle1},
 	federation.ActivityAAUnshare:      {federation.ProfileShareLifecycle1},

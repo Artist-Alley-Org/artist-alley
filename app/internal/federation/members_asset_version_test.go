@@ -6,6 +6,8 @@ package federation_test
 import (
 	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -305,5 +307,69 @@ func TestValidateMembers_AssetFlagUpdate(t *testing.T) {
 		if err := federation.ValidateMembers(e, archival); !errors.Is(err, federation.ErrUnknownField) {
 			t.Errorf("%s beside aa:asset: %v", extra, err)
 		}
+	}
+}
+
+// §16.3 (#1574): an archival-only type (aa:AssetVersion, aa:Provenance,
+// aa:Annotation) from a peer without archival-1 is profile_not_negotiated
+// on its type alone: with or without a member in clear, sealed or not, and
+// with original-transfer-1 or share-lifecycle-1 alone. With archival-1 the
+// other checks are unchanged: a sealed aa:AssetVersion still needs its
+// aa:asset (archival_invalid), and aa:AssetVersion without
+// original-transfer-1 stays unsupported. A genuinely unsupported type, and a
+// share type without share-lifecycle-1, stay unsupported_activity.
+func TestValidateMembers_ArchivalOnlyTypesNeedArchival1(t *testing.T) {
+	if got := []bool{federation.ArchivalGated(federation.ActivityAAAssetVersion), federation.ArchivalGated(federation.ActivityAAProvenance),
+		federation.ArchivalGated(federation.ActivityAAAnnotation), federation.ArchivalGated(federation.ActivityUpdate),
+		federation.ArchivalGated(federation.ActivityDelete), federation.ArchivalGated(federation.ActivityAAShare)}; !reflect.DeepEqual(got, []bool{true, true, true, false, false, false}) {
+		t.Fatalf("ArchivalGated: %v", got)
+	}
+	env := func(typ federation.ActivityType, sealed bool, extra map[string]json.RawMessage) *federation.Envelope {
+		e := &federation.Envelope{Context: federation.ContextV1, Type: typ, ID: "https://a.example/activities/" + string(typ),
+			Actor: "https://a.example/users/alice", Object: avAsset, Extra: extra}
+		if sealed {
+			e.Encryption = &federation.EncryptionBlock{Algorithm: federation.EncryptionAlgNaClBoxV1,
+				SenderKeyID: "https://a.example/users/alice#encryption-key", SenderKeyVersion: 1,
+				RecipientKeyID: "https://b.example/users/bob#encryption-key", RecipientKeyVersion: 1,
+				Nonce: federation.Base64Bytes("nnnnnnnnnnnnnnnnnnnnnnnn"), Ciphertext: federation.Base64Bytes("ciphertext")}
+		}
+		return e
+	}
+	ctx := func(applied bool, profiles ...string) federation.MemberContext {
+		return federation.MemberContext{
+			Negotiated: func(tok string) bool { return slices.Contains(profiles, tok) },
+			Applied:    func(federation.ActivityType) bool { return applied },
+		}
+	}
+	for _, profiles := range [][]string{nil, {federation.ProfileOriginalTransfer1}, {federation.ProfileShareLifecycle1}} {
+		for _, typ := range []federation.ActivityType{federation.ActivityAAAssetVersion, federation.ActivityAAProvenance, federation.ActivityAAAnnotation} {
+			for name, e := range map[string]*federation.Envelope{
+				"no member in clear": env(typ, false, nil),
+				"sealed whole":       env(typ, true, nil),
+			} {
+				if err := federation.ValidateMembers(e, ctx(false, profiles...)); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+					t.Errorf("%v %s %s: %v, want profile_not_negotiated", profiles, typ, name, err)
+				}
+			}
+		}
+		withMember := env(federation.ActivityAAAssetVersion, false, map[string]json.RawMessage{federation.MemberArchivalAsset: avMember(t)})
+		if err := federation.ValidateMembers(withMember, ctx(false, profiles...)); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+			t.Errorf("%v aa:AssetVersion with aa:asset: %v", profiles, err)
+		}
+	}
+	// With archival-1: the required member and the secondary gate as before.
+	if err := federation.ValidateMembers(env(federation.ActivityAAAssetVersion, true, nil), ctx(true, federation.ProfileArchival1, federation.ProfileOriginalTransfer1)); !errors.Is(err, federation.ErrArchivalInvalid) {
+		t.Errorf("a sealed aa:AssetVersion with archival-1: %v, want archival_invalid (the member is required in clear)", err)
+	}
+	if err := federation.ValidateMembers(env(federation.ActivityAAAssetVersion, false, map[string]json.RawMessage{federation.MemberArchivalAsset: avMember(t)}),
+		ctx(false, federation.ProfileArchival1)); !errors.Is(err, federation.ErrUnsupportedActivity) {
+		t.Errorf("aa:AssetVersion with archival-1 but not applied (no original-transfer-1): %v, want unsupported_activity", err)
+	}
+	// Other types are unchanged.
+	if err := federation.ValidateMembers(env(federation.ActivityFollow, false, nil), ctx(false)); !errors.Is(err, federation.ErrUnsupportedActivity) {
+		t.Errorf("Follow: %v, want unsupported_activity", err)
+	}
+	if err := federation.ValidateMembers(env(federation.ActivityAAShare, false, nil), ctx(false)); !errors.Is(err, federation.ErrUnsupportedActivity) {
+		t.Errorf("aa:Share without share-lifecycle-1: %v, want unsupported_activity", err)
 	}
 }

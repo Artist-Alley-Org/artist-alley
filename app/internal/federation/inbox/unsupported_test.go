@@ -217,10 +217,12 @@ func (fx *fixture) newDispatcher(registry map[federation.ActivityType]inbox.Hand
 func unappliedCatalogueTypes() []federation.ActivityType {
 	var out []federation.ActivityType
 	for t := range federation.KnownActivityTypes {
-		// aa:Provenance is profile-gated: without a negotiated
-		// archival-1 it is profile_not_negotiated (§16.3, #1580),
-		// refused before storage (members_test.go).
-		if t == federation.ActivityAAProvenance {
+		// The archival-only types (federation.ArchivalGated:
+		// aa:AssetVersion, aa:Provenance, aa:Annotation) are refused
+		// profile_not_negotiated without archival-1 (§16.3, #1574),
+		// before storage; TestInbox_ArchivalOnlyTypes_RefusedWithoutArchival1
+		// covers them.
+		if federation.ArchivalGated(t) {
 			continue
 		}
 		if !inbox.Applies(t, nil) {
@@ -310,12 +312,13 @@ func TestAppliedSet_IsExactlyLikeUndoDeleteUpdateCreateAndProfileGatedSharesAsse
 func TestPostInbox_EveryUnappliedType_422_RecordedRejected_NeverProcessed(t *testing.T) {
 	fx := newFixture(t)
 	types := unappliedCatalogueTypes()
-	// 24 catalogue types, minus aa:Provenance (profile-gated, refused
-	// before storage) and the 5 applied for a peer without a profile
-	// (Like, Undo, Delete, Update, Create; the share types count as
-	// unapplied here): 18 since #1572.
-	if len(types) < 18 {
-		t.Fatalf("expected the ~18 unapplied §7 types, got %d: %v", len(types), types)
+	// 24 catalogue types, minus the 3 archival-only types (refused
+	// profile_not_negotiated before storage, #1574) and the 5 applied for
+	// a peer without a profile (Like, Undo, Delete, Update, Create; the
+	// share types count as unapplied here): 16. Every returned type is
+	// tested below.
+	if len(types) < 16 {
+		t.Fatalf("expected the ~16 unapplied §7 types, got %d: %v", len(types), types)
 	}
 	for _, typ := range types {
 		envelope := fx.envelopeOf(typ, "")

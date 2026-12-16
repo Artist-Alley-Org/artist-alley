@@ -181,16 +181,25 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		if names := sortedNames(env.Extra); len(names) > 0 {
 			return fmt.Errorf("%w: %s in clear beside an encryption block", ErrInvalidMember, quoteMember(names[0]))
 		}
+	}
+
+	// §16.3: an archival-only type from a peer without archival-1
+	// (ArchivalGated) is refused on its type alone, sealed whole or plain,
+	// with or without a member in clear, after the structural check above
+	// and before any applied check.
+	if ArchivalGated(env.Type) && !negotiated {
+		return fmt.Errorf("%w: %s is an archival-1 activity", ErrProfileNotNegotiated, env.Type)
+	}
+
+	if env.Encryption != nil {
 		// #1577, §17.4: an aa:Provenance sealed whole carries its required
 		// aa:event inside the ciphertext, so no clear member can satisfy
 		// ValidateArchivalMembers. Here only what is in clear is decided:
-		// the profile, the applied type and the outer identity (the asset
-		// is on the actor's origin). The dispatcher validates aa:event, like
-		// every member, on the verified plaintext before any handler writes.
+		// the profile (above), the applied type and the outer identity (the
+		// asset is on the actor's origin). The dispatcher validates aa:event,
+		// like every member, on the verified plaintext before any handler
+		// writes.
 		if env.Type == ActivityAAProvenance && len(env.Extra) == 0 {
-			if !negotiated {
-				return fmt.Errorf("%w: %s is an archival-1 activity", ErrProfileNotNegotiated, env.Type)
-			}
 			if !applied(env.Type) {
 				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
 			}
@@ -201,9 +210,6 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		// profile, the applied type and the outer identity are decided
 		// here; the member is validated on the verified plaintext.
 		if env.Type == ActivityAAAnnotation && len(env.Extra) == 0 {
-			if !negotiated {
-				return fmt.Errorf("%w: %s is an archival-1 activity", ErrProfileNotNegotiated, env.Type)
-			}
 			if !applied(env.Type) {
 				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
 			}
