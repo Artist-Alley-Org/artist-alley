@@ -794,7 +794,15 @@
       "my_comments_more_failed": "More comments couldn't be loaded. The comments already shown are kept.",
       "my_comments_empty": "You have no comments to retract.",
       "my_comments_empty_hint": "When you comment on a post another studio shared with you, it appears here until you retract it.",
-      "my_comments_signed_out": "Sign in to see your comments."
+      "my_comments_signed_out": "Sign in to see your comments.",
+      "my_comments_edit": "Edit comment",
+      "my_comments_edit_save": "Save edit",
+      "my_comments_edit_recorded": "Edit recorded.",
+      "my_comments_edit_unavailable": "This comment can't be edited now. You can still retract it.",
+      "my_comments_edit_load_failed": "The comment couldn't be loaded for editing.",
+      "my_comments_edit_save_failed": "The edit couldn't be saved.",
+      "my_comments_edit_required": "The comment can't be empty.",
+      "my_comments_edit_too_long": "The comment is too long."
     },
     "trash": {
       "title": "Trash",

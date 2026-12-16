@@ -24,7 +24,10 @@
 // (/account/received-posts/my-likes, the author's own list) and withdraws
 // it there, which needs no grant; and rpa_alice, whose grant was revoked,
 // finds her recorded comment from the "My comments" link
-// (/account/received-posts/my-comments) and retracts it there.
+// (/account/received-posts/my-comments), can no longer open its editor,
+// and retracts it there. In phase 1, while her comment share is live,
+// rpa_alice also opens that comment's editor on My comments, sees the text
+// she posted, records an edit, and a fresh editor read shows the new text.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -140,6 +143,55 @@ test.describe('named received-post actions', () => {
     summary('rpa_alice on her record', {
       get: status, conversation_like_count: body.conversation_like_count, form: true, like_offered: true, comment_post: post.status(),
     });
+    await ctx.close();
+  });
+
+  test('rpa_alice edits her recorded comment on My comments while her share is live', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    const ctx = await signedIn(browser, 'alice');
+    const page = await ctx.newPage();
+    const listP = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/v1/federation/received-post-contributions/comments',
+    );
+    await page.goto('/account/received-posts/my-comments');
+    const list = await listP;
+    expect(list.status()).toBe(200);
+    const items = (await list.json()).items as { id: string }[];
+    expect(items.length).toBe(1);
+    const commentID = items[0].id;
+    const row = page.getByTestId('own-received-comment');
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute('data-id', commentID);
+    const readPath = `/api/v1/federation/received-post-contributions/comments/${commentID}`;
+    // openEditor opens the editor and returns the text the real GET answered.
+    const openEditor = async (): Promise<string> => {
+      const readP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === readPath);
+      await row.getByRole('button', { name: 'Edit comment' }).click();
+      const read = await readP;
+      expect(read.status()).toBe(200);
+      expect(read.headers()['cache-control']).toBe('no-store');
+      const body = await read.json();
+      expect(Object.keys(body)).toEqual(['body']);
+      return body.body as string;
+    };
+    // The text she posted in the case before.
+    expect(await openEditor()).toBe('A named browser check.');
+    const area = row.getByRole('textbox', { name: 'Your comment' });
+    await expect(area).toHaveValue('A named browser check.');
+    await area.fill('  A named browser check, edited.  ');
+    const patchP = page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === readPath);
+    await row.getByRole('button', { name: 'Save edit' }).click();
+    const patch = await patchP;
+    expect(patch.status()).toBe(204);
+    expect(patch.request().postDataJSON()).toEqual({ body: 'A named browser check, edited.' });
+    await expect(page.getByTestId('own-received-comment-edit-recorded')).toBeVisible();
+    await expect(page.getByTestId('own-received-comment-edit-body')).toHaveCount(0);
+    // A fresh editor read sees the edit.
+    expect(await openEditor()).toBe('A named browser check, edited.');
+    await expect(row.getByRole('textbox', { name: 'Your comment' })).toHaveValue('A named browser check, edited.');
+    await row.getByRole('button', { name: 'Cancel' }).click();
+    await expect(page.getByTestId('own-received-comment-edit-body')).toHaveCount(0);
+    summary('rpa_alice edits on My comments', { read: 200, patch: patch.status(), reread: 'edited' });
     await ctx.close();
   });
 
@@ -267,7 +319,18 @@ test.describe('named received-post actions', () => {
     await expect(row.locator('time')).toHaveAttribute('datetime', body.items[0].recorded_at);
     // Nothing of the comment, the post or its studio.
     await expect(page.getByText('A named browser check.')).toHaveCount(0);
+    await expect(page.getByText('A named browser check, edited.')).toHaveCount(0);
     await expect(page.locator('a[href*=".invalid"]')).toHaveCount(0);
+    // After the revoke the editor can no longer fetch the text: the same 404,
+    // no textarea, and the retraction stays offered.
+    const readP = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === `/api/v1/federation/received-post-contributions/comments/${commentID}`,
+    );
+    await row.getByRole('button', { name: 'Edit comment' }).click();
+    expect((await readP).status()).toBe(404);
+    await expect(page.getByTestId('own-received-comment-edit-unavailable')).toBeVisible();
+    await expect(page.getByTestId('own-received-comment-edit-body')).toHaveCount(0);
+    await expect(page.getByText('A named browser check, edited.')).toHaveCount(0);
     const delP = page.waitForResponse(
       (r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/v1/federation/received-post-contributions/comments/${commentID}`,
     );

@@ -53,7 +53,7 @@
   // again. An action is sent only for the account the list was loaded for,
   // compared with the CURRENT account when it starts, and an answer for an
   // earlier account or an earlier load (a page or a withdrawal) is dropped.
-  import { untrack } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
 
@@ -63,6 +63,7 @@
     text,
     item: itemId,
     list: listId,
+    rowAction,
   }: {
     loadPage: (cursor: string | null) => Promise<ContributionPage>;
     withdraw: (id: string) => Promise<number | undefined>;
@@ -71,6 +72,12 @@
     item: string;
     /** The test-id prefix of the list and its states. */
     list: string;
+    /**
+     * An optional action of the page's own under each row (My comments'
+     * editor): given the row's record id and the account the list was
+     * loaded for, which it checks again before anything it sends.
+     */
+    rowAction?: Snippet<[{ id: string; viewer: number }]>;
   } = $props();
 
   let items = $state<{ id: string; at: string }[]>([]);
@@ -91,8 +98,9 @@
   // tick cannot start another request.
   let moreInFlight = false;
   let withdrawInFlight = false;
-  // The account the shown list was loaded for.
-  let loadedViewer: number | null = null;
+  // The account the shown list was loaded for (reactive: a row's action is
+  // rendered with it).
+  let loadedViewer = $state<number | null>(null);
   // The current view's number: bumped by every (re)load, every change of
   // account and a sign-out; an answer for any other is dropped.
   let seq = 0;
@@ -162,9 +170,9 @@
         error = r.error ?? t('common.failed_to_load');
         return;
       }
+      loadedViewer = who;
       items = r.items;
       nextCursor = r.next ?? null;
-      loadedViewer = who;
     } catch (e) {
       if (mine !== seq || who !== currentViewer()) return;
       error = e instanceof Error ? e.message : t('common.failed_to_load');
@@ -314,6 +322,9 @@
                 {withdrawing === entry.id ? text.acting : text.action}
               </button>
             </div>
+            {#if rowAction && loadedViewer !== null}
+              {@render rowAction({ id: entry.id, viewer: loadedViewer })}
+            {/if}
             {#if rowError && rowError.id === entry.id}
               <p role="alert" class="mt-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger" data-testid={`${itemId}-error`}>
                 {rowError.message}

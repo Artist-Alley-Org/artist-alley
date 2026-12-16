@@ -6,8 +6,8 @@
   // "Retracting one's own contribution"). It is the author's own list of
   // contributions, not a view of the posts or the conversation: a comment
   // stays here, and can be retracted, after its post has left the Received
-  // posts list because the share ended or the snapshot is gone. Editing and
-  // replying are not offered here.
+  // posts list because the share ended or the snapshot is gone. Replying is
+  // not offered here.
   //
   // Backed by GET /federation/received-post-contributions/comments (newest
   // first, a page at a time through next_cursor) and DELETE
@@ -18,10 +18,16 @@
   // still retract its own comment. The list, its account lifecycle, paging
   // and the retraction are OwnContributionList's; a retraction is
   // acknowledged as "Comment retracted", the local result only.
+  //
+  // Each row also offers its OwnCommentEditor (to an account holding
+  // posts.comment or system.admin): it reads the comment's current text
+  // when opened and records an edit (GET and PATCH of the same record id).
+  // A comment that can no longer be edited here can still be retracted.
   import { api } from '$api/client';
   import { site } from '$stores/site.svelte';
   import { t } from '$stores/lang.svelte';
   import OwnContributionList, { type ContributionPage } from '../OwnContributionList.svelte';
+  import OwnCommentEditor from '../OwnCommentEditor.svelte';
 
   async function loadPage(cursor: string | null): Promise<ContributionPage> {
     const r = cursor
@@ -65,4 +71,8 @@
   <p class="mt-1 text-sm text-fg-muted">{t('account.received_posts.my_comments_intro')}</p>
 </header>
 
-<OwnContributionList {loadPage} withdraw={retract} {text} item="own-received-comment" list="own-received-comments" />
+{#snippet editor(row: { id: string; viewer: number })}
+  <OwnCommentEditor id={row.id} viewer={row.viewer} />
+{/snippet}
+
+<OwnContributionList {loadPage} withdraw={retract} {text} item="own-received-comment" list="own-received-comments" rowAction={editor} />

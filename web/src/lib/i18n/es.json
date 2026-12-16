@@ -97,7 +97,15 @@
       "my_comments_more_failed": "No se pudieron cargar más comentarios. Se conservan los que ya se muestran.",
       "my_comments_empty": "No tienes comentarios para retirar.",
       "my_comments_empty_hint": "Cuando comentes una publicación que otro estudio compartió contigo, aparecerá aquí hasta que lo retires.",
-      "my_comments_signed_out": "Inicia sesión para ver tus comentarios."
+      "my_comments_signed_out": "Inicia sesión para ver tus comentarios.",
+      "my_comments_edit": "Editar comentario",
+      "my_comments_edit_save": "Guardar cambios",
+      "my_comments_edit_recorded": "Cambio registrado.",
+      "my_comments_edit_unavailable": "Este comentario no se puede editar ahora. Aún puedes retirarlo.",
+      "my_comments_edit_load_failed": "No se pudo cargar el comentario para editarlo.",
+      "my_comments_edit_save_failed": "No se pudo guardar el cambio.",
+      "my_comments_edit_required": "El comentario no puede estar vacío.",
+      "my_comments_edit_too_long": "El comentario es demasiado largo."
     },
     "sections": {
       "profile": "Perfil",

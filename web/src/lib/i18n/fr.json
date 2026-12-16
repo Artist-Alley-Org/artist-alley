@@ -364,7 +364,15 @@
       "my_comments_more_failed": "Les commentaires suivants n'ont pas pu être chargés. Ceux déjà affichés sont conservés.",
       "my_comments_empty": "Vous n'avez aucun commentaire à retirer.",
       "my_comments_empty_hint": "Quand vous commentez une publication qu'un autre studio a partagée avec vous, le commentaire apparaît ici jusqu'à ce que vous le retiriez.",
-      "my_comments_signed_out": "Connectez-vous pour voir vos commentaires."
+      "my_comments_signed_out": "Connectez-vous pour voir vos commentaires.",
+      "my_comments_edit": "Modifier le commentaire",
+      "my_comments_edit_save": "Enregistrer la modification",
+      "my_comments_edit_recorded": "Modification enregistrée.",
+      "my_comments_edit_unavailable": "Ce commentaire ne peut pas être modifié maintenant. Vous pouvez toujours le retirer.",
+      "my_comments_edit_load_failed": "Le commentaire n'a pas pu être chargé pour modification.",
+      "my_comments_edit_save_failed": "La modification n'a pas pu être enregistrée.",
+      "my_comments_edit_required": "Le commentaire ne peut pas être vide.",
+      "my_comments_edit_too_long": "Le commentaire est trop long."
     },
     "items": {
       "received-posts": {
