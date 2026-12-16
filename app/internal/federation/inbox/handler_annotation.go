@@ -14,7 +14,10 @@
 // a local asset, in one transaction with the share, peer and asset checks
 // (annotations.Service.Apply). Nothing is fetched. An annotation kept, or
 // the same one already kept, marks the row processed; a refusal marks it
-// rejected with its §12.1 reason; a database failure is retried. An
+// rejected with its §12.1 reason; a database failure is retried, and so is
+// a valid revision received before its create (annotations.ErrCreatePending,
+// no status): the row stays pending under the dispatcher's bounded retry
+// and is decided again from the start, never marked processed for it. An
 // aa:Annotation carrying aa:annotationChange (a revision or a withdrawal of
 // the same author's earlier annotation, its closed contract checked on the
 // verified plaintext like the rest) reaches the same receiver

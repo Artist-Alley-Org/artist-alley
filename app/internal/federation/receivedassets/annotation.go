@@ -10,8 +10,9 @@ package receivedassets
 // activities writer in the transaction that authorises it and sent by the
 // outbox to the record's own peer only, sealed or not at all, after the
 // delivery worker has checked everything again (AnnotationSendCheck). There
-// is no local copy, no edit and no withdrawal yet, and no HTTP route: the
-// user-facing route is separate.
+// is no local copy. Its author's revision or withdrawal of it is a later
+// activity of its own (annotation_lifecycle.go). The user-facing route is
+// annotation_http.go.
 
 import (
 	"context"
@@ -417,13 +418,16 @@ func (h *Handler) AnnotateReceivedAsset(ctx context.Context, id uuid.UUID, in An
 	return uri, nil
 }
 
-// AnnotationSendCheck checks a holder's canvas annotation again before each
-// delivery attempt (#1578), in its own read-only snapshot: the delivery
-// worker's outbox.CanvasAnnotationCheckFunc. A record moved on, access
-// tightened or a grant ended after the annotation was queued refuses the
-// attempt for good (federation.ErrNotFederated); nothing is rebuilt from
-// the record now, so an attempt is either the recorded annotation and
-// binding, still current, or nothing.
+// AnnotationSendCheck checks a holder's canvas annotation, or its author's
+// revision or withdrawal of one, again before each delivery attempt
+// (#1578), in its own read-only snapshot: the delivery worker's
+// outbox.CanvasAnnotationCheckFunc. A record moved on, access tightened, a
+// grant ended or the annotation withdrawn after the activity was queued
+// refuses the attempt for good (federation.ErrNotFederated); a revision
+// whose create is still queued to that recipient waits for it
+// (federation.ErrWaitingForDelivery, no attempt counted). Nothing is
+// rebuilt from the record now, so an attempt is either the recorded
+// activity and binding, still current, or nothing.
 type AnnotationSendCheck struct{ Pool *pgxpool.Pool }
 
 // annotationRecord is the local record of a canvas annotation, as the
@@ -435,15 +439,43 @@ type annotationRecord struct {
 	Mature       *bool           `json:"target_mature"`            // AnnotationMatureKey
 	Annotation   json.RawMessage `json:"canvas_annotation"`        // federation.CanvasAnnotationMemberKey
 	Media        json.RawMessage `json:"canvas_annotation_media"`  // federation.CanvasAnnotationMediaKey
+	Change       json.RawMessage `json:"canvas_annotation_change"` // federation.CanvasAnnotationChangeKey
 }
 
 // Check refuses unless all of these hold now, for the attempt to peerID of
-// the activity by actorUserRef (actorURI), of object, to `to`, recorded with
-// payload:
+// the activity activityURI by actorUserRef (actorURI), of object, to `to`,
+// recorded with payload:
 //
 //   - the record names this peer, this object and the received record, and
 //     the activity has exactly one recipient;
 //   - the author is a local user whose canonical actor is actorURI;
+//   - no withdrawal of the annotation (this create, or the create a
+//     revision names) is recorded by its author, unless this activity is
+//     that withdrawal: a withdrawal is terminal to the sender, and nothing
+//     queued before it is sent after it;
+//   - for a revision or a withdrawal: the create it names is the author's
+//     own recorded create of the same received record, peer, object,
+//     recipient and media (readOwnCreate), and that create has a delivery
+//     row to exactly this peer and recipient (a create never queued there
+//     refuses it);
+//   - for a revision: that create's delivery was admitted (sent); while it
+//     is still queued the attempt waits (federation.ErrWaitingForDelivery),
+//     and a create given up refuses it;
+//   - for a withdrawal, the delivery row is enough, in any state: a local
+//     row that is queued or failed is not evidence that the origin did not
+//     apply the create (an acknowledgment can be lost after the origin kept
+//     it), so the author's withdrawal is sent to that exact peer and
+//     recipient. Where the create never arrived, the origin keeps at most a
+//     marker for a withdrawal it could have accepted, or refuses it under its
+//     own rules, and the create itself is never sent after the withdrawal;
+//   - for a withdrawal, only: the peer enabled, connected and holding
+//     archival-1, the object and the recipient on its origin, the recipient
+//     a canonical actor there; no grant, viewable record or current media
+//     (an author's withdrawal goes to the create's recipient even when the
+//     author can no longer see the asset);
+//
+// and, for a create or a revision:
+//
 //   - the received record is viewable by the author (ViewableSQL), its
 //     announcing actor is that one recipient and a canonical actor of the
 //     peer's origin, and a live, direct, unexpired grant of the asset from
@@ -456,7 +488,7 @@ type annotationRecord struct {
 //   - the asset is not mature now unless it was when the author was checked.
 //
 // A database error is returned as is (a transient failure: retried).
-func (s AnnotationSendCheck) Check(ctx context.Context, peerID uuid.UUID, actorUserRef *int64, actorURI, object string, to []string, payload []byte) error {
+func (s AnnotationSendCheck) Check(ctx context.Context, peerID uuid.UUID, activityURI string, actorUserRef *int64, actorURI, object string, to []string, payload []byte) error {
 	refuse := func(why string) error {
 		return fmt.Errorf("%w: canvas annotation: %s", federation.ErrNotFederated, why)
 	}
@@ -473,9 +505,22 @@ func (s AnnotationSendCheck) Check(ctx context.Context, peerID uuid.UUID, actorU
 	if err != nil {
 		return refuse("the recorded media")
 	}
-	ann, err := federation.ParseArchivalAnnotation(rec.Annotation)
+	change, isChange, err := federation.LocalAnnotationChange(payload, actorURI, activityURI)
 	if err != nil {
+		return refuse("the recorded change")
+	}
+	withdrawal := isChange && change.Operation == federation.AnnotationChangeWithdraw
+	var ann *federation.ArchivalAnnotation
+	if withdrawal {
+		if rec.Annotation != nil {
+			return refuse("a withdrawal's record holds a body")
+		}
+	} else if ann, err = federation.ParseArchivalAnnotation(rec.Annotation); err != nil {
 		return refuse("the recorded annotation")
+	}
+	create := activityURI
+	if isChange {
+		create = change.Create
 	}
 	caller := *actorUserRef
 	var refusal error
@@ -490,6 +535,66 @@ func (s AnnotationSendCheck) Check(ctx context.Context, peerID uuid.UUID, actorU
 		}
 		if !strings.HasSuffix(actorURI, "/users/"+username) || federation.OriginOf(actorURI)+"/users/"+username != actorURI {
 			refusal = refuse("the author is not the activity's actor")
+			return nil
+		}
+		if !withdrawal {
+			changes, err := recordedChanges(ctx, tx, caller, create)
+			if err != nil {
+				return err
+			}
+			if _, w := latestOf(changes); w != nil {
+				refusal = refuse("the annotation is withdrawn by its author")
+				return nil
+			}
+		}
+		if isChange {
+			c, ok, err := readOwnCreate(ctx, tx, caller, actorURI, create, id, false)
+			if err != nil {
+				return err
+			}
+			cn, ch, cerr := federation.ParseArchivalAnnotationMedia(c.media, object)
+			if !ok || c.peerID != peerID || c.object != object || c.recipient != to[0] || cerr != nil || cn != number || ch != hash {
+				refusal = refuse("the change does not name the author's own create of this record, peer, recipient and media")
+				return nil
+			}
+			var status string
+			err = tx.QueryRow(ctx, `SELECT o.status FROM federation_outbox o
+				 WHERE o.activity_id = $1 AND o.peer_id = $2 AND o.target_user_url = $3
+				 ORDER BY (o.status = 'sent') DESC, (o.status = 'queued') DESC LIMIT 1`, c.id, peerID, to[0]).Scan(&status)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				refusal = refuse("the create was never queued to this recipient")
+				return nil
+			case err != nil:
+				return err
+			case withdrawal:
+				// The exact delivery association is enough (above): a queued
+				// or failed row can hide a create the origin applied.
+			case status == "queued":
+				refusal = fmt.Errorf("%w: canvas annotation: the create is not yet delivered", federation.ErrWaitingForDelivery)
+				return nil
+			case status != "sent":
+				refusal = refuse("the create was not delivered (" + status + ")")
+				return nil
+			}
+		}
+		if withdrawal {
+			var instanceURL string
+			var usable bool
+			err := tx.QueryRow(ctx, `SELECT instance_url, (enabled AND status = 'connected' AND capabilities ? $2)
+				  FROM federation_peers WHERE id = $1`, peerID, federation.ProfileArchival1).Scan(&instanceURL, &usable)
+			if errors.Is(err, pgx.ErrNoRows) {
+				refusal = refuse("the peer is gone")
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			origin := federation.OriginOf(instanceURL)
+			if _, canonical := federation.LocalUsername(to[0], origin); !usable || origin == "" || federation.OriginOf(object) != origin || !canonical {
+				refusal = refuse("the peer is not enabled and connected with archival-1, or the recipient is not its own")
+				return nil
+			}
 			return nil
 		}
 		t, ok, err := readViewable(ctx, tx, caller, id)

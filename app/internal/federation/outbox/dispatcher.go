@@ -381,6 +381,20 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			priorURI = federation.CommentCreateURI(row.Payload)
 			priorType = string(federation.ActivityCreate)
 		}
+		// #1578: a revision or a withdrawal of a canvas annotation names its
+		// create (its recorded aa:annotationChange). A record whose change
+		// does not parse names no create (the zero change), so it is not
+		// addressed at all.
+		var annotationChange *federation.ArchivalAnnotationChange
+		if federation.ActivityType(row.ActivityType) == federation.ActivityAAAnnotation {
+			c, present, err := federation.LocalAnnotationChange(row.Payload, row.ActorUri, row.ActivityUri)
+			if present && err != nil {
+				c = federation.ArchivalAnnotationChange{}
+			}
+			if present {
+				annotationChange = &c
+			}
+		}
 		// A comment Create or a Like is addressed to the target's
 		// instance, and to the actor it is for there (its `to`).
 		var recipientActor string
@@ -415,6 +429,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			RecipientActor:   recipientActor,
 			PriorActivityURI: priorURI,
 			PriorType:        priorType,
+			AnnotationChange: annotationChange,
 			PostRetraction:   postRetraction,
 			LikeID:           likeID,
 			Tx:               tx,

@@ -965,3 +965,87 @@ func TestWireMembers_CanvasAnnotation(t *testing.T) {
 		t.Fatalf("wire object %q %v", obj, err)
 	}
 }
+
+// #1578: the canvas annotation lifecycle keys are scoped to a holder's
+// aa:Annotation of an asset. A create, a revision (body, media, change
+// revise) and a withdrawal (media, change withdraw, no body) are federated;
+// a withdrawal with a body, a revision without one or another operation is
+// not, and a whiteboard annotation (object kind comment), a Like or a
+// comment Create carrying the same keys is decided and projected as before.
+// federation.LocalAnnotationChange reads and checks the recorded change.
+func TestCanvasAnnotationLifecycleKeys(t *testing.T) {
+	object := "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c"
+	media := json.RawMessage(`{"version":"` + object + `/versions/1","contentUri":"cas://` + strings.Repeat("ab", 32) + `"}`)
+	body := json.RawMessage(`{"type":"Annotation","motivation":"commenting","body":{"type":"TextualBody","value":"x","format":"text/plain"},` +
+		`"target":{"source":"https://studio-a.example/iiif/3/asset/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/manifest.json/canvas/1"}}`)
+	actor, id := "https://studio-b.example/users/ann", "https://studio-b.example/activities/change-1"
+	change := func(op string) json.RawMessage {
+		return json.RawMessage(`{"create":"https://studio-b.example/activities/create-1","revision":2,"operation":"` + op + `"}`)
+	}
+	payload := func(kv ...any) []byte {
+		m := map[string]any{"target_uri": object}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i].(string)] = kv[i+1]
+		}
+		raw, _ := json.Marshal(m)
+		return raw
+	}
+	for name, c := range map[string]struct {
+		payload []byte
+		want    bool
+	}{
+		"a create":                  {payload(federation.CanvasAnnotationMemberKey, body, federation.CanvasAnnotationMediaKey, media), true},
+		"a revision":                {payload(federation.CanvasAnnotationMemberKey, body, federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("revise")), true},
+		"a withdrawal":              {payload(federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("withdraw")), true},
+		"a withdrawal with a body":  {payload(federation.CanvasAnnotationMemberKey, body, federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("withdraw")), false},
+		"a revision without a body": {payload(federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("revise")), false},
+		"another operation":         {payload(federation.CanvasAnnotationMemberKey, body, federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("delete")), false},
+		"a change without media":    {payload(federation.CanvasAnnotationChangeKey, change("withdraw")), false},
+		"a null change":             {payload(federation.CanvasAnnotationMemberKey, body, federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, nil), false},
+	} {
+		if got := federation.Federated(federation.ActivityAAAnnotation, "asset", c.payload); got != c.want {
+			t.Fatalf("%s: federated %v, want %v", name, got, c.want)
+		}
+		if federation.Federated(federation.ActivityAAAnnotation, "comment", c.payload) {
+			t.Fatalf("%s: a whiteboard (comment kind) carrying it is federated", name)
+		}
+	}
+	// A Like and a comment Create are decided and projected as before: the
+	// lifecycle keys are never theirs to send.
+	withKeys := payload("content", "a comment", federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("withdraw"))
+	for _, tc := range []struct {
+		t    federation.ActivityType
+		kind string
+	}{{federation.ActivityLike, "post"}, {federation.ActivityCreate, "comment"}} {
+		if !federation.Federated(tc.t, tc.kind, withKeys) {
+			t.Fatalf("%s of %s: no longer federated", tc.t, tc.kind)
+		}
+		out, err := federation.WireMembers(tc.t, tc.kind, withKeys, func(string) bool { return true })
+		if err != nil {
+			t.Fatalf("%s: %v", tc.t, err)
+		}
+		if _, ok := out[federation.MemberArchivalAnnotationChange]; ok {
+			t.Fatalf("%s projected %s", tc.t, federation.MemberArchivalAnnotationChange)
+		}
+		if _, ok := out[federation.MemberArchivalAnnotationMedia]; ok {
+			t.Fatalf("%s projected %s", tc.t, federation.MemberArchivalAnnotationMedia)
+		}
+	}
+
+	c, present, err := federation.LocalAnnotationChange(payload(federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, change("withdraw")), actor, id)
+	if err != nil || !present || c.Create != "https://studio-b.example/activities/create-1" || c.Revision != 2 || c.Operation != federation.AnnotationChangeWithdraw {
+		t.Fatalf("a withdrawal's change: %+v %v %v", c, present, err)
+	}
+	if _, present, err := federation.LocalAnnotationChange(payload(federation.CanvasAnnotationMemberKey, body, federation.CanvasAnnotationMediaKey, media), actor, id); present || err != nil {
+		t.Fatalf("a create has a change: %v %v", present, err)
+	}
+	for name, raw := range map[string]json.RawMessage{
+		"another origin's create": json.RawMessage(`{"create":"https://studio-c.example/activities/x","revision":2,"operation":"withdraw"}`),
+		"itself":                  json.RawMessage(`{"create":"` + id + `","revision":2,"operation":"withdraw"}`),
+		"revision 1":              json.RawMessage(`{"create":"https://studio-b.example/activities/create-1","revision":1,"operation":"withdraw"}`),
+	} {
+		if _, present, err := federation.LocalAnnotationChange(payload(federation.CanvasAnnotationMediaKey, media, federation.CanvasAnnotationChangeKey, raw), actor, id); !present || !errors.Is(err, federation.ErrNotFederated) {
+			t.Fatalf("%s: %v %v, want a refusal", name, present, err)
+		}
+	}
+}

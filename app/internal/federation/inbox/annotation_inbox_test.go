@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/annotations"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
 )
 
@@ -112,6 +114,15 @@ func dispatchMembers(t *testing.T, caps []string, members map[string]any, asset 
 	t.Helper()
 	fx := newDecryptFx(t)
 	d := annotationDispatcher(t, fx, caps, recv)
+	id, row := storeMembers(t, fx, members, asset, sealed)
+	outcome := d.DispatchRow(context.Background(), row)
+	return fx.readRow(id), outcome
+}
+
+// storeMembers stores, in fx's inbox, an aa:Annotation carrying exactly
+// members about a local asset, sealed when sealed is set.
+func storeMembers(t *testing.T, fx *decryptFx, members map[string]any, asset uuid.UUID, sealed bool) (uuid.UUID, inbox.FederationInbox) {
+	t.Helper()
 	env := &federation.Envelope{
 		Context: federation.ContextV1, Type: federation.ActivityAAAnnotation, ID: "https://studio-b.example/activities/" + uuid.NewString(),
 		Actor: fx.senderActor, Object: decryptLocalBase + "/assets/" + asset.String(), Published: time.Now().UTC(),
@@ -140,9 +151,7 @@ func dispatchMembers(t *testing.T, caps []string, members map[string]any, asset 
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, row := fx.insertInbox(body, "", federation.ActivityAAAnnotation)
-	outcome := d.DispatchRow(context.Background(), row)
-	return fx.readRow(id), outcome
+	return fx.insertInbox(body, "", federation.ActivityAAAnnotation)
 }
 
 func TestAnnotationInbox_SealedAndPlainReachTheReceiver(t *testing.T) {
@@ -298,5 +307,114 @@ func TestAnnotationInbox_ChangesReachTheReceiver(t *testing.T) {
 	if n := len(recv.calls()); n != 0 || st.status != "rejected" || st.rejectReason == nil ||
 		(*st.rejectReason != string(federation.InboxStatusProfileNotNegotiated) && *st.rejectReason != string(federation.InboxStatusUnsupportedActivity)) {
 		t.Fatalf("without archival-1: row %q %v, receiver %d", st.status, st.rejectReason, n)
+	}
+}
+
+// #1578: a revision received before its create (the receiver's
+// annotations.ErrCreatePending, no status) is neither processed nor
+// rejected: the row stays pending, its attempt counted under the
+// dispatcher's bounded retry, and the revision is decided again from the
+// start when the row is taken again; once its create is kept it is
+// processed. A row still pending when the attempts run out fails for good,
+// never processed.
+func TestAnnotationInbox_ARevisionBeforeItsCreateIsRetried(t *testing.T) {
+	archival := []string{federation.ProfileArchival1}
+	asset := uuid.New()
+	media := map[string]any{"version": decryptLocalBase + "/assets/" + asset.String() + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)}
+	revision := map[string]any{federation.MemberArchivalAnnotation: annotationMember(decryptLocalBase, asset, ""),
+		federation.MemberArchivalAnnotationMedia: media,
+		federation.MemberArchivalAnnotationChange: map[string]any{"create": "https://studio-b.example/activities/" + uuid.NewString(),
+			"revision": 2, "operation": "revise"}}
+	pending := func(recv *recordingAnnotations) {
+		recv.mu.Lock()
+		recv.status, recv.err = "", fmt.Errorf("%w: revision 2", annotations.ErrCreatePending)
+		recv.mu.Unlock()
+	}
+	// listed is the row as the dispatcher's own loop takes it again.
+	listed := func(fx *decryptFx, id uuid.UUID) (inbox.FederationInbox, bool) {
+		t.Helper()
+		rows, err := inbox.New(fx.pool).ListPendingInbox(context.Background(), 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			if uuid.UUID(r.ID.Bytes) == id {
+				return r, true
+			}
+		}
+		return inbox.FederationInbox{}, false
+	}
+	// stored is storeMembers with the row left pending, as a receipt leaves
+	// one: the shared fixture stores its rows as processed so that no
+	// dispatcher lists them, and this test is about the dispatcher taking
+	// a pending row again (TEST-HELD; the row is deleted with the test).
+	stored := func(fx *decryptFx, sealed bool) (uuid.UUID, inbox.FederationInbox) {
+		t.Helper()
+		id, _ := storeMembers(t, fx, revision, asset, sealed)
+		if _, err := fx.pool.Exec(context.Background(), `UPDATE federation_inbox SET status = 'pending' WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+		row, ok := listed(fx, id)
+		if !ok {
+			t.Fatal("the stored row is not pending")
+		}
+		return id, row
+	}
+	attempts := func(fx *decryptFx, id uuid.UUID) int {
+		t.Helper()
+		var n int
+		if err := fx.pool.QueryRow(context.Background(), `SELECT dispatch_attempts FROM federation_inbox WHERE id = $1`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	for _, sealed := range []bool{true, false} {
+		fx := newDecryptFx(t)
+		recv := &recordingAnnotations{}
+		pending(recv)
+		d := annotationDispatcher(t, fx, archival, recv)
+		id, row := stored(fx, sealed)
+		for i := 1; i <= 2; i++ {
+			if out := d.DispatchRow(context.Background(), row); out != inbox.OutcomeFailed {
+				t.Fatalf("sealed=%v attempt %d: outcome %v, want failed (retried)", sealed, i, out)
+			}
+			if st := fx.readRow(id); st.status != "pending" || st.rejectReason != nil || attempts(fx, id) != i {
+				t.Fatalf("sealed=%v attempt %d: row %q %v after %d attempts", sealed, i, st.status, st.rejectReason, attempts(fx, id))
+			}
+			var ok bool
+			if row, ok = listed(fx, id); !ok {
+				t.Fatalf("sealed=%v attempt %d: the pending row is not taken again", sealed, i)
+			}
+		}
+		// The create is kept meanwhile: the same row is now applied.
+		recv.mu.Lock()
+		recv.status, recv.err = "", nil
+		recv.mu.Unlock()
+		if out := d.DispatchRow(context.Background(), row); out != inbox.OutcomeProcessed {
+			t.Fatalf("sealed=%v: outcome %v once the create is kept", sealed, out)
+		}
+		if st := fx.readRow(id); st.status != "processed" || len(recv.calls()) != 3 {
+			t.Fatalf("sealed=%v: row %q after %d receiver calls", sealed, st.status, len(recv.calls()))
+		}
+	}
+
+	// Never kept: the retries run out and the row fails, never processed.
+	fx := newDecryptFx(t)
+	recv := &recordingAnnotations{}
+	pending(recv)
+	d := annotationDispatcher(t, fx, archival, recv)
+	id, row := stored(fx, false)
+	for i := 1; i <= 5; i++ {
+		if out := d.DispatchRow(context.Background(), row); out != inbox.OutcomeFailed {
+			t.Fatalf("attempt %d: outcome %v", i, out)
+		}
+		var ok bool
+		if row, ok = listed(fx, id); !ok {
+			break
+		}
+	}
+	if st := fx.readRow(id); st.status != "failed" || st.rejectReason != nil {
+		t.Fatalf("a revision whose create never came: row %q %v", st.status, st.rejectReason)
 	}
 }

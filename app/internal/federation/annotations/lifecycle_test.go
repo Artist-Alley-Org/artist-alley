@@ -159,7 +159,8 @@ func TestLifecycle_ReviseReplayStaleAndWithdraw(t *testing.T) {
 // #1578: an annotation is named by its peer, author and create id. Another
 // actor of the same peer can neither revise nor withdraw it, nor reserve its
 // id; a change naming another asset or other media is invalid; a revision of
-// an unseen create creates nothing.
+// an unseen create creates nothing (it waits for the create:
+// TestLifecycle_ARevisionBeforeItsCreateIsRetried).
 func TestLifecycle_IdentityIsPeerAuthorAndCreate(t *testing.T) {
 	f := newFx(t)
 	ctx := context.Background()
@@ -189,7 +190,7 @@ func TestLifecycle_IdentityIsPeerAuthorAndCreate(t *testing.T) {
 
 	unseen := f.envelope(f.actor(), a, member(canvas(a), "", "never sent"))
 	_, err = f.svc.Apply(ctx, f.peer, f.change(unseen, f.actor(), federation.AnnotationChangeRevise, 2, member(canvas(a), "", "x")))
-	is(t, "a revision of an unseen create", err, annotations.ErrUnknownTarget)
+	is(t, "a revision of an unseen create", err, annotations.ErrCreatePending)
 	equal(t, "nothing kept", f.ledger(a), nil)
 	if n := len(f.rows(a)); n != 1 {
 		t.Fatalf("%d creates kept, want 1", n)
@@ -426,4 +427,72 @@ func TestLifecycle_AnEarlyMarkerOnOtherMediaIsAnotherBinding(t *testing.T) {
 	}
 	rs.Close()
 	equal(t, "the ledger by binding", perVersion, []string{"v1 withdraw 5", "v2 revise 2", "v2 revise 5", "v2 withdraw 6"})
+}
+
+// #1578: a revision received before its create (the sender waited for the
+// create's admission, not its application) is checked as far as it can be
+// and then left to the inbox's bounded retry: ErrCreatePending, no inbox
+// status, nothing written. What its create would fail now, another actor's
+// create id, other media and a withdrawal kept on its binding still refuse
+// it for good. Once the create is kept, the same envelope applies.
+func TestLifecycle_ARevisionBeforeItsCreateIsRetried(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	a := f.asset(800, 600, true)
+	f.share(a, "annotate", "", nil)
+	create := f.envelope(f.actor(), a, member(canvas(a), "", "the create"))
+	early := f.change(create, f.actor(), federation.AnnotationChangeRevise, 2, member(canvas(a), "xywh=0,0,800,600", "revision two"))
+
+	_, err := f.svc.Apply(ctx, f.peer, early)
+	is(t, "a revision before its create", err, annotations.ErrCreatePending)
+	if status, err := f.svc.ApplyAnnotation(ctx, f.peer, early); status != "" || !errors.Is(err, annotations.ErrCreatePending) {
+		t.Fatalf("the receiver answers %q %v, want no status (the inbox retries)", status, err)
+	}
+	equal(t, "nothing kept for it", f.ledger(a), nil)
+	if n := len(f.rows(a)); n != 0 {
+		t.Fatalf("%d creates kept, want none", n)
+	}
+
+	// What stays terminal before the create.
+	outside := f.change(create, f.actor(), federation.AnnotationChangeRevise, 3, member(canvas(a), "xywh=1,0,800,600", "outside"))
+	_, err = f.svc.Apply(ctx, f.peer, outside)
+	is(t, "a region outside the canvas", err, annotations.ErrInvalid)
+	wrongMedia := f.change(create, f.actor(), federation.AnnotationChangeRevise, 3, member(canvas(a), "", "other media"))
+	setMedia(wrongMedia, map[string]any{"version": create.Object + "/versions/1", "contentUri": "cas://" + strings.Repeat("cd", 32)})
+	_, err = f.svc.Apply(ctx, f.peer, wrongMedia)
+	is(t, "other media", err, annotations.ErrInvalid)
+	b := f.asset(800, 600, true)
+	unshared := f.envelope(f.actor(), b, member(canvas(b), "", "no share"))
+	_, err = f.svc.Apply(ctx, f.peer, f.change(unshared, f.actor(), federation.AnnotationChangeRevise, 2, member(canvas(b), "", "x")))
+	is(t, "no live share", err, annotations.ErrUnshared)
+	theirs := f.envelope(f.peerAt+"/users/other", a, member(canvas(a), "", "another actor's"))
+	_, err = f.svc.Apply(ctx, f.peer, theirs)
+	is(t, "another actor's create", err, nil)
+	_, err = f.svc.Apply(ctx, f.peer, f.change(theirs, f.actor(), federation.AnnotationChangeRevise, 2, member(canvas(a), "", "not mine")))
+	is(t, "a revision naming another actor's create id", err, annotations.ErrUnknownTarget)
+	marked := f.envelope(f.actor(), a, member(canvas(a), "", "withdrawn early"))
+	_, err = f.svc.Apply(ctx, f.peer, f.change(marked, f.actor(), federation.AnnotationChangeWithdraw, 2, nil))
+	is(t, "an early withdrawal", err, nil)
+	_, err = f.svc.Apply(ctx, f.peer, f.change(marked, f.actor(), federation.AnnotationChangeRevise, 3, member(canvas(a), "", "after the marker")))
+	is(t, "a revision of a create withdrawn early", err, annotations.ErrWithdrawn)
+
+	// The create arrives; the retried revision applies, once.
+	got, err := f.svc.Apply(ctx, f.peer, create)
+	is(t, "the create", err, nil)
+	_, err = f.svc.Apply(ctx, f.peer, early)
+	is(t, "the retried revision", err, nil)
+	again, err := f.svc.Apply(ctx, f.peer, early)
+	is(t, "the same revision again", err, nil)
+	if !again.Duplicate {
+		t.Fatalf("the same revision again answered %+v, want a duplicate", again)
+	}
+	var body string
+	var w *int32
+	if err := f.pool.QueryRow(ctx, `SELECT body_value, region_w FROM federation_asset_annotation_changes
+		 WHERE create_activity_uri = $1 AND operation = 'revise' AND revision = 2`, create.ID).Scan(&body, &w); err != nil {
+		t.Fatal(err)
+	}
+	if body != "revision two" || w == nil || *w != 800 || got.ID == uuid.Nil {
+		t.Fatalf("kept %q width %v for create %v", body, w, got.ID)
+	}
 }

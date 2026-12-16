@@ -244,6 +244,13 @@ type Input struct {
 	PriorActivityURI string
 	PriorType        string
 
+	// AnnotationChange is the aa:annotationChange a canvas annotation's
+	// local record holds (#1578, federation.LocalAnnotationChange): a
+	// revision or a withdrawal of the author's own earlier annotation,
+	// addressed only where its create went. Nil for a create and for every
+	// other activity.
+	AnnotationChange *federation.ArchivalAnnotationChange
+
 	// Tx, when set, is what an Undo's recipients are read through: the
 	// dispatcher's batch transaction, so an Undo sees the delivery rows
 	// its Like was queued in earlier in the same, not yet committed,

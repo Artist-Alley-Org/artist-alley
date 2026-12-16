@@ -1060,8 +1060,10 @@ func Federated(t ActivityType, objectKind string, payload []byte) bool {
 	case ActivityAAAnnotation:
 		// #1578: only a holder's canvas annotation of a received asset,
 		// recorded with both of its members (CanvasAnnotationMemberKey,
-		// CanvasAnnotationMediaKey). A whiteboard annotation of a local
-		// post (object kind comment, emit.CreateAnnotation) stays local.
+		// CanvasAnnotationMediaKey), a revision of one (the same, with its
+		// CanvasAnnotationChangeKey), or a withdrawal of one (its media and
+		// change only, no body). A whiteboard annotation of a local post
+		// (object kind comment, emit.CreateAnnotation) stays local.
 		return objectKind == "asset" && carriesCanvasAnnotation(payload)
 	case ActivityCreate:
 		return objectKind == "comment"
@@ -1284,11 +1286,21 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		// #1578, §17.5: exactly the annotation and its media binding as
 		// recorded, the same bytes on every attempt of this id; the local
 		// record's own keys (the received record, the peer, the target) are
-		// never projected.
-		if err := copyAs(CanvasAnnotationMemberKey, MemberArchivalAnnotation, true); err != nil {
+		// never projected. A revision or a withdrawal also carries its
+		// aa:annotationChange as recorded; a withdrawal carries no body, and
+		// a local record of one that holds a body is not sent.
+		withdrawal := canvasAnnotationOperation(local[CanvasAnnotationChangeKey]) == AnnotationChangeWithdraw
+		if withdrawal {
+			if _, ok := local[CanvasAnnotationMemberKey]; ok {
+				return nil, fmt.Errorf("%w: %s: a withdrawal's local record holds a body", ErrNotFederated, t)
+			}
+		} else if err := copyAs(CanvasAnnotationMemberKey, MemberArchivalAnnotation, true); err != nil {
 			return nil, err
 		}
 		if err := copyAs(CanvasAnnotationMediaKey, MemberArchivalAnnotationMedia, true); err != nil {
+			return nil, err
+		}
+		if err := copyAs(CanvasAnnotationChangeKey, MemberArchivalAnnotationChange, false); err != nil {
 			return nil, err
 		}
 	case ActivityLike:
@@ -1549,27 +1561,83 @@ const ProvenanceEventMemberKey = "event"
 
 // The local record keys of a holder's canvas annotation of a received asset
 // (#1578, receivedassets annotation.go): the aa:annotation and the
-// aa:annotationMedia exactly as authorised and recorded, projected by
-// WireMembers under their wire names, unchanged on every attempt.
+// aa:annotationMedia exactly as authorised and recorded, and for a revision
+// or a withdrawal of an earlier one its aa:annotationChange
+// (receivedassets annotation_lifecycle.go), projected by WireMembers under
+// their wire names, unchanged on every attempt.
 const (
 	CanvasAnnotationMemberKey = "canvas_annotation"
 	CanvasAnnotationMediaKey  = "canvas_annotation_media"
+	CanvasAnnotationChangeKey = "canvas_annotation_change"
 )
 
 // carriesCanvasAnnotation reports whether a local payload is an object
-// holding both canvas annotation members as JSON objects.
+// holding the canvas annotation members as JSON objects: the annotation and
+// its media (a create), the same with an aa:annotationChange of operation
+// revise (a revision), or the media and an aa:annotationChange of operation
+// withdraw and no annotation (a withdrawal). Nothing else is a canvas
+// annotation: a change of any other operation, a withdrawal with a body, or
+// a revision without one.
 func carriesCanvasAnnotation(payload []byte) bool {
 	var local map[string]json.RawMessage
 	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
 		return false
 	}
-	for _, k := range []string{CanvasAnnotationMemberKey, CanvasAnnotationMediaKey} {
+	object := func(k string) bool {
 		raw := bytes.TrimSpace(local[k])
-		if len(raw) == 0 || raw[0] != '{' {
-			return false
-		}
+		return len(raw) > 0 && raw[0] == '{'
 	}
-	return true
+	if !object(CanvasAnnotationMediaKey) {
+		return false
+	}
+	if _, has := local[CanvasAnnotationChangeKey]; !has {
+		return object(CanvasAnnotationMemberKey)
+	}
+	if !object(CanvasAnnotationChangeKey) {
+		return false
+	}
+	switch canvasAnnotationOperation(local[CanvasAnnotationChangeKey]) {
+	case AnnotationChangeRevise:
+		return object(CanvasAnnotationMemberKey)
+	case AnnotationChangeWithdraw:
+		_, body := local[CanvasAnnotationMemberKey]
+		return !body
+	}
+	return false
+}
+
+// canvasAnnotationOperation is the operation a recorded aa:annotationChange
+// names, "" when raw is not an object with a string operation. The whole
+// change is checked against §17.5 on the built envelope
+// (ValidateArchivalMembers) before anything is sent.
+func canvasAnnotationOperation(raw json.RawMessage) string {
+	var c struct {
+		Operation string `json:"operation"`
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &c) != nil {
+		return ""
+	}
+	return c.Operation
+}
+
+// LocalAnnotationChange is the aa:annotationChange a local canvas
+// annotation record holds (CanvasAnnotationChangeKey), checked as §17.5 has
+// a receiver check it for the activity actorURI recorded with id
+// activityID. present false (and no error) for a create, which has none.
+func LocalAnnotationChange(payload []byte, actorURI, activityID string) (c ArchivalAnnotationChange, present bool, err error) {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return ArchivalAnnotationChange{}, false, fmt.Errorf("%w: the local record is not an object", ErrNotFederated)
+	}
+	raw, ok := local[CanvasAnnotationChangeKey]
+	if !ok {
+		return ArchivalAnnotationChange{}, false, nil
+	}
+	c, err = ParseArchivalAnnotationChange(raw, actorURI, activityID)
+	if err != nil {
+		return ArchivalAnnotationChange{}, true, fmt.Errorf("%w: %w", ErrNotFederated, err)
+	}
+	return c, true, nil
 }
 
 // MetadataCaptureKey is the local record key of a metadata Update's

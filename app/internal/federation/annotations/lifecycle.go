@@ -28,16 +28,32 @@ package annotations
 // applied only when, in one transaction: the change activity is new (the
 // same id with the same signed content is a duplicate; with other content,
 // or the same revision under another id, a conflict); a create of this
-// author on this peer is kept (a revision of an unseen create is refused,
-// unknown_object, and creates nothing); it is not withdrawn (unknown_object:
-// a withdrawn annotation is never revived); its asset, canvas and media are
-// the create's; its revision is above the annotation's sequence (below);
-// and, as for a create, a live
+// author on this peer is kept (see "Before its create" below); it is not
+// withdrawn (unknown_object: a withdrawn annotation is never revived); its
+// asset, canvas and media are the create's; its revision is above the
+// annotation's sequence (below); and, as for a create, a live
 // share admits the author at annotate scope or above, the asset is local,
 // public or team, the signed media is still its current sealed version and
 // original (so a revision follows the media it was made on, never a later
 // replacement), the peer holds archival-1, the author is on its origin, and
 // a region lies inside the measured canvas.
+//
+// # Before its create
+//
+// A sender delivers a change only after its create's delivery was admitted,
+// but admission is receipt, not application: the create may still be
+// waiting in this instance's inbox when its revision is dispatched. A
+// revision of a create not kept yet is therefore checked as far as it can be
+// now, under the identity lock: a create id kept for another actor refuses
+// it for good (unknown_object), and so does anything the create itself would
+// fail (no live share at annotate scope, media other than the asset's
+// current sealed version and original, a region outside the measured
+// canvas), and a withdrawal kept on its binding (unknown_object). A revision
+// that passes is neither applied nor refused: ErrCreatePending, which the
+// receiver answers with no status, so the inbox keeps the row pending under
+// its existing bounded retry and decides it again later, from the start.
+// Nothing is written for it, and once the retries are spent the row fails
+// without ever being reported applied.
 //
 // # The binding
 //
@@ -97,6 +113,11 @@ var (
 	// ErrWithdrawn: the annotation is withdrawn; no later revision or
 	// withdrawal changes it. Recorded as unknown_object.
 	ErrWithdrawn = errors.New("annotations: the annotation is withdrawn")
+	// ErrCreatePending: a revision that would apply once its create is kept,
+	// received before that create (file header, "Before its create").
+	// Nothing is written; it carries no inbox status, so the inbox retries
+	// it under its bounded retry.
+	ErrCreatePending = errors.New("annotations: the annotation's create is not kept yet")
 )
 
 // identityLock takes the transaction's advisory lock on one annotation's
@@ -288,7 +309,7 @@ func (s Service) revise(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *f
 	k keptCreate, known bool, assetID uuid.UUID, canvas string, mediaNumber int64, mediaHash string,
 	a *federation.ArchivalAnnotation, selector *string, region *[4]int, language *string, raw json.RawMessage, seconds int64, nanos int32) error {
 	if !known {
-		return fmt.Errorf("%w: no annotation of this author with that create id is kept", ErrUnknownTarget)
+		return s.reviseBeforeCreate(ctx, tx, peerID, env, c, assetID, mediaNumber, mediaHash, region)
 	}
 	if err := s.authorizeAnnotate(ctx, tx, peerID, env.Actor, assetID); err != nil {
 		return err
@@ -319,6 +340,33 @@ func (s Service) revise(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *f
 		return ErrConflict
 	}
 	return nil
+}
+
+// reviseBeforeCreate decides, inside applyChange's transaction, a revision
+// of a create not kept yet (file header, "Before its create"): a refusal
+// for good when the create id is another actor's or the revision fails what
+// its create would need now, otherwise ErrCreatePending with nothing
+// written.
+func (s Service) reviseBeforeCreate(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, c federation.ArchivalAnnotationChange,
+	assetID uuid.UUID, mediaNumber int64, mediaHash string, region *[4]int) error {
+	var other bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_asset_annotations
+	        WHERE peer_id = $1 AND activity_uri = $2 AND actor_uri <> $3)`, peerID, c.Create, env.Actor).Scan(&other); err != nil {
+		return err
+	}
+	if other {
+		return fmt.Errorf("%w: that create id is another actor's annotation", ErrUnknownTarget)
+	}
+	if err := s.authorizeAnnotate(ctx, tx, peerID, env.Actor, assetID); err != nil {
+		return err
+	}
+	if _, _, err := currentMedia(ctx, tx, assetID, peerID, env.Actor, mediaNumber, mediaHash); err != nil {
+		return err
+	}
+	if _, _, _, _, err := checkRegion(ctx, tx, assetID, region); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: revision %d of %s", ErrCreatePending, c.Revision, c.Create)
 }
 
 // withdraw applies a withdrawal inside applyChange's transaction.

@@ -465,7 +465,7 @@ func TestAnnotationSendCheck(t *testing.T) {
 	check := receivedassets.AnnotationSendCheck{Pool: f.pool}.Check
 	run := func(uri string, peerID uuid.UUID) error {
 		a := f.activity(uri)
-		return check(context.Background(), peerID, &a.ActorRef, a.Actor, a.Object, a.To, a.RawPayload)
+		return check(context.Background(), peerID, uri, &a.ActorRef, a.Actor, a.Object, a.To, a.RawPayload)
 	}
 	type annotated struct {
 		r     record
