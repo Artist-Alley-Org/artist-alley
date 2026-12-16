@@ -209,14 +209,16 @@ func (s Service) OwnComments(ctx context.Context, tx pgx.Tx, caller int64, after
 
 // OwnCommentCreate is a caller's comment Create on a received post that is
 // not retracted, locked by LockOwnComment, as it was recorded: what its
-// Delete must name and be addressed to.
+// Delete or Update must name, be addressed to and be bound to.
 type OwnCommentCreate struct {
-	ActivityURI string   // the Create's id, which the Delete names
-	ActorURI    string   // the Create's actor, which the Delete must carry
-	ObjectURI   string   // the comment's local object URI
-	CommentID   string   // the comment's internal identity (object_local_id)
-	PostID      string   // the local received record it was made on (target_post_id)
-	To          []string // the Create's recorded to
+	ActivityURI string    // the Create's id, which the Delete names
+	ActorURI    string    // the Create's actor, which the Delete must carry
+	ObjectURI   string    // the comment's local object URI
+	CommentID   string    // the comment's internal identity (object_local_id)
+	PostID      string    // the local received record it was made on (target_post_id)
+	PeerID      uuid.UUID // the received post's peer it was bound to (target_peer_id)
+	TargetURI   string    // the received post's URI on that peer (target_uri)
+	To          []string  // the Create's recorded to
 }
 
 // errMalformedOwnComment: a matching own comment Create whose recorded
@@ -225,7 +227,8 @@ var errMalformedOwnComment = errors.New("receivedposts: own comment: the recorde
 
 // LockOwnComment finds, inside tx, caller's own comment Create id on a
 // received post (ownReceivedCommentSQL) and locks that exact row (FOR NO
-// KEY UPDATE, which concurrent withdrawals of it wait on). Only then, in a
+// KEY UPDATE, which concurrent withdrawals and edits of it wait on, so an
+// edit and a retraction of one comment are serialized). Only then, in a
 // statement of its own, it reads whether that Create was already
 // retracted, so a concurrent withdrawal that held the lock and committed
 // its Delete is seen. ok false for an unknown id, another user's record, a
@@ -241,10 +244,10 @@ func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id
 	var to []byte
 	var peer, post string
 	err := tx.QueryRow(ctx, `SELECT a.activity_uri, a.actor_uri, a.object_uri, a.object_local_id, a.to_uris,
-		       a.payload->>'target_peer_id', a.payload->>'target_post_id'
+		       a.payload->>'target_peer_id', a.payload->>'target_post_id', a.payload->>'target_uri'
 		  FROM activities a
 		 WHERE a.id = $2 AND `+ownReceivedCommentSQL+`
-		 FOR NO KEY UPDATE`, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &objectURI, &localID, &to, &peer, &post)
+		 FOR NO KEY UPDATE`, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &objectURI, &localID, &to, &peer, &post, &c.TargetURI)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OwnCommentCreate{}, false, nil
 	}
@@ -258,7 +261,8 @@ func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id
 	if retracted {
 		return OwnCommentCreate{}, false, nil
 	}
-	if _, err := uuid.Parse(peer); err != nil || post == "" || c.ActivityURI == "" || c.ActorURI == "" ||
+	peerID, err := uuid.Parse(peer)
+	if err != nil || post == "" || c.TargetURI == "" || c.ActivityURI == "" || c.ActorURI == "" ||
 		objectURI == nil || *objectURI == "" || localID == nil || *localID == "" ||
 		json.Unmarshal(to, &c.To) != nil || len(c.To) == 0 {
 		return OwnCommentCreate{}, false, errMalformedOwnComment
@@ -268,6 +272,6 @@ func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id
 			return OwnCommentCreate{}, false, errMalformedOwnComment
 		}
 	}
-	c.ObjectURI, c.CommentID, c.PostID = *objectURI, *localID, post
+	c.ObjectURI, c.CommentID, c.PostID, c.PeerID = *objectURI, *localID, post, peerID
 	return c, true, nil
 }

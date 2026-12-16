@@ -29,8 +29,9 @@ import (
 // GET, POST and DELETE /federation/received-posts/{id}/like, and the
 // author's own contributions: GET /federation/received-post-contributions/likes,
 // DELETE /federation/received-post-contributions/likes/{id},
-// GET /federation/received-post-contributions/comments and
-// DELETE /federation/received-post-contributions/comments/{id} (#1608,
+// GET /federation/received-post-contributions/comments,
+// DELETE /federation/received-post-contributions/comments/{id} and
+// PATCH /federation/received-post-contributions/comments/{id} (#1608,
 // proposed). Every
 // answer, refusals included, is Cache-Control: no-store: each is decided
 // on its request, a cached refusal would hide a later regrant and a
@@ -350,6 +351,10 @@ func (r likeResponse) VisitListOwnReceivedPostCommentsResponse(w http.ResponseWr
 }
 
 func (r likeResponse) VisitRetractOwnReceivedPostCommentResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+func (r likeResponse) VisitEditOwnReceivedPostCommentResponse(w http.ResponseWriter) error {
 	return r.write(w)
 }
 
@@ -763,6 +768,116 @@ func (h *Handler) RetractOwnReceivedPostComment(ctx context.Context, req openapi
 		return activities.EmissionInput{Activity: em.Activity}, nil
 	})
 	if err != nil && !errors.Is(err, errCommentUnchanged) {
+		return nil, err
+	}
+	return likeResponse{status: http.StatusNoContent}, nil
+}
+
+// errEditRefused rolls an edit transaction back before anything is
+// recorded: the record is not the caller's own comment on a received post
+// that is not retracted, or that comment may not be edited now.
+var errEditRefused = errors.New("receivedposts: comment edit refused")
+
+// ownCommentNotFound is the one refusal of an edit: it says nothing about
+// whether the record exists, whose it is, or its post or peer.
+var ownCommentNotFound = openapi.NotFoundJSONResponse{Error: "comment not found"}
+
+// EditOwnReceivedPostComment records the caller's edit of their own comment
+// record id on a received post (#1608): a federation v1 Update of that
+// comment (#1572), with the new text.
+//
+// The gates are the local comment edit's (social.UpdateComment) and the
+// comment's own: 401 anonymous; 403 without posts.comment (system.admin
+// also passes that check and no other); 400 a missing, blank or too long
+// body (the same bound as a new comment); then, in one activity transaction,
+// the same lock as a retraction (LockOwnComment: only the caller's own
+// comment Create that is not retracted, so an edit and a retraction of one
+// comment are serialized), and the comment's post must still be one the
+// caller may comment on now: its received record (the Create's
+// target_post_id, never one from the request) readable under the read rule
+// with its successor chain, the grant it arrived under and the current one
+// both at comment scope or above, the current one live, and the snapshot
+// taking comments (AuthorizeComment), with exactly the peer, post URI and
+// author the Create was bound to and addressed to. Anything else is the same
+// 404, with nothing recorded and nothing said about the record or its post.
+//
+// The Update is built by the emitter the local edit uses, bound to the
+// recorded Create (create_activity_uri, its `to`, the comment's internal
+// identity and received record), with a published time strictly after the
+// comment's previous edit (activities.NextCommentEditPublished). Like the
+// Create it carries the internal target_peer_id and target_uri, never wire
+// members, so the resolver rechecks that peer and a live comment grant from
+// it covering the author before anything is queued, and addresses it only
+// to the Create's own recipients on that peer. No notification. The minted
+// Update must carry exactly the Create's recorded actor and comment URI, and
+// this instance's public base URL is needed to mint it: otherwise the
+// transaction rolls back and the request fails. 204 means the edit is
+// recorded here; delivery is asynchronous.
+func (h *Handler) EditOwnReceivedPostComment(ctx context.Context, req openapi.EditOwnReceivedPostCommentRequestObject) (openapi.EditOwnReceivedPostCommentResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	if !caller.Can(capPostsComment) && !caller.Can(capSystemAdmin) {
+		return likeResponse{http.StatusForbidden, openapi.ForbiddenJSONResponse{Error: "posts.comment capability required"}}, nil
+	}
+	if req.Body == nil {
+		return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "missing body"}}, nil
+	}
+	body := strings.TrimSpace(req.Body.Body)
+	if body == "" {
+		return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "body is required"}}, nil
+	}
+	if utf8.RuneCountInString(body) > maxCommentRunes {
+		return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "body is too long"}}, nil
+	}
+	if h.Activities == nil || h.BaseURL == nil {
+		return nil, errRecorderNotWired
+	}
+	base := h.BaseURL(ctx)
+	id := uuid.UUID(req.Id)
+	err := h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		c, ok, err := h.Service.LockOwnComment(ctx, tx, caller.UserRef, id)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if !ok {
+			return activities.EmissionInput{}, errEditRefused
+		}
+		post, err := uuid.Parse(c.PostID)
+		if err != nil {
+			return activities.EmissionInput{}, errEditRefused
+		}
+		target, d, err := h.Service.AuthorizeComment(ctx, tx, caller.UserRef, post)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if d != CommentAllowed || target.PeerID != c.PeerID || target.ObjectURI != c.TargetURI ||
+			len(c.To) != 1 || c.To[0] != target.AuthorURI {
+			return activities.EmissionInput{}, errEditRefused
+		}
+		if base == "" {
+			return activities.EmissionInput{}, errNoBaseURL
+		}
+		published, err := activities.NextCommentEditPublished(ctx, tx, caller.UserRef, c.CommentID)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		em := emit.UpdateComment(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base},
+			c.CommentID, c.PostID, c.ActivityURI, c.To, body, published)
+		if em.Activity.ActorURI != c.ActorURI || em.Activity.Object == nil || em.Activity.Object.URI != c.ObjectURI {
+			return activities.EmissionInput{}, errMalformedOwnComment
+		}
+		// Internal, as on the Create: the peer and post the resolver
+		// rechecks before queueing (never wire members).
+		em.Activity.Payload["target_peer_id"] = c.PeerID.String()
+		em.Activity.Payload["target_uri"] = c.TargetURI
+		return activities.EmissionInput{Activity: em.Activity}, nil
+	})
+	if errors.Is(err, errEditRefused) {
+		return likeResponse{http.StatusNotFound, ownCommentNotFound}, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	return likeResponse{status: http.StatusNoContent}, nil

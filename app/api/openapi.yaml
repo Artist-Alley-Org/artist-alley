@@ -1354,6 +1354,69 @@ paths:
               schema: { type: string }
         "401":
           $ref: "#/components/responses/Unauthorized"
+    patch:
+      operationId: editOwnReceivedPostComment
+      summary: Edit one of my own comments on a received post by its record id (#1608, proposed)
+      description: |
+        Records the caller's edit of their own comment record `id`, a
+        comment on a post another studio shared here that is not
+        retracted. The edit is the federation v1 `Update` of that comment
+        (spec v1 §7.5.5) carrying the new text, naming the `Create` that
+        carried the comment and addressed to that `Create`'s recorded
+        `to`, recorded as the caller's activity in one transaction that
+        holds the original `Create`'s record (an edit and a retraction of
+        one comment are serialized). Its published time is strictly after
+        the comment's previous edit, so the post's own studio applies
+        edits in order. Nothing is stored as a local comment and no
+        notification is sent.
+
+        An edit adds content, so unlike a retraction it needs current
+        access: the comment's own received post (as the comment was
+        recorded, never from the request) must be readable by the caller
+        under the rule of `getReceivedPost`, its conversation readable
+        (the grant the snapshot arrived under and the current one both
+        cover `comment` scope, the current one live) and the snapshot must
+        take comments, with the same peer, post and author the comment was
+        bound and addressed to. Delivery is asynchronous and not tied to
+        this answer: the outbox checks again that the peer is enabled,
+        connected and the post's origin and that a live grant from it
+        still covers the caller at comment scope, and sends the edit only
+        to the recipients the `Create` was queued for on that peer; if
+        that no longer holds, nothing is sent. That studio decides, from
+        its own shares, whether it accepts it.
+
+        Requires the `posts.comment` capability (Base default);
+        `system.admin` also passes that check and no other. The body is
+        validated like a new comment's. Every signed-in request whose
+        record is not the caller's own comment on a received post, is
+        retracted or may not be edited now answers the same 404 and
+        records nothing; that answer says nothing about the record or its
+        post. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommentUpdate" }
+      responses:
+        "204":
+          description: No content. The edit is recorded as the caller's activity for asynchronous delivery; this answer does not say whether it has been sent or accepted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /federation/received-assets:
     get:

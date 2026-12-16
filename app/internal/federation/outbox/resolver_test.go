@@ -827,3 +827,268 @@ func TestResolver_CommentRecipient_BoundPeerOrOrigin(t *testing.T) {
 	}
 	noRecipients(t, "bound to a peer that is not connected", resolve(first))
 }
+
+// An edit (Update) of a comment bound to a peer (#1608: the edit of a
+// comment on a received post carries its Create's target_peer_id and
+// target_uri) is rechecked like the Create when it is resolved: the bound
+// peer enabled, connected and the target's origin, and a live grant from it
+// covering the editor at comment scope. It then goes only where its Create
+// went (the Create's own delivery rows, each with its target user and tier),
+// and only on the bound peer: a delivery row of that Create to another peer
+// is never followed. Without the grant (a view grant only, or ended) nothing
+// is queued (no_received_grant); a disabled peer queues nothing. An Update
+// of a comment with no bound peer (every edit before this one) still goes to
+// all its Create's recipients, unchanged.
+func TestResolver_BoundCommentEdit_RecheckedThenPriorRecipientsOnTheBoundPeer(t *testing.T) {
+	r, pool, _, _, ref := newResolverFixture(t, false)
+	withReceivedGrants(r, pool)
+	ctx := context.Background()
+	host := "https://edits-" + randHex(4) + ".example"
+	seed := func(instanceURL, enc string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+			    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+			 VALUES ($1, 'Edit Peer', '', 'connected', $2, TRUE, 'connected', $3)
+			 RETURNING id`, instanceURL, enc, ref).Scan(&id); err != nil {
+			t.Fatalf("seed peer %s: %v", instanceURL, err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, id) })
+		return id
+	}
+	bound := seed(host, "e2e-encrypted")
+	sibling := seed(host+"/", "plaintext") // another row of the same origin
+	author := host + "/users/alice"
+	editor := localActorURI(t, pool, ref)
+	post := host + "/posts/" + uuid.NewString()
+	grant := func(scope string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, 'post', $4, $5, 'live') RETURNING id`,
+			bound, post+"#grant-"+randHex(6), post+"#owner-"+randHex(6), post, scope).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", scope, err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	// The Create, as CreateReceivedPostComment records it, with its delivery
+	// rows: one to the bound peer, sealed to the post's author at the
+	// restricted tier, and one to the sibling peer (a row the resolver never
+	// queues for a bound comment, seeded to show it is not followed).
+	create := dispatcherTestBase + "/activities/" + randHex(8)
+	var createID uuid.UUID
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+		 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+		         jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'target_uri', $7::text, 'target_peer_id', $8::text))
+		 RETURNING id`, create, editor, ref, dispatcherTestBase+"/comments/"+randHex(8), uuid.NewString(), author, post, bound.String(),
+	).Scan(&createID); err != nil {
+		t.Fatalf("seed the Create: %v", err)
+	}
+	t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM activities WHERE id = $1`, createID) })
+	for _, row := range []struct {
+		peer             uuid.UUID
+		target, sens, st string
+	}{{bound, author, "restricted", "sent"}, {sibling, "", "public", "sent"}} {
+		var target *string
+		if row.target != "" {
+			target = &row.target
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, sensitivity, status)
+			 VALUES ($1, $2, $3, $4, $5)`, createID, row.peer, target, row.sens, row.st); err != nil {
+			t.Fatalf("seed the Create's delivery row: %v", err)
+		}
+	}
+	resolve := func(bindTo uuid.UUID) outbox.Result {
+		t.Helper()
+		got, err := r.Resolve(ctx, outbox.Input{
+			Verb: string(federation.ActivityUpdate), TargetKind: "comment",
+			TargetURI: post, TargetPeerID: bindTo, RecipientActor: author,
+			PriorActivityURI: create, PriorType: string(federation.ActivityCreate),
+			AuthorRef: ref, AuthorURI: editor,
+			Visibility: outbox.Visibility("public"), Sensitivity: outbox.SensitivityPublic,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	noGrant := func(label string, got outbox.Result) {
+		t.Helper()
+		if got.Skipped != outbox.SkippedNoReceivedGrant || len(got.Recipients) != 0 {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want no_received_grant with none", label, got.Skipped, got.Recipients)
+		}
+	}
+
+	noGrant("no grant at all", resolve(bound))
+	view := grant("view")
+	noGrant("a view grant only", resolve(bound))
+	if _, err := pool.Exec(ctx, `DELETE FROM federation_inbound_grants WHERE id = $1`, view); err != nil {
+		t.Fatal(err)
+	}
+	comment := grant("comment")
+	got := resolve(bound)
+	if got.Skipped != "" || len(got.Recipients) != 1 {
+		t.Fatalf("under a comment grant: %+v, want exactly the bound peer", got)
+	}
+	rec := got.Recipients[0]
+	if rec.PeerID != bound || rec.TargetUserURL != author || rec.EncryptionTier != "e2e-encrypted" || rec.Sensitivity != outbox.SensitivityRestricted {
+		t.Fatalf("the recipient %+v; want the Create's row on %v, sealed to %s, e2e-encrypted, restricted", rec, bound, author)
+	}
+	// Unbound (an edit before #1608): every one of its Create's recipients, as before.
+	var unbound []uuid.UUID
+	for _, x := range resolve(uuid.UUID{}).Recipients {
+		unbound = append(unbound, x.PeerID)
+	}
+	want := []uuid.UUID{bound, sibling}
+	sort.Slice(unbound, func(i, j int) bool { return unbound[i].String() < unbound[j].String() })
+	sort.Slice(want, func(i, j int) bool { return want[i].String() < want[j].String() })
+	if !slices.Equal(unbound, want) {
+		t.Fatalf("an unbound edit: %v, want the Create's recipients %v", unbound, want)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, comment); err != nil {
+		t.Fatal(err)
+	}
+	noGrant("after the grant ended", resolve(bound))
+	if _, err := pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'live', end_reason = NULL, ended_at = NULL WHERE id = $1`, comment); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, bound); err != nil {
+		t.Fatal(err)
+	}
+	noRecipients(t, "the bound peer disabled", resolve(bound))
+}
+
+// Dispatch of the edit of a comment on a received post (#1608): an edit
+// accepted under a live comment grant whose grant then ends before the
+// dispatcher resolves it queues no delivery row (no_received_grant), while
+// an edit resolved under the live grant is queued exactly to the Create's
+// own recipient. A retraction (Delete) of the same comment after the grant
+// ended still goes to that recipient: it needs no grant, as before.
+func TestDispatcher_ReceivedPostCommentEdit_GrantLossBeforeDispatchQueuesNothing(t *testing.T) {
+	f := newShareFixture(t)
+	ctx := context.Background()
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var marker uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+		 VALUES ($1, 'Update', 'https://outbox-test.example/users/alice', $2, '{}'::jsonb) RETURNING id`,
+		"https://outbox-test.example/activities/marker-"+randHex(8), f.ref,
+	).Scan(&marker); err != nil {
+		t.Fatalf("seed marker: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_dispatch_state SET last_dispatched_activity_id = $1 WHERE id = 1`, marker); err != nil {
+		t.Fatalf("park cursor: %v", err)
+	}
+	reg := cache.NewRegistry(f.pool, lg)
+	t.Cleanup(reg.Stop)
+	r := outbox.NewResolver(f.pool, reg, func(context.Context) bool { return true })
+	withReceivedGrants(r, f.pool)
+	spy := &auditSpy{}
+	d := outbox.NewDispatcher(outbox.DispatcherConfig{TickInterval: time.Hour, BatchSize: 100}, f.pool, r, lg)
+	d.SetSensitivityLookup(fixedSensitivity(outbox.SensitivityPublic))
+	d.SetSkippedAudit(spy.record)
+
+	var peerURL string
+	if err := f.pool.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1`, f.peer).Scan(&peerURL); err != nil {
+		t.Fatal(err)
+	}
+	target := peerURL + "/posts/" + uuid.NewString()
+	author := peerURL + "/users/owner-" + randHex(4)
+	actor := localActorURI(t, f.pool, f.ref)
+	commentObject := dispatcherTestBase + "/comments/" + randHex(8)
+	commentID := uuid.NewString()
+	create := dispatcherTestBase + "/activities/" + randHex(8)
+	var grantID uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+		 VALUES ($1, $2, $3, 'post', $4, 'comment', 'live') RETURNING id`,
+		f.peer, target+"#grant-"+randHex(6), target+"#owner-"+randHex(6), target).Scan(&grantID); err != nil {
+		t.Fatalf("seed grant: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, grantID)
+	})
+	// record records an activity of the comment as the received-post
+	// handlers record it: the Create, an edit (Update, with the internal
+	// peer and post) or a retraction (Delete, which carries neither).
+	record := func(typ string, payload string) uuid.UUID {
+		t.Helper()
+		uri := create
+		if typ != "Create" {
+			uri = dispatcherTestBase + "/activities/" + randHex(8)
+		}
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+			 VALUES ($1, $2, $3, $4, $5, 'comment', $6, jsonb_build_array($7::text), $8::jsonb) RETURNING id`,
+			uri, typ, actor, f.ref, commentObject, commentID, author, payload).Scan(&id); err != nil {
+			t.Fatalf("seed %s: %v", typ, err)
+		}
+		return id
+	}
+	bound := `"target_uri": "` + target + `", "target_peer_id": "` + f.peer.String() + `"`
+	rowsTo := func(activity uuid.UUID) []string {
+		t.Helper()
+		rows, err := f.pool.Query(ctx, `SELECT peer_id::text || ' ' || COALESCE(target_user_url, '') FROM federation_outbox WHERE activity_id = $1`, activity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, s)
+		}
+		return out
+	}
+	drain := func(label string) {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			if p, _, _ := d.RunOnce(ctx); p == 0 {
+				return
+			}
+		}
+		t.Fatalf("%s: dispatcher did not drain", label)
+	}
+	one := f.peer.String() + " " + author
+	queued := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 1 || got[0] != one {
+			t.Fatalf("%s: outbox rows %v, want exactly [%s]", label, got, one)
+		}
+	}
+
+	c := record("Create", `{"object_type": "Note", "content": "A comment.", `+bound+`}`)
+	drain("the Create")
+	queued("the Create", c)
+	e1 := record("Update", `{"object_type": "Note", "content": "Edited.", "create_activity_uri": "`+create+`", `+bound+`}`)
+	drain("the first edit")
+	queued("the first edit (the grant live)", e1)
+
+	// Accepted while the grant was live, then the grant ends before the
+	// dispatcher resolves it: nothing is queued.
+	e2 := record("Update", `{"object_type": "Note", "content": "Edited again.", "create_activity_uri": "`+create+`", `+bound+`}`)
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, grantID); err != nil {
+		t.Fatal(err)
+	}
+	drain("the second edit")
+	if got := rowsTo(e2); len(got) != 0 {
+		t.Fatalf("the second edit after the grant ended: outbox rows %v, want none", got)
+	}
+	if e := spy.findByActivityID(e2.String()); e == nil || e.reason != string(outbox.SkippedNoReceivedGrant) {
+		t.Fatalf("the second edit: skip audit %+v, want %s", e, outbox.SkippedNoReceivedGrant)
+	}
+	del := record("Delete", `{"object_type": "Note", "create_activity_uri": "`+create+`"}`)
+	drain("the retraction")
+	queued("the retraction after the grant ended (needs no grant)", del)
+}

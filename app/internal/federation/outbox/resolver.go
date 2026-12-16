@@ -465,6 +465,12 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	if in.Verb == string(federation.ActivityLike) {
 		return r.likeRecipient(ctx, in)
 	}
+	// An edit of a comment bound to a peer (#1608, a comment on a received
+	// post) is rechecked against that peer and its received comment grant
+	// before it goes where its Create went, on that peer only.
+	if in.Verb == string(federation.ActivityUpdate) && in.TargetKind == "comment" && in.TargetPeerID != (uuid.UUID{}) {
+		return r.boundCommentEditRecipients(ctx, in)
+	}
 	// A follow-up (an Undo of a Like, a Delete or an Update of a comment)
 	// goes where the activity it refers to went (#1572), never by a
 	// visibility tier.
@@ -701,28 +707,9 @@ func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, erro
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
 	if in.TargetPeerID != (uuid.UUID{}) {
-		var instanceURL, enc string
-		var usable bool
-		err := r.pool.QueryRow(ctx, `SELECT instance_url, encryption_policy, (enabled AND status = 'connected')
-			FROM federation_peers WHERE id = $1`, in.TargetPeerID).Scan(&instanceURL, &enc, &usable)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Result{Skipped: SkippedRecipientSetEmpty}, nil
-		}
-		if err != nil {
-			return Result{}, fmt.Errorf("resolve comment recipient: %w", err)
-		}
-		if !usable || federation.OriginOf(instanceURL) != target {
-			return Result{Skipped: SkippedRecipientSetEmpty}, nil
-		}
-		if r.receivedGrant == nil {
-			return Result{Skipped: SkippedNoReceivedGrant}, nil
-		}
-		ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment)
-		if err != nil {
-			return Result{}, fmt.Errorf("resolve comment recipient: received grant: %w", err)
-		}
-		if !ok {
-			return Result{Skipped: SkippedNoReceivedGrant}, nil
+		enc, skipped, err := r.boundCommentPeer(ctx, in)
+		if err != nil || skipped != "" {
+			return Result{Skipped: skipped}, err
 		}
 		rec := Recipient{PeerID: in.TargetPeerID, EncryptionTier: enc}
 		if federation.OriginOf(in.RecipientActor) == target {
@@ -760,6 +747,76 @@ func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, erro
 		return Result{}, err
 	}
 	out = r.applyCapabilityGate(ctx, in, out)
+	if len(out) == 0 {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	return Result{Recipients: out}, nil
+}
+
+// boundCommentPeer is the guard of a comment bound by its emitter to a
+// peer (target_peer_id, a comment on a received post, #1608): that peer is
+// enabled, connected and the origin of the target (in.TargetURI), and a live
+// grant received from it still covers the commenting actor (in.AuthorURI) on
+// the target at comment scope (a peer-wide grant, or one bound to that
+// actor). It answers the peer's encryption policy, or why nothing may be
+// sent: recipient_set_empty for a missing, unusable or other-origin peer,
+// no_received_grant without such a grant. It is read when the activity is
+// resolved, so a grant or peer lost after the activity was accepted is
+// seen, and nothing is queued.
+func (r *Resolver) boundCommentPeer(ctx context.Context, in Input) (enc string, skipped SkippedReason, err error) {
+	target := federation.OriginOf(in.TargetURI)
+	if target == "" {
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	var instanceURL string
+	var usable bool
+	err = r.pool.QueryRow(ctx, `SELECT instance_url, encryption_policy, (enabled AND status = 'connected')
+		FROM federation_peers WHERE id = $1`, in.TargetPeerID).Scan(&instanceURL, &enc, &usable)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("resolve comment recipient: %w", err)
+	}
+	if !usable || federation.OriginOf(instanceURL) != target {
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	if r.receivedGrant == nil {
+		return "", SkippedNoReceivedGrant, nil
+	}
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve comment recipient: received grant: %w", err)
+	}
+	if !ok {
+		return "", SkippedNoReceivedGrant, nil
+	}
+	return enc, "", nil
+}
+
+// boundCommentEditRecipients addresses an edit (an Update) of a comment its
+// emitter bound to a peer (#1608: the edit of a comment on a received post
+// carries its Create's target_peer_id and target_uri). An edit adds content,
+// so, like the Create, it first passes boundCommentPeer when it is resolved:
+// a grant that ended or a peer lost after the edit was accepted queues
+// nothing. Then it goes where its Create went (priorRecipients: the
+// Create's own delivery rows, each with its target user and tier) and only
+// on that bound peer: never to another peer, and never to anyone the Create
+// was not queued for.
+func (r *Resolver) boundCommentEditRecipients(ctx context.Context, in Input) (Result, error) {
+	if _, skipped, err := r.boundCommentPeer(ctx, in); err != nil || skipped != "" {
+		return Result{Skipped: skipped}, err
+	}
+	res, err := r.priorRecipients(ctx, in)
+	if err != nil || res.Skipped != "" {
+		return res, err
+	}
+	var out []Recipient
+	for _, rec := range res.Recipients {
+		if rec.PeerID == in.TargetPeerID {
+			out = append(out, rec)
+		}
+	}
 	if len(out) == 0 {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}

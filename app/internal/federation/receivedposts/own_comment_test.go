@@ -456,3 +456,292 @@ func TestRetractOwnReceivedPostComment_ConcurrentRetractionsRecordOneDelete(t *t
 		t.Fatalf("%d Deletes recorded by 4 racing retractions, want 1", n)
 	}
 }
+
+// edit asks the handler to edit record rec to body as ctx's caller.
+func (f *ownCommentFx) edit(ctx context.Context, rec uuid.UUID, body string) (answer, error) {
+	f.t.Helper()
+	resp, err := f.h.EditOwnReceivedPostComment(ctx, openapi.EditOwnReceivedPostCommentRequestObject{
+		Id: rec, Body: &openapi.EditOwnReceivedPostCommentJSONRequestBody{Body: body}})
+	if err != nil {
+		return answer{}, err
+	}
+	return written(f.t, resp.VisitEditOwnReceivedPostCommentResponse), nil
+}
+
+// editRow is one recorded Update of a comment, as stored.
+type editRow struct {
+	actor, object, local, to, create, content, post, peer, target string
+	published                                                     time.Time
+}
+
+// edits is every local Update recorded naming create, oldest first.
+func (f *ownCommentFx) edits(create string) []editRow {
+	f.t.Helper()
+	rows, err := f.pool.Query(context.Background(), `SELECT actor_uri, object_uri, object_local_id, to_uris::text,
+		       payload->>'create_activity_uri', payload->>'content', payload->>'target_post_id',
+		       COALESCE(payload->>'target_peer_id', ''), COALESCE(payload->>'target_uri', ''), published_at
+		  FROM activities WHERE source = 'local' AND activity_type = 'Update' AND object_kind = 'comment'
+		   AND payload->>'create_activity_uri' = $1 ORDER BY published_at, id`, create)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []editRow
+	for rows.Next() {
+		var e editRow
+		if err := rows.Scan(&e.actor, &e.object, &e.local, &e.to, &e.create, &e.content, &e.post, &e.peer, &e.target, &e.published); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// An edit of one's own comment on a received post (#1608) is gated like
+// the local comment edit: 401 signed out, 403 without posts.comment, 400 a
+// missing, blank or too long body. Any record that is not the caller's own
+// comment on a received post that is not retracted (an unknown id, another
+// user's record, a comment on a local post) is the same 404, recording
+// nothing. The caller's own edit is one v1 Update bound to the recorded
+// Create (its id, `to`, actor, comment identity and received record) with
+// the new text and the internal peer and post it was bound to, leaving the
+// Create as it was; edits are strictly ordered by published time, also
+// after a recorded edit with a later time (a clock step back). The own list
+// is unchanged by edits; after a retraction an edit is the same 404.
+func TestEditOwnReceivedPostComment_OwnEditsInSignedOrder(t *testing.T) {
+	f := newOwnCommentFx(t)
+	caller, other, id := f.commenter(), f.commenter(), f.receivedID()
+	create, mine := f.comment(caller, id, "First text.")
+	_, theirs := f.comment(other, id, "Theirs.")
+	local := f.localComment(caller)
+	createBefore := f.rowText(mine)
+	ctx := f.as(caller, "posts.comment")
+	before := f.activityCount(caller, other)
+	unchanged := func(what string) {
+		t.Helper()
+		if n := f.activityCount(caller, other); n != before {
+			t.Fatalf("%s recorded %d activities", what, n-before)
+		}
+	}
+
+	if a, err := f.edit(context.Background(), mine, "x"); err != nil || a.status != http.StatusUnauthorized || a.cache != "no-store" {
+		t.Fatalf("signed out: %+v (%v), want 401 no-store", a, err)
+	}
+	if a, err := f.edit(f.as(caller), mine, "x"); err != nil || a.status != http.StatusForbidden || a.cache != "no-store" {
+		t.Fatalf("no posts.comment: %+v (%v), want 403 no-store", a, err)
+	}
+	for _, tc := range []struct{ what, body string }{{"a blank body", "   "}, {"a body that is too long", strings.Repeat("x", 10001)}} {
+		if a, err := f.edit(ctx, mine, tc.body); err != nil || a.status != http.StatusBadRequest || a.cache != "no-store" {
+			t.Fatalf("%s: %+v (%v), want 400 no-store", tc.what, a, err)
+		}
+	}
+	unchanged("the refusals")
+	var refusal answer
+	for i, tc := range []struct {
+		what string
+		rec  uuid.UUID
+	}{{"an unknown record id", uuid.New()}, {"another user's record", theirs}, {"a comment on a local post", local}} {
+		a, err := f.edit(ctx, tc.rec, "Edited.")
+		if err != nil || a.status != http.StatusNotFound || a.cache != "no-store" {
+			t.Fatalf("%s: %+v (%v), want 404 no-store", tc.what, a, err)
+		}
+		if i > 0 && a != refusal {
+			t.Fatalf("%s: %+v differs from %+v", tc.what, a, refusal)
+		}
+		refusal = a
+		unchanged(tc.what)
+	}
+	if strings.Contains(refusal.body, f.origin) || strings.Contains(refusal.body, f.post) {
+		t.Fatalf("the refusal discloses the post or its peer: %s", refusal.body)
+	}
+
+	if a, err := f.edit(ctx, mine, "  Second text.  "); err != nil || a != (answer{http.StatusNoContent, "no-store", ""}) {
+		t.Fatalf("own edit: %+v (%v), want an empty 204 no-store", a, err)
+	}
+	var cActor, cObject, cLocal, cTo string
+	if err := f.pool.QueryRow(context.Background(), `SELECT actor_uri, object_uri, object_local_id, to_uris::text FROM activities WHERE id = $1`, mine).
+		Scan(&cActor, &cObject, &cLocal, &cTo); err != nil {
+		t.Fatal(err)
+	}
+	got := f.edits(create)
+	if len(got) != 1 {
+		t.Fatalf("%d edits recorded, want 1", len(got))
+	}
+	e := got[0]
+	if e.actor != cActor || e.object != cObject || e.local != cLocal || e.to != cTo || e.create != create || e.content != "Second text." ||
+		e.post != id.String() || e.peer != f.peerID.String() || e.target != f.post {
+		t.Fatalf("the Update %+v; want the Create's actor %s object %s/%s to %s, post %s, peer %s, target %s", e, cActor, cObject, cLocal, cTo, id, f.peerID, f.post)
+	}
+	if !e.published.Equal(e.published.Truncate(time.Microsecond)) {
+		t.Fatalf("published %s is not at microsecond precision", e.published)
+	}
+	if f.rowText(mine) != createBefore {
+		t.Fatal("the Create changed")
+	}
+
+	if a, err := f.edit(ctx, mine, "Third text."); err != nil || a.status != http.StatusNoContent {
+		t.Fatalf("second edit: %+v (%v)", a, err)
+	}
+	// A recorded edit with a later published time (a clock step back): the
+	// next edit is one microsecond after it.
+	ahead := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	f.record(emit.UpdateComment(f.actor(caller, receiverBase), cLocal, id.String(), create, []string{f.origin + "/users/alice"}, "Ahead.", ahead))
+	if a, err := f.edit(ctx, mine, "Fourth text."); err != nil || a.status != http.StatusNoContent {
+		t.Fatalf("edit after a later recorded one: %+v (%v)", a, err)
+	}
+	got = f.edits(create)
+	if len(got) != 4 {
+		t.Fatalf("%d edits, want 4", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if !got[i].published.After(got[i-1].published) {
+			t.Fatalf("edit %d published %s is not after %s", i, got[i].published, got[i-1].published)
+		}
+	}
+	if last := got[3]; last.content != "Fourth text." || !last.published.Equal(ahead.Add(time.Microsecond)) {
+		t.Fatalf("the edit after a later one: %q at %s, want 1µs after %s", last.content, last.published, ahead)
+	}
+
+	if list := f.ownComments(caller, nil, 200); len(list) != 1 || list[0].ID != mine {
+		t.Fatalf("the own list after edits: %v, want only %s", list, mine)
+	}
+	if a, err := f.retract(ctx, mine); err != nil || a.status != http.StatusNoContent {
+		t.Fatalf("retraction after edits: %+v (%v)", a, err)
+	}
+	n := f.activityCount(caller, other)
+	if a, err := f.edit(ctx, mine, "After the retraction."); err != nil || a != refusal {
+		t.Fatalf("edit after the retraction: %+v (%v), want %+v", a, err, refusal)
+	}
+	if f.activityCount(caller, other) != n {
+		t.Fatal("an edit after the retraction recorded something")
+	}
+}
+
+// An edit adds content, so it needs current access to the comment's own
+// received post, as a new comment does: after a downgrade to view, an
+// expiry, a revoke, with comments turned off, the peer disabled, or the
+// snapshot gone, the edit is the same 404 and records nothing; a Create
+// whose recorded binding (its peer or post URI) does not match its received
+// record is refused too. With access restored the edit is recorded; with no
+// public base URL it fails with nothing recorded.
+func TestEditOwnReceivedPostComment_NeedsCurrentAccess(t *testing.T) {
+	f := newOwnCommentFx(t)
+	caller, id := f.commenter(), f.receivedID()
+	create, mine := f.comment(caller, id, "Text.")
+	ctx := f.as(caller, "posts.comment")
+	refused := func(what string) {
+		t.Helper()
+		n := f.activityCount(caller)
+		a, err := f.edit(ctx, mine, "Edited.")
+		if err != nil || a.status != http.StatusNotFound || a.cache != "no-store" {
+			t.Fatalf("%s: %+v (%v), want 404 no-store", what, a, err)
+		}
+		if f.activityCount(caller) != n {
+			t.Fatalf("%s recorded something", what)
+		}
+	}
+	grant := func(set string) {
+		t.Helper()
+		f.exec(`UPDATE federation_inbound_grants SET `+set+` WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	}
+	grant(`scope = 'view'`)
+	refused("a grant downgraded to view")
+	grant(`scope = 'comment'`)
+	f.exec(`UPDATE federation_received_posts SET comments_enabled = FALSE WHERE id = $1`, id)
+	refused("comments turned off")
+	f.exec(`UPDATE federation_received_posts SET comments_enabled = TRUE WHERE id = $1`, id)
+	f.exec(`UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, f.peerID)
+	refused("the peer disabled")
+	f.exec(`UPDATE federation_peers SET enabled = TRUE WHERE id = $1`, f.peerID)
+	grant(`expires_at = clock_timestamp() - interval '1 second'`)
+	refused("an expired grant")
+	grant(`expires_at = NULL`)
+
+	// A Create bound to another peer, or to another post URI, than its
+	// received record names.
+	for _, tc := range []struct{ what, peer, target string }{
+		{"a Create bound to another peer", uuid.NewString(), f.post},
+		{"a Create bound to another post URI", f.peerID.String(), f.origin + "/posts/" + uuid.NewString()},
+	} {
+		em := emit.CreateComment(f.actor(caller, receiverBase), emit.CommentRef{ID: uuid.NewString(), PostID: id.String(),
+			PostTitle: "Harbour", PostAuthorURI: f.origin + "/users/alice", Body: "x", TargetURI: tc.target})
+		em.Activity.Payload["target_peer_id"] = tc.peer
+		rec := f.record(em)
+		n := f.activityCount(caller)
+		if a, err := f.edit(ctx, rec, "Edited."); err != nil || a.status != http.StatusNotFound {
+			t.Fatalf("%s: %+v (%v), want 404", tc.what, a, err)
+		}
+		if f.activityCount(caller) != n {
+			t.Fatalf("%s recorded something", tc.what)
+		}
+	}
+
+	f.base = ""
+	if _, err := f.edit(ctx, mine, "Edited."); err == nil || !strings.Contains(err.Error(), "no public base URL") {
+		t.Fatalf("no base URL: %v, want the missing base URL error", err)
+	}
+	if len(f.edits(create)) != 0 {
+		t.Fatal("an edit was recorded with no base URL")
+	}
+	f.base = receiverBase
+	if a, err := f.edit(ctx, mine, "Edited."); err != nil || a.status != http.StatusNoContent || len(f.edits(create)) != 1 {
+		t.Fatalf("with access restored: %+v (%v), %d edits", a, err, len(f.edits(create)))
+	}
+
+	grant(`state = 'ended', end_reason = 'revoked', ended_at = now()`)
+	refused("a revoked grant")
+	grant(`state = 'live', end_reason = NULL, ended_at = NULL`)
+	f.exec(`DELETE FROM federation_received_posts WHERE id = $1`, id)
+	refused("the snapshot gone")
+	if len(f.edits(create)) != 1 {
+		t.Fatalf("%d edits, want the one made with access", len(f.edits(create)))
+	}
+}
+
+// An edit and a retraction of one comment are serialized on its Create: an
+// edit that waits behind a retraction holding the lock finds, once the
+// retraction commits, that the comment is retracted, answers 404 and
+// records no Update.
+func TestEditOwnReceivedPostComment_SerializedWithRetraction(t *testing.T) {
+	f := newOwnCommentFx(t)
+	caller, id := f.commenter(), f.receivedID()
+	create, mine := f.comment(caller, id, "Held.")
+	ctx := f.as(caller, "posts.comment")
+	bg := context.Background()
+	first, err := f.pool.Begin(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Rollback(bg)
+	c, ok, err := f.svc.LockOwnComment(bg, first, caller, mine)
+	if err != nil || !ok {
+		t.Fatalf("the retraction's lock: %v (%v)", ok, err)
+	}
+	got := make(chan answer, 1)
+	done := make(chan error, 1)
+	go func() {
+		a, err := f.edit(ctx, mine, "Racing edit.")
+		got <- a
+		done <- err
+	}()
+	f.waitBlocked("the edit", "%FROM activities a%FOR NO KEY UPDATE%", done)
+	em := emit.DeleteComment(f.actor(caller, receiverBase), c.CommentID, c.PostID, c.ActivityURI, c.To)
+	if _, err := f.h.Activities.RecordActivity(bg, first, em.Activity); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Commit(bg); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if a := <-got; a.status != http.StatusNotFound || a.cache != "no-store" {
+		t.Fatalf("the waiting edit: %+v, want 404 no-store", a)
+	}
+	if n := len(f.edits(create)); n != 0 {
+		t.Fatalf("%d edits recorded after the retraction, want 0", n)
+	}
+	if n := f.deletesOf(create); n != 1 {
+		t.Fatalf("%d Deletes, want 1", n)
+	}
+}

@@ -918,7 +918,7 @@ func (h *Handler) UpdateComment(
 			return activities.EmissionInput{}, fmt.Errorf("social: edit comment: %w", err)
 		}
 		saved = r
-		published, err := nextEditPublished(ctx, tx, caller.UserRef, commentIDStr)
+		published, err := activities.NextCommentEditPublished(ctx, tx, caller.UserRef, commentIDStr)
 		if err != nil {
 			return activities.EmissionInput{}, err
 		}
@@ -942,26 +942,6 @@ func (h *Handler) UpdateComment(
 // maxCommentRunes bounds a comment body, the same bound as
 // openapi.yaml CommentCreate.body and federation.CommentContentMaxRunes.
 const maxCommentRunes = 10000
-
-// nextEditPublished is the published time of a new Update of a comment:
-// now, or one microsecond after the comment's newest Update when that is
-// not earlier (a clock step back, or two edits in one microsecond). Edits
-// of one comment are thereby strictly ordered by published, which is
-// what a receiver orders them by (spec v1 §7.5.5). The comment row is
-// locked by the caller's UPDATE, so two edits of it never race here.
-func nextEditPublished(ctx context.Context, tx pgx.Tx, authorRef int64, commentID string) (time.Time, error) {
-	var last pgtype.Timestamptz
-	if err := tx.QueryRow(ctx, `SELECT max(published_at) FROM activities
-		WHERE source = 'local' AND activity_type = 'Update' AND object_kind = 'comment'
-		  AND object_local_id = $1 AND actor_user_ref = $2`, commentID, authorRef).Scan(&last); err != nil {
-		return time.Time{}, fmt.Errorf("social: last comment edit: %w", err)
-	}
-	now := time.Now().UTC().Truncate(time.Microsecond)
-	if last.Valid && !now.After(last.Time) {
-		now = last.Time.UTC().Add(time.Microsecond)
-	}
-	return now, nil
-}
 
 // localCommentCreate returns the id and `to` of the newest Create this
 // instance recorded for a comment by its author, or "" and nil when there

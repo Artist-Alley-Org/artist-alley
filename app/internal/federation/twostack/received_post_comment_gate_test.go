@@ -24,7 +24,11 @@
 // account's request, an unknown id and a repeat are the same empty 204 and
 // record nothing; two concurrent retractions record one v1 Delete naming
 // the Create, which B sends to A alone, as the Create was, and A applies by
-// soft-deleting bob's comment. A snapshot that takes no comments (409) cannot be
+// soft-deleting bob's comment. Before that, while the comment grant is
+// live, bob edits his comment by record id (PATCH .../comments/{id}): B
+// records a v1 Update bound to the Create and sends it to A alone, where it
+// is applied, twice in published order; an edit under the view regrant and
+// one after the retraction are refused and record nothing. A snapshot that takes no comments (409) cannot be
 // produced here: A sends aa:post only for a post that takes comments
 // (outbox conversation.go), so that refusal is covered by the receivedposts
 // service test.
@@ -184,11 +188,12 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 	commentsPath := "/federation/received-posts/" + received.String() + "/comments"
 
 	// recorded counts B's comment Creates (bob's and plain's) and their
-	// outbox rows; a refusal changes neither.
+	// outbox rows; a refusal changes neither. (Edits and retractions are
+	// counted by their own subtests.)
 	recorded := func() (int, int) {
 		return c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref IN ($1, $2) AND activity_type = 'Create'`, bob, plain),
 			c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
-				 WHERE a.actor_user_ref IN ($1, $2)`, bob, plain)
+				 WHERE a.actor_user_ref IN ($1, $2) AND a.activity_type = 'Create'`, bob, plain)
 	}
 	refused := func(t *testing.T, what, token, path string, body any, wantStatus int, wantBody string) []byte {
 		t.Helper()
@@ -306,6 +311,100 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		}
 	})
 
+	// The author's edit of that comment (#1608): through B's own API, by the
+	// comment's record id, under the live comment grant. B records one v1
+	// Update bound to the Create, with the new text and the internal peer
+	// and post (never wire members); B sends it to A alone, as the Create
+	// went, and A applies it to bob's comment. A second edit is applied
+	// after it, in published order. Refusals record nothing and say nothing
+	// about the record.
+	t.Run("bob edits his comment by record id; B sends the Update to A alone and A applies it", func(t *testing.T) {
+		var createID uuid.UUID
+		if err := c.b.pool.QueryRow(ctx, `SELECT id FROM activities WHERE activity_uri = $1`, create).Scan(&createID); err != nil {
+			t.Fatal(err)
+		}
+		path := "/federation/received-post-contributions/comments/" + createID.String()
+		updates := func() int {
+			return c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref IN ($1, $2) AND activity_type = 'Update'`, bob, plain)
+		}
+		edit := func(t *testing.T, what, token, at, text string, want int) []byte {
+			t.Helper()
+			st, raw, cc := onBAs(t, c, token, http.MethodPatch, at, map[string]any{"body": text})
+			if st != want || cc != "no-store" {
+				t.Fatalf("%s: %d (Cache-Control %q) %s, want %d no-store", what, st, cc, raw, want)
+			}
+			return raw
+		}
+		before := updates()
+		edit(t, "anonymous", "", path, "x", http.StatusUnauthorized)
+		edit(t, "no posts.comment", plainTok, path, "x", http.StatusForbidden)
+		edit(t, "a blank body", bobTok, path, "   ", http.StatusBadRequest)
+		unknown := edit(t, "an unknown id", bobTok, "/federation/received-post-contributions/comments/"+uuid.NewString(), "x", http.StatusNotFound)
+		if strings.Contains(string(unknown), c.a.url) {
+			t.Fatalf("the refusal names the post's studio: %s", unknown)
+		}
+		if n := updates(); n != before {
+			t.Fatalf("the refusals recorded %d Updates", n-before)
+		}
+
+		var prev time.Time
+		for i, text := range []string{"Lovely harbour, at dusk.", "Lovely harbour, at dawn."} {
+			if raw := edit(t, "bob's edit", bobTok, path, "  "+text+"  ", http.StatusNoContent); len(raw) != 0 {
+				t.Fatalf("bob's edit: body %q, want none", raw)
+			}
+			var upd, object, to, named, content string
+			var published time.Time
+			var payload []byte
+			if err := c.b.pool.QueryRow(ctx, `SELECT activity_uri, object_uri, to_uris->>0, payload->>'create_activity_uri', payload->>'content', published_at, payload
+				 FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Update' ORDER BY published_at DESC, id DESC LIMIT 1`, bob).
+				Scan(&upd, &object, &to, &named, &content, &published, &payload); err != nil {
+				t.Fatal(err)
+			}
+			var createObject string
+			if err := c.b.pool.QueryRow(ctx, `SELECT object_uri FROM activities WHERE activity_uri = $1`, create).Scan(&createObject); err != nil {
+				t.Fatal(err)
+			}
+			if named != create || object != createObject || to != adminURIOnA || content != text {
+				t.Fatalf("B's Update: names %s object %s to %s content %q; want %s, %s, %s, %q", named, object, to, content, create, createObject, adminURIOnA, text)
+			}
+			if i > 0 && !published.After(prev) {
+				t.Fatalf("the second edit's published %s is not after the first's %s", published, prev)
+			}
+			prev = published
+			// The internal peer and post are not wire members.
+			wire, err := federation.WireMembers(federation.ActivityUpdate, "comment", payload, func(string) bool { return true })
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name := range wire {
+				if strings.Contains(name, "peer") || strings.Contains(name, "target") {
+					t.Fatalf("the Update's wire members carry %q: %v", name, wire)
+				}
+			}
+			eventually(t, "B sends the Update to A", func() bool {
+				return c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+					 WHERE a.activity_uri = $1 AND o.peer_id = $2 AND o.status = 'sent'`, upd, peerAonB) == 1
+			})
+			if n := c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1`, upd); n != 1 {
+				t.Fatalf("%d outbox rows for the Update, want 1 (A)", n)
+			}
+			if got := settledOnA(t, c, upd); got != "processed" {
+				t.Fatalf("A: %s", got)
+			}
+			var body string
+			var edited bool
+			if err := c.a.pool.QueryRow(ctx, `SELECT body, edited_at IS NOT NULL FROM comments WHERE activity_uri = $1`, create).Scan(&body, &edited); err != nil {
+				t.Fatal(err)
+			}
+			if body != text || !edited {
+				t.Fatalf("A's comment: %q edited %v, want %q edited", body, edited, text)
+			}
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM comments`); n != bCommentsBefore {
+			t.Fatalf("B wrote %d local comments", n-bCommentsBefore)
+		}
+	})
+
 	notFound := `{"error":"received post not found"}`
 	var unknownBody []byte
 	t.Run("anonymous, no capability, an empty body and an unknown id record nothing", func(t *testing.T) {
@@ -396,6 +495,16 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 				t.Fatalf("%s recorded a Create on B", what)
 			}
 			return raw
+		}
+
+		// Under the view regrant the conversation is not readable: an edit
+		// is refused and records nothing.
+		updatesBefore := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Update'`, bob)
+		if st, _, cc := onBAs(t, c, bobTok, http.MethodPatch, own+"/"+createID.String(), map[string]any{"body": "under view"}); st != http.StatusNotFound || cc != "no-store" {
+			t.Fatalf("an edit under the view regrant: %d (%q), want 404 no-store", st, cc)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Update'`, bob); n != updatesBefore {
+			t.Fatalf("an edit under the view regrant recorded %d Updates", n-updatesBefore)
 		}
 
 		// Every share of the post ends on A, through A's real API.
@@ -525,6 +634,12 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		}
 		if raw := unchanged(t, "bob's list after the retraction", bobTok, http.MethodGet, own, http.StatusOK); strings.TrimSpace(string(raw)) != `{"items":[]}` {
 			t.Fatalf("bob's list after the retraction: %s", raw)
+		}
+		if st, _, _ := onBAs(t, c, bobTok, http.MethodPatch, own+"/"+createID.String(), map[string]any{"body": "after the retraction"}); st != http.StatusNotFound {
+			t.Fatalf("an edit after the retraction: %d, want 404", st)
+		}
+		if n := c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Update'`, bob); n != updatesBefore {
+			t.Fatalf("an edit after the retraction recorded %d Updates", n-updatesBefore)
 		}
 	})
 }
