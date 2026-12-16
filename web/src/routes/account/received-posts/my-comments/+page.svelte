@@ -1,0 +1,68 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright (C) 2026 Kenneth Blossom -->
+<script lang="ts">
+  // /account/received-posts/my-comments: the signed-in account's own comments
+  // on posts other studios shared with this instance (#1608, ADR 0108
+  // "Retracting one's own contribution"). It is the author's own list of
+  // contributions, not a view of the posts or the conversation: a comment
+  // stays here, and can be retracted, after its post has left the Received
+  // posts list because the share ended or the snapshot is gone. Editing and
+  // replying are not offered here.
+  //
+  // Backed by GET /federation/received-post-contributions/comments (newest
+  // first, a page at a time through next_cursor) and DELETE
+  // /federation/received-post-contributions/comments/{id}. Each item is only
+  // the comment record's opaque id and when it was recorded (recorded_at):
+  // no comment text, post, studio, author or link is shown. Neither needs a
+  // capability beyond being signed in: an account without posts.comment can
+  // still retract its own comment. The list, its account lifecycle, paging
+  // and the retraction are OwnContributionList's; a retraction is
+  // acknowledged as "Comment retracted", the local result only.
+  import { api } from '$api/client';
+  import { site } from '$stores/site.svelte';
+  import { t } from '$stores/lang.svelte';
+  import OwnContributionList, { type ContributionPage } from '../OwnContributionList.svelte';
+
+  async function loadPage(cursor: string | null): Promise<ContributionPage> {
+    const r = cursor
+      ? await api.GET('/federation/received-post-contributions/comments', { params: { query: { cursor } } })
+      : await api.GET('/federation/received-post-contributions/comments');
+    return {
+      status: r.response?.status,
+      items: r.data?.items?.map((c) => ({ id: c.id, at: c.recorded_at })),
+      next: r.data?.next_cursor ?? null,
+      error: (r.error as { error?: string } | undefined)?.error,
+    };
+  }
+
+  async function retract(id: string): Promise<number | undefined> {
+    const r = await api.DELETE('/federation/received-post-contributions/comments/{id}', { params: { path: { id } } });
+    return r.response?.status;
+  }
+
+  const text = $derived({
+    title: t('account.received_posts.my_comments_title'),
+    signedOut: t('account.received_posts.my_comments_signed_out'),
+    recordedAt: t('account.received_posts.my_comments_commented_at'),
+    action: t('account.received_posts.my_comments_retract'),
+    acting: t('account.received_posts.my_comments_retracting'),
+    done: t('account.received_posts.my_comments_retracted'),
+    actionFailed: t('account.received_posts.my_comments_retract_failed'),
+    moreFailed: t('account.received_posts.my_comments_more_failed'),
+    empty: t('account.received_posts.my_comments_empty'),
+    emptyHint: t('account.received_posts.my_comments_empty_hint'),
+  });
+</script>
+
+<svelte:head><title>{t('account.received_posts.my_comments_title')} - {site.name}</title></svelte:head>
+
+<p class="mb-4 text-sm">
+  <a href="/account/received-posts" class="text-accent hover:underline">{t('account.received_posts.back')}</a>
+</p>
+
+<header class="mb-6">
+  <h2 class="text-2xl font-semibold">{t('account.received_posts.my_comments_title')}</h2>
+  <p class="mt-1 text-sm text-fg-muted">{t('account.received_posts.my_comments_intro')}</p>
+</header>
+
+<OwnContributionList {loadPage} withdraw={retract} {text} item="own-received-comment" list="own-received-comments" />

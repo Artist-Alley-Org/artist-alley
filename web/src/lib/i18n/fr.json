@@ -352,7 +352,19 @@
       "my_likes_signed_out": "Connectez-vous pour voir vos j'aime.",
       "my_likes_withdraw_failed": "Ce j'aime n'a pas pu être retiré et reste dans la liste. Réessayez.",
       "my_likes_more_failed": "Les j'aime suivants n'ont pas pu être chargés. Ceux déjà affichés sont conservés.",
-      "my_likes_withdrawn": "J'aime retiré."
+      "my_likes_withdrawn": "J'aime retiré.",
+      "my_comments_link": "Mes commentaires",
+      "my_comments_title": "Mes commentaires",
+      "my_comments_intro": "Les commentaires que vous avez publiés sur des publications que d'autres studios ont partagées avec vous. Vous pouvez en retirer un ici, même quand la publication n'est plus partagée avec vous.",
+      "my_comments_commented_at": "Commentaire du",
+      "my_comments_retract": "Retirer le commentaire",
+      "my_comments_retracting": "Retrait…",
+      "my_comments_retracted": "Commentaire retiré.",
+      "my_comments_retract_failed": "Ce commentaire n'a pas pu être retiré et reste dans la liste. Réessayez.",
+      "my_comments_more_failed": "Les commentaires suivants n'ont pas pu être chargés. Ceux déjà affichés sont conservés.",
+      "my_comments_empty": "Vous n'avez aucun commentaire à retirer.",
+      "my_comments_empty_hint": "Quand vous commentez une publication qu'un autre studio a partagée avec vous, le commentaire apparaît ici jusqu'à ce que vous le retiriez.",
+      "my_comments_signed_out": "Connectez-vous pour voir vos commentaires."
     },
     "items": {
       "received-posts": {

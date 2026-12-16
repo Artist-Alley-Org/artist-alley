@@ -85,7 +85,19 @@
       "my_likes_signed_out": "Inicia sesión para ver tus me gusta.",
       "my_likes_withdraw_failed": "No se pudo retirar este me gusta y sigue en la lista. Vuelve a intentarlo.",
       "my_likes_more_failed": "No se pudieron cargar más me gusta. Se conservan los que ya se muestran.",
-      "my_likes_withdrawn": "Me gusta retirado."
+      "my_likes_withdrawn": "Me gusta retirado.",
+      "my_comments_link": "Mis comentarios",
+      "my_comments_title": "Mis comentarios",
+      "my_comments_intro": "Los comentarios que publicaste en publicaciones que otros estudios compartieron contigo. Puedes retirar cualquiera aquí, incluso cuando la publicación ya no esté compartida contigo.",
+      "my_comments_commented_at": "Comentario del",
+      "my_comments_retract": "Retirar comentario",
+      "my_comments_retracting": "Retirando…",
+      "my_comments_retracted": "Comentario retirado.",
+      "my_comments_retract_failed": "No se pudo retirar este comentario y sigue en la lista. Vuelve a intentarlo.",
+      "my_comments_more_failed": "No se pudieron cargar más comentarios. Se conservan los que ya se muestran.",
+      "my_comments_empty": "No tienes comentarios para retirar.",
+      "my_comments_empty_hint": "Cuando comentes una publicación que otro estudio compartió contigo, aparecerá aquí hasta que lo retires.",
+      "my_comments_signed_out": "Inicia sesión para ver tus comentarios."
     },
     "sections": {
       "profile": "Perfil",

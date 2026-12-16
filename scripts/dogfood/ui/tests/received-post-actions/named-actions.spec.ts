@@ -22,7 +22,9 @@
 // available with no action left; then rpa_bob, whose post is gone, finds
 // his recorded Like from the Received posts list's "My likes" link
 // (/account/received-posts/my-likes, the author's own list) and withdraws
-// it there, which needs no grant.
+// it there, which needs no grant; and rpa_alice, whose grant was revoked,
+// finds her recorded comment from the "My comments" link
+// (/account/received-posts/my-comments) and retracts it there.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -233,6 +235,58 @@ test.describe('named received-post actions', () => {
     expect((await again.json()).items).toEqual([]);
     await expect(page.getByTestId('own-received-likes-empty')).toBeVisible();
     summary('rpa_bob withdraws from My likes after the expiry', { get: status, listed: 1, delete: del.status(), listed_after: 0 });
+    await ctx.close();
+  });
+
+  test('rpa_alice finds her recorded comment in My comments after the revoke and retracts it', async ({ browser }) => {
+    test.skip(PHASE !== '2', 'phase 2 only');
+    const ctx = await signedIn(browser, 'alice');
+    // The shared post is gone for rpa_alice: her grant was revoked.
+    const status = await gone(ctx, REC_ALICE, 'rpa_alice after the grant revoked, before My comments');
+    const page = await ctx.newPage();
+    await page.goto('/account/received-posts');
+    const link = page.getByTestId('received-posts-my-comments-link');
+    await expect(link).toBeVisible();
+    await expect(link).toHaveAttribute('href', '/account/received-posts/my-comments');
+    const listP = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/v1/federation/received-post-contributions/comments',
+    );
+    await link.click();
+    const list = await listP;
+    expect(list.status()).toBe(200);
+    expect(list.headers()['cache-control']).toBe('no-store');
+    const body = await list.json();
+    // Her one comment from phase 1, as only its record id and time.
+    expect(body.items.length).toBe(1);
+    expect(Object.keys(body.items[0]).sort()).toEqual(['id', 'recorded_at']);
+    const commentID = body.items[0].id as string;
+    await expect(page).toHaveURL(/\/account\/received-posts\/my-comments$/);
+    const row = page.getByTestId('own-received-comment');
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute('data-id', commentID);
+    await expect(row.locator('time')).toHaveAttribute('datetime', body.items[0].recorded_at);
+    // Nothing of the comment, the post or its studio.
+    await expect(page.getByText('A named browser check.')).toHaveCount(0);
+    await expect(page.locator('a[href*=".invalid"]')).toHaveCount(0);
+    const delP = page.waitForResponse(
+      (r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/v1/federation/received-post-contributions/comments/${commentID}`,
+    );
+    await row.getByRole('button', { name: 'Retract comment' }).click();
+    const del = await delP;
+    expect(del.status()).toBe(204);
+    await expect(page.getByTestId('own-received-comment-withdrawn')).toBeVisible();
+    await expect(page.getByTestId('own-received-comment')).toHaveCount(0);
+    await expect(page.getByTestId('own-received-comments-empty')).toBeVisible();
+    // A fresh load lists nothing: the retraction is recorded.
+    const againP = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/v1/federation/received-post-contributions/comments',
+    );
+    await page.reload();
+    const again = await againP;
+    expect(again.status()).toBe(200);
+    expect((await again.json()).items).toEqual([]);
+    await expect(page.getByTestId('own-received-comments-empty')).toBeVisible();
+    summary('rpa_alice retracts from My comments after the revoke', { get: status, listed: 1, delete: del.status(), listed_after: 0 });
     await ctx.close();
   });
 });

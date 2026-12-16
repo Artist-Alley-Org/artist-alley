@@ -782,7 +782,19 @@
       "my_likes_signed_out": "Sign in to see your likes.",
       "my_likes_withdraw_failed": "This like couldn't be withdrawn and is still listed. Try again.",
       "my_likes_more_failed": "More likes couldn't be loaded. The likes already shown are kept.",
-      "my_likes_withdrawn": "Like withdrawn."
+      "my_likes_withdrawn": "Like withdrawn.",
+      "my_comments_link": "My comments",
+      "my_comments_title": "My comments",
+      "my_comments_intro": "Comments you posted on posts other studios shared with you. You can retract one here, even after the post is no longer shared with you.",
+      "my_comments_commented_at": "Commented",
+      "my_comments_retract": "Retract comment",
+      "my_comments_retracting": "Retracting…",
+      "my_comments_retracted": "Comment retracted.",
+      "my_comments_retract_failed": "This comment couldn't be retracted and is still listed. Try again.",
+      "my_comments_more_failed": "More comments couldn't be loaded. The comments already shown are kept.",
+      "my_comments_empty": "You have no comments to retract.",
+      "my_comments_empty_hint": "When you comment on a post another studio shared with you, it appears here until you retract it.",
+      "my_comments_signed_out": "Sign in to see your comments."
     },
     "trash": {
       "title": "Trash",

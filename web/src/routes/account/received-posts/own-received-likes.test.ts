@@ -2,7 +2,11 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // #1608 /account/received-posts/my-likes: RENDERED-DOM assertions against a
-// mocked API, with the real (reactive) auth store. What must hold:
+// mocked API, with the real (reactive) auth store. The page's list is the
+// shared OwnContributionList (My comments uses it too), so this suite is also
+// the full account-lifecycle, paging and one-at-a-time action coverage of
+// that component; own-received-comments.test.ts covers what My comments
+// adds. What must hold:
 //   - the Received posts list links to My likes;
 //   - each of the caller's own Likes is a row with its recorded time and a
 //     labelled withdraw action, and nothing of a post (the API returns only
