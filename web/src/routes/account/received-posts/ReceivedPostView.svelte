@@ -50,6 +50,26 @@
   // clears the view and reads the post afresh. Nothing is retried in the
   // background.
   //
+  // While the form is open, each comment shown offers "Reply". It selects
+  // that comment, by the Create id (activity_uri) of the detail on the
+  // page, as the parent of the same composer, which then shows the
+  // comment read-only ("Replying to") and "Cancel reply", and moves focus
+  // into the composer; cancelling clears the reply text and returns focus
+  // to that comment's Reply. A reply has its own text, apart from a
+  // top-level draft. It is sent only while its parent is still one of
+  // the comments shown and the form is still open, with in_reply_to the
+  // parent's exact id; a top-level comment never carries in_reply_to.
+  // When the form closes (capability, scope, comments or visibility), the
+  // view changes, or the parent is no longer shown, the reply and its
+  // target are cleared at once and its answer, if one is pending, is
+  // dropped: it never becomes a top-level comment. A 201 says the reply is
+  // RECORDED for asynchronous delivery and adds nothing to the
+  // conversation. A 404 withholds the conversation at once and reads the
+  // post again: a successful read shows the fresh post with a notice that
+  // the parent is no longer shown, a 404 or 401 clears the post as for a
+  // comment, and a failed read keeps the conversation withheld (with
+  // "Check again"). 401, 403 and 409 are handled as for a comment.
+  //
   // The caller's own Like (GET, POST and DELETE
   // /federation/received-posts/{id}/like) is read after the post, for the
   // same id and account, and only while the post is readable: the server
@@ -76,7 +96,7 @@
   // a late read or submission result for an earlier id or account is
   // dropped. The effect itself still clears everything shown at once on
   // either change, including a draft, a recorded notice and a refusal.
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { api } from '$api/client';
   import type { components } from '$api/schema';
   import { auth } from '$stores/auth.svelte';
@@ -98,6 +118,18 @@
   let draft = $state('');
   let submitting = $state(false);
   let recorded = $state<CommentCreated | null>(null);
+  // Whether the recorded notice is for a reply.
+  let recordedReply = $state(false);
+  // The comment the composer replies to, by its Create id as the detail on
+  // the page shows it, and the reply's own text; null for a top-level
+  // comment.
+  let replyTo = $state<string | null>(null);
+  let replyDraft = $state('');
+  // Bumped whenever the reply target is set, changed or cleared: a reply's
+  // answer is applied only for the target it was sent for.
+  let replySeq = 0;
+  // Set by a reply answered 404: its parent is no longer shown here.
+  let parentGone = $state(false);
   let refusal = $state<Refusal | null>(null);
   let submitError = $state<string | null>(null);
   // True from a refused comment (403) until a read authorises what to show:
@@ -171,6 +203,9 @@
     submitting = false;
     inFlight = false;
     recorded = null;
+    recordedReply = false;
+    clearReply();
+    parentGone = false;
     refusal = null;
     submitError = null;
     withheld = false;
@@ -198,6 +233,13 @@
     likeRefused = false;
   }
 
+  /** Keep nothing of a reply in progress: no target, no text, no pending answer. */
+  function clearReply(): void {
+    replySeq++;
+    replyTo = null;
+    replyDraft = '';
+  }
+
   /** Keep nothing of the post, its conversation, the Like state or a comment in progress. */
   function clearPost(): void {
     clearLike();
@@ -205,7 +247,10 @@
     loadedId = null;
     loadedViewer = null;
     draft = '';
+    clearReply();
+    parentGone = false;
     recorded = null;
+    recordedReply = false;
     refusal = null;
     submitError = null;
     withheld = false;
@@ -390,6 +435,66 @@
   );
   const composerOpen = $derived(canComment && refusal === null && !withheld);
 
+  /** The comment shown with Create id `uri`, in the detail on the page now. */
+  function shownComment(uri: string | null): ReceivedPostDetail['comments'][number] | undefined {
+    if (uri === null || detail === null || withheld || !detail.conversation_visible) return undefined;
+    return detail.comments.find((c) => c.activity_uri === uri);
+  }
+
+  // The selected parent while it is one of the comments shown and the form
+  // is open; undefined otherwise (the composer is then top-level).
+  const replyParent = $derived(composerOpen ? shownComment(replyTo) : undefined);
+
+  // A reply whose form closed (capability, scope, comments, a refusal or a
+  // withheld conversation) or whose parent is no longer shown is dropped
+  // at once, with its text: it never falls back to a top-level comment.
+  $effect(() => {
+    if (replyTo !== null && replyParent === undefined) untrack(() => clearReply());
+  });
+
+  /** Whether a reply sent to `parent` for reply target `rmine` may still write its answer. */
+  function replyCurrent(parent: string, rmine: number): boolean {
+    return rmine === replySeq && replyTo === parent && composerOpen && shownComment(parent) !== undefined;
+  }
+
+  /** The Reply action of the comment with Create id `uri`, or else the composer, gets focus. */
+  function focusReplyAction(uri: string | null): void {
+    const action = [...document.querySelectorAll<HTMLButtonElement>('[data-testid="received-post-reply"]')].find(
+      (b) => b.dataset.parent === uri,
+    );
+    (action ?? document.getElementById('received-post-comment-body'))?.focus();
+  }
+
+  /** Select the comment with Create id `uri` as the composer's parent and move focus into the composer. */
+  async function startReply(uri: string): Promise<void> {
+    if (inFlight || !composerOpen) return;
+    const want = id;
+    const who = currentViewer();
+    // Only for the post shown, as read for this id and this account.
+    if (who === null || detail === null || loadedId !== want || loadedViewer !== who) return;
+    if (shownComment(uri) === undefined) return;
+    if (replyTo !== uri) {
+      clearReply();
+      replyTo = uri;
+    }
+    recorded = null;
+    recordedReply = false;
+    submitError = null;
+    parentGone = false;
+    await tick();
+    document.getElementById('received-post-comment-body')?.focus();
+  }
+
+  /** Back to a top-level comment: the reply text is dropped and focus returns to the parent's Reply. */
+  async function cancelReply(): Promise<void> {
+    if (inFlight) return;
+    const uri = replyTo;
+    clearReply();
+    submitError = null;
+    await tick();
+    focusReplyAction(uri);
+  }
+
   async function submit(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     if (inFlight || !composerOpen) return;
@@ -397,23 +502,54 @@
     const who = currentViewer();
     // Only for the post shown, as read for this id and this account.
     if (who === null || detail === null || loadedId !== want || loadedViewer !== who) return;
-    const text = draft.trim();
+    // A reply only to a parent shown now; a lost parent sends nothing.
+    const parent = replyTo;
+    if (parent !== null && shownComment(parent) === undefined) {
+      clearReply();
+      return;
+    }
+    const text = (parent === null ? draft : replyDraft).trim();
     if (!text) return;
     inFlight = true;
     submitting = true;
     recorded = null;
+    recordedReply = false;
     submitError = null;
+    parentGone = false;
     const mine = seq;
+    const rmine = replySeq;
     try {
       const r = await api.POST('/federation/received-posts/{id}/comments', {
         params: { path: { id: want } },
-        body: { body: text },
+        body: parent === null ? { body: text } : { body: text, in_reply_to: parent },
       });
       if (!isCurrent(mine, want, who)) return;
+      // A reply's answer belongs to its target, form and parent: if any of
+      // them changed meanwhile, it is dropped.
+      if (parent !== null && !replyCurrent(parent, rmine)) return;
       const status = r.response?.status;
       if (status === 201 && r.data) {
         recorded = r.data as CommentCreated;
-        draft = '';
+        if (parent === null) {
+          draft = '';
+          return;
+        }
+        recordedReply = true;
+        clearReply();
+        // Released before focus moves: a disabled Reply cannot take it.
+        inFlight = false;
+        submitting = false;
+        await tick();
+        if (isCurrent(mine, want, who)) focusReplyAction(parent);
+        return;
+      }
+      if (status === 404 && parent !== null) {
+        // The parent (or the post) is gone: the conversation shown is
+        // withheld at once, and only a successful read shows it again.
+        clearReply();
+        withheld = true;
+        parentGone = true;
+        void read(want, who, mine, true);
         return;
       }
       if (status === 404) {
@@ -425,18 +561,21 @@
         return;
       }
       if (status === 403) {
+        clearReply();
         refusal = 'forbidden';
         withheld = true;
         void read(want, who, mine, true);
         return;
       }
       if (status === 409) {
+        clearReply();
         refusal = 'disabled';
         return;
       }
       submitError = (r.error as { error?: string } | undefined)?.error ?? t('account.received_posts.comment_failed');
     } catch {
       if (!isCurrent(mine, want, who)) return;
+      if (parent !== null && !replyCurrent(parent, rmine)) return;
       submitError = t('account.received_posts.comment_failed');
     } finally {
       if (isCurrent(mine, want, who)) {
@@ -569,9 +708,9 @@
       <p class="text-sm text-fg-muted" data-testid="received-post-no-comments">{t('account.received_posts.no_comments')}</p>
     {:else}
       <ol class="divide-y divide-border rounded-xl border border-border" data-testid="received-post-comments">
-        {#each detail.comments as comment (comment.activity_uri)}
+        {#each detail.comments as comment, i (comment.activity_uri)}
           <li class="px-4 py-3 text-sm" data-testid="received-post-comment" data-reply={comment.in_reply_to ? 'true' : 'false'}>
-            <p class="mb-1 flex flex-wrap gap-x-3 text-xs text-fg-muted">
+            <p id={`received-post-comment-${i}-meta`} class="mb-1 flex flex-wrap gap-x-3 text-xs text-fg-muted">
               <span class="break-all">{comment.actor_uri}</span>
               <span>{new Date(comment.published_at).toLocaleString()}</span>
               {#if comment.in_reply_to}
@@ -579,6 +718,20 @@
               {/if}
             </p>
             <p class="whitespace-pre-wrap break-words">{comment.content}</p>
+            {#if composerOpen}
+              <button
+                type="button"
+                class="mt-2 rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover disabled:opacity-50"
+                aria-describedby={`received-post-comment-${i}-meta`}
+                aria-pressed={replyTo === comment.activity_uri}
+                disabled={submitting}
+                onclick={() => void startReply(comment.activity_uri)}
+                data-testid="received-post-reply"
+                data-parent={comment.activity_uri}
+              >
+                {t('account.received_posts.reply_action')}
+              </button>
+            {/if}
           </li>
         {/each}
       </ol>
@@ -590,9 +743,30 @@
       <h3 id="received-post-comment-heading" class="mb-2 text-lg font-semibold">{t('account.received_posts.comment_heading')}</h3>
 
       {#if recorded}
-        <p role="status" class="mb-3 rounded border border-border px-3 py-2 text-sm" data-testid="received-post-comment-recorded">
-          {t('account.received_posts.comment_recorded')}
+        <p
+          role="status"
+          class="mb-3 rounded border border-border px-3 py-2 text-sm"
+          data-testid="received-post-comment-recorded"
+          data-kind={recordedReply ? 'reply' : 'comment'}
+        >
+          {recordedReply ? t('account.received_posts.reply_recorded') : t('account.received_posts.comment_recorded')}
         </p>
+      {/if}
+
+      {#if parentGone}
+        <div class="mb-3 rounded border border-border px-3 py-2 text-sm" data-testid="received-post-reply-parent-gone">
+          <p role="status">{t('account.received_posts.reply_parent_gone')}</p>
+          {#if withheld}
+            <button
+              type="button"
+              class="mt-2 rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+              onclick={checkAgain}
+              data-testid="received-post-reply-check-again"
+            >
+              {t('account.received_posts.check_again')}
+            </button>
+          {/if}
+        </div>
       {/if}
 
       {#if refusal}
@@ -614,31 +788,78 @@
           </button>
         </div>
       {:else if composerOpen}
-        <form class="space-y-2" onsubmit={submit} aria-busy={submitting} data-testid="received-post-comment-form">
-          <label for="received-post-comment-body" class="block text-sm font-medium">{t('account.received_posts.comment_label')}</label>
-          <textarea
-            id="received-post-comment-body"
-            class="block min-h-24 w-full rounded-md border border-border bg-surface px-3 py-2 text-sm"
-            bind:value={draft}
-            disabled={submitting}
-            aria-describedby="received-post-comment-note"
-            data-testid="received-post-comment-body"
-          ></textarea>
+        <form
+          class="space-y-2"
+          onsubmit={submit}
+          aria-busy={submitting}
+          data-testid="received-post-comment-form"
+          data-mode={replyParent ? 'reply' : 'comment'}
+        >
+          {#if replyParent}
+            <!-- The parent, read-only, as the detail on the page shows it. -->
+            <div id="received-post-reply-context" class="rounded border border-border px-3 py-2 text-sm" data-testid="received-post-reply-context">
+              <p class="mb-1 flex flex-wrap gap-x-2 text-xs text-fg-muted">
+                <span>{t('account.received_posts.replying_to')}</span>
+                <span class="break-all" data-testid="received-post-reply-context-actor">{replyParent.actor_uri}</span>
+              </p>
+              <p class="whitespace-pre-wrap break-words" data-testid="received-post-reply-context-content">{replyParent.content}</p>
+            </div>
+            <label for="received-post-comment-body" class="block text-sm font-medium">{t('account.received_posts.reply_label')}</label>
+            <textarea
+              id="received-post-comment-body"
+              class="block min-h-24 w-full rounded-md border border-border bg-surface px-3 py-2 text-sm"
+              bind:value={replyDraft}
+              disabled={submitting}
+              aria-describedby="received-post-reply-context received-post-comment-note"
+              data-testid="received-post-comment-body"
+            ></textarea>
+          {:else}
+            <label for="received-post-comment-body" class="block text-sm font-medium">{t('account.received_posts.comment_label')}</label>
+            <textarea
+              id="received-post-comment-body"
+              class="block min-h-24 w-full rounded-md border border-border bg-surface px-3 py-2 text-sm"
+              bind:value={draft}
+              disabled={submitting}
+              aria-describedby="received-post-comment-note"
+              data-testid="received-post-comment-body"
+            ></textarea>
+          {/if}
           <p id="received-post-comment-note" class="text-xs text-fg-muted">{t('account.received_posts.comment_note')}</p>
           {#if submitError}
             <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger" data-testid="received-post-comment-error">
               {submitError}
             </p>
           {/if}
-          <button
-            type="submit"
-            class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
-            disabled={submitting || draft.trim() === ''}
-            data-testid="received-post-comment-submit"
-          >
-            {submitting ? t('account.received_posts.comment_sending') : t('account.received_posts.comment_submit')}
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
+              disabled={submitting || (replyParent ? replyDraft : draft).trim() === ''}
+              data-testid="received-post-comment-submit"
+            >
+              {#if submitting}
+                {t('account.received_posts.comment_sending')}
+              {:else if replyParent}
+                {t('account.received_posts.reply_submit')}
+              {:else}
+                {t('account.received_posts.comment_submit')}
+              {/if}
+            </button>
+            {#if replyParent}
+              <button
+                type="button"
+                class="rounded-md border border-border bg-surface px-4 py-2 text-sm hover:bg-state-hover disabled:opacity-50"
+                disabled={submitting}
+                onclick={() => void cancelReply()}
+                data-testid="received-post-reply-cancel"
+              >
+                {t('account.received_posts.reply_cancel')}
+              </button>
+            {/if}
+          </div>
         </form>
+      {:else if withheld}
+        <!-- Withheld while the post is read again; nothing to offer meanwhile. -->
       {:else if !post.comments_enabled}
         <p class="text-sm text-fg-muted" data-testid="received-post-comments-off">{t('account.received_posts.comments_off')}</p>
       {:else}

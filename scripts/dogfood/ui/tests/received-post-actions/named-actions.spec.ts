@@ -28,6 +28,13 @@
 // and retracts it there. In phase 1, while her comment share is live,
 // rpa_alice also opens that comment's editor on My comments, sees the text
 // she posted, records an edit, and a fresh editor read shows the new text.
+// Then, on her record, she replies to the comment the peer delivered under
+// her grant (the fixture's synthetic parent): the request names that
+// comment's exact Create id, the reply is recorded (it is listed on My
+// comments with its text) and is not added to the conversation; the case
+// retracts it again through the same session so the later cases see only
+// her first comment. rpa_bob's view record, and every other account, shows
+// no Reply.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -45,6 +52,8 @@ const REF: Record<string, string> = {
   carol: process.env.RECEIVED_POST_ACTIONS_REF_CAROL ?? '',
 };
 const NAME: Record<string, string> = { alice: 'rpa_alice', bob: 'rpa_bob', carol: 'rpa_carol' };
+// The comment the fixture's peer delivered under rpa_alice's grant.
+const PARENT = 'https://received-post-actions.invalid/activities/comment-owner-1';
 
 function summary(what: string, o: Record<string, unknown>): void {
   console.log('RECEIVED_POST_ACTIONS ' + JSON.stringify({ what, ...o }));
@@ -93,6 +102,7 @@ async function gone(ctx: BrowserContext, id: string, label: string): Promise<num
   await expect(page.getByTestId('received-post')).toHaveCount(0);
   await expect(page.getByTestId('received-post-comment-form')).toHaveCount(0);
   await expect(page.getByTestId('received-post-like')).toHaveCount(0);
+  await expect(page.getByTestId('received-post-reply')).toHaveCount(0);
   return status;
 }
 
@@ -195,6 +205,64 @@ test.describe('named received-post actions', () => {
     await ctx.close();
   });
 
+  test('rpa_alice replies to the delivered comment on her record; the request names its exact parent and the reply is recorded', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    const ctx = await signedIn(browser, 'alice');
+    const OWN = '/api/v1/federation/received-post-contributions/comments';
+    const before = await ctx.request.get(OWN);
+    expect(before.status()).toBe(200);
+    const earlier = ((await before.json()).items as { id: string }[]).map((i) => i.id);
+    expect(earlier.length).toBe(1);
+    const { page, status, body } = await open(ctx, REC_ALICE);
+    expect(status).toBe(200);
+    expect(body.conversation_visible).toBe(true);
+    expect((body.comments as { activity_uri: string }[]).map((c) => c.activity_uri)).toEqual([PARENT]);
+    await expect(page.getByTestId('received-post-comment')).toHaveCount(1);
+    const reply = page.getByTestId('received-post-reply');
+    await expect(reply).toHaveCount(1);
+    await expect(reply).toHaveAttribute('data-parent', PARENT);
+    await reply.click();
+    const box = page.getByTestId('received-post-comment-body');
+    await expect(box).toBeFocused();
+    const context = page.getByTestId('received-post-reply-context');
+    await expect(context).toContainText('Replying to');
+    await expect(context).toContainText('A note from the owner (synthetic fixture).');
+    await expect(page.getByRole('textbox', { name: 'Your reply' })).toBeVisible();
+    await box.fill('  A named browser reply.  ');
+    const postP = page.waitForResponse(
+      (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/federation/received-posts/${REC_ALICE}/comments`,
+    );
+    await page.getByRole('button', { name: 'Post reply' }).click();
+    const post = await postP;
+    expect(post.status()).toBe(201);
+    expect(post.request().postDataJSON()).toEqual({ body: 'A named browser reply.', in_reply_to: PARENT });
+    const recorded = page.getByTestId('received-post-comment-recorded');
+    await expect(recorded).toHaveAttribute('data-kind', 'reply');
+    await expect(page.getByTestId('received-post-reply-context')).toHaveCount(0);
+    await expect(page.getByTestId('received-post-comment-form')).toHaveAttribute('data-mode', 'comment');
+    await expect(reply).toBeFocused();
+    // Recorded, not shown: the conversation still holds only the parent.
+    await expect(page.getByTestId('received-post-comment')).toHaveCount(1);
+    await expect(page.getByText('A named browser reply.')).toHaveCount(0);
+    // The server recorded it: her own list now holds it, with its text.
+    const after = await ctx.request.get(OWN);
+    expect(after.status()).toBe(200);
+    const added = ((await after.json()).items as { id: string }[]).map((i) => i.id).filter((id) => !earlier.includes(id));
+    expect(added.length).toBe(1);
+    const text = await ctx.request.get(`${OWN}/${added[0]}`);
+    expect(text.status()).toBe(200);
+    expect(await text.json()).toEqual({ body: 'A named browser reply.' });
+    // Retracted again through the same session, so the later cases see only her first comment.
+    const del = await ctx.request.delete(`${OWN}/${added[0]}`);
+    expect(del.status()).toBe(204);
+    const left = await ctx.request.get(OWN);
+    expect(((await left.json()).items as { id: string }[]).map((i) => i.id)).toEqual(earlier);
+    summary('rpa_alice replies on her record', {
+      post: post.status(), in_reply_to: 'exact', recorded: 'listed', conversation_unchanged: true, retracted_after: del.status(),
+    });
+    await ctx.close();
+  });
+
   test('rpa_bob (named, view scope) likes, with no count and no comment form', async ({ browser }) => {
     test.skip(PHASE !== '1', 'phase 1 only');
     const ctx = await signedIn(browser, 'bob');
@@ -206,6 +274,7 @@ test.describe('named received-post actions', () => {
     await expect(page.getByTestId('received-post-comment-form')).toHaveCount(0);
     await expect(page.getByTestId('received-post-commenting')).toHaveCount(0);
     await expect(page.getByTestId('received-post-conversation-likes')).toHaveCount(0);
+    await expect(page.getByTestId('received-post-reply')).toHaveCount(0);
     const likeP = page.waitForResponse(
       (r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/federation/received-posts/${REC_BOB}/like`,
     );

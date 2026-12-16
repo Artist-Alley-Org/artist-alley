@@ -38,7 +38,17 @@
 //     (DELETE .../like) without posts.like; the new state shows only after
 //     the 204, one action at a time; 404 and 401 clear the post, 403 closes
 //     the Like action and reads the state again; a change of id or account
-//     drops a late Like result or state.
+//     drops a late Like result or state;
+//   - while the form is open, each comment shown offers Reply, which selects
+//     it (read-only, with Cancel reply) and moves focus to the composer; the
+//     reply is sent once with in_reply_to its exact Create id, and a
+//     top-level comment never carries in_reply_to; Cancel reply drops the
+//     reply text and returns focus; no Reply without posts.comment, on a
+//     view-only post, with comments off or after a refusal until "Check
+//     again"; a reply 404 withholds the conversation and reads the post
+//     again (fresh post with a gone-parent notice, or cleared, or kept
+//     withheld); a loss of capability, a change of account or post drops
+//     the reply and its late answer, never sending it top-level.
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -262,10 +272,15 @@ describe('/account/received-posts/[id] (rendered)', () => {
     expect(comments[0].textContent).toContain('Nice <b>light</b>');
     expect(comments[1].getAttribute('data-reply')).toBe('true');
     expect(screen.getByTestId('received-post-comment-form')).toBeTruthy();
-    // No link to the sending studio, and no reply, edit or delete action; no
-    // Like action either, for an account without posts.like and no Like.
+    // No link to the sending studio, and no edit or delete action: one Reply
+    // per comment and the submit; no Like action either, for an account
+    // without posts.like and no Like.
     expect([...container.querySelectorAll('a')].length).toBe(0);
-    expect([...container.querySelectorAll('button')].map((b) => b.getAttribute('data-testid'))).toEqual(['received-post-comment-submit']);
+    expect([...container.querySelectorAll('button')].map((b) => b.getAttribute('data-testid'))).toEqual([
+      'received-post-reply',
+      'received-post-reply',
+      'received-post-comment-submit',
+    ]);
   });
 
   it('an unreadable post (revoked, expired or unknown: 404) renders "not available" and nothing of it', async () => {
@@ -913,5 +928,307 @@ describe('/account/received-posts/[id] Like (rendered)', () => {
     expect(originCount(c)).toBeNull();
     expect(screen.getByTestId('received-post-conversation').textContent).not.toMatch(/\d/);
     expect(action(c)).toBe('withdraw');
+  });
+});
+
+describe('/account/received-posts/[id] Reply (rendered)', () => {
+  const C1 = 'https://studio-a.example/activities/c1';
+  const C2 = 'https://studio-a.example/activities/c2';
+  const COMMENTS = '/federation/received-posts/{id}/comments';
+  const replyCreated = (): Answer => ok({ received_post_id: ID, activity_uri: 'https://b.example/activities/r', content: 'r' }, 201);
+  const replyOf = (c: HTMLElement, uri: string): HTMLButtonElement | undefined =>
+    [...c.querySelectorAll<HTMLButtonElement>('[data-testid="received-post-reply"]')].find((b) => b.dataset.parent === uri);
+  const mode = (c: HTMLElement) => c.querySelector('[data-testid="received-post-comment-form"]')?.getAttribute('data-mode') ?? null;
+  const body = () => screen.getByTestId('received-post-comment-body') as HTMLTextAreaElement;
+
+  /** Render the post with its form and wait for the Reply actions. */
+  async function shown(): Promise<HTMLElement> {
+    const { container } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(replyOf(container, C1)).toBeTruthy());
+    return container;
+  }
+
+  /** Select `uri` as the parent and type `text` into the reply. */
+  async function replyTo(c: HTMLElement, uri: string, text: string): Promise<void> {
+    await fireEvent.click(replyOf(c, uri)!);
+    await waitFor(() => expect(mode(c)).toBe('reply'));
+    await fireEvent.input(body(), { target: { value: text } });
+  }
+
+  it('offers Reply per comment; the reply shows its parent read-only, takes focus and is sent once with the exact in_reply_to', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    const answer = deferred();
+    state.post = [answer.promise];
+    const c = await shown();
+    expect(replyOf(c, C2)).toBeTruthy();
+    expect(replyOf(c, C1)!.textContent).toContain('account.received_posts.reply_action');
+    expect(replyOf(c, C1)!.getAttribute('aria-pressed')).toBe('false');
+    // A top-level draft typed first is kept apart from the reply.
+    await fireEvent.input(body(), { target: { value: 'a top-level draft' } });
+    await fireEvent.click(replyOf(c, C1)!);
+    await waitFor(() => expect(document.activeElement).toBe(body()));
+    expect(mode(c)).toBe('reply');
+    expect(replyOf(c, C1)!.getAttribute('aria-pressed')).toBe('true');
+    const context = screen.getByTestId('received-post-reply-context');
+    expect(screen.getByTestId('received-post-reply-context-actor').textContent).toBe('https://studio-a.example/users/carol');
+    expect(screen.getByTestId('received-post-reply-context-content').textContent).toBe('Nice <b>light</b>');
+    expect(context.querySelector('b, input, textarea, button')).toBeNull();
+    expect(body().getAttribute('aria-describedby')).toContain('received-post-reply-context');
+    expect(body().value).toBe('');
+    expect(screen.getByTestId('received-post-comment-submit').textContent).toContain('account.received_posts.reply_submit');
+    expect(screen.getByTestId('received-post-reply-cancel').textContent).toContain('account.received_posts.reply_cancel');
+    await fireEvent.input(body(), { target: { value: '  Thanks, agreed.  ' } });
+    const form = screen.getByTestId('received-post-comment-form') as HTMLFormElement;
+    await fireEvent.submit(form);
+    await fireEvent.submit(form);
+    await settle();
+    expect(state.posted).toEqual([{ path: COMMENTS, id: ID, body: { body: 'Thanks, agreed.', in_reply_to: C1 } }]);
+    expect((screen.getByTestId('received-post-reply-cancel') as HTMLButtonElement).disabled).toBe(true);
+    expect(replyOf(c, C2)!.disabled).toBe(true);
+    answer.resolve(replyCreated());
+    await waitFor(() => expect(screen.getByTestId('received-post-comment-recorded').getAttribute('data-kind')).toBe('reply'));
+    expect(screen.getByTestId('received-post-comment-recorded').textContent).toContain('account.received_posts.reply_recorded');
+    // Recorded, not shown: the conversation is unchanged, the composer is top-level again with the earlier draft.
+    expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(2);
+    expect(c.textContent).not.toContain('Thanks, agreed.');
+    expect(mode(c)).toBe('comment');
+    expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull();
+    expect(body().value).toBe('a top-level draft');
+    await waitFor(() => expect(document.activeElement).toBe(replyOf(c, C1)));
+    expect(state.posted.length).toBe(1);
+  });
+
+  it('Cancel reply drops the reply text and returns focus; a top-level comment then carries no in_reply_to', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.post = [ok({ received_post_id: ID, activity_uri: 'https://b.example/activities/t', content: 'top' }, 201)];
+    const c = await shown();
+    await replyTo(c, C2, 'a reply to drop');
+    await fireEvent.click(screen.getByTestId('received-post-reply-cancel'));
+    await waitFor(() => expect(mode(c)).toBe('comment'));
+    await waitFor(() => expect(document.activeElement).toBe(replyOf(c, C2)));
+    expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull();
+    expect(body().value).toBe('');
+    // Selecting it again starts from nothing.
+    await fireEvent.click(replyOf(c, C2)!);
+    await waitFor(() => expect(mode(c)).toBe('reply'));
+    expect(body().value).toBe('');
+    await fireEvent.click(screen.getByTestId('received-post-reply-cancel'));
+    await waitFor(() => expect(mode(c)).toBe('comment'));
+    await fireEvent.input(body(), { target: { value: ' top ' } });
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-comment-recorded').getAttribute('data-kind')).toBe('comment'));
+    expect(state.posted).toEqual([{ path: COMMENTS, id: ID, body: { body: 'top' } }]);
+    expect(Object.keys(state.posted[0].body as object)).toEqual(['body']);
+  });
+
+  it('offers no Reply without posts.comment, on a view-only post, with comments off, or with no comment shown', async () => {
+    const none = async (what: string, caps: string[], d: unknown) => {
+      signIn(bob, caps);
+      state.detail.set(ID, [ok(d)]);
+      const { container, unmount } = render(ReceivedPostView, { props: { id: ID } });
+      await waitFor(() => expect(screen.getByTestId('received-post-title')).toBeTruthy());
+      await settle();
+      expect(container.querySelectorAll('[data-testid="received-post-reply"]').length, what).toBe(0);
+      expect(container.querySelector('[data-testid="received-post-reply-context"]'), what).toBeNull();
+      unmount();
+    };
+    await none('no posts.comment', [], detailOf(ID, 'Harbour'));
+    await none('view-only', ['posts.comment'], detailOf(ID, 'Harbour', { conversation_visible: false, comments: [] }));
+    await none('comments off', ['posts.comment'], detailOf(ID, 'Harbour', {}, { comments_enabled: false }));
+    await none('no comment', ['posts.comment'], detailOf(ID, 'Harbour', { comments: [] }));
+    expect(state.posted).toEqual([]);
+  });
+
+  it('a reply refused 403 withholds the conversation and needs "Check again" before Reply is offered again', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk')), ok(detailOf(ID, 'Harbour at dusk')), ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.post = [refused(403, 'commenting on this received post is not allowed')];
+    const c = await shown();
+    await replyTo(c, C1, 'not allowed');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-comment-refused').getAttribute('data-reason')).toBe('forbidden'));
+    await waitFor(() => expect(state.detailAsked).toEqual([ID, ID]));
+    await waitFor(() => expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(2));
+    expect(c.querySelectorAll('[data-testid="received-post-reply"]').length).toBe(0);
+    expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull();
+    await fireEvent.click(screen.getByTestId('received-post-check-again'));
+    await waitFor(() => expect(replyOf(c, C1)).toBeTruthy());
+    expect(mode(c)).toBe('comment');
+    expect(body().value).toBe('');
+  });
+
+  it('a reply refused 409 closes the form with the comments-off notice and offers no Reply', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.post = [refused(409, 'comments_disabled')];
+    const c = await shown();
+    await replyTo(c, C1, 'too late');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-comment-refused').getAttribute('data-reason')).toBe('disabled'));
+    expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(2);
+    expect(c.querySelectorAll('[data-testid="received-post-reply"]').length).toBe(0);
+    await settle();
+    expect(state.detailAsked).toEqual([ID]);
+  });
+
+  it('a reply answered 404 withholds the conversation at once; a fresh read shows the post without the parent and says so', async () => {
+    const recheck = deferred();
+    const without = detailOf(ID, 'Harbour at dusk');
+    without.comments = [without.comments[1]];
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk')), recheck.promise]);
+    state.post = [gone()];
+    const c = await shown();
+    await replyTo(c, C1, 'to a gone comment');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-reply-parent-gone')).toBeTruthy());
+    expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(0);
+    expect(c.textContent).not.toContain('Nice <b>light</b>');
+    expect(screen.getByTestId('received-post-conversation-withheld')).toBeTruthy();
+    expect(c.querySelector('form')).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-no-permission"]')).toBeNull();
+    await waitFor(() => expect(state.detailAsked).toEqual([ID, ID]));
+    recheck.resolve(ok(without));
+    await waitFor(() => expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(1));
+    expect(screen.getByTestId('received-post-reply-parent-gone').textContent).toContain('account.received_posts.reply_parent_gone');
+    expect(c.querySelector('[data-testid="received-post-reply-check-again"]')).toBeNull();
+    expect(mode(c)).toBe('comment');
+    expect(body().value).toBe('');
+    expect(replyOf(c, C1)).toBeUndefined();
+    expect(replyOf(c, C2)).toBeTruthy();
+    expect(c.textContent).not.toContain('to a gone comment');
+    expect(state.posted.length).toBe(1);
+  });
+
+  it('a reply 404 whose read fails keeps the conversation withheld, with "Check again"', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk')), refused(500, 'boom'), ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.post = [gone()];
+    const c = await shown();
+    await replyTo(c, C1, 'x');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(state.detailAsked).toEqual([ID, ID]));
+    await settle();
+    expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(0);
+    expect(screen.getByTestId('received-post-conversation-withheld')).toBeTruthy();
+    expect(c.querySelector('form')).toBeNull();
+    await fireEvent.click(screen.getByTestId('received-post-reply-check-again'));
+    await waitFor(() => expect(replyOf(c, C1)).toBeTruthy());
+    expect(c.querySelector('[data-testid="received-post-reply-parent-gone"]')).toBeNull();
+  });
+
+  it.each([
+    [404, 'received-post-missing'],
+    [401, 'received-post-signed-out'],
+  ])('a reply 404 whose read answers %i clears the post', async (status, testid) => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk')), refused(status, 'no')]);
+    state.post = [gone()];
+    const c = await shown();
+    await replyTo(c, C1, 'x');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId(testid)).toBeTruthy());
+    expect(c.querySelector('[data-testid="received-post"]')).toBeNull();
+    expect(c.textContent).not.toContain('Nice <b>light</b>');
+    expect(c.querySelector('textarea')).toBeNull();
+  });
+
+  it('a capability lost with a reply selected drops it at once; restoring it does not bring it back', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    const c = await shown();
+    await replyTo(c, C1, 'a reply draft');
+    auth.caps = [];
+    await waitFor(() => expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull());
+    expect(c.querySelectorAll('[data-testid="received-post-reply"]').length).toBe(0);
+    expect(c.querySelector('form')).toBeNull();
+    auth.caps = ['posts.comment'];
+    await waitFor(() => expect(replyOf(c, C1)).toBeTruthy());
+    expect(mode(c)).toBe('comment');
+    expect(body().value).toBe('');
+    expect(c.textContent).not.toContain('a reply draft');
+    expect(state.posted).toEqual([]);
+  });
+
+  it('a capability lost while a reply is in flight drops its late answer', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    const answer = deferred();
+    state.post = [answer.promise];
+    const c = await shown();
+    await replyTo(c, C1, 'in flight');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await settle();
+    expect(state.posted.length).toBe(1);
+    auth.caps = [];
+    await waitFor(() => expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull());
+    answer.resolve(replyCreated());
+    await settle();
+    expect(c.querySelector('[data-testid="received-post-comment-recorded"]')).toBeNull();
+    auth.caps = ['posts.comment'];
+    await waitFor(() => expect(replyOf(c, C1)).toBeTruthy());
+    expect(c.querySelector('[data-testid="received-post-comment-recorded"]')).toBeNull();
+    expect(mode(c)).toBe('comment');
+    expect((screen.getByTestId('received-post-comment-submit') as HTMLButtonElement).textContent).toContain('account.received_posts.comment_submit');
+  });
+
+  it('a reply submitted for an account no longer signed in is not sent, before any effect runs', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Seen by bob'))]);
+    const c = await shown();
+    await replyTo(c, C1, 'from bob');
+    const form = screen.getByTestId('received-post-comment-form') as HTMLFormElement;
+    auth.user = carol;
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(state.posted).toEqual([]);
+  });
+
+  it('a change of account during a reply drops its late answer and the new account starts with no reply', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Seen by bob')), ok(detailOf(ID, 'Seen by carol'))]);
+    const answer = deferred();
+    state.post = [answer.promise];
+    const c = await shown();
+    await replyTo(c, C1, 'from bob');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await settle();
+    signIn(carol);
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('Seen by carol'));
+    answer.resolve(replyCreated());
+    await settle();
+    expect(c.querySelector('[data-testid="received-post-comment-recorded"]')).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull();
+    expect(mode(c)).toBe('comment');
+    expect(body().value).toBe('');
+  });
+
+  it('a navigation during a reply drops its late answer; the other post shows no reply', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'First post'))]);
+    state.detail.set(ID2, [ok(detailOf(ID2, 'Second post'))]);
+    const answer = deferred();
+    state.post = [answer.promise];
+    const { container: c, rerender } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(replyOf(c, C1)).toBeTruthy());
+    await replyTo(c, C1, 'for the first post');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await settle();
+    await rerender({ id: ID2 });
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('Second post'));
+    answer.resolve(gone());
+    await settle();
+    expect(c.querySelector('[data-testid="received-post-reply-parent-gone"]')).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-comment-recorded"]')).toBeNull();
+    expect(c.querySelector('[data-testid="received-post-reply-context"]')).toBeNull();
+    expect(c.querySelectorAll('[data-testid="received-post-comment"]').length).toBe(2);
+    expect(state.posted.map((p) => p.id)).toEqual([ID]);
+  });
+
+  it('a reply that fails transiently keeps its text and parent for another try', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'Harbour at dusk'))]);
+    state.post = [refused(500, 'boom'), replyCreated()];
+    const c = await shown();
+    await replyTo(c, C2, ' once more ');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-comment-error')).toBeTruthy());
+    expect(mode(c)).toBe('reply');
+    expect(body().value).toBe(' once more ');
+    await fireEvent.submit(screen.getByTestId('received-post-comment-form'));
+    await waitFor(() => expect(screen.getByTestId('received-post-comment-recorded').getAttribute('data-kind')).toBe('reply'));
+    expect(state.posted.map((p) => p.body)).toEqual([
+      { body: 'once more', in_reply_to: C2 },
+      { body: 'once more', in_reply_to: C2 },
+    ]);
   });
 });
