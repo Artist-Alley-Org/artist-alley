@@ -374,3 +374,105 @@ func TestCreateReceivedAssetComment_RevokeDuringGrantLockWait(t *testing.T) {
 		t.Fatalf("the refused comment recorded %d activities and %d comments rows", acts, rows)
 	}
 }
+
+// detail is GET /federation/received-assets/{id} as written, with whether
+// the 200 body carries can_comment and its value.
+func (f *likeFx) detail(ctx context.Context, id uuid.UUID) (a answer, present, can bool) {
+	f.t.Helper()
+	resp, err := f.lh.GetReceivedAsset(ctx, openapi.GetReceivedAssetRequestObject{Id: id})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	a = written(f.t, resp.VisitGetReceivedAssetResponse)
+	if a.status == http.StatusOK {
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(a.body), &body); err != nil {
+			f.t.Fatalf("detail body %q: %v", a.body, err)
+		}
+		raw, ok := body["can_comment"]
+		present = ok
+		if ok && json.Unmarshal(raw, &can) != nil {
+			f.t.Fatalf("can_comment %s", raw)
+		}
+	}
+	return a, present, can
+}
+
+// mustCan fails unless the detail is 200 no-store carrying can_comment=want.
+func (f *likeFx) mustCan(what string, ctx context.Context, id uuid.UUID, want bool) {
+	f.t.Helper()
+	a, present, can := f.detail(ctx, id)
+	if a.status != http.StatusOK || a.cache != "no-store" || !present || can != want {
+		f.t.Fatalf("%s: %d (Cache-Control %q) can_comment present=%v value=%v, want 200 no-store with %v", what, a.status, a.cache, present, can, want)
+	}
+}
+
+// The detail view's comment affordance (#1608) is true only for a caller
+// holding posts.comment (or system.admin) whom a live, unexpired direct
+// asset grant at comment scope covers on a viewable record; it is sent, true
+// or false, on every 200, and records nothing. Two accounts under a
+// peer-wide comment grant both see true. A view-only share, a comment grant
+// that ended or expired beside a live view grant, another account than the
+// one a comment grant is bound to, and a missing capability see false. A
+// disabled peer's record stays the opaque 404 with no affordance.
+func TestGetReceivedAsset_CanComment(t *testing.T) {
+	f := newLikeFx(t)
+	f.cleanActivities(f.u1, f.u2, f.admin)
+	ctx := context.Background()
+	u1, u2 := f.signedIn(f.u1, "posts.comment"), f.signedIn(f.u2, "posts.comment")
+
+	shared := f.complete(f.peerA, "public")
+	f.scoped(shared, federation.ShareScopeComment, "")
+	acts, _ := f.recorded(f.u1, f.u2, f.admin)
+	f.mustCan("u1 under a peer-wide comment grant", u1, shared.id, true)
+	f.mustCan("u2 under a peer-wide comment grant", u2, shared.id, true)
+	f.mustCan("u1 without posts.comment", f.signedIn(f.u1, "posts.like"), shared.id, false)
+	f.mustCan("u1 with no capability", f.signedIn(f.u1), shared.id, false)
+	f.mustCan("system.admin passes the capability check", f.signedIn(f.admin, "system.admin"), shared.id, true)
+
+	viewOnly := f.complete(f.peerA, "public")
+	f.scoped(viewOnly, federation.ShareScopeView, "")
+	f.mustCan("a view-only share", u1, viewOnly.id, false)
+
+	// A comment grant bound to u1 beside a peer-wide view grant (two
+	// tuples: one live peer-wide grant per tuple).
+	ended := f.complete(f.peerA, "public")
+	share := f.scoped(ended, federation.ShareScopeComment, localBase+"/users/"+f.u1Name)
+	f.scoped(ended, federation.ShareScopeView, "")
+	f.mustCan("before the comment grant ends", u1, ended.id, true)
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now()
+		 WHERE peer_id = $1 AND grant_activity_uri = $2`, ended.peer.id, share); err != nil {
+		t.Fatal(err)
+	}
+	f.mustCan("a comment grant that ended, beside a live view grant", u1, ended.id, false)
+
+	expired := f.complete(f.peerA, "public")
+	share = f.scoped(expired, federation.ShareScopeComment, localBase+"/users/"+f.u1Name)
+	f.scoped(expired, federation.ShareScopeView, "")
+	f.mustCan("before the comment grant expires", u1, expired.id, true)
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET expires_at = now() - interval '1 second'
+		 WHERE peer_id = $1 AND grant_activity_uri = $2`, expired.peer.id, share); err != nil {
+		t.Fatal(err)
+	}
+	f.mustCan("a comment grant that expired, beside a live view grant", u1, expired.id, false)
+
+	named := f.complete(f.peerA, "public")
+	f.scoped(named, federation.ShareScopeComment, localBase+"/users/"+f.u1Name)
+	f.scoped(named, federation.ShareScopeView, "")
+	f.mustCan("u1 under the comment grant bound to u1", u1, named.id, true)
+	f.mustCan("u2, another account, under a peer-wide view grant only", u2, named.id, false)
+
+	if a2, _ := f.recorded(f.u1, f.u2, f.admin); a2 != acts {
+		t.Fatalf("the detail view recorded %d activities", a2-acts)
+	}
+
+	disabled := f.complete(f.peerA, "public")
+	f.scoped(disabled, federation.ShareScopeComment, "")
+	f.mustCan("before the peer is disabled", u1, disabled.id, true)
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, f.peerA.id); err != nil {
+		t.Fatal(err)
+	}
+	if a, present, _ := f.detail(u1, disabled.id); a.status != http.StatusNotFound || a.cache != "no-store" || present {
+		t.Fatalf("a disabled peer's record: %+v present=%v, want the opaque 404 without the affordance", a, present)
+	}
+}

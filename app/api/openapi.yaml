@@ -24637,6 +24637,20 @@ components:
           description: Whether the caller may receive the original now.
         current_metadata:
           $ref: "#/components/schemas/ReceivedAssetCurrentMetadata"
+        can_comment:
+          type: boolean
+          description: |
+            Whether the caller may open the comment composer for this asset
+            now (#1608, proposed): true only when the caller holds
+            `posts.comment` (`system.admin` also passes), the record is still
+            complete and viewable by the caller, a live, unexpired, direct
+            grant of the asset at `comment` scope or above covers the caller,
+            and the record's announcing actor is a recipient of the asset's
+            origin, as `createReceivedAssetComment` decides them, read in one
+            consistent read-only snapshot after the rest of this answer. It
+            is a display hint, not a permission: the comment itself is
+            decided again when it is posted. The server sends it on every
+            200; an answer without it means the composer stays closed.
     ReceivedAssetCurrentMetadata:
       type: object
       additionalProperties: false

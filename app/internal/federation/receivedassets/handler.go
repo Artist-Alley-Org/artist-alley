@@ -266,6 +266,13 @@ func (h *Handler) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedA
 		return openapi.GetReceivedAsset404JSONResponse{NotFoundJSONResponse: notFound()}, nil
 	}
 	d.CurrentMetadata = current
+	// The comment composer's affordance (#1608), decided last in its own
+	// snapshot: a record lost by then answers false (comment.go canComment).
+	can, err := h.canComment(ctx, uuid.UUID(req.Id))
+	if err != nil {
+		return nil, err
+	}
+	d.CanComment = &can
 	return openapi.GetReceivedAsset200JSONResponse{Body: d,
 		Headers: openapi.GetReceivedAsset200ResponseHeaders{CacheControl: noStore()}}, nil
 }

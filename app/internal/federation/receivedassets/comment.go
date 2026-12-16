@@ -125,6 +125,33 @@ func ReadableCommentTarget(ctx context.Context, tx pgx.Tx, caller int64, id uuid
 	return t, CommentAllowed, nil
 }
 
+// canComment is the detail view's comment affordance (#1608): whether the
+// signed-in caller may open the comment composer for received record id now.
+// It is never a permission of its own: CreateReceivedAssetComment rechecks
+// everything atomically. True only when the caller holds posts.comment (or
+// system.admin) and ReadableCommentTarget, the edit read's decision, run in
+// its own read-only repeatable-read snapshot, answers CommentAllowed: the
+// record still complete and viewable by the caller, a live, unexpired,
+// direct asset grant at comment scope or above covering the caller, and the
+// owner origin and canonical recipient checks. A record lost by that
+// snapshot answers false. No capability means no read.
+func (h *Handler) canComment(ctx context.Context, id uuid.UUID) (bool, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 || (!caller.Can(capPostsComment) && !caller.Can(capSystemAdmin)) {
+		return false, nil
+	}
+	decision := CommentNotFound
+	err := pgx.BeginTxFunc(ctx, h.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, func(tx pgx.Tx) error {
+		_, d, err := ReadableCommentTarget(ctx, tx, caller.UserRef, id)
+		decision = d
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	return decision == CommentAllowed, nil
+}
+
 // maxCommentRunes bounds a comment's trimmed body, as a received post's
 // comment and the wire do (federation.CommentContentMaxRunes).
 const maxCommentRunes = federation.CommentContentMaxRunes
