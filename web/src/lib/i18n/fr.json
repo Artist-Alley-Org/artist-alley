@@ -342,7 +342,17 @@
       "like_failed": "Votre j'aime n'a pas pu être modifié. Son état actuel a été vérifié à nouveau.",
       "like_refused": "Votre compte ne peut pas aimer de publications.",
       "like_state_failed": "Votre j'aime pour cette publication n'a pas pu être chargé.",
-      "like_retry": "Réessayer"
+      "like_retry": "Réessayer",
+      "my_likes_link": "Mes j'aime",
+      "my_likes_title": "Mes j'aime",
+      "my_likes_intro": "Les j'aime que vous avez envoyés à des publications que d'autres studios ont partagées avec vous. Vous pouvez en retirer un ici, même quand la publication n'est plus partagée avec vous.",
+      "my_likes_liked_at": "J'aime du",
+      "my_likes_empty": "Vous n'avez aucun j'aime à retirer.",
+      "my_likes_empty_hint": "Quand vous aimez une publication qu'un autre studio a partagée avec vous, elle apparaît ici jusqu'à ce que vous retiriez votre j'aime.",
+      "my_likes_signed_out": "Connectez-vous pour voir vos j'aime.",
+      "my_likes_withdraw_failed": "Ce j'aime n'a pas pu être retiré et reste dans la liste. Réessayez.",
+      "my_likes_more_failed": "Les j'aime suivants n'ont pas pu être chargés. Ceux déjà affichés sont conservés.",
+      "my_likes_withdrawn": "J'aime retiré."
     },
     "items": {
       "received-posts": {

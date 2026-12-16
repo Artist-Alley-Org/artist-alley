@@ -75,7 +75,17 @@
       "like_failed": "No se pudo cambiar tu me gusta. Se volvió a comprobar su estado actual.",
       "like_refused": "Tu cuenta no puede marcar publicaciones con me gusta.",
       "like_state_failed": "No se pudo cargar tu me gusta de esta publicación.",
-      "like_retry": "Reintentar"
+      "like_retry": "Reintentar",
+      "my_likes_link": "Mis me gusta",
+      "my_likes_title": "Mis me gusta",
+      "my_likes_intro": "Los me gusta que enviaste a publicaciones que otros estudios compartieron contigo. Puedes retirar cualquiera aquí, incluso cuando la publicación ya no esté compartida contigo.",
+      "my_likes_liked_at": "Me gusta del",
+      "my_likes_empty": "No tienes me gusta para retirar.",
+      "my_likes_empty_hint": "Cuando des me gusta a una publicación que otro estudio compartió contigo, aparecerá aquí hasta que lo retires.",
+      "my_likes_signed_out": "Inicia sesión para ver tus me gusta.",
+      "my_likes_withdraw_failed": "No se pudo retirar este me gusta y sigue en la lista. Vuelve a intentarlo.",
+      "my_likes_more_failed": "No se pudieron cargar más me gusta. Se conservan los que ya se muestran.",
+      "my_likes_withdrawn": "Me gusta retirado."
     },
     "sections": {
       "profile": "Perfil",

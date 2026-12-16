@@ -19,7 +19,10 @@
 // and no comment form, and likes; rpa_carol, and each named account on the
 // other's record, get not available. Phase 2 (after the runner revoked
 // rpa_alice's grant and expired rpa_bob's): both records answer not
-// available with no action left.
+// available with no action left; then rpa_bob, whose post is gone, finds
+// his recorded Like from the Received posts list's "My likes" link
+// (/account/received-posts/my-likes, the author's own list) and withdraws
+// it there, which needs no grant.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -180,5 +183,56 @@ test.describe('named received-post actions', () => {
       summary(`${NAME[who]} after the grant ${why}`, { get: status, actions: 0 });
       await ctx.close();
     }
+  });
+
+  test('rpa_bob finds his recorded Like in My likes after the expiry and withdraws it', async ({ browser }) => {
+    test.skip(PHASE !== '2', 'phase 2 only');
+    const ctx = await signedIn(browser, 'bob');
+    // The shared post is gone for rpa_bob: his grant expired.
+    const status = await gone(ctx, REC_BOB, 'rpa_bob after the grant expired, before My likes');
+    const page = await ctx.newPage();
+    await page.goto('/account/received-posts');
+    const link = page.getByTestId('received-posts-my-likes-link');
+    await expect(link).toBeVisible();
+    await expect(link).toHaveAttribute('href', '/account/received-posts/my-likes');
+    const listP = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/v1/federation/received-post-contributions/likes',
+    );
+    await link.click();
+    const list = await listP;
+    expect(list.status()).toBe(200);
+    expect(list.headers()['cache-control']).toBe('no-store');
+    const body = await list.json();
+    // His one Like of the gone post, as only its record id and time.
+    expect(body.items.length).toBe(1);
+    expect(Object.keys(body.items[0]).sort()).toEqual(['id', 'liked_at']);
+    const likeID = body.items[0].id as string;
+    await expect(page).toHaveURL(/\/account\/received-posts\/my-likes$/);
+    const row = page.getByTestId('own-received-like');
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute('data-id', likeID);
+    await expect(row.locator('time')).toHaveAttribute('datetime', body.items[0].liked_at);
+    // Nothing of the post or its studio: no link to the sending peer anywhere on the page.
+    await expect(page.locator('a[href*=".invalid"]')).toHaveCount(0);
+    const delP = page.waitForResponse(
+      (r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/v1/federation/received-post-contributions/likes/${likeID}`,
+    );
+    await row.getByRole('button', { name: 'Withdraw like' }).click();
+    const del = await delP;
+    expect(del.status()).toBe(204);
+    await expect(page.getByTestId('own-received-like-withdrawn')).toBeVisible();
+    await expect(page.getByTestId('own-received-like')).toHaveCount(0);
+    await expect(page.getByTestId('own-received-likes-empty')).toBeVisible();
+    // A fresh load lists nothing: the withdrawal is recorded.
+    const againP = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === '/api/v1/federation/received-post-contributions/likes',
+    );
+    await page.reload();
+    const again = await againP;
+    expect(again.status()).toBe(200);
+    expect((await again.json()).items).toEqual([]);
+    await expect(page.getByTestId('own-received-likes-empty')).toBeVisible();
+    summary('rpa_bob withdraws from My likes after the expiry', { get: status, listed: 1, delete: del.status(), listed_after: 0 });
+    await ctx.close();
   });
 });

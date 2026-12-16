@@ -772,7 +772,17 @@
       "like_failed": "Your like couldn't be changed. Its current state was checked again.",
       "like_refused": "Your account can't like posts.",
       "like_state_failed": "Your like for this post couldn't be loaded.",
-      "like_retry": "Try again"
+      "like_retry": "Try again",
+      "my_likes_link": "My likes",
+      "my_likes_title": "My likes",
+      "my_likes_intro": "Likes you sent to posts other studios shared with you. You can withdraw one here, even after the post is no longer shared with you.",
+      "my_likes_liked_at": "Liked",
+      "my_likes_empty": "You have no likes to withdraw.",
+      "my_likes_empty_hint": "When you like a post another studio shared with you, it appears here until you withdraw it.",
+      "my_likes_signed_out": "Sign in to see your likes.",
+      "my_likes_withdraw_failed": "This like couldn't be withdrawn and is still listed. Try again.",
+      "my_likes_more_failed": "More likes couldn't be loaded. The likes already shown are kept.",
+      "my_likes_withdrawn": "Like withdrawn."
     },
     "trash": {
       "title": "Trash",
