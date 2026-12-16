@@ -79,6 +79,14 @@
   // comment refused 404 then hides the record and reads it again once, as a
   // Like refused 404 does; a 401 hides the record. An answer for a read that
   // no longer owns the page changes nothing.
+  //
+  // The annotation form (ReceivedAssetAnnotationComposer, #1578) follows the
+  // same rules with the read's `can_annotate` flag (ownsAnnotation), bound to
+  // the same read (commentCtx): the record's id is one version, so a draft
+  // never outlives the version it was written for. Its rectangle input is
+  // offered only with the verified original's own measured size, and only
+  // while that original is readable here (original_available); otherwise it
+  // takes the whole canvas.
   import { untrack } from 'svelte';
   import { api } from '$api/client';
   import type { components } from '$api/schema';
@@ -86,6 +94,7 @@
   import { t } from '$stores/lang.svelte';
   import ReceivedMetadata from '$lib/received/ReceivedMetadata.svelte';
   import ReceivedAssetCommentComposer from '$lib/received/ReceivedAssetCommentComposer.svelte';
+  import ReceivedAssetAnnotationComposer from '$lib/received/ReceivedAssetAnnotationComposer.svelte';
   import {
     declaredEntries,
     formatBytes,
@@ -429,6 +438,54 @@
     void load(ctx.id, ctx.viewer);
   }
 
+  // The annotation form: the read's own flag, for the signed-in account,
+  // while it may annotate. A missing or false flag keeps it closed.
+  const annotationShown = $derived(
+    detail !== null && detail.can_annotate === true && viewer !== null && (auth.can('posts.comment') || auth.can('system.admin')),
+  );
+
+  // The verified original's own measured size, offered for a rectangle only
+  // while the original is readable here; never an access copy's or a preview's.
+  const annotationGeometry = $derived.by(() => {
+    const o = detail?.asset.original;
+    if (!detail?.original_available || !o || o.role !== 'original' || o.state !== 'verified') return null;
+    const w = o.pixel_width;
+    const h = o.pixel_height;
+    return typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0 ? { width: w, height: h } : null;
+  });
+
+  /** ownsComment for the annotation form: the same read, with its can_annotate flag. */
+  function ownsAnnotation(ctx: { id: string; viewer: number; read: number }): boolean {
+    return (
+      detail !== null &&
+      detail.can_annotate === true &&
+      ctx.read === detailKey &&
+      ctx.id === id &&
+      ctx.id === loadedId &&
+      ctx.viewer === loadedViewer &&
+      ctx.viewer === currentViewer() &&
+      (auth.can('posts.comment') || auth.can('system.admin'))
+    );
+  }
+
+  /** An annotation refused 404 for read `ctx`: hide the record now and read it again, once. */
+  function annotationGone(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsAnnotation(ctx)) return;
+    void load(ctx.id, ctx.viewer, { mayRecheck: false, notice: null });
+  }
+
+  /** An annotation refused 401 for read `ctx`: hide the record. */
+  function annotationSignedOut(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsAnnotation(ctx)) return;
+    hideRecord();
+  }
+
+  /** "Check again" after a refused annotation of read `ctx`: a new read of the record. */
+  function annotationCheckAgain(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsAnnotation(ctx)) return;
+    void load(ctx.id, ctx.viewer);
+  }
+
   const likeShown = $derived(likeLoadFailed || (likeLoaded && (liked || canLike || likeRefused || likeNotice !== null)));
 
   function stateLabel(state: string): string {
@@ -577,6 +634,19 @@
         onGone={commentGone}
         onSignedOut={commentSignedOut}
         onCheckAgain={commentCheckAgain}
+      />
+    {/key}
+  {/if}
+
+  {#if annotationShown && commentCtx !== null}
+    {#key detailKey}
+      <ReceivedAssetAnnotationComposer
+        ctx={commentCtx}
+        geometry={annotationGeometry}
+        owns={ownsAnnotation}
+        onGone={annotationGone}
+        onSignedOut={annotationSignedOut}
+        onCheckAgain={annotationCheckAgain}
       />
     {/key}
   {/if}

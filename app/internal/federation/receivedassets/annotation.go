@@ -204,6 +204,52 @@ func AuthorizeAnnotation(ctx context.Context, tx pgx.Tx, caller int64, id uuid.U
 	return a, true, nil
 }
 
+// ReadableAnnotationTarget is AuthorizeAnnotation for a read, inside a
+// read-only transaction (#1578, the detail's can_annotate): the same record,
+// rule and binding, taking no lock. The record must be viewable by caller
+// now; one of the direct asset grants of it from its peer must be live,
+// cover the caller (peer-wide or bound to the caller), be unexpired by
+// clock_timestamp() and be at annotate scope or above; the record, its
+// announcing actor and the peer share one origin and the actor is canonical
+// (boundToItsOrigin); the media binds (bindMedia); and mature content is
+// refused unless viewer may see it. ok false for every refusal. Its answer
+// holds for the transaction's snapshot; anything recorded uses
+// AuthorizeAnnotation.
+func ReadableAnnotationTarget(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID, viewer visibility.MatureViewer, admin bool) (AnnotationTarget, bool, error) {
+	if caller <= 0 {
+		return AnnotationTarget{}, false, nil
+	}
+	t, ok, err := readViewable(ctx, tx, caller, id)
+	if err != nil || !ok {
+		return AnnotationTarget{}, false, err
+	}
+	var instanceURL string
+	var annotate bool
+	err = tx.QueryRow(ctx, `SELECT p.instance_url, EXISTS (SELECT 1 FROM federation_inbound_grants g
+		         WHERE g.peer_id = $1 AND g.object_kind = 'asset' AND g.object_uri = $2 AND g.state = 'live'
+		           AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+		           AND ((g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL) OR g.recipient_user_ref = $3)
+		           AND g.scope IN ('annotate', 'remix'))
+		  FROM federation_peers p WHERE p.id = $1`, t.PeerID, t.OriginAssetURI, caller).Scan(&instanceURL, &annotate)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return AnnotationTarget{}, false, nil
+	}
+	if err != nil {
+		return AnnotationTarget{}, false, fmt.Errorf("receivedassets: readable annotation target: %w", err)
+	}
+	if !annotate || !boundToItsOrigin(t, instanceURL) {
+		return AnnotationTarget{}, false, nil
+	}
+	a, ok, err := bindMedia(ctx, tx, id, t)
+	if err != nil || !ok {
+		return AnnotationTarget{}, false, err
+	}
+	if !visibility.MatureItemVisible(viewer, a.mature, false, admin) {
+		return AnnotationTarget{}, false, nil
+	}
+	return a, true, nil
+}
+
 // annotationBody is a request validated without the record.
 type annotationBody struct {
 	motivation, text, language string

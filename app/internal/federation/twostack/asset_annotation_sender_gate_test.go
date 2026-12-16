@@ -66,7 +66,7 @@ func TestTwoStack_ReceivedAssetAnnotationSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	ownerOnA := c.a.url + "/users/" + ownerName
-	annRef, annURI, _ := userOnB(t, c, "ann", true)
+	annRef, annURI, annTok := userOnB(t, c, "ann", true)
 	beaRef, beaURI, _ := userOnB(t, c, "bea", true)
 	// TEST-ONLY key bootstrap, as the comment gate's.
 	cacheRemoteKey(t, c.b, g.peerAonB, ownerOnA, encKey(t, c.a, c.a.admin))
@@ -196,10 +196,25 @@ func TestTwoStack_ReceivedAssetAnnotationSender(t *testing.T) {
 	}
 
 	t.Run("a whole-canvas annotation and a region on the measured original reach A's receiver and manifest, sealed", func(t *testing.T) {
-		uri, err := svc.AnnotateReceivedAsset(ann, uuid.MustParse(id), receivedassets.AnnotationInput{Text: "whole-canvas-note-1578"})
-		if err != nil {
-			t.Fatal(err)
+		// Through B's normal HTTP API, as the browser calls it: the detail
+		// offers the composer, and the POST answers 202 "recorded".
+		st, raw, cc := onBAs(t, c, annTok, http.MethodGet, "/federation/received-assets/"+id, nil)
+		var detail struct {
+			CanAnnotate *bool `json:"can_annotate"`
 		}
+		if st != http.StatusOK || cc != "no-store" || json.Unmarshal(raw, &detail) != nil || detail.CanAnnotate == nil || !*detail.CanAnnotate {
+			t.Fatalf("B's detail for ann: %d (Cache-Control %q) %s", st, cc, raw)
+		}
+		st, raw, cc = onBAs(t, c, annTok, http.MethodPost, "/federation/received-assets/"+id+"/annotations", map[string]any{"body": "whole-canvas-note-1578"})
+		var recorded struct {
+			ReceivedAssetID string `json:"received_asset_id"`
+			ActivityURI     string `json:"activity_uri"`
+			Status          string `json:"status"`
+		}
+		if st != http.StatusAccepted || cc != "no-store" || json.Unmarshal(raw, &recorded) != nil || recorded.ReceivedAssetID != id || recorded.Status != "recorded" {
+			t.Fatalf("B's POST: %d (Cache-Control %q) %s", st, cc, raw)
+		}
+		uri := recorded.ActivityURI
 		var kind, object, to string
 		var local bool
 		if err := c.b.pool.QueryRow(ctx, `SELECT object_kind, object_uri, to_uris->>0, object_local_id IS NULL FROM activities WHERE activity_uri = $1`, uri).
@@ -215,7 +230,7 @@ func TestTwoStack_ReceivedAssetAnnotationSender(t *testing.T) {
 		}
 		sealed(uri, "whole-canvas-note-1578")
 
-		uri, err = svc.AnnotateReceivedAsset(ann, uuid.MustParse(id), receivedassets.AnnotationInput{Text: "region-note-1578",
+		uri, err := svc.AnnotateReceivedAsset(ann, uuid.MustParse(id), receivedassets.AnnotationInput{Text: "region-note-1578",
 			Region: &receivedassets.AnnotationRegion{X: 0, Y: 0, W: int64(*w), H: int64(*h)}})
 		if err != nil {
 			t.Fatal(err)
@@ -233,7 +248,7 @@ func TestTwoStack_ReceivedAssetAnnotationSender(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, _ := io.ReadAll(resp.Body)
+		raw, _ = io.ReadAll(resp.Body)
 		resp.Body.Close()
 		var m struct {
 			Items []struct {

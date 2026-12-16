@@ -42,6 +42,15 @@ type Handler struct {
 	// (the writer every social handler uses). A Like or a comment is refused
 	// (500) while it is unset.
 	Activities *activities.Writer
+	// SealedTransport answers whether this instance can seal a delivery
+	// now (the at-rest master key that unwraps user keys is loaded), and
+	// PeerSealable whether a peer advertises end-to-end encryption, from
+	// its stored capabilities. Both feed only the detail's can_annotate
+	// (#1578, annotation_http.go canAnnotate): an annotation is sealed or
+	// not sent, so the composer is offered only while both hold. Unset
+	// means false. Neither fetches a remote key.
+	SealedTransport func() bool
+	PeerSealable    func(context.Context, uuid.UUID) bool
 }
 
 // callerRef is the signed-in caller's user ref, or 0 for an anonymous or
@@ -273,6 +282,13 @@ func (h *Handler) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedA
 		return nil, err
 	}
 	d.CanComment = &can
+	// The annotation composer's affordance (#1578), likewise decided last in
+	// its own read-only snapshot (annotation_http.go canAnnotate).
+	canAnn, err := h.canAnnotate(ctx, uuid.UUID(req.Id))
+	if err != nil {
+		return nil, err
+	}
+	d.CanAnnotate = &canAnn
 	return openapi.GetReceivedAsset200JSONResponse{Body: d,
 		Headers: openapi.GetReceivedAsset200ResponseHeaders{CacheControl: noStore()}}, nil
 }

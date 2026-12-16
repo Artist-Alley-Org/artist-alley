@@ -1735,7 +1735,19 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// withdrawal, is recorded by the activities writer and sent to the
 	// record's own peer.
 	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg),
-		Activities: s.activities}
+		Activities: s.activities,
+		// #1578: the annotation composer is offered only while this
+		// instance can seal (the master key is loaded) and the record's
+		// peer advertises end-to-end encryption (its stored capabilities,
+		// as the delivery forecast reads them). No remote key is fetched.
+		SealedTransport: atrest.Initialised,
+		PeerSealable: func(ctx context.Context, id uuid.UUID) bool {
+			if s.peers == nil {
+				return false
+			}
+			p, err := s.peers.ByID(ctx, id)
+			return err == nil && p.Enabled && p.Status == federation.PeerStatusConnected && p.Capabilities.SupportsE2E()
+		}}
 	// #1608 (proposed conversation-1, advertised in this private review
 	// candidate only, not frozen): received post snapshots and their
 	// conversation, each bound to its exact grant, read only under that
@@ -3699,6 +3711,12 @@ func (s *apiServer) LikeReceivedAsset(ctx context.Context, req openapi.LikeRecei
 
 func (s *apiServer) UnlikeReceivedAsset(ctx context.Context, req openapi.UnlikeReceivedAssetRequestObject) (openapi.UnlikeReceivedAssetResponseObject, error) {
 	return s.receivedAssets.UnlikeReceivedAsset(ctx, req)
+}
+
+// #1578: the caller's new canvas annotation of a received asset
+// (receivedassets annotation_http.go), sent to the asset's own studio.
+func (s *apiServer) CreateReceivedAssetAnnotation(ctx context.Context, req openapi.CreateReceivedAssetAnnotationRequestObject) (openapi.CreateReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.CreateReceivedAssetAnnotation(ctx, req)
 }
 
 // #1608: the caller's top-level comment on a received asset (receivedassets

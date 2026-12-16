@@ -1815,6 +1815,92 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /federation/received-assets/{id}/annotations:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: createReceivedAssetAnnotation
+      summary: Annotate a received asset's canvas; the annotation goes to the asset's own studio (#1578, proposed)
+      description: |
+        A new annotation by the caller on the canvas of an asset another
+        studio shared here, sent back to that studio as an archival-1
+        `aa:Annotation` (spec v1 §17.5). Nothing is stored as a local
+        annotation: it is recorded as the caller's activity, bound to the
+        peer the record came from, and delivered asynchronously after this
+        answer.
+
+        Everything that names the annotation's target is taken from the
+        received record and the session, never from the request: the asset,
+        its exact signed version and original, the origin's canonical canvas,
+        the peer and the recipient (the record's verified announcing actor).
+        The request supplies only the text, an optional motivation and
+        language, and an optional rectangle in the original's pixels. There
+        is no time selector, and no edit or retraction here.
+
+        Decided in one transaction that holds the peer, every grant of the
+        asset received from that peer and the received record, and records
+        the activity only when the record is viewable under the rule of
+        `getReceivedAsset`, a live, unexpired, direct grant of the asset
+        covers the caller at `annotate` scope or above, the peer is enabled,
+        connected and has archival-1, the record is the asset's current
+        complete version with one verified original and an exact signed
+        version, and the asset is not mature content the caller may not see.
+        Any of these failing answers the same 404 as `getReceivedAsset`. A
+        rectangle must lie inside this instance's measurement of the verified
+        original (400 otherwise, and 400 when the original was not measured).
+
+        Transport: the annotation has no local tier, so it is sealed to its
+        one recipient or not sent at all; it is never sent in plaintext.
+        Before anything is recorded, the two transport facts this instance
+        knows are checked: it can seal deliveries now, and the record's peer
+        is enabled, connected and advertises end-to-end encryption. If either
+        does not hold, the answer is the same 404, which does not say which
+        prerequisite failed, and nothing is recorded. No remote key is
+        fetched for this check: a recipient without a usable key, or a change
+        after this answer, is refused when the delivery worker builds the
+        delivery, and the worker checks the record, grant and media again
+        before every attempt.
+
+        A 202 says only that the annotation is recorded on this instance for
+        asynchronous dispatch: not that it was sent or delivered, and not
+        that the owning studio accepted it.
+
+        The text is trimmed and must then hold 1 to 4096 bytes of UTF-8.
+        Requires the `posts.comment` capability (Base default), as a comment
+        on a received asset does; `system.admin` also passes that check and
+        no other. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReceivedAssetAnnotationCreate" }
+      responses:
+        "202":
+          description: The annotation is recorded on this instance as the caller's activity, for asynchronous dispatch to the asset's own studio. It has not been sent yet; sending, delivery and acceptance are not implied.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetAnnotationRecorded" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /federation/received-asset-contributions/comments:
     get:
       operationId: listOwnReceivedAssetComments
@@ -24781,6 +24867,25 @@ components:
             is a display hint, not a permission: the comment itself is
             decided again when it is posted. The server sends it on every
             200; an answer without it means the composer stays closed.
+        can_annotate:
+          type: boolean
+          description: |
+            Whether the caller may open the annotation composer for this
+            version now (#1578, proposed): true only when the caller holds
+            `posts.comment` (`system.admin` also passes) and, read in one
+            consistent read-only snapshot after the rest of this answer, the
+            record is still complete and viewable by the caller, a live,
+            unexpired, direct grant of the asset at `annotate` scope or above
+            covers the caller, the announcing actor is a recipient of the
+            asset's origin, the peer is enabled, connected and has archival-1,
+            the record is the current version with one verified original and
+            an exact signed version, the asset is not mature content the
+            caller may not see, this instance can seal deliveries and the peer
+            advertises end-to-end encryption (the same two transport checks
+            `createReceivedAssetAnnotation` makes before recording). No remote
+            key is fetched for it. It is a display hint, not a permission:
+            `createReceivedAssetAnnotation` decides again. An answer without
+            it means the composer stays closed.
     ReceivedAssetCurrentMetadata:
       type: object
       additionalProperties: false
@@ -25061,6 +25166,45 @@ components:
         in_reply_to:
           type: string
           description: Not accepted. A comment on a received asset is top-level only; a request that names a parent is refused with 400 and nothing is recorded.
+    ReceivedAssetAnnotationCreate:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: The plain-text annotation. Trimmed; then 1 to 4096 bytes of UTF-8.
+        motivation:
+          type: string
+          enum: [commenting, highlighting, describing, tagging]
+          description: The W3C motivation; `commenting` when omitted.
+        language:
+          type: string
+          maxLength: 35
+          pattern: '^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$'
+          description: An optional BCP 47 language tag of the text.
+        region:
+          $ref: "#/components/schemas/ReceivedAssetAnnotationRegion"
+    ReceivedAssetAnnotationRegion:
+      type: object
+      description: A rectangle in the verified original's pixels (Media Fragments xywh=). Omit it for the whole canvas.
+      required: [x, y, w, h]
+      properties:
+        x: { type: integer, format: int64, minimum: 0 }
+        y: { type: integer, format: int64, minimum: 0 }
+        w: { type: integer, format: int64, minimum: 1 }
+        h: { type: integer, format: int64, minimum: 1 }
+    ReceivedAssetAnnotationRecorded:
+      type: object
+      required: [received_asset_id, activity_uri, status]
+      properties:
+        received_asset_id: { type: string, format: uuid }
+        activity_uri: { type: string, description: "The id of the recorded aa:Annotation, stable across delivery attempts." }
+        status:
+          type: string
+          enum: [recorded]
+          description: Recorded on this instance for asynchronous dispatch; sending, delivery and acceptance are not implied.
     ReceivedAssetCommentCreated:
       type: object
       required: [received_asset_id, activity_uri, content]

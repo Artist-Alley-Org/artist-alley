@@ -1340,6 +1340,11 @@ func (*PanicShim) GetReceivedAsset(context.Context, openapi.GetReceivedAssetRequ
 	panic("PanicShim: GetReceivedAsset called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// CreateReceivedAssetAnnotation panics by default; test shims override.
+func (*PanicShim) CreateReceivedAssetAnnotation(context.Context, openapi.CreateReceivedAssetAnnotationRequestObject) (openapi.CreateReceivedAssetAnnotationResponseObject, error) {
+	panic("PanicShim: CreateReceivedAssetAnnotation called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // CreateReceivedAssetComment panics by default; test shims override.
 func (*PanicShim) CreateReceivedAssetComment(context.Context, openapi.CreateReceivedAssetCommentRequestObject) (openapi.CreateReceivedAssetCommentResponseObject, error) {
 	panic("PanicShim: CreateReceivedAssetComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
