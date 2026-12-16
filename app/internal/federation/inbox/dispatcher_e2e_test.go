@@ -26,8 +26,12 @@
 // - likes row exists with peer_id + actor_uri populated
 //   (Like round) / comments row exists with peer_id + actor_uri
 //   + activity_uri populated (Comment round)
-// - spy Notifier was called with verb='post.like' / 'post.comment',
-//   payload.is_remote=true, payload.actor_peer_id matches
+// - spy Notifier was called with the canonical verbs like_on_my_post /
+//   comment_on_my_post (the preference catalog's, as the local emitters),
+//   the post owner as recipient, no local actor, payload.is_remote=true and
+//   the exact remote actor_uri and actor_peer_id
+// - with the post owner's canonical preferences muted, a real notification
+//   Writer writes nothing while the Like and the Comment still persist
 //
 // Skips without AA_DB_PASSWORD.
 
@@ -59,8 +63,10 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/remote"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/shares"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/notifications"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/social"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/userprefs"
 )
 
 // pairedFixture spans both halves of the paired-peer interaction:
@@ -518,8 +524,14 @@ func TestE2E_RemoteLike_DispatchesAndPersists(t *testing.T) {
 	if last == nil {
 		t.Fatal("notifier should have been called")
 	}
-	if last.verb != "post.like" {
-		t.Errorf("notify verb: got %q want post.like", last.verb)
+	if last.verb != notifications.VerbLikeOnMyPost {
+		t.Errorf("notify verb: got %q want %q", last.verb, notifications.VerbLikeOnMyPost)
+	}
+	if last.targetKind != "post" || last.targetID != fx.postID.String() {
+		t.Errorf("notify target: got %s %s want post %s", last.targetKind, last.targetID, fx.postID)
+	}
+	if got, _ := last.payload["actor_uri"].(string); got != fx.senderActor {
+		t.Errorf("notify payload.actor_uri: got %q want %q", got, fx.senderActor)
 	}
 	if last.actor != nil {
 		t.Error("notify actor: should be nil for remote (actor_uri in payload)")
@@ -562,6 +574,13 @@ func TestE2E_RemoteLike_IdempotentOnRetry(t *testing.T) {
 	).Scan(&n)
 	if n != 1 {
 		t.Errorf("likes row count: got %d want 1 (idempotent)", n)
+	}
+	// One canonical notification for the one Like.
+	fx.notifier.mu.Lock()
+	entries := append([]spyNotifyEntry(nil), fx.notifier.entries...)
+	fx.notifier.mu.Unlock()
+	if len(entries) != 1 || entries[0].verb != notifications.VerbLikeOnMyPost || entries[0].recipient != fx.postOwnerRef {
+		t.Errorf("notifier calls: got %+v want one %s to %d (idempotent)", entries, notifications.VerbLikeOnMyPost, fx.postOwnerRef)
 	}
 }
 
@@ -610,11 +629,23 @@ func TestE2E_RemoteComment_DispatchesAndPersists(t *testing.T) {
 
 	// Notifier fired with is_remote=true.
 	last := fx.notifier.last()
-	if last == nil || last.verb != "post.comment" {
-		t.Errorf("notifier: got %+v want verb=post.comment", last)
+	if last == nil || last.verb != notifications.VerbCommentOnMyPost {
+		t.Fatalf("notifier: got %+v want verb=%s", last, notifications.VerbCommentOnMyPost)
+	}
+	if last.recipient != fx.postOwnerRef || last.actor != nil {
+		t.Errorf("notify recipient %d actor %v: want the post owner %d and no local actor", last.recipient, last.actor, fx.postOwnerRef)
+	}
+	if last.targetKind != "post" || last.targetID != fx.postID.String() {
+		t.Errorf("notify target: got %s %s want post %s", last.targetKind, last.targetID, fx.postID)
 	}
 	if got, _ := last.payload["is_remote"].(bool); !got {
 		t.Error("notify payload.is_remote should be true for remote comment")
+	}
+	if got, _ := last.payload["actor_uri"].(string); got != fx.senderActor {
+		t.Errorf("notify payload.actor_uri: got %q want %q", got, fx.senderActor)
+	}
+	if got, _ := last.payload["actor_peer_id"].(string); got != fx.senderPeerID.String() {
+		t.Errorf("notify payload.actor_peer_id: got %q want %q", got, fx.senderPeerID.String())
 	}
 }
 
@@ -641,6 +672,105 @@ func TestE2E_RemoteComment_IdempotentOnRetry(t *testing.T) {
 	if count != 1 {
 		t.Errorf("notifier call count: got %d want 1 (idempotent)", count)
 	}
+}
+
+// writerNotifier hands social's Notify calls to a real notifications.Writer,
+// as the production adapter does (internal/http socialNotifyAdapter).
+type writerNotifier struct{ w *notifications.Writer }
+
+func (a writerNotifier) Notify(ctx context.Context, recipient int64, actor *int64, verb, kind, id string, payload map[string]any) error {
+	return a.w.Notify(ctx, notifications.Input{
+		RecipientUserRef: recipient, ActorUserRef: actor, Verb: verb, TargetKind: kind, TargetID: id, Payload: payload,
+	})
+}
+
+// TestE2E_RemoteLikeAndComment_CanonicalPreferences: the post owner's own
+// notification preferences decide a federated Like and Comment, through a
+// real notifications.Writer and the real userprefs resolver (#1608). With
+// like_on_my_post and comment_on_my_post muted, both still persist and no
+// notification is written. With only like_on_my_post muted, the Like
+// writes none and the Comment writes exactly one comment_on_my_post row,
+// to the post owner, with no local actor and the remote actor's metadata.
+// No job enqueuer is wired, so no email can be queued.
+func TestE2E_RemoteLikeAndComment_CanonicalPreferences(t *testing.T) {
+	type rowT struct {
+		actor          *int64
+		verb, kind, id string
+		actorURI, peer string
+		remote         string
+	}
+	run := func(t *testing.T, channels string) (*pairedFixture, []rowT) {
+		t.Helper()
+		fx := newPairedFixture(t)
+		ctx := context.Background()
+		if _, err := fx.pool.Exec(ctx, `INSERT INTO user_preferences (user_ref, notification_channels) VALUES ($1, $2::jsonb)
+			ON CONFLICT (user_ref) DO UPDATE SET notification_channels = EXCLUDED.notification_channels`, fx.postOwnerRef, channels); err != nil {
+			t.Fatalf("seed preferences: %v", err)
+		}
+		t.Cleanup(func() {
+			_, _ = fx.pool.Exec(context.Background(), `DELETE FROM user_preferences WHERE user_ref = $1`, fx.postOwnerRef)
+		})
+		reg := cache.NewRegistry(fx.pool, fx.logger)
+		t.Cleanup(reg.Stop)
+		w := notifications.NewWriter(fx.pool, fx.logger, nil, nil, nil, reg)
+		w.SetPrefsResolver(userprefs.NewHandler(fx.pool, fx.logger, reg))
+		fx.socialH.SetNotifier(writerNotifier{w: w})
+
+		like, _ := fx.buildLikeEnvelope()
+		comment, commentURI := fx.buildCommentEnvelope("A comment under the owner's preferences.")
+		for _, env := range [][]byte{like, comment} {
+			if rr := fx.deliverToInbox(env); rr.Code != http.StatusAccepted {
+				t.Fatalf("inbox POST: %d body=%s", rr.Code, rr.Body.String())
+			}
+		}
+		if processed, rejected, failed := fx.dispatcher.RunOnce(ctx); processed != 2 || rejected != 0 || failed != 0 {
+			t.Fatalf("dispatch: processed=%d rejected=%d failed=%d (want 2/0/0)", processed, rejected, failed)
+		}
+		var likes, comments int
+		_ = fx.pool.QueryRow(ctx, `SELECT count(*) FROM likes WHERE target_kind = 'post' AND target_id = $1 AND peer_id = $2 AND actor_uri = $3`,
+			fx.postID, fx.senderPeerID, fx.senderActor).Scan(&likes)
+		_ = fx.pool.QueryRow(ctx, `SELECT count(*) FROM comments WHERE activity_uri = $1 AND peer_id = $2 AND actor_uri = $3`,
+			commentURI, fx.senderPeerID, fx.senderActor).Scan(&comments)
+		if likes != 1 || comments != 1 {
+			t.Fatalf("persisted: %d remote likes, %d remote comments; want 1 and 1", likes, comments)
+		}
+		rows, err := fx.pool.Query(ctx, `SELECT actor_user_ref, verb, COALESCE(target_kind, ''), COALESCE(target_id, ''),
+			COALESCE(payload->>'actor_uri', ''), COALESCE(payload->>'actor_peer_id', ''), COALESCE(payload->>'is_remote', '')
+			FROM notifications WHERE recipient_user_ref = $1 ORDER BY created_at, id`, fx.postOwnerRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []rowT
+		for rows.Next() {
+			var r rowT
+			if err := rows.Scan(&r.actor, &r.verb, &r.kind, &r.id, &r.actorURI, &r.peer, &r.remote); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, r)
+		}
+		return fx, out
+	}
+
+	t.Run("both muted: the Like and the Comment persist, no notification", func(t *testing.T) {
+		_, got := run(t, `{"like_on_my_post": [], "comment_on_my_post": []}`)
+		if len(got) != 0 {
+			t.Fatalf("notifications for the muted owner: %+v; want none", got)
+		}
+	})
+
+	t.Run("only Likes muted: the Comment notifies once, canonically", func(t *testing.T) {
+		fx, got := run(t, `{"like_on_my_post": []}`)
+		if len(got) != 1 {
+			t.Fatalf("notifications: %+v; want exactly the comment's", got)
+		}
+		r := got[0]
+		if r.verb != notifications.VerbCommentOnMyPost || r.actor != nil || r.kind != "post" || r.id != fx.postID.String() ||
+			r.actorURI != fx.senderActor || r.peer != fx.senderPeerID.String() || r.remote != "true" {
+			t.Fatalf("the comment's notification: %+v; want %s on post %s from %s via %s, no local actor", r,
+				notifications.VerbCommentOnMyPost, fx.postID, fx.senderActor, fx.senderPeerID)
+		}
+	})
 }
 
 // --- small helpers --------------------------------------------------------

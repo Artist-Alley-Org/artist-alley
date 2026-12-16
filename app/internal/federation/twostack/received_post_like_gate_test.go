@@ -89,7 +89,7 @@ func TestTwoStack_ReceivedPostLike(t *testing.T) {
 		return c.countRows(c.a, `SELECT count(*) FROM likes WHERE target_kind = 'post' AND target_id = $1 AND peer_id = $2 AND actor_uri = $3`,
 				post, peerBonA, actor),
 			c.countRows(c.a, `SELECT like_count FROM posts WHERE id = $1`, post),
-			c.countRows(c.a, `SELECT count(*) FROM notifications WHERE verb = 'post.like' AND target_id = $1`, post.String())
+			c.countRows(c.a, `SELECT count(*) FROM notifications WHERE verb = 'like_on_my_post' AND target_id = $1`, post.String())
 	}
 	wantOnA := func(t *testing.T, actor string, rows, count, notes int) {
 		t.Helper()
@@ -459,7 +459,7 @@ func TestTwoStack_ReceivedPostLike(t *testing.T) {
 		}
 		rows := c.countRows(c.a, `SELECT count(*) FROM likes WHERE target_kind = 'post' AND target_id = $1 AND peer_id = $2 AND actor_uri = $3`, fresh, peerBonA, bobURI)
 		count := c.countRows(c.a, `SELECT like_count FROM posts WHERE id = $1`, fresh)
-		notes := c.countRows(c.a, `SELECT count(*) FROM notifications WHERE verb = 'post.like' AND target_id = $1`, fresh.String())
+		notes := c.countRows(c.a, `SELECT count(*) FROM notifications WHERE verb = 'like_on_my_post' AND target_id = $1`, fresh.String())
 		if rows != 1 || count != 1 || notes != 1 {
 			t.Fatalf("A holds %d like rows, like_count %d, %d notifications for the new post; want 1, 1, 1", rows, count, notes)
 		}

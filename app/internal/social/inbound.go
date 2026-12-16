@@ -25,6 +25,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/notifications"
 )
 
 // PostTargetLookup is the minimal "who owns this post?" lookup
@@ -173,7 +175,7 @@ func (h *Handler) InsertRemoteLike(
 				"actor_peer_id": peerID.String(),
 				"is_remote":     true,
 			}
-			_ = h.notifier.Notify(ctx, authorRef, nil, "post.like", targetKind, targetID.String(), payload)
+			_ = h.notifier.Notify(ctx, authorRef, nil, notifications.VerbLikeOnMyPost, targetKind, targetID.String(), payload)
 		}
 	}
 	return inserted, nil
@@ -665,7 +667,7 @@ func (h *Handler) InsertRemoteComment(ctx context.Context, in RemoteCommentInput
 				"actor_peer_id": in.PeerID.String(),
 				"is_remote":     true,
 			}
-			_ = h.notifier.Notify(ctx, authorRef, nil, "post.comment", in.TargetKind, in.TargetID.String(), payload)
+			_ = h.notifier.Notify(ctx, authorRef, nil, notifications.VerbCommentOnMyPost, in.TargetKind, in.TargetID.String(), payload)
 		}
 	}
 	return rowID, false, nil
