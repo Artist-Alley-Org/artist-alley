@@ -1254,6 +1254,107 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /federation/received-post-contributions/comments:
+    get:
+      operationId: listOwnReceivedPostComments
+      summary: My own comments on received posts that I can still retract (#1608, proposed)
+      description: |
+        The caller's own comments on posts other studios shared here that
+        are not retracted, as `createReceivedPostComment` recorded them, so
+        the caller can retract one with `retractOwnReceivedPostComment`
+        after the post itself is gone from view (ADR 0108, "Retracting
+        one's own contribution"). This is the author's own list of
+        contributions, not access to the posts: it is answered from the
+        caller's own recorded comment activities alone, whether or not the
+        received post is still readable, its share is still live, its peer
+        is still connected or its snapshot is still held here. A comment
+        the caller made on a post of this instance is not listed.
+
+        Each item is only the opaque id of the comment's record and when it
+        was recorded. No comment text, post title, snapshot, URI, actor,
+        peer or share detail is returned, and never another user's
+        comment.
+
+        Newest first by `recorded_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own comments on received posts that are not retracted, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedPostCommentList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-post-contributions/comments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own comment records, as `listOwnReceivedPostComments` returns it. It is not a received post id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: retractOwnReceivedPostComment
+      summary: Retract one of my own comments on a received post by its record id (#1608, proposed)
+      description: |
+        Retracts the caller's own comment record `id` when it is not
+        retracted. The retraction is the federation v1 `Delete` of that
+        comment (spec v1 §7.5.5), naming the `Create` that carried it and
+        addressed to that `Create`'s recorded `to`, recorded as the
+        caller's activity in one transaction that holds the original
+        `Create`'s record. Delivery is asynchronous and not tied to this
+        answer: the outbox sends it to exactly the recipients the `Create`
+        was queued for, while each is still enabled and connected. It
+        needs no grant, no received snapshot, no readable post and no
+        `posts.comment` capability, so it works after the share has ended
+        and the post is gone from view; it adds no reader and carries no
+        content.
+
+        Uniform: every signed-in request with nothing to retract answers
+        204 with no content, whether the record was already retracted,
+        does not exist, belongs to another user or is a comment on a post
+        of this instance, and records nothing; that answer does not need a
+        configured public base URL. A retraction that matches the caller's
+        own record needs this instance's public base URL, and the
+        `Create`'s recorded identity and recipients; when they cannot
+        produce its `Delete`, nothing is recorded and the request fails.
+        Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own comment record, if it was one that was not retracted, is now retracted and its Delete recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /federation/received-assets:
     get:
       operationId: listReceivedAssets
@@ -23683,6 +23784,23 @@ components:
         items:
           type: array
           items: { $ref: "#/components/schemas/OwnReceivedPostLike" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedPostComment:
+      type: object
+      description: One of the caller's own comments on a received post that is not retracted (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, recorded_at]
+      properties:
+        id: { type: string, format: uuid, description: "The comment record's id, for `retractOwnReceivedPostComment`. Not a received post id." }
+        recorded_at: { type: string, format: date-time }
+
+    OwnReceivedPostCommentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedPostComment" }
         next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
 
     SocialUserSummary:

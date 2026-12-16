@@ -27,8 +27,10 @@ import (
 // GET /federation/received-posts/{id},
 // POST /federation/received-posts/{id}/comments and
 // GET, POST and DELETE /federation/received-posts/{id}/like, and the
-// author's own contributions: GET /federation/received-post-contributions/likes
-// and DELETE /federation/received-post-contributions/likes/{id} (#1608,
+// author's own contributions: GET /federation/received-post-contributions/likes,
+// DELETE /federation/received-post-contributions/likes/{id},
+// GET /federation/received-post-contributions/comments and
+// DELETE /federation/received-post-contributions/comments/{id} (#1608,
 // proposed). Every
 // answer, refusals included, is Cache-Control: no-store: each is decided
 // on its request, a cached refusal would hide a later regrant and a
@@ -341,6 +343,16 @@ func (r likeResponse) VisitWithdrawOwnReceivedPostLikeResponse(w http.ResponseWr
 	return r.write(w)
 }
 
+// likeResponse also writes the own-comment list and retraction: every
+// answer is no-store, an empty one has no body.
+func (r likeResponse) VisitListOwnReceivedPostCommentsResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
+func (r likeResponse) VisitRetractOwnReceivedPostCommentResponse(w http.ResponseWriter) error {
+	return r.write(w)
+}
+
 // GetReceivedPostLike answers whether the caller has a Like that is not
 // withdrawn of the post received record id is a copy of (#1608): 401
 // anonymous; otherwise, in one read-only transaction, the read rule first
@@ -540,34 +552,36 @@ func (h *Handler) withdrawLike(ctx context.Context, caller *auth.Identity, lock 
 	return nil
 }
 
-// ownLikesLimit is the default page of ListOwnReceivedPostLikes; a caller
-// may ask for 1 to listLimit.
-const ownLikesLimit = 50
+// ownContributionsLimit is the default page of the caller's own
+// contribution lists (ListOwnReceivedPostLikes, ListOwnReceivedPostComments);
+// a caller may ask for 1 to listLimit.
+const ownContributionsLimit = 50
 
-// encodeOwnLikesCursor is the position after an own Like, (liked_at, id),
-// base64url, as the received-asset list encodes its cursor.
-func encodeOwnLikesCursor(a OwnLikesAfter) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(a.LikedAt.UnixNano(), 10) + "." + a.ID.String()))
+// encodeContributionCursor is the position after an item of an own
+// contribution list, (its time, its id), base64url, as the received-asset
+// list encodes its cursor.
+func encodeContributionCursor(at time.Time, id uuid.UUID) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(at.UnixNano(), 10) + "." + id.String()))
 }
 
-func decodeOwnLikesCursor(s string) (OwnLikesAfter, error) {
+func decodeContributionCursor(s string) (time.Time, uuid.UUID, error) {
 	b, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
-		return OwnLikesAfter{}, err
+		return time.Time{}, uuid.Nil, err
 	}
 	ts, idStr, ok := strings.Cut(string(b), ".")
 	if !ok {
-		return OwnLikesAfter{}, errors.New("malformed cursor")
+		return time.Time{}, uuid.Nil, errors.New("malformed cursor")
 	}
 	n, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
-		return OwnLikesAfter{}, err
+		return time.Time{}, uuid.Nil, err
 	}
 	id, err := uuid.Parse(idStr)
 	if err != nil {
-		return OwnLikesAfter{}, err
+		return time.Time{}, uuid.Nil, err
 	}
-	return OwnLikesAfter{LikedAt: time.Unix(0, n).UTC(), ID: id}, nil
+	return time.Unix(0, n).UTC(), id, nil
 }
 
 // ListOwnReceivedPostLikes lists the caller's own Likes of received posts
@@ -582,7 +596,7 @@ func (h *Handler) ListOwnReceivedPostLikes(ctx context.Context, req openapi.List
 	if caller <= 0 {
 		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
 	}
-	limit := ownLikesLimit
+	limit := ownContributionsLimit
 	if req.Params.Limit != nil {
 		limit = *req.Params.Limit
 	}
@@ -591,11 +605,11 @@ func (h *Handler) ListOwnReceivedPostLikes(ctx context.Context, req openapi.List
 	}
 	var after *OwnLikesAfter
 	if req.Params.Cursor != nil && *req.Params.Cursor != "" {
-		a, err := decodeOwnLikesCursor(*req.Params.Cursor)
+		at, id, err := decodeContributionCursor(*req.Params.Cursor)
 		if err != nil {
 			return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "invalid cursor"}}, nil
 		}
-		after = &a
+		after = &OwnLikesAfter{LikedAt: at, ID: id}
 	}
 	var likes []OwnLike
 	err := h.readTx(ctx, func(tx pgx.Tx) error {
@@ -609,7 +623,7 @@ func (h *Handler) ListOwnReceivedPostLikes(ctx context.Context, req openapi.List
 	out := openapi.OwnReceivedPostLikeList{Items: []openapi.OwnReceivedPostLike{}}
 	for i, l := range likes {
 		if i == limit {
-			c := encodeOwnLikesCursor(OwnLikesAfter{LikedAt: likes[i-1].LikedAt, ID: likes[i-1].ID})
+			c := encodeContributionCursor(likes[i-1].LikedAt, likes[i-1].ID)
 			out.NextCursor = &c
 			break
 		}
@@ -635,6 +649,120 @@ func (h *Handler) WithdrawOwnReceivedPostLike(ctx context.Context, req openapi.W
 	if err := h.withdrawLike(ctx, caller, func(tx pgx.Tx) (ActiveLike, bool, error) {
 		return h.Service.LockOwnLike(ctx, tx, caller.UserRef, id)
 	}); err != nil {
+		return nil, err
+	}
+	return likeResponse{status: http.StatusNoContent}, nil
+}
+
+// ListOwnReceivedPostComments lists the caller's own comments on received
+// posts that are not retracted (#1608, ADR 0108's retraction surface),
+// newest first, a page at a time, as ListOwnReceivedPostLikes does: 401
+// anonymous, 400 a bad limit or cursor, then from the caller's own
+// recorded comment activities alone (OwnComments), whether or not the post
+// is still readable or its snapshot still held. Each item is the record's
+// id and when it was recorded, nothing else. No capability is needed to
+// see one's own comments.
+func (h *Handler) ListOwnReceivedPostComments(ctx context.Context, req openapi.ListOwnReceivedPostCommentsRequestObject) (openapi.ListOwnReceivedPostCommentsResponseObject, error) {
+	caller := callerRef(ctx)
+	if caller <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	limit := ownContributionsLimit
+	if req.Params.Limit != nil {
+		limit = *req.Params.Limit
+	}
+	if limit < 1 || limit > listLimit {
+		return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "limit must be 1 to 200"}}, nil
+	}
+	var after *OwnCommentsAfter
+	if req.Params.Cursor != nil && *req.Params.Cursor != "" {
+		at, id, err := decodeContributionCursor(*req.Params.Cursor)
+		if err != nil {
+			return likeResponse{http.StatusBadRequest, openapi.BadRequestJSONResponse{Error: "invalid cursor"}}, nil
+		}
+		after = &OwnCommentsAfter{RecordedAt: at, ID: id}
+	}
+	var comments []OwnComment
+	err := h.readTx(ctx, func(tx pgx.Tx) error {
+		var err error
+		comments, err = h.Service.OwnComments(ctx, tx, caller, after, limit+1)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := openapi.OwnReceivedPostCommentList{Items: []openapi.OwnReceivedPostComment{}}
+	for i, c := range comments {
+		if i == limit {
+			nc := encodeContributionCursor(comments[i-1].RecordedAt, comments[i-1].ID)
+			out.NextCursor = &nc
+			break
+		}
+		out.Items = append(out.Items, openapi.OwnReceivedPostComment{Id: c.ID, RecordedAt: c.RecordedAt})
+	}
+	return likeResponse{http.StatusOK, out}, nil
+}
+
+// errCommentUnchanged rolls a retraction transaction back before anything
+// is recorded: there was no own comment to retract.
+var errCommentUnchanged = errors.New("receivedposts: comment unchanged")
+
+// RetractOwnReceivedPostComment retracts the caller's own comment record id
+// on a received post, if it is one that is not retracted (#1608, ADR
+// 0108's retraction surface).
+//
+// The retraction is the federation v1 Delete of that comment (#1572),
+// built by the same emitter the local comment Delete uses: it names the
+// Create (create_activity_uri), is addressed to that Create's recorded
+// `to` and carries the comment's internal identity (object_local_id) and
+// local received record (target_post_id) as the Create recorded them. It
+// is recorded in one activity transaction that first locks that exact
+// Create and reads, after the lock, that it was not already retracted
+// (LockOwnComment), so concurrent retractions record one Delete. The
+// outbox sends it to exactly the recipients the Create was queued for
+// (Resolver.priorRecipients); no grant, snapshot or readable post is
+// needed, and no capability.
+//
+// 401 anonymous; otherwise 204 when there was nothing to retract (an
+// unknown id, another user's record, a comment on a local post, one
+// already retracted), which needs no public base URL. A matching record
+// needs the configured origin, and the Delete minted under it must carry
+// exactly the Create's recorded actor and comment URI: when the origin is
+// missing, the recorded metadata is malformed, or either differs, the
+// transaction rolls back with nothing marked or recorded and the request
+// fails. A handler with no activities writer or BaseURL source fails.
+func (h *Handler) RetractOwnReceivedPostComment(ctx context.Context, req openapi.RetractOwnReceivedPostCommentRequestObject) (openapi.RetractOwnReceivedPostCommentResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil || caller.UserRef <= 0 {
+		return likeResponse{http.StatusUnauthorized, unauthorized}, nil
+	}
+	if h.Activities == nil || h.BaseURL == nil {
+		return nil, errRecorderNotWired
+	}
+	base := h.BaseURL(ctx)
+	id := uuid.UUID(req.Id)
+	err := h.Activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		c, ok, err := h.Service.LockOwnComment(ctx, tx, caller.UserRef, id)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		if !ok {
+			return activities.EmissionInput{}, errCommentUnchanged
+		}
+		if base == "" {
+			return activities.EmissionInput{}, errNoBaseURL
+		}
+		em := emit.DeleteComment(emit.ActorContext{UserRef: caller.UserRef, Username: caller.Username, BaseURL: base},
+			c.CommentID, c.PostID, c.ActivityURI, c.To)
+		// The Delete names the Create by its recorded identity; one minted
+		// under another actor or comment URI (a changed origin or username)
+		// would not be that comment's, and is never invented.
+		if em.Activity.ActorURI != c.ActorURI || em.Activity.Object == nil || em.Activity.Object.URI != c.ObjectURI {
+			return activities.EmissionInput{}, errMalformedOwnComment
+		}
+		return activities.EmissionInput{Activity: em.Activity}, nil
+	})
+	if err != nil && !errors.Is(err, errCommentUnchanged) {
 		return nil, err
 	}
 	return likeResponse{status: http.StatusNoContent}, nil

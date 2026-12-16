@@ -5,8 +5,10 @@ package receivedposts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -126,4 +128,146 @@ func (s Service) AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, 
 		return CommentTarget{}, CommentsDisabled, nil
 	}
 	return CommentTarget{ReceivedID: p.id, PeerID: p.peerID, ObjectURI: p.objectURI, AuthorURI: p.author, Title: p.title}, CommentAllowed, nil
+}
+
+// ownReceivedCommentSQL selects, as activities a, caller's ($1) own
+// comments on received posts (#1608, ADR 0108's retraction surface): the
+// local Create of a comment by that exact local user that carries the
+// binding CreateReceivedPostComment records with it, the received post's
+// peer (target_peer_id), its URI on that peer (target_uri) and the local
+// received record (target_post_id), each a non-empty string. Only that
+// handler records target_peer_id on a comment Create, so a comment on a
+// local post, or another user's, is never selected. No received post,
+// snapshot, grant or peer is read: the record is found after the share
+// has ended and the snapshot is gone.
+const ownReceivedCommentSQL = `a.source = 'local' AND a.activity_type = 'Create' AND a.object_kind = 'comment'
+	   AND a.actor_user_ref = $1
+	   AND jsonb_typeof(a.payload->'target_peer_id') = 'string' AND a.payload->>'target_peer_id' <> ''
+	   AND jsonb_typeof(a.payload->'target_uri') = 'string' AND a.payload->>'target_uri' <> ''
+	   AND jsonb_typeof(a.payload->'target_post_id') = 'string' AND a.payload->>'target_post_id' <> ''`
+
+// ownCommentRetractedSQL is true when the comment Create a has been
+// retracted: its own actor recorded a local Delete of a comment naming
+// that Create (create_activity_uri), as RetractOwnReceivedPostComment
+// records it.
+const ownCommentRetractedSQL = `EXISTS (SELECT 1 FROM activities d
+	   WHERE d.source = 'local' AND d.activity_type = 'Delete' AND d.object_kind = 'comment'
+	     AND d.actor_user_ref = a.actor_user_ref AND d.payload->>'create_activity_uri' = a.activity_uri)`
+
+// OwnComment is one of a caller's comments on a received post that is not
+// retracted, as the caller's own list of contributions shows it: only the
+// local Create's id and when it was recorded, never the comment's text,
+// the post, its peer or its author.
+type OwnComment struct {
+	ID         uuid.UUID
+	RecordedAt time.Time
+}
+
+// OwnCommentsAfter is the position after which OwnComments continues: the
+// recorded time and id of the last comment of the previous page.
+type OwnCommentsAfter struct {
+	RecordedAt time.Time
+	ID         uuid.UUID
+}
+
+// OwnComments lists, inside tx, caller's own comments on received posts
+// that are not retracted, newest first by recorded time (the Create's
+// published_at) and then id, at most limit of them and only those after
+// after when it is set. Never another user's comment, and never a comment
+// on a local post.
+func (s Service) OwnComments(ctx context.Context, tx pgx.Tx, caller int64, after *OwnCommentsAfter, limit int) ([]OwnComment, error) {
+	if caller <= 0 || limit <= 0 {
+		return nil, nil
+	}
+	var at *time.Time
+	atID := uuid.Nil
+	if after != nil {
+		at, atID = &after.RecordedAt, after.ID
+	}
+	rows, err := tx.Query(ctx, `SELECT a.id, a.published_at FROM activities a
+		 WHERE `+ownReceivedCommentSQL+` AND NOT `+ownCommentRetractedSQL+`
+		   AND ($2::timestamptz IS NULL OR (a.published_at, a.id) < ($2::timestamptz, $3::uuid))
+		 ORDER BY a.published_at DESC, a.id DESC
+		 LIMIT $4`, caller, at, atID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("receivedposts: own comments: %w", err)
+	}
+	defer rows.Close()
+	var out []OwnComment
+	for rows.Next() {
+		var c OwnComment
+		if err := rows.Scan(&c.ID, &c.RecordedAt); err != nil {
+			return nil, fmt.Errorf("receivedposts: own comments: %w", err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("receivedposts: own comments: %w", err)
+	}
+	return out, nil
+}
+
+// OwnCommentCreate is a caller's comment Create on a received post that is
+// not retracted, locked by LockOwnComment, as it was recorded: what its
+// Delete must name and be addressed to.
+type OwnCommentCreate struct {
+	ActivityURI string   // the Create's id, which the Delete names
+	ActorURI    string   // the Create's actor, which the Delete must carry
+	ObjectURI   string   // the comment's local object URI
+	CommentID   string   // the comment's internal identity (object_local_id)
+	PostID      string   // the local received record it was made on (target_post_id)
+	To          []string // the Create's recorded to
+}
+
+// errMalformedOwnComment: a matching own comment Create whose recorded
+// metadata cannot produce its withdrawal. Nothing is marked or emitted.
+var errMalformedOwnComment = errors.New("receivedposts: own comment: the recorded Create cannot be withdrawn")
+
+// LockOwnComment finds, inside tx, caller's own comment Create id on a
+// received post (ownReceivedCommentSQL) and locks that exact row (FOR NO
+// KEY UPDATE, which concurrent withdrawals of it wait on). Only then, in a
+// statement of its own, it reads whether that Create was already
+// retracted, so a concurrent withdrawal that held the lock and committed
+// its Delete is seen. ok false for an unknown id, another user's record, a
+// comment on a local post or one already retracted, all alike. A matching
+// record whose metadata is missing or malformed fails closed
+// (errMalformedOwnComment): no identity is invented for it.
+func (s Service) LockOwnComment(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (OwnCommentCreate, bool, error) {
+	if caller <= 0 {
+		return OwnCommentCreate{}, false, nil
+	}
+	var c OwnCommentCreate
+	var objectURI, localID *string
+	var to []byte
+	var peer, post string
+	err := tx.QueryRow(ctx, `SELECT a.activity_uri, a.actor_uri, a.object_uri, a.object_local_id, a.to_uris,
+		       a.payload->>'target_peer_id', a.payload->>'target_post_id'
+		  FROM activities a
+		 WHERE a.id = $2 AND `+ownReceivedCommentSQL+`
+		 FOR NO KEY UPDATE`, caller, id).Scan(&c.ActivityURI, &c.ActorURI, &objectURI, &localID, &to, &peer, &post)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return OwnCommentCreate{}, false, nil
+	}
+	if err != nil {
+		return OwnCommentCreate{}, false, fmt.Errorf("receivedposts: lock own comment: %w", err)
+	}
+	var retracted bool
+	if err := tx.QueryRow(ctx, `SELECT `+ownCommentRetractedSQL+` FROM activities a WHERE a.id = $1`, id).Scan(&retracted); err != nil {
+		return OwnCommentCreate{}, false, fmt.Errorf("receivedposts: own comment retracted: %w", err)
+	}
+	if retracted {
+		return OwnCommentCreate{}, false, nil
+	}
+	if _, err := uuid.Parse(peer); err != nil || post == "" || c.ActivityURI == "" || c.ActorURI == "" ||
+		objectURI == nil || *objectURI == "" || localID == nil || *localID == "" ||
+		json.Unmarshal(to, &c.To) != nil || len(c.To) == 0 {
+		return OwnCommentCreate{}, false, errMalformedOwnComment
+	}
+	for _, r := range c.To {
+		if r == "" {
+			return OwnCommentCreate{}, false, errMalformedOwnComment
+		}
+	}
+	c.ObjectURI, c.CommentID, c.PostID = *objectURI, *localID, post
+	return c, true, nil
 }

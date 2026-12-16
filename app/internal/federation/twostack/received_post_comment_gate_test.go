@@ -17,7 +17,14 @@
 // posts.comment capability (403), an empty body (400), an unknown id
 // (404), a grant that has expired (404), a revoked grant (404, the bytes of
 // an unknown id) and a view-scope regrant (403: the post is readable, its
-// conversation is not). A snapshot that takes no comments (409) cannot be
+// conversation is not). Last, ADR 0108's retraction surface: after every
+// share of the post ended and B's snapshot of it is gone, bob lists only
+// his own comment (GET /federation/received-post-contributions/comments)
+// and retracts it by its record id (DELETE .../comments/{id}): another
+// account's request, an unknown id and a repeat are the same empty 204 and
+// record nothing; two concurrent retractions record one v1 Delete naming
+// the Create, which B sends to A alone, as the Create was, and A applies by
+// soft-deleting bob's comment. A snapshot that takes no comments (409) cannot be
 // produced here: A sends aa:post only for a post that takes comments
 // (outbox conversation.go), so that refusal is covered by the receivedposts
 // service test.
@@ -33,9 +40,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -348,6 +357,174 @@ func TestTwoStack_ReceivedPostComment(t *testing.T) {
 		}
 		if a, r := recorded(); a != 1 || r != 1 {
 			t.Fatalf("B recorded %d comment Creates with %d outbox rows in all, want 1 and 1", a, r)
+		}
+	})
+
+	// ADR 0108's retraction surface: every share of the post ends on A and
+	// B's received snapshot of it is gone; bob's comment is still his to
+	// retract.
+	t.Run("own comments: listed and retracted by record id after the share ended and the snapshot is gone", func(t *testing.T) {
+		const own = "/federation/received-post-contributions/comments"
+		var createID uuid.UUID
+		var createObject string
+		if err := c.b.pool.QueryRow(ctx, `SELECT id, object_uri FROM activities WHERE activity_uri = $1`, create).Scan(&createID, &createObject); err != nil {
+			t.Fatal(err)
+		}
+		// deletes counts B's comment Deletes by bob and plain, and their outbox rows.
+		deletes := func() (int, int) {
+			return c.countRows(c.b, `SELECT count(*) FROM activities WHERE actor_user_ref IN ($1, $2) AND activity_type = 'Delete'`, bob, plain),
+				c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+					 WHERE a.actor_user_ref IN ($1, $2) AND a.activity_type = 'Delete'`, bob, plain)
+		}
+		call := func(t *testing.T, what, token, method, path string, wantStatus int) []byte {
+			t.Helper()
+			st, raw, cc := onBAs(t, c, token, method, path, nil)
+			if st != wantStatus || cc != "no-store" {
+				t.Fatalf("%s: %d (Cache-Control %q) %s, want %d no-store", what, st, cc, raw, wantStatus)
+			}
+			return raw
+		}
+		unchanged := func(t *testing.T, what, token, method, path string, wantStatus int) []byte {
+			t.Helper()
+			d, r := deletes()
+			acts, rows := recorded()
+			raw := call(t, what, token, method, path, wantStatus)
+			if d2, r2 := deletes(); d2 != d || r2 != r {
+				t.Fatalf("%s recorded a Delete on B: %d -> %d, outbox rows %d -> %d", what, d, d2, r, r2)
+			}
+			if a2, r2 := recorded(); a2 != acts || r2 != rows {
+				t.Fatalf("%s recorded a Create on B", what)
+			}
+			return raw
+		}
+
+		// Every share of the post ends on A, through A's real API.
+		shares, err := c.a.pool.Query(ctx, `SELECT id FROM federation_shares WHERE object_kind = 'post' AND object_id = $1 AND peer_id = $2 AND revoked_at IS NULL`, post, peerBonA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var live []uuid.UUID
+		for shares.Next() {
+			var id uuid.UUID
+			if err := shares.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			live = append(live, id)
+		}
+		shares.Close()
+		if len(live) == 0 {
+			t.Fatal("fixture not established: no live share of the post on A")
+		}
+		for _, id := range live {
+			if st := c.api(c.a, http.MethodDelete, "/admin/federation/shares/"+id.String(), nil, nil); st != http.StatusNoContent {
+				t.Fatalf("revoke %s: %d", id, st)
+			}
+		}
+		eventually(t, "B ends every grant of the post", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_inbound_grants WHERE peer_id = $1 AND object_uri = $2 AND state = 'live'`,
+				peerAonB, postURI) == 0
+		})
+		// TEST-ONLY: B's received snapshot of the post is removed, standing
+		// for a snapshot that is gone. The comment's record names it only in
+		// its own payload.
+		if _, err := c.b.pool.Exec(ctx, `DELETE FROM federation_received_posts WHERE peer_id = $1 AND object_uri = $2`, peerAonB, postURI); err != nil {
+			t.Fatal(err)
+		}
+		if st, _, _ := onBAs(t, c, bobTok, http.MethodGet, "/federation/received-posts/"+received.String(), nil); st != http.StatusNotFound {
+			t.Fatalf("the gone post: %d, want 404", st)
+		}
+
+		unchanged(t, "anonymous list", "", http.MethodGet, own, http.StatusUnauthorized)
+		unchanged(t, "anonymous retraction", "", http.MethodDelete, own+"/"+createID.String(), http.StatusUnauthorized)
+		unchanged(t, "limit 0", bobTok, http.MethodGet, own+"?limit=0", http.StatusBadRequest)
+		unchanged(t, "a cursor that is not one", bobTok, http.MethodGet, own+"?cursor=not-a-cursor", http.StatusBadRequest)
+
+		// bob's list is his one comment, as only its record id and time.
+		raw := unchanged(t, "bob's list", bobTok, http.MethodGet, own, http.StatusOK)
+		var body map[string]json.RawMessage
+		var items []map[string]json.RawMessage
+		if json.Unmarshal(raw, &body) != nil || json.Unmarshal(body["items"], &items) != nil || len(body) != 1 || len(items) != 1 || len(items[0]) != 2 {
+			t.Fatalf("bob's list: %s, want one item of exactly id and recorded_at", raw)
+		}
+		var listed uuid.UUID
+		var recordedAt time.Time
+		if json.Unmarshal(items[0]["id"], &listed) != nil || json.Unmarshal(items[0]["recorded_at"], &recordedAt) != nil || listed != createID {
+			t.Fatalf("bob's list: %s, want the Create's record %s", raw, createID)
+		}
+		if raw := unchanged(t, "plain's list", plainTok, http.MethodGet, own, http.StatusOK); strings.TrimSpace(string(raw)) != `{"items":[]}` {
+			t.Fatalf("plain's list: %s", raw)
+		}
+
+		// Another account's request and an unknown id: the same empty 204, nothing recorded.
+		for _, tc := range []struct{ what, token, id string }{
+			{"plain retracting bob's comment", plainTok, createID.String()},
+			{"an unknown id", bobTok, uuid.NewString()},
+		} {
+			if raw := unchanged(t, tc.what, tc.token, http.MethodDelete, own+"/"+tc.id, http.StatusNoContent); len(raw) != 0 {
+				t.Fatalf("%s: body %q, want none", tc.what, raw)
+			}
+		}
+
+		// Two concurrent retractions by bob: both the empty 204, one Delete.
+		// (Plain requests: a goroutine must not stop the test.)
+		var wg sync.WaitGroup
+		answers := make([]string, 2)
+		for i := range answers {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				req, _ := http.NewRequest(http.MethodDelete, c.b.url+"/api/v1"+own+"/"+createID.String(), nil)
+				req.Header.Set("Authorization", "Bearer "+bobTok)
+				resp, err := (&http.Client{Transport: c.tr, Timeout: 30 * time.Second}).Do(req)
+				if err != nil {
+					answers[i] = err.Error()
+					return
+				}
+				defer resp.Body.Close()
+				raw, _ := io.ReadAll(resp.Body)
+				answers[i] = fmt.Sprintf("%d %s %q", resp.StatusCode, resp.Header.Get("Cache-Control"), raw)
+			}(i)
+		}
+		wg.Wait()
+		if want := `204 no-store ""`; answers[0] != want || answers[1] != want {
+			t.Fatalf("concurrent retractions answered %q, want two %s", answers, want)
+		}
+		if d, _ := deletes(); d != 1 {
+			t.Fatalf("B recorded %d Deletes for two concurrent retractions, want 1", d)
+		}
+		var del, object, to, named string
+		var toCount int
+		if err := c.b.pool.QueryRow(ctx, `SELECT activity_uri, object_uri, to_uris->>0, jsonb_array_length(to_uris), payload->>'create_activity_uri'
+			 FROM activities WHERE actor_user_ref = $1 AND activity_type = 'Delete' AND object_kind = 'comment'`, bob).
+			Scan(&del, &object, &to, &toCount, &named); err != nil {
+			t.Fatal(err)
+		}
+		if named != create || object != createObject || to != adminURIOnA || toCount != 1 {
+			t.Fatalf("B's Delete: names %s object %s to %s (%d); want %s, %s, %s", named, object, to, toCount, create, createObject, adminURIOnA)
+		}
+		// No wider delivery than the Create's: it went to A alone, and so does the Delete.
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1`, create); n != 1 {
+			t.Fatalf("fixture not established: the Create had %d outbox rows, want 1 (A)", n)
+		}
+		eventually(t, "B sends the Delete to A", func() bool {
+			return c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id
+				 WHERE a.activity_uri = $1 AND o.peer_id = $2 AND o.status = 'sent'`, del, peerAonB) == 1
+		})
+		if n := c.countRows(c.b, `SELECT count(*) FROM federation_outbox o JOIN activities a ON a.id = o.activity_id WHERE a.activity_uri = $1`, del); n != 1 {
+			t.Fatalf("%d outbox rows for the Delete, want 1 (A)", n)
+		}
+		if got := settledOnA(t, c, del); got != "processed" {
+			t.Fatalf("A: %s", got)
+		}
+		if n := c.countRows(c.a, `SELECT count(*) FROM comments WHERE activity_uri = $1 AND deleted_at IS NOT NULL`, create); n != 1 {
+			t.Fatalf("A has not soft-deleted bob's comment (%d)", n)
+		}
+
+		if raw := unchanged(t, "a repeated retraction", bobTok, http.MethodDelete, own+"/"+createID.String(), http.StatusNoContent); len(raw) != 0 {
+			t.Fatalf("a repeated retraction: body %q, want none", raw)
+		}
+		if raw := unchanged(t, "bob's list after the retraction", bobTok, http.MethodGet, own, http.StatusOK); strings.TrimSpace(string(raw)) != `{"items":[]}` {
+			t.Fatalf("bob's list after the retraction: %s", raw)
 		}
 	})
 }
