@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/shares"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
@@ -1091,4 +1093,126 @@ func TestDispatcher_ReceivedPostCommentEdit_GrantLossBeforeDispatchQueuesNothing
 	del := record("Delete", `{"object_type": "Note", "create_activity_uri": "`+create+`"}`)
 	drain("the retraction")
 	queued("the retraction after the grant ended (needs no grant)", del)
+}
+
+// A Like of a received asset (#1608: object kind asset, bound by its
+// emitter to the record's peer) goes to that peer only under a direct
+// asset grant of exactly that URI from that peer covering the liker, and
+// only to a canonical actor of that peer's origin (the record's verified
+// announcing actor, its `to`). A collection grant whose recorded
+// membership lists the asset, or a grant of another kind with the same
+// URI, does not substitute, and an invalid or other-origin recipient
+// queues nothing, never a peer-wide delivery. A post's Like is decided as
+// before under the same grants: the collection membership and the
+// same-URI grant still cover it, and its recipient rule is unchanged.
+func TestResolver_LikeRecipient_ReceivedAssetNeedsADirectAssetGrant(t *testing.T) {
+	r, pool, _, _, ref := newResolverFixture(t, false)
+	withReceivedGrants(r, pool)
+	ctx := context.Background()
+	host := "https://asset-likes-" + randHex(4) + ".example"
+	seedPeer := func(instanceURL string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+			    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+			 VALUES ($1, 'Asset Peer', '', 'connected', 'plaintext', TRUE, 'connected', $2)
+			 RETURNING id`, instanceURL, ref).Scan(&id); err != nil {
+			t.Fatalf("seed peer %s: %v", instanceURL, err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, id) })
+		return id
+	}
+	peerA := seedPeer(host)
+	peerB := seedPeer(host + "/") // another row of the same origin
+	owner := host + "/users/alice"
+	liker := localActorURI(t, pool, ref)
+	asset := host + "/assets/" + uuid.NewString()
+	collection := host + "/collections/" + uuid.NewString()
+	// grant records a live, peer-wide view grant from peer of object, of kind.
+	grant := func(peer uuid.UUID, kind, object string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, $4, $5, 'view', 'live') RETURNING id`,
+			peer, object+"#grant-"+randHex(6), owner, kind, object).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", kind, err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	resolve := func(kind, recipient string, bound uuid.UUID) outbox.Result {
+		t.Helper()
+		got, err := r.Resolve(ctx, outbox.Input{
+			Verb: string(federation.ActivityLike), TargetKind: kind,
+			TargetURI: asset, TargetPeerID: bound, RecipientActor: recipient,
+			AuthorRef: ref, AuthorURI: liker,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	skipped := func(label string, got outbox.Result, want outbox.SkippedReason) {
+		t.Helper()
+		if got.Skipped != want || len(got.Recipients) != 0 {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want %q with none", label, got.Skipped, got.Recipients, want)
+		}
+	}
+	only := func(label string, got outbox.Result, peer uuid.UUID, target string) {
+		t.Helper()
+		if got.Skipped != "" || len(got.Recipients) != 1 || got.Recipients[0].PeerID != peer || got.Recipients[0].TargetUserURL != target {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want only peer %s to %q", label, got.Skipped, got.Recipients, peer, target)
+		}
+	}
+
+	skipped("asset, no grant", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+
+	// A collection grant whose recorded membership lists the asset.
+	grant(peerA, "collection", collection)
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_inbound_memberships (peer_id, container_uri, member_uri) VALUES ($1, $2, $3)`,
+		peerA, collection, asset); err != nil {
+		t.Fatal(err)
+	}
+	skipped("asset, collection membership only", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+	only("post kind, collection membership (unchanged)", resolve("post", owner, peerA), peerA, owner)
+
+	// A grant of another kind naming the same URI.
+	post := grant(peerA, "post", asset)
+	skipped("asset, a post grant of the same URI", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+	only("post kind, its own grant (unchanged)", resolve("post", owner, peerA), peerA, owner)
+	if _, err := pool.Exec(ctx, `DELETE FROM federation_inbound_grants WHERE id = $1`, post); err != nil {
+		t.Fatal(err)
+	}
+
+	// The direct asset grant.
+	direct := grant(peerA, "asset", asset)
+	only("asset, direct asset grant", resolve("asset", owner, peerA), peerA, owner)
+	// The asset queue and the receiver's recording use one recipient rule
+	// (receivedassets.RecipientOK): the queue addresses exactly the actors
+	// recording accepts, and nobody else.
+	for _, actor := range []string{owner, host + "/users/bob", host + "/users/alice/", host + "/actors/alice",
+		host + "/users/alice?x=1", host + "/users/alice#key", host + "/users", "http://" + strings.TrimPrefix(host, "https://") + "/users/alice",
+		"https://elsewhere-" + randHex(4) + ".example/users/alice", ""} {
+		got := resolve("asset", actor, peerA)
+		if receivedassets.RecipientOK(actor, host) {
+			only("asset, a recipient recording accepts: "+actor, got, peerA, actor)
+		} else {
+			skipped("asset, a recipient recording refuses: "+actor, got, outbox.SkippedRecipientSetEmpty)
+		}
+	}
+	skipped("asset, bound to another peer of the same origin", resolve("asset", owner, peerB), outbox.SkippedNoReceivedGrant)
+	skipped("asset, recipient of another origin", resolve("asset", "https://elsewhere-"+randHex(4)+".example/users/alice", peerA), outbox.SkippedRecipientSetEmpty)
+	skipped("asset, recipient not a canonical actor", resolve("asset", host+"/assets/"+uuid.NewString(), peerA), outbox.SkippedRecipientSetEmpty)
+	skipped("asset, no recipient", resolve("asset", "", peerA), outbox.SkippedRecipientSetEmpty)
+	only("post kind, recipient of another origin (unchanged: peer-wide)", resolve("post", "https://elsewhere-"+randHex(4)+".example/users/alice", peerA), peerA, "")
+
+	// The direct grant ended: nothing again.
+	if _, err := pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, direct); err != nil {
+		t.Fatal(err)
+	}
+	skipped("asset, the direct grant ended", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
 }

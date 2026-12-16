@@ -904,6 +904,19 @@ type FederationReceivedAssetFile struct {
 	DisplayValidatedBy *string
 }
 
+// #1608: a local user's Like of a received asset, by the peer and the asset's URI on its origin (never a received record id), with the Like's activity id and recipient kept for its Undo. At most one not withdrawn per user, peer and asset. The user's own state only: never a count or the owner's ledger.
+type FederationReceivedAssetLike struct {
+	ID              pgtype.UUID
+	ActorUserRef    int64
+	PeerID          pgtype.UUID
+	OriginAssetUri  string
+	RecipientUri    string
+	LikeActivityUri string
+	LikedAt         pgtype.Timestamptz
+	WithdrawnAt     pgtype.Timestamptz
+	UndoActivityUri *string
+}
+
 // The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance's recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.
 type FederationReceivedAssetMetadatum struct {
 	RevisionID               pgtype.UUID

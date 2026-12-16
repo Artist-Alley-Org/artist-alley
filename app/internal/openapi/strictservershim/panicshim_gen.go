@@ -1310,6 +1310,21 @@ func (*PanicShim) GetReceivedAsset(context.Context, openapi.GetReceivedAssetRequ
 	panic("PanicShim: GetReceivedAsset called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// UnlikeReceivedAsset panics by default; test shims override.
+func (*PanicShim) UnlikeReceivedAsset(context.Context, openapi.UnlikeReceivedAssetRequestObject) (openapi.UnlikeReceivedAssetResponseObject, error) {
+	panic("PanicShim: UnlikeReceivedAsset called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetReceivedAssetLike panics by default; test shims override.
+func (*PanicShim) GetReceivedAssetLike(context.Context, openapi.GetReceivedAssetLikeRequestObject) (openapi.GetReceivedAssetLikeResponseObject, error) {
+	panic("PanicShim: GetReceivedAssetLike called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// LikeReceivedAsset panics by default; test shims override.
+func (*PanicShim) LikeReceivedAsset(context.Context, openapi.LikeReceivedAssetRequestObject) (openapi.LikeReceivedAssetResponseObject, error) {
+	panic("PanicShim: LikeReceivedAsset called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // GetReceivedAssetManifest panics by default; test shims override.
 func (*PanicShim) GetReceivedAssetManifest(context.Context, openapi.GetReceivedAssetManifestRequestObject) (openapi.GetReceivedAssetManifestResponseObject, error) {
 	panic("PanicShim: GetReceivedAssetManifest called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
@@ -32,8 +33,13 @@ type Handler struct {
 	Storage *storage.Service
 	// SiteBaseURL is this instance's configured site base URL (sysconfig
 	// site.base_url), read per request; the manifest's ids are built on
-	// it, never on the request (manifest.go).
+	// it, never on the request (manifest.go). A caller's Like and its Undo
+	// (#1608, like.go) are minted under it too.
 	SiteBaseURL func(context.Context) string
+	// Activities records a caller's Like of a received asset, or its Undo,
+	// in the transaction that authorises it (the writer every social
+	// handler uses). A Like is refused (500) while it is unset.
+	Activities *activities.Writer
 }
 
 // callerRef is the signed-in caller's user ref, or 0 for an anonymous or

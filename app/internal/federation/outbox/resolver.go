@@ -322,11 +322,13 @@ type Querier interface {
 
 // ReceivedGrantLookup reports whether this instance holds, from peerID,
 // a live grant covering actorURI (a local user) on objectURI at minScope
-// or above: a peer-wide grant, or one bound to that user. A refusal is
-// (false, nil); an error is a lookup failure, which never authorises.
-// Boot wires it to inboundgrants.Store.Allows with minScope as the
-// query's MinScope.
-type ReceivedGrantLookup func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope) (bool, error)
+// or above: a peer-wide grant, or one bound to that user. directKind, when
+// set, admits only a grant of exactly that kind naming objectURI itself
+// (#1608: a received asset's Like); "" keeps the lookup as it was. A
+// refusal is (false, nil); an error is a lookup failure, which never
+// authorises. Boot wires it to inboundgrants.Store.Allows with minScope
+// as the query's MinScope and directKind as its DirectKind.
+type ReceivedGrantLookup func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope, directKind federation.ShareObjectKind) (bool, error)
 
 // SetReceivedGrants installs the received-grant check for Likes of
 // another instance's objects (#1611, view scope) and for comments bound
@@ -784,7 +786,7 @@ func (r *Resolver) boundCommentPeer(ctx context.Context, in Input) (enc string, 
 	if r.receivedGrant == nil {
 		return "", SkippedNoReceivedGrant, nil
 	}
-	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment)
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment, "")
 	if err != nil {
 		return "", "", fmt.Errorf("resolve comment recipient: received grant: %w", err)
 	}
@@ -841,6 +843,16 @@ func (r *Resolver) boundCommentEditRecipients(ctx context.Context, in Input) (Re
 // The owner re-authorises the Like against its own shares on receipt
 // (#1570); this check keeps a Like from being sent where no grant says
 // the object was shared, so nothing about a private object leaves.
+//
+// A Like of a received asset (#1608: object kind asset) is held to the
+// received-asset read rule: the grant must be a direct asset grant of that
+// URI (no collection membership, no grant of another kind with the same
+// URI), and its recipient, the `to` its emitter took from the record's
+// verified announcing actor, must be a canonical actor of that peer's
+// origin as federation.LocalUsername reads one, the same rule the
+// receiver applied when it recorded the Like (receivedassets.RecipientOK).
+// Without one it is not sent at all, never to the peer as a whole. Every
+// other Like is decided as before.
 func (r *Resolver) likeRecipient(ctx context.Context, in Input) (Result, error) {
 	origin := federation.OriginOf(in.TargetURI)
 	if origin == "" || in.TargetPeerID == (uuid.UUID{}) {
@@ -859,7 +871,17 @@ func (r *Resolver) likeRecipient(ctx context.Context, in Input) (Result, error) 
 	if !usable || federation.OriginOf(instanceURL) != origin || r.receivedGrant == nil {
 		return Result{Skipped: SkippedNoReceivedGrant}, nil
 	}
-	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeView)
+	asset := in.TargetKind == string(federation.ShareObjectKindAsset)
+	if asset {
+		if _, ok := federation.LocalUsername(in.RecipientActor, origin); !ok {
+			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		}
+	}
+	var directKind federation.ShareObjectKind
+	if asset {
+		directKind = federation.ShareObjectKindAsset
+	}
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeView, directKind)
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve like recipient: received grant: %w", err)
 	}

@@ -1694,7 +1694,11 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// audience at /federation/received-assets (and the "Received" account
 	// page), never as a local asset; the original only under a grant that
 	// carries the original-file permission (receivedassets rule.go).
-	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg)}
+	// #1608: a signed-in user's Like of a received asset, and its
+	// withdrawal, is recorded by the activities writer and sent to the
+	// record's own peer.
+	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg),
+		Activities: s.activities}
 	// #1608 (proposed conversation-1, not advertised): received post
 	// snapshots and their conversation, each bound to its exact grant,
 	// read only under that live grant. A signed-in user's comment on one,
@@ -2235,11 +2239,12 @@ func newOutboxDispatcher(pool *pgxpool.Pool, cacheReg *cache.Registry, peers *pe
 	// #1611: a Like of another instance's object is sent only under a
 	// live grant received from its owner covering the liking user at view
 	// scope; #1608: a comment bound to a received post's peer only under
-	// one covering the commenting user at comment scope. nil grants (a
-	// caller without the record) refuses every such Like and comment.
+	// one covering the commenting user at comment scope; #1608: a received
+	// asset's Like only under a direct asset grant (directKind). nil grants
+	// (a caller without the record) refuses every such Like and comment.
 	if grants != nil {
-		resolver.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope) (bool, error) {
-			_, err := grants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope})
+		resolver.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope, directKind federation.ShareObjectKind) (bool, error) {
+			_, err := grants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope, DirectKind: directKind})
 			switch {
 			case err == nil:
 				return true, nil
@@ -3640,6 +3645,20 @@ func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceive
 
 func (s *apiServer) DownloadReceivedAssetOriginal(ctx context.Context, req openapi.DownloadReceivedAssetOriginalRequestObject) (openapi.DownloadReceivedAssetOriginalResponseObject, error) {
 	return s.receivedAssets.DownloadReceivedAssetOriginal(ctx, req)
+}
+
+// #1608: the caller's own Like of a received asset, its state and its
+// withdrawal (receivedassets like.go).
+func (s *apiServer) GetReceivedAssetLike(ctx context.Context, req openapi.GetReceivedAssetLikeRequestObject) (openapi.GetReceivedAssetLikeResponseObject, error) {
+	return s.receivedAssets.GetReceivedAssetLike(ctx, req)
+}
+
+func (s *apiServer) LikeReceivedAsset(ctx context.Context, req openapi.LikeReceivedAssetRequestObject) (openapi.LikeReceivedAssetResponseObject, error) {
+	return s.receivedAssets.LikeReceivedAsset(ctx, req)
+}
+
+func (s *apiServer) UnlikeReceivedAsset(ctx context.Context, req openapi.UnlikeReceivedAssetRequestObject) (openapi.UnlikeReceivedAssetResponseObject, error) {
+	return s.receivedAssets.UnlikeReceivedAsset(ctx, req)
 }
 
 // #1575: a received version's IIIF manifest, under the viewing rule

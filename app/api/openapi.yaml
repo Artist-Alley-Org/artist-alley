@@ -1597,6 +1597,145 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
 
+  /federation/received-assets/{id}/like:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getReceivedAssetLike
+      summary: Whether I have an authored Like of a received asset (#1608, proposed)
+      description: |
+        The caller's own authored Like state for the asset this received
+        record is a version of, as `likeReceivedAsset` and
+        `unlikeReceivedAsset` keep it: `liked` is true while the caller has
+        a Like of that asset (by its peer and its URI on its origin,
+        through any received version of it) that is not withdrawn. It is
+        the caller's state only: it never says whether anyone else likes
+        the asset, and it is not a count or the owning studio's view.
+
+        Answered from one read under the rule of `getReceivedAsset`: the
+        record must be viewable by the caller now (complete, public tier,
+        its peer enabled and connected, a live direct grant of the asset
+        covering the caller) before the Like state is read; otherwise the
+        same 404, also for a withdrawn record or an earlier version a later
+        one replaced. Needs no capability beyond being signed in. Every
+        answer, refusals included, is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The caller's own authored Like state for the asset.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PostLikeState" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: likeReceivedAsset
+      summary: Like a received asset; the Like goes to the asset's own studio (#1608, proposed)
+      description: |
+        The caller likes an asset another studio shared here. The Like is
+        recorded as the caller's activity, a federation v1 `Like` (spec v1
+        §7.5.6) whose `object` is the asset's own URI on its origin and
+        whose `to` is the verified actor of the received record's
+        announcement (the reference sender announces as the asset's
+        owner), bound to the peer the record came from. In the same
+        transaction this studio keeps the caller's own authored Like state,
+        private to this studio and keyed by that peer and that URI. That
+        state is never a local Like, never counted here and never the
+        owning studio's count.
+
+        Delivery is asynchronous and not tied to this answer: the outbox
+        addresses it to that peer alone, and only while that peer is
+        enabled, connected and the asset's origin, a live direct grant of
+        the asset from it still covers the caller, and the recipient is an
+        actor of that origin. That studio decides, from its own shares,
+        whether it accepts it.
+
+        Everything that names the Like's target is taken from the received
+        record and the session, never from the request.
+
+        Decided in one transaction that holds the peer, every grant of the
+        asset received from that peer and the received record, and
+        records the Like only when, at that point, the record is viewable
+        under the rule of `getReceivedAsset` (any scope, `view` included),
+        a covering grant has not expired by the database clock, and the
+        record, its announcing actor and the peer share one origin;
+        otherwise the same 404 as `getReceivedAsset` (a withdrawn record
+        included).
+
+        Idempotent: while the caller's earlier Like of the same asset (by
+        the same peer and URI, through this or any other received version
+        of it) is not withdrawn, the answer is 204 and nothing new is
+        recorded. A Like after a withdrawal is a new Like with a new id.
+
+        Requires the `posts.like` capability (Base default), as a Like of
+        a received post does; `system.admin` also passes that check and no
+        other. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: The caller's authored Like of the asset is durably recorded on this studio (by this request or an earlier one) and is not withdrawn. Delivery to the owning studio is asynchronous; this answer does not say whether it has been sent or accepted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: unlikeReceivedAsset
+      summary: Withdraw my Like of a received asset (#1608, proposed)
+      description: |
+        When this received record (in any state: complete, superseded or
+        withdrawn) is a version of an asset (by its peer and its URI on
+        its origin) for which the caller has an authored Like that is not
+        withdrawn, withdraws that Like. The withdrawal is the federation
+        v1 `Undo` of that Like (spec v1 §7.5.4), naming the Like's id and
+        addressed to the recipient the Like was addressed to, recorded as
+        the caller's activity in the transaction that marks the Like
+        withdrawn. Delivery is asynchronous: the outbox sends it to
+        exactly the recipients the Like was queued for, while each is
+        still enabled and connected; no grant is needed, so a Like can be
+        withdrawn after the share has ended or the record was withdrawn.
+
+        Uniform: every signed-in request answers 204 with no content,
+        whether or not a matching Like was found, so the answer says
+        nothing about the record or about any earlier Like. When there is
+        no matching Like that is not withdrawn, nothing is recorded. Only
+        the caller's own Like is ever affected. Needs no capability
+        beyond being signed in. Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; a matching authored Like of the caller's that was not withdrawn, if there was one, is now withdrawn and its Undo recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /federation/received-assets/{id}/original:
     parameters:
       - name: id

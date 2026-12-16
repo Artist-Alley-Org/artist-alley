@@ -836,8 +836,8 @@ const dispatcherTestBase = "https://outbox-test.example"
 // installs in internal/http).
 func withReceivedGrants(r *outbox.Resolver, pool *pgxpool.Pool) {
 	store := inboundgrants.New(pool, func(context.Context) string { return dispatcherTestBase }, nil, nil)
-	r.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope) (bool, error) {
-		_, err := store.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope})
+	r.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope, directKind federation.ShareObjectKind) (bool, error) {
+		_, err := store.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope, DirectKind: directKind})
 		if errors.Is(err, inboundgrants.ErrNoGrant) {
 			return false, nil
 		}
