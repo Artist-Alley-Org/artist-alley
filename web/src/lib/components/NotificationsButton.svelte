@@ -134,6 +134,12 @@
       // #881 — both request surfaces live here: the owner's decision
       // queue and the requester's own list.
       void goto('/account/requests');
+    } else if (n.target_kind === 'received_post' && n.target_id) {
+      // #1608: a comment on a post another studio shared with you. The
+      // notice holds only the local received post's id; its page decides
+      // again what this account may read (a share that ended answers "not
+      // available" there).
+      void goto(`/account/received-posts/${n.target_id}`);
     } else if (n.target_kind === 'comment' && n.target_id) {
       // Comments don't have a dedicated route yet — fall through to
       // notifications page where the renderer at least shows the

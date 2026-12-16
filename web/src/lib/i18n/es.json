@@ -25,7 +25,14 @@
     "system": "Configuración del sistema",
     "system_log": "Registro del sistema"
   },
+  "notifications": {
+    "verb_received_post_comment": "Nuevo comentario en una publicación compartida contigo"
+  },
   "account": {
+    "preferences": {
+      "notif_event_received_post_comment": "Comentarios en publicaciones que otros estudios compartieron contigo",
+      "notif_in_app_only": "Solo en la aplicación"
+    },
     "title": "Cuenta",
     "received": {
       "search_label": "Buscar recursos recibidos",

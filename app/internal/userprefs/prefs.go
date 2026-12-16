@@ -464,10 +464,9 @@ const (
 	// #875 — someone granted you access to one of their posts.
 	EventPostSharedWithMe = "post_shared_with_me"
 	// #1608: a comment or a reply from another instance on a post it shared
-	// with you alone (conversation-1). In-app only; it is resolved by
-	// ChannelsInTx in the apply transaction. Not yet in KnownEventTypes:
-	// its settings toggle and label arrive with the notification UI, so
-	// until then it takes its system default (in_app).
+	// with you alone (conversation-1). In-app only (InAppOnlyEventTypes):
+	// it is resolved by ChannelsInTx in the receiver's apply transaction,
+	// and its writer sends no email and queues no digest.
 	EventReceivedPostComment = "received_post_comment"
 
 	// Phase 1.17.L — resource access requests.
@@ -507,11 +506,27 @@ var KnownEventTypes = []string{
 	EventDirectMessageReceived,
 	EventBroadcastReceived,
 	EventPostSharedWithMe,
+	EventReceivedPostComment,
 	EventResourceRequestReceived,
 	EventResourceRequestApproved,
 	EventResourceRequestDenied,
 	EventLicenseExpiringSoon,
 	EventLicenseExpired,
+}
+
+// InAppOnlyEventTypes are the events delivered in the app only: their
+// writer sends no email and queues no digest row (#1608, the received
+// conversation notice). ValidatePreferences refuses any channel but in_app
+// and any email cadence for them, so a saved preference never claims a
+// delivery that does not exist; their system default is in_app, and an
+// explicit empty list mutes them.
+var InAppOnlyEventTypes = []string{
+	EventReceivedPostComment,
+}
+
+// IsInAppOnly is whether event is one of InAppOnlyEventTypes.
+func IsInAppOnly(event string) bool {
+	return inSet(event, InAppOnlyEventTypes)
 }
 
 // KnownChannels is the canonical set for the channel-list values.
@@ -594,6 +609,9 @@ func ValidatePreferences(p Preferences) error {
 			if !knownCh[ch] {
 				return fmt.Errorf("unknown channel %q for event %q", ch, event)
 			}
+			if ch != ChannelInApp && IsInAppOnly(event) {
+				return fmt.Errorf("event %q is delivered in-app only; channel %q is not available for it", event, ch)
+			}
 			if seen[ch] {
 				return fmt.Errorf("duplicate channel %q for event %q", ch, event)
 			}
@@ -607,6 +625,9 @@ func ValidatePreferences(p Preferences) error {
 	for event, cad := range p.EmailCadence {
 		if !known[event] {
 			return fmt.Errorf("unknown event type %q in email_cadence", event)
+		}
+		if IsInAppOnly(event) {
+			return fmt.Errorf("event %q is delivered in-app only and takes no email cadence", event)
 		}
 		if !knownCad[cad] {
 			return fmt.Errorf("unknown email cadence %q for event %q", cad, event)

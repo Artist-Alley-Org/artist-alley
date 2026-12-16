@@ -293,7 +293,14 @@
   "demo": {
     "banner": "Démo en lecture seule. Vos modifications ne seront pas enregistrées."
   },
+  "notifications": {
+    "verb_received_post_comment": "Nouveau commentaire sur une publication partagée avec vous"
+  },
   "account": {
+    "preferences": {
+      "notif_event_received_post_comment": "Commentaires sur des publications que d'autres studios ont partagées avec vous",
+      "notif_in_app_only": "Dans l'application uniquement"
+    },
     "received": {
       "search_label": "Rechercher dans les ressources reçues",
       "search_placeholder": "Nom de fichier ou titre",

@@ -59,8 +59,9 @@ const (
 	// the receiver's apply transaction (ReceivedPostCommentInTx), in-app
 	// only, at most once per logical comment and user; its target is the
 	// local received post and its payload is empty. The preference catalog
-	// holds the matching userprefs.EventReceivedPostComment; its settings
-	// toggle arrives with the notification UI.
+	// holds the matching userprefs.EventReceivedPostComment, in-app only
+	// (userprefs.InAppOnlyEventTypes): its settings offer the in-app toggle
+	// alone.
 	VerbReceivedPostComment = "received_post_comment" // emitter: receivedposts.Service.ApplyComment
 
 	// System-generated (actor NULL); already-shipped emitters call

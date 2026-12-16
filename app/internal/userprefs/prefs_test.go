@@ -300,3 +300,51 @@ func TestSanitized_KeepsEverythingServable(t *testing.T) {
 		t.Errorf("servable selections must survive sanitizing: %+v became %+v", in, got)
 	}
 }
+
+// #1608: the received conversation notice is in the catalog, so its
+// in-app toggle can mute it, and it is in-app only: its writer sends no
+// email and queues no digest, so validation refuses the email channel and
+// an email cadence for it rather than store a preference that claims a
+// delivery that does not exist. Its default is in_app, an explicit empty
+// list mutes it, and every other event keeps email and its cadences.
+func TestReceivedPostComment_InAppOnlyInTheCatalog(t *testing.T) {
+	if !inSet(EventReceivedPostComment, KnownEventTypes) {
+		t.Fatal("received_post_comment is not in KnownEventTypes")
+	}
+	if !IsInAppOnly(EventReceivedPostComment) {
+		t.Fatal("received_post_comment is not in-app only")
+	}
+	for _, ev := range KnownEventTypes {
+		if ev != EventReceivedPostComment && IsInAppOnly(ev) {
+			t.Fatalf("%s is in-app only; only received_post_comment should be", ev)
+		}
+	}
+	if got := SystemDefaultChannels(EventReceivedPostComment); len(got) != 1 || got[0] != ChannelInApp {
+		t.Fatalf("default channels %v, want [in_app]", got)
+	}
+	for _, chs := range [][]string{{ChannelInApp}, {}} {
+		if err := ValidatePreferences(Preferences{NotificationChannels: NotificationChannels{EventReceivedPostComment: chs}}); err != nil {
+			t.Fatalf("channels %v refused: %v", chs, err)
+		}
+	}
+	muted := Preferences{NotificationChannels: NotificationChannels{EventReceivedPostComment: {}}}
+	if got := muted.ChannelsFor(EventReceivedPostComment); len(got) != 0 {
+		t.Fatalf("an explicit empty list resolves to %v, want a mute", got)
+	}
+	for _, chs := range [][]string{{ChannelEmail}, {ChannelInApp, ChannelEmail}} {
+		if err := ValidatePreferences(Preferences{NotificationChannels: NotificationChannels{EventReceivedPostComment: chs}}); err == nil {
+			t.Fatalf("channels %v for the in-app-only event were accepted", chs)
+		}
+	}
+	for _, cad := range KnownCadences {
+		if err := ValidatePreferences(Preferences{EmailCadence: EmailCadences{EventReceivedPostComment: cad}}); err == nil {
+			t.Fatalf("email cadence %q for the in-app-only event was accepted", cad)
+		}
+	}
+	if err := ValidatePreferences(Preferences{
+		NotificationChannels: NotificationChannels{EventMentionOfMe: {ChannelInApp, ChannelEmail}},
+		EmailCadence:         EmailCadences{EventMentionOfMe: CadenceDaily},
+	}); err != nil {
+		t.Fatalf("email for another event refused: %v", err)
+	}
+}
