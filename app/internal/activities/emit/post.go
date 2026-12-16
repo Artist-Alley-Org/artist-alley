@@ -121,6 +121,27 @@ func UpdatePost(actor ActorContext, post PostRef, visibility PostVisibility, rev
 	return em
 }
 
+// NamedPostRevision builds the revision of one named (user-bound)
+// association of the post (#1608, spec v1 §16.8): the UpdatePost record
+// of the same edit, with its own id, that also holds route (the peer, the
+// share row and its aa:Share id, federation.PostRevisionRouteKey) and its
+// share_id, so it is resolved to exactly that peer and named recipient.
+// ok is false when the edit captured no revision: nothing is recorded.
+func NamedPostRevision(actor ActorContext, post PostRef, visibility PostVisibility, revision *PostRevision,
+	route federation.PostRetractionRoute) (Emission, bool) {
+	em := UpdatePost(actor, post, visibility, revision)
+	if _, ok := em.Activity.Payload[federation.PostRevisionCaptureKey]; !ok {
+		return Emission{}, false
+	}
+	em.Activity.Payload[federation.PostRevisionRouteKey] = map[string]any{
+		"peer_id":  route.PeerID,
+		"share_id": route.ShareID,
+		"audience": route.Audience,
+	}
+	em.Activity.Payload["share_id"] = route.ShareID
+	return em, true
+}
+
 // postRevisionCapture shapes a revision as the aa:post snapshot of
 // objectURI by actorURI, public, its updated time never before its
 // published time (as the bootstrap snapshot), and checks it against the

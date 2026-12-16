@@ -4189,6 +4189,148 @@ COMMENT ON COLUMN public.federation_inbox.verified_signing_key IS 'Pinned Ed2551
 
 
 --
+-- Name: federation_inbox_conversation_claims; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_conversation_claims (
+    inbox_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    envelope_json jsonb NOT NULL,
+    http_sig_key text NOT NULL,
+    verified_key_lifetime bigint NOT NULL,
+    verified_signing_key bytea NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    reject_reason text,
+    dispatch_attempts integer DEFAULT 0 NOT NULL,
+    last_attempt_at timestamp with time zone,
+    last_error text DEFAULT ''::text NOT NULL,
+    processed_at timestamp with time zone,
+    wait_reason text,
+    waiting_for text,
+    wait_not_before timestamp with time zone,
+    wait_expires_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbox_conversation_claims_pkey PRIMARY KEY (inbox_id, grant_activity_uri),
+    CONSTRAINT federation_inbox_conversation_claims_receipt_fkey FOREIGN KEY (inbox_id, grant_activity_uri) REFERENCES public.federation_inbox_conversation_receipts(inbox_id, grant_activity_uri) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_conversation_claims_envelope_check CHECK (((jsonb_typeof(envelope_json) = 'object'::text) AND ((COALESCE(((jsonb_typeof((envelope_json -> 'aa:audience'::text)) = 'string'::text) AND ((envelope_json ->> 'aa:audience'::text) = grant_activity_uri)), false) AND (NOT (envelope_json ? 'encryption'::text)) AND (NOT (envelope_json ? 'encrypted'::text))) OR (COALESCE((jsonb_typeof((envelope_json -> 'encryption'::text)) = 'object'::text), false) AND (NOT (envelope_json ? 'aa:audience'::text)) AND (NOT (envelope_json ? 'encrypted'::text)))))),
+    CONSTRAINT federation_inbox_conversation_claims_verified_key_check CHECK (((verified_key_lifetime >= 1) AND (octet_length(verified_signing_key) = 32))),
+    CONSTRAINT federation_inbox_conversation_claims_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'rejected'::text, 'failed'::text]))),
+    CONSTRAINT federation_inbox_conversation_claims_outcome_check CHECK ((((status = 'processed'::text) = (processed_at IS NOT NULL)) AND ((reject_reason IS NULL) OR (status = 'rejected'::text)) AND (dispatch_attempts >= 0))),
+    CONSTRAINT federation_inbox_conversation_claims_wait_check CHECK ((((wait_reason IS NULL) = (waiting_for IS NULL)) AND ((wait_reason IS NULL) = (wait_not_before IS NULL)) AND ((wait_reason IS NULL) = (wait_expires_at IS NULL)) AND ((wait_reason IS NULL) OR ((status = 'pending'::text) AND (wait_reason = ANY (ARRAY['awaiting_grant'::text, 'awaiting_post'::text, 'awaiting_parent'::text, 'awaiting_original'::text])) AND (wait_not_before <= wait_expires_at) AND (wait_expires_at > received_at) AND (wait_expires_at <= (received_at + '24:00:00'::interval))))))
+);
+
+
+--
+-- Name: federation_inbox_conversation_claims_pending_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbox_conversation_claims_pending_idx ON public.federation_inbox_conversation_claims USING btree (received_at) WHERE (status = 'pending'::text);
+
+
+--
+-- Name: federation_inbox_conversation_claims_waiting_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbox_conversation_claims_waiting_idx ON public.federation_inbox_conversation_claims USING btree (waiting_for) WHERE (wait_reason IS NOT NULL);
+
+
+--
+-- Name: federation_inbox_conversation_claims_wait_grant_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbox_conversation_claims_wait_grant_idx ON public.federation_inbox_conversation_claims USING btree (grant_activity_uri) WHERE (wait_reason IS NOT NULL);
+
+
+--
+-- Name: TABLE federation_inbox_conversation_claims; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_conversation_claims IS 'conversation-1 receiver (#1608, spec v1 §16.8 Repeated id): a second authenticated claim of a stored conversation activity under one more exact grant, stored at receipt and applied by the dispatcher, owned by that delivery''s receipt (00125), with its own verified envelope as received (plaintext, or sealed to the account its receipt names), dispatch outcome and bounded wait. The first claim stays the inbox row.';
+
+
+--
+-- Name: federation_inbox_conversation_identities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_conversation_identities (
+    inbox_id uuid NOT NULL,
+    kind text NOT NULL,
+    logical_digest text NOT NULL,
+    first_grant_activity_uri text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbox_conversation_identities_pkey PRIMARY KEY (inbox_id),
+    CONSTRAINT federation_inbox_conversation_identities_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_conversation_identities_kind_check CHECK ((kind = ANY (ARRAY['comment'::text, 'comment_edit'::text, 'comment_retraction'::text, 'like'::text, 'like_undo'::text]))),
+    CONSTRAINT federation_inbox_conversation_identities_digest_check CHECK ((logical_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_inbox_conversation_identities_grant_check CHECK ((first_grant_activity_uri ~ '^https://'::text))
+);
+
+
+--
+-- Name: TABLE federation_inbox_conversation_identities; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_conversation_identities IS 'conversation-1 receiver (#1608, spec v1 §16.8): the authenticated logical identity of a stored sealed conversation comment (its logical digest and the grant of its first delivery), written once with the inbox row. It keeps no recipient and no content and outlives the account the first delivery was sealed to, so a claim of another named grant is compared with it.';
+
+
+--
+-- Name: federation_inbox_conversation_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_conversation_receipts (
+    inbox_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    logical_digest text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    recipient_user_ref bigint,
+    CONSTRAINT federation_inbox_conversation_receipts_pkey PRIMARY KEY (inbox_id, grant_activity_uri),
+    CONSTRAINT federation_inbox_conversation_receipts_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_conversation_receipts_grant_check CHECK ((grant_activity_uri ~ '^https://'::text)),
+    CONSTRAINT federation_inbox_conversation_receipts_digest_check CHECK ((logical_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_inbox_conversation_receipts_recipient_user_ref_fkey FOREIGN KEY (recipient_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_inbox_conversation_receipts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_conversation_receipts IS 'conversation-1 receiver (#1608, spec v1 §16.8): the authenticated receipt of a stored conversation activity under one exact grant (its aa:audience), with its logical digest and, for a sealed delivery, the local account it was opened for (NULL: plaintext), written once with the inbox row or with a secondary claim and read by the repeated-id comparison. No content is kept here.';
+
+
+--
+-- Name: federation_inbox_sealed_post_evidence; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_sealed_post_evidence (
+    inbox_id uuid NOT NULL,
+    kind text NOT NULL,
+    logical_digest text NOT NULL,
+    audience_activity_uri text,
+    recipient_user_ref bigint NOT NULL,
+    share_has_snapshot boolean,
+    snapshot_author_uri text,
+    share_scope text,
+    share_target_user_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbox_sealed_post_evidence_pkey PRIMARY KEY (inbox_id),
+    CONSTRAINT federation_inbox_sealed_post_evidence_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_sealed_post_evidence_recipient_user_ref_fkey FOREIGN KEY (recipient_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_sealed_post_evidence_kind_check CHECK ((kind = ANY (ARRAY['share'::text, 'revision'::text, 'retraction'::text, 'comment'::text, 'comment_edit'::text, 'comment_retraction'::text, 'like'::text, 'like_undo'::text]))),
+    CONSTRAINT federation_inbox_sealed_post_evidence_digest_check CHECK ((logical_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_inbox_sealed_post_evidence_shape_check CHECK ((((kind = 'share'::text) AND (audience_activity_uri IS NULL) AND (share_has_snapshot IS NOT NULL) AND (share_has_snapshot = (snapshot_author_uri IS NOT NULL)) AND (share_scope IS NOT NULL)) OR ((kind <> 'share'::text) AND (audience_activity_uri IS NOT NULL) AND (share_has_snapshot IS NULL) AND (snapshot_author_uri IS NULL) AND (share_scope IS NULL) AND (share_target_user_uri IS NULL))))
+);
+
+
+--
+-- Name: TABLE federation_inbox_sealed_post_evidence; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_sealed_post_evidence IS 'conversation-1 receiver (#1608, spec v1 §16.8): the derived facts of a sealed aa:Share of a post, revision or retraction of a post, opened and admitted at receipt: its logical digest, audience, the local account it was opened for and, for a share, its snapshot author and route. The inbox row keeps the sealed envelope as received; no content is kept here.';
+
+
+--
 -- Name: federation_metadata_work; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4232,6 +4374,7 @@ CREATE TABLE public.federation_outbox (
     was_encrypted boolean DEFAULT false NOT NULL,
     sensitivity text,
     refused_reason text,
+    conversation_share_id uuid,
     CONSTRAINT federation_outbox_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'sent'::text, 'failed'::text, 'cancelled'::text, 'refused'::text])))
 );
 
@@ -4248,6 +4391,13 @@ COMMENT ON TABLE public.federation_outbox IS 'Per-recipient outbound queue. Deri
 --
 
 COMMENT ON COLUMN public.federation_outbox.was_encrypted IS 'Phase 1.22.I-e: TRUE when the dispatcher took the encryption branch for this row (peer.Capabilities.SupportsE2E + recipient key cached). FALSE for the legacy 1.22.D plaintext path. The wire envelope is the source of truth; this column is an observability mirror for scenario 09 + the admin federation surface.';
+
+
+--
+-- Name: COLUMN federation_outbox.conversation_share_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_outbox.conversation_share_id IS 'conversation-1 sender (#1608, spec v1 §16.8): the exact share a conversation row is queued under, with its route (federation_conversation_deliveries.outbox_id). NULL for every other row, which keeps the one-row dedup per (activity, peer[, target_user_url]).';
 
 
 --
@@ -4700,8 +4850,11 @@ CREATE TABLE public.federation_conversation_deliveries (
     audience_activity_uri text NOT NULL,
     parent_activity_uri text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT federation_conversation_deliveries_pkey PRIMARY KEY (activity_id, peer_id),
+    outbox_id uuid,
+    CONSTRAINT federation_conversation_deliveries_pkey PRIMARY KEY (activity_id, peer_id, share_id),
+    CONSTRAINT federation_conversation_deliveries_outbox_id_key UNIQUE (outbox_id),
     CONSTRAINT federation_conversation_deliveries_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_outbox_id_fkey FOREIGN KEY (outbox_id) REFERENCES public.federation_outbox(id) ON DELETE SET NULL,
     CONSTRAINT federation_conversation_deliveries_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
     CONSTRAINT federation_conversation_deliveries_share_id_fkey FOREIGN KEY (share_id) REFERENCES public.federation_shares(id) ON DELETE CASCADE,
     CONSTRAINT federation_conversation_deliveries_audience_check CHECK ((audience_activity_uri ~ '^https://'::text))
@@ -4713,6 +4866,13 @@ CREATE TABLE public.federation_conversation_deliveries (
 --
 
 COMMENT ON TABLE public.federation_conversation_deliveries IS 'conversation-1 sender (#1608, spec v1 §16.8): the exact share, and its aa:Share id (aa:audience), one queued conversation activity is sent under to one peer.';
+
+
+--
+-- Name: COLUMN federation_conversation_deliveries.outbox_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_conversation_deliveries.outbox_id IS 'conversation-1 sender (#1608): the one outbox row this route belongs to. NULL only for a route 00124 could not link to a row; the delivery worker then reads it by activity and peer, as before.';
 
 
 --
@@ -4829,7 +4989,7 @@ COMMENT ON COLUMN public.federation_received_posts.retracted_activity_uri IS 'co
 
 CREATE TABLE public.federation_received_post_comments (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
-    received_post_id uuid NOT NULL,
+    received_post_id uuid,
     peer_id uuid NOT NULL,
     activity_uri text NOT NULL,
     grant_activity_uri text NOT NULL,
@@ -4848,7 +5008,7 @@ CREATE TABLE public.federation_received_post_comments (
     deleted_activity_uri text,
     CONSTRAINT federation_received_post_comments_pkey PRIMARY KEY (id),
     CONSTRAINT federation_received_post_comments_activity_key UNIQUE (peer_id, activity_uri),
-    CONSTRAINT federation_received_post_comments_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_post_comments_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE SET NULL,
     CONSTRAINT federation_received_post_comments_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_post_comments_parent_check CHECK (((parent_activity_uri IS NULL) OR (parent_activity_uri <> activity_uri))),
     CONSTRAINT federation_received_post_comments_published_check CHECK (((published_seconds IS NULL) = (published_nanos IS NULL))),
@@ -4982,7 +5142,7 @@ COMMENT ON TABLE public.federation_received_post_retractions IS 'conversation-1 
 
 CREATE TABLE public.federation_received_conversation_likes (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
-    received_post_id uuid NOT NULL,
+    received_post_id uuid,
     peer_id uuid NOT NULL,
     activity_uri text NOT NULL,
     grant_activity_uri text NOT NULL,
@@ -4993,7 +5153,7 @@ CREATE TABLE public.federation_received_conversation_likes (
     undo_activity_uri text,
     CONSTRAINT federation_received_conversation_likes_pkey PRIMARY KEY (id),
     CONSTRAINT federation_received_conversation_likes_activity_key UNIQUE (peer_id, activity_uri),
-    CONSTRAINT federation_received_conversation_likes_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_likes_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE SET NULL,
     CONSTRAINT federation_received_conversation_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
     CONSTRAINT federation_received_conversation_likes_undone_check CHECK (((undone_at IS NULL) = (undo_activity_uri IS NULL)))
 );
@@ -5004,6 +5164,13 @@ CREATE TABLE public.federation_received_conversation_likes (
 --
 
 CREATE INDEX federation_received_conversation_likes_post_idx ON public.federation_received_conversation_likes USING btree (received_post_id) WHERE (undone_at IS NULL);
+
+
+--
+-- Name: federation_received_conv_likes_post_ref_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conv_likes_post_ref_idx ON public.federation_received_conversation_likes USING btree (received_post_id);
 
 
 --
@@ -5082,6 +5249,74 @@ COMMENT ON TABLE public.federation_conversation_waits IS 'conversation-1 receive
 --
 
 CREATE INDEX federation_inbound_grants_successor_idx ON public.federation_inbound_grants USING btree (peer_id, supersedes_activity_uri) WHERE (supersedes_activity_uri IS NOT NULL);
+
+
+--
+-- Name: federation_received_comment_associations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_comment_associations (
+    comment_id uuid NOT NULL,
+    received_post_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    content text NOT NULL,
+    revision_published_seconds bigint,
+    revision_published_nanos integer,
+    revision_activity_uri text,
+    deleted_at timestamp with time zone,
+    deleted_activity_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_comment_associations_pkey PRIMARY KEY (comment_id, received_post_id),
+    CONSTRAINT federation_received_comment_associations_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES public.federation_received_post_comments(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_comment_associations_received_post_id_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_comment_associations_deleted_check CHECK (((deleted_at IS NULL) = (deleted_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_comment_assoc_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_comment_assoc_post_idx ON public.federation_received_comment_associations USING btree (received_post_id, grant_activity_uri);
+
+
+--
+-- Name: TABLE federation_received_comment_associations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_comment_associations IS 'conversation-1 receiver (#1608, spec v1 §16.8): a received comment associated with the received post (one grant''s record) it was applied under, with what that grant shows: the latest edit admitted under it and its retraction.';
+
+
+--
+-- Name: federation_received_conversation_like_associations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_like_associations (
+    like_id uuid NOT NULL,
+    received_post_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    undone_at timestamp with time zone,
+    undo_activity_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_conversation_like_associations_pkey PRIMARY KEY (like_id, received_post_id),
+    CONSTRAINT federation_received_conversation_like_associations_like_id_fkey FOREIGN KEY (like_id) REFERENCES public.federation_received_conversation_likes(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conv_like_assoc_post_id_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_like_associations_undone_check CHECK (((undone_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_conv_like_assoc_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conv_like_assoc_post_idx ON public.federation_received_conversation_like_associations USING btree (received_post_id, grant_activity_uri);
+
+
+--
+-- Name: TABLE federation_received_conversation_like_associations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_like_associations IS 'conversation-1 receiver (#1608, spec v1 §16.8): a received conversation Like associated with the received post (one grant''s record) it was applied under, and that grant''s Undo.';
 
 
 --
@@ -8789,14 +9024,21 @@ CREATE INDEX federation_outbox_by_peer_idx ON public.federation_outbox USING btr
 -- Name: federation_outbox_dedup_broadcast_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX federation_outbox_dedup_broadcast_idx ON public.federation_outbox USING btree (activity_id, peer_id) WHERE (target_user_url IS NULL);
+CREATE UNIQUE INDEX federation_outbox_dedup_broadcast_idx ON public.federation_outbox USING btree (activity_id, peer_id) WHERE ((target_user_url IS NULL) AND (conversation_share_id IS NULL));
+
+
+--
+-- Name: federation_outbox_dedup_conversation_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_outbox_dedup_conversation_idx ON public.federation_outbox USING btree (activity_id, peer_id, conversation_share_id) WHERE (conversation_share_id IS NOT NULL);
 
 
 --
 -- Name: federation_outbox_dedup_targeted_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX federation_outbox_dedup_targeted_idx ON public.federation_outbox USING btree (activity_id, peer_id, target_user_url) WHERE (target_user_url IS NOT NULL);
+CREATE UNIQUE INDEX federation_outbox_dedup_targeted_idx ON public.federation_outbox USING btree (activity_id, peer_id, target_user_url) WHERE ((target_user_url IS NOT NULL) AND (conversation_share_id IS NULL));
 
 
 --

@@ -341,12 +341,12 @@ func TestConversationLike_UndoFollowsItsLikeOnly(t *testing.T) {
 func TestConversationLike_OwnerDirectedLikeUnchanged(t *testing.T) {
 	f := newRetrFx(t)
 	payload := []byte(`{"post_title":"x","target_uri":"https://other.example/posts/` + uuid.NewString() + `","target_peer_id":"` + uuid.NewString() + `"}`)
-	got, err := conversationMembersFor(f)(context.Background(), uuid.New(), uuid.New(), federation.ActivityLike, "post", "https://other.example/posts/x", payload)
+	got, err := conversationMembersFor(f)(context.Background(), uuid.New(), uuid.New(), uuid.UUID{}, "", federation.ActivityLike, "post", "https://other.example/posts/x", payload)
 	if err != nil || string(got) != string(payload) {
 		t.Fatalf("the owner-directed Like changed: %s %v", got, err)
 	}
 	local := []byte(`{"post_title":"x","like_id":"` + uuid.NewString() + `"}`)
-	if _, err := conversationMembersFor(f)(context.Background(), uuid.New(), uuid.New(), federation.ActivityLike, "post", postURI(uuid.New()), local); err == nil {
+	if _, err := conversationMembersFor(f)(context.Background(), uuid.New(), uuid.New(), uuid.UUID{}, "", federation.ActivityLike, "post", postURI(uuid.New()), local); err == nil {
 		t.Fatal("a Like of a post of this instance with no route was built")
 	}
 }
@@ -547,8 +547,8 @@ func TestConversationLike_MissingAudienceIsNeverSent(t *testing.T) {
 	f.grant(f.ref, f.name, post, p, "comment")
 	f.deliver()
 	src := conversationMembersFor(f)
-	f.worker.SetConversationMembers(func(ctx context.Context, activityID, peerID uuid.UUID, typ federation.ActivityType, kind, object string, payload []byte) ([]byte, error) {
-		out, err := src(ctx, activityID, peerID, typ, kind, object, payload)
+	f.worker.SetConversationMembers(func(ctx context.Context, activityID, peerID, outboxID uuid.UUID, recipient string, typ federation.ActivityType, kind, object string, payload []byte) ([]byte, error) {
+		out, err := src(ctx, activityID, peerID, outboxID, recipient, typ, kind, object, payload)
 		if err != nil || typ != federation.ActivityLike {
 			return out, err
 		}

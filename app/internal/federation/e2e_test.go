@@ -287,8 +287,8 @@ func TestFederation_EndToEnd_ProductionDefaults_SubSecond(t *testing.T) {
 	if _, err := aGrants.Allows(ctx, inboundgrants.Query{PeerID: bPeerID, ActorURI: likerURI, ObjectURI: postURI}); err != nil {
 		t.Fatalf("A's received grant does not cover the Like: %v", err)
 	}
-	receivedGrant := func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string) (bool, error) {
-		_, err := aGrants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI})
+	receivedGrant := func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope) (bool, error) {
+		_, err := aGrants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope})
 		switch {
 		case err == nil:
 			return true, nil

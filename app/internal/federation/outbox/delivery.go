@@ -269,7 +269,16 @@ func (w *Worker) SetAssetMetadataUpdateMembers(f AssetMetadataUpdateMembersFunc)
 // ConversationMembersFunc returns a delivery's payload with its
 // conversation-1 members (#1608), or unchanged. Boot wires
 // ConversationSource.Members.
-type ConversationMembersFunc func(ctx context.Context, activityID, peerID uuid.UUID, t federation.ActivityType, objectKind, objectURI string, payload []byte) ([]byte, error)
+//
+// recipientActor is the outbox row's own recipient (its target_user_url,
+// "" for the peer as a whole), passed by buildEnvelope for single and
+// batch delivery alike: a named (user-bound) post record is built only for
+// the exact recipient of the association it is sent under (#1608).
+//
+// outboxID is that row's id, so a conversation-1 route is read for exactly
+// the row it is linked to (#1608, 00124): one activity may be queued to
+// one peer under several shares.
+type ConversationMembersFunc func(ctx context.Context, activityID, peerID, outboxID uuid.UUID, recipientActor string, t federation.ActivityType, objectKind, objectURI string, payload []byte) ([]byte, error)
 
 // SetConversationMembers wires the conversation-1 member source (#1608).
 func (w *Worker) SetConversationMembers(f ConversationMembersFunc) { w.conversationMembers = f }
@@ -553,19 +562,42 @@ func (w *Worker) releaseAnnouncements(ctx context.Context, sentRows []pgtype.UUI
 //
 // Caps at 50 envelopes per batch per spec §10.4; if peerRows
 // has more than 50 we split into multiple batched POSTs.
+//
+// #1608 (00124): one activity may have several rows to one peer (one per
+// conversation share). The receiver answers a batch per activity id, so
+// two rows of one activity never share a request: each is acknowledged by
+// its own result (batchChunks).
 func (w *Worker) deliverBatched(ctx context.Context, peerRows []FederationOutbox, sentRows *[]pgtype.UUID) (sent, failed, deferred int) {
 	const batchCap = 50
-	for start := 0; start < len(peerRows); start += batchCap {
-		end := start + batchCap
-		if end > len(peerRows) {
-			end = len(peerRows)
-		}
-		s, f, d := w.deliverOneBatch(ctx, peerRows[start:end], sentRows)
+	for _, chunk := range batchChunks(peerRows, batchCap) {
+		s, f, d := w.deliverOneBatch(ctx, chunk, sentRows)
 		sent += s
 		failed += f
 		deferred += d
 	}
 	return sent, failed, deferred
+}
+
+// batchChunks splits one peer's rows, in their queue order, into batches
+// of at most limit rows in which no activity id repeats: a row whose
+// activity is already in the current batch, or a full batch, starts the
+// next one.
+func batchChunks(rows []FederationOutbox, limit int) [][]FederationOutbox {
+	var out [][]FederationOutbox
+	var cur []FederationOutbox
+	seen := map[[16]byte]bool{}
+	for _, row := range rows {
+		if len(cur) == limit || seen[row.ActivityID.Bytes] {
+			out = append(out, cur)
+			cur, seen = nil, map[[16]byte]bool{}
+		}
+		cur = append(cur, row)
+		seen[row.ActivityID.Bytes] = true
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
 }
 
 // deliverOneBatch POSTs a single batch of up to 50 outbox rows
@@ -1259,8 +1291,34 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	// with no check of the post (§16.8): when the post no longer resolves
 	// it keeps the tier recorded on its row, like an asset withdrawal.
 	routedRetraction := false
+	// #1608: a comment Create, or its edit (Update) or retraction (Delete),
+	// or a conversation Like of the post or its Undo, queued under a named
+	// share (its row's share, or the route linked to the row, names a user)
+	// is sealed to that user or not sent: tryEncryptFor never takes its
+	// plaintext path for it, whatever the post's tier. Read for this row
+	// only; every other delivery keeps the tier policy unchanged.
+	sealRequired := false
+	conversationVerb := false
+	switch federation.ActivityType(activityType) {
+	case federation.ActivityCreate, federation.ActivityUpdate, federation.ActivityDelete:
+		conversationVerb = kind == "comment"
+	case federation.ActivityLike:
+		conversationVerb = kind == "post"
+	case federation.ActivityUndo:
+		conversationVerb = kind == "activity"
+	}
+	if conversationVerb {
+		named, err := w.namedConversationRoute(ctx, outboxID)
+		if err != nil {
+			return nil, false, err
+		}
+		if named && (w.conversationMembers == nil || recipientActorURI == "") {
+			return nil, false, fmt.Errorf("%w: a named conversation delivery needs its conversation members and its own recipient", federation.ErrNotFederated)
+		}
+		sealRequired = named
+	}
 	if w.conversationMembers != nil {
-		p, err := w.conversationMembers(ctx, activityID, peerID, federation.ActivityType(activityType), kind, env.Object, payload)
+		p, err := w.conversationMembers(ctx, activityID, peerID, outboxID, recipientActorURI, federation.ActivityType(activityType), kind, env.Object, payload)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1374,7 +1432,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	projected := carriesSnapshot(env)
 	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal || routedRetraction, tierKind, tierID)
 	if err := w.tryEncryptFor(ctx, env, outboxID, peerID, recipientActorURI,
-		tier, encKeyVersion, encKeyPrivateEnc); err != nil {
+		tier, sealRequired, encKeyVersion, encKeyPrivateEnc); err != nil {
 		return nil, false, err
 	}
 	// #1526: sign the FINAL envelope for this recipient, after any
@@ -1399,6 +1457,26 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		}
 	}
 	return env, projected, nil
+}
+
+// namedConversationRoute reports whether the delivery row outboxID (a
+// comment's Create, Update or Delete, or a Like of a post or its Undo) was
+// queued under a named share (#1608): the share the row names
+// (conversation_share_id) or the share of the route linked to it names a
+// user. A row of no share, or a zero id, is not.
+func (w *Worker) namedConversationRoute(ctx context.Context, outboxID uuid.UUID) (bool, error) {
+	if outboxID == (uuid.UUID{}) {
+		return false, nil
+	}
+	var named bool
+	err := w.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_outbox o
+		  JOIN federation_shares s ON s.id = o.conversation_share_id
+		     OR s.id IN (SELECT d.share_id FROM federation_conversation_deliveries d WHERE d.outbox_id = o.id)
+		 WHERE o.id = $1 AND s.target_user_url IS NOT NULL)`, outboxID).Scan(&named)
+	if err != nil {
+		return false, fmt.Errorf("named comment route: %w", err)
+	}
+	return named, nil
 }
 
 // signEnvelope signs env with the emitting actor's Ed25519 key under
@@ -1546,6 +1624,15 @@ func (w *Worker) effectiveSensitivity(ctx context.Context, stamped *string, with
 //     the stricter of the tier
 //     stamped at dispatch and the
 //     object's current tier (#1525).
+//   - sealRequired:             a named comment Create, its
+//     Update or Delete, or a named
+//     Like or Undo (#1608,
+//     namedConversationRoute): sealed to
+//     its user or refused, as a tier
+//     that requires encryption is,
+//     whatever tier; the tier itself,
+//     recorded and audited, is not
+//     changed.
 //   - senderKeyVersion +
 //     senderPrivateEnc          — buildEnvelope's JOIN against
 //     federation_user_keys; wrapped
@@ -1577,9 +1664,12 @@ func (w *Worker) tryEncryptFor(
 	outboxID, peerID uuid.UUID,
 	recipientActorURI string,
 	tier Sensitivity,
+	sealRequired bool,
 	senderKeyVersion pgtype.Int4,
 	senderPrivateEnc []byte,
 ) error {
+	// required: this delivery is never sent in plaintext.
+	required := RequiresEncryption(tier) || sealRequired
 	// Probe the encryption inputs without paying for the unwrap
 	// + seal yet. Both probes are cheap (one in-memory bool
 	// lookup + one cache hit / miss).
@@ -1611,7 +1701,7 @@ func (w *Worker) tryEncryptFor(
 			// rows the upcoming MarkOutboxRefused + emission.refused
 			// audit will carry the full diagnosis. Skipping the
 			// extra row keeps the audit feed signal-clean.
-			if !RequiresEncryption(tier) && w.audit != nil {
+			if !required && w.audit != nil {
 				w.audit.FederationEmissionSkippedForPeer(ctx,
 					peerID.String(),
 					"recipient_key_unfetchable",
@@ -1621,8 +1711,12 @@ func (w *Worker) tryEncryptFor(
 		}
 	}
 
-	// Path decision is now a pure function over the probed state.
+	// Path decision is now a pure function over the probed state. A
+	// delivery that must be sealed has no plaintext path.
 	path := ChoosePathFor(tier, peerCan, keyAvailable)
+	if sealRequired && path == EmissionPlaintext {
+		path = EmissionRefused
+	}
 
 	// refuse marks + audits + signals the caller. Terminal: no
 	// POST, no retry. The status='refused' transition routes the
@@ -1654,7 +1748,7 @@ func (w *Worker) tryEncryptFor(
 	// plaintext to a peer we only chose because it could decrypt
 	// (#1525).
 	sealFailed := func() error {
-		if RequiresEncryption(tier) {
+		if required {
 			return refuse()
 		}
 		return nil

@@ -260,6 +260,41 @@ func ParsePostRetractionRoute(payload []byte) (PostRetractionRoute, bool) {
 	return r, true
 }
 
+// PostRevisionRouteKey is the local record key of a revision of a post
+// sent under one named (user-bound) association (#1608, §16.8): an edit
+// that captures a revision records the peer-wide revision as before and,
+// beside it, one more Update per live named share of the post whose
+// snapshot was delivered, or may have been, under it, each with its own id
+// and this route (the peer, the share row and that share's aa:Share id).
+// The same record names the share (share_id), so the dispatcher resolves
+// exactly that share's peer and named recipient. Like PostRetractionKey it
+// is never projected: the delivery worker builds aa:audience from the
+// route the dispatcher wrote, after checking it is this one.
+const PostRevisionRouteKey = "post_revision_route"
+
+// ParsePostRevisionRoute returns the named route a post Update's local
+// record holds (PostRevisionRouteKey), and ok when it names a peer and a
+// share by uuid and an absolute https aa:Share id, and the record's
+// share_id names the same share. A record without one is a peer-wide
+// revision (or no revision).
+func ParsePostRevisionRoute(payload []byte) (PostRetractionRoute, bool) {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return PostRetractionRoute{}, false
+	}
+	raw, ok := local[PostRevisionRouteKey]
+	if !ok {
+		return PostRetractionRoute{}, false
+	}
+	var r PostRetractionRoute
+	var shareID string
+	if json.Unmarshal(raw, &r) != nil || !uuidRE.MatchString(r.PeerID) || !uuidRE.MatchString(r.ShareID) || !absoluteHTTPS(r.Audience) ||
+		json.Unmarshal(local["share_id"], &shareID) != nil || shareID != r.ShareID {
+		return PostRetractionRoute{}, false
+	}
+	return r, true
+}
+
 var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // validateConversationShare checks aa:post on an aa:Share (§16.8): the

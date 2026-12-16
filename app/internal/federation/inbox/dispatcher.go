@@ -393,16 +393,10 @@ func drainInboxWake(ch chan struct{}) {
 // tests can drive deterministically.
 func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed int) {
 	rows, err := d.pool.ListPendingInbox(ctx, d.cfg.BatchSize)
-	if err != nil {
-		if d.logger != nil {
-			d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.list.error",
-				slog.String("err", err.Error()),
-			)
-		}
-		return 0, 0, 0
-	}
-	if len(rows) == 0 {
-		return 0, 0, 0
+	if err != nil && d.logger != nil {
+		d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.list.error",
+			slog.String("err", err.Error()),
+		)
 	}
 	for i := range rows {
 		row := rows[i]
@@ -417,6 +411,11 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed i
 			// waiting for a dependency: not a failure, not progress
 		}
 	}
+	// #1608: then a bounded batch of stored secondary conversation claims,
+	// each on its own state (conversation_claim_runtime.go), also when
+	// there is no primary work; the primary batch always goes first.
+	p, r, f := d.runConversationClaims(ctx)
+	processed, rejected, failed = processed+p, rejected+r, failed+f
 	if d.logger != nil && (processed+rejected+failed) > 0 {
 		d.logger.LogAttrs(ctx, slog.LevelInfo, "inbox.dispatcher.tick",
 			slog.Int("processed", processed),
@@ -542,13 +541,15 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	// indifferent to whether this envelope started encrypted.
 	var wasEncrypted bool
 	var decryptedWithKeyVersion *int32
+	var openedFor int64
 	if env.Encryption != nil {
 		wasEncrypted = true
-		decryptedVer, ok := d.tryDecryptInbound(ctx, row, env, peerID)
+		decryptedVer, recipientRef, ok := d.tryDecryptInbound(ctx, row, env, peerID)
 		if !ok {
 			return OutcomeRejected
 		}
 		decryptedWithKeyVersion = &decryptedVer
+		openedFor = recipientRef
 	}
 
 	// Invoke the handler.
@@ -573,7 +574,24 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 		return OutcomeRejected
 	}
 
-	outcome, reason, correlationID, err := handler(ctx, env, peerID, peer.InstanceURL, row)
+	// #1608: a successful authenticated open is passed on explicitly. The
+	// handler's row says it arrived sealed (the column itself is written
+	// only when the row is marked processed), and a sealed conversation
+	// post record is decided against the evidence its receipt stored
+	// (sealedPostAtDispatch) before any handler applies it.
+	var (
+		outcome       DispatchOutcome
+		reason        federation.InboxStatus
+		correlationID uuid.UUID
+	)
+	decided := false
+	if wasEncrypted {
+		row.WasEncrypted = true
+		decided, outcome, reason, err = d.sealedPostAtDispatch(ctx, row, env, peerID, openedFor)
+	}
+	if !decided {
+		outcome, reason, correlationID, err = handler(ctx, env, peerID, peer.InstanceURL, row)
+	}
 	switch outcome {
 	case OutcomeProcessed:
 		corr := pgtype.UUID{}
@@ -665,9 +683,10 @@ func localRecipientUsername(base, keyID string) (string, bool) {
 
 // tryDecryptInbound runs the stage-4 decrypt branch. On success,
 // repopulates env.Extra with the decrypted JSON object + returns
-// (decryptedWithKeyVersion, true). On failure, marks the row
-// rejected with reject_reason=decrypt_failed + fires the
-// federation.inbox.decrypt_failed audit + returns (0, false).
+// (decryptedWithKeyVersion, the recipient account ref it was opened
+// for, true). On failure, marks the row rejected with
+// reject_reason=decrypt_failed + fires the
+// federation.inbox.decrypt_failed audit + returns (0, 0, false).
 //
 // # Why this method, not a sequence inlined in dispatchOne
 //
@@ -701,182 +720,46 @@ func (d *Dispatcher) tryDecryptInbound(
 	row FederationInbox,
 	env *federation.Envelope,
 	peerID uuid.UUID,
-) (decryptedWithKeyVersion int32, ok bool) {
+) (decryptedWithKeyVersion int32, recipientRef int64, ok bool) {
 	block := env.Encryption
 
-	// Pre-flight: the dispatcher must be wired with both
-	// resolvers. Boot wires both in production; an encrypted
-	// envelope landing on a dispatcher that hasn't been wired is
-	// either misconfiguration OR a test-fixture omission. Reject
-	// loudly so the operator notices.
-	if d.recipientUserRef == nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"dispatcher missing recipient user-ref resolver")
-		return 0, false
-	}
-	if d.senderEncKey == nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"sender_key_missing", 0,
-			"dispatcher missing sender enc-key lookup")
-		return 0, false
-	}
-	if d.rawPool == nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"dispatcher missing raw pool for receiver-key walk")
-		return 0, false
-	}
-
-	// The local base URL is part of the preflight: without it there is
-	// no canonical recipient key id to compare with.
-	base := ""
-	if d.localBaseURL != nil {
-		base = strings.TrimRight(d.localBaseURL(ctx), "/")
-	}
-	if base == "" {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"local base URL unavailable")
-		return 0, false
-	}
-
-	// 1. Select the local recipient key (ADR 0105 O5b, #1581). The
-	// sealed block's recipient_key_id nominates one candidate local key
-	// and is accepted only when it is literally this instance's
-	// canonical encryption key id for a username (localRecipientUsername):
-	// no normalization, and no fallback to the envelope's to or cc
-	// addressing, which is never read for this. A missing, empty or
-	// other value is refused before any identity or key lookup. A
-	// well-formed id is resolved by one exact username lookup; an
-	// account that does not exist is refused before any encryption-key
-	// lookup. Selecting the key, and opening with it below, conveys no
-	// authorization: the handler's peer, actor, object and grant checks
-	// decide what the activity may do, exactly as for a plaintext
-	// envelope. The same rule applies to every encrypted row that
-	// reaches this step, queued before or after this change. Reasons and
-	// row text are fixed and carry no submitted identifier; the stored
-	// envelope is left as it is.
-	username, ok := localRecipientUsername(base, block.RecipientKeyID)
-	if !ok {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_key_id_mismatch", 0,
-			"recipient key id mismatch")
-		return 0, false
-	}
-	recipientRef, err := d.recipientUserRef(ctx, username)
-	if err != nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"local recipient not resolved")
-		return 0, false
-	}
-
-	// The sealed block must name the envelope actor's own encryption
-	// key id, exactly (ADR 0105 O5a, #1581): the actor URI followed by
-	// "#encryption-key", compared as literal strings with no
-	// normalization or fallback. An empty or other value is refused
-	// before the sender key is looked up, so nothing is fetched or
-	// decrypted for it. This is a consistency check on the stored
-	// envelope only: it applies to every encrypted row that reaches
-	// this step, with or without a stored verified key pair, and a
-	// match grants no trust and does not mark the row verified. The
-	// reason and row text are fixed and carry no key id; the stored
-	// envelope is left as it is.
-	if block.SenderKeyID != env.Actor+encryptionKeyIDSuffix {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"sender_key_id_mismatch", 0,
-			"sender key id mismatch")
-		return 0, false
-	}
-
-	// 2. Resolve the sender's encryption public key. Cache hit
-	// via the I-c remote-actor cache is the common case.
-	senderPub, senderVersion, err := d.senderEncKey(ctx, env.Actor)
-	if err != nil || len(senderPub) == 0 {
-		reason := "sender_key_missing"
-		errStr := "sender key lookup failed"
-		if err != nil {
-			errStr = "sender key lookup: " + err.Error()
-		}
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			reason, 0, errStr)
-		return 0, false
-	}
-	// The single cached sender key is eligible only for the exact
-	// sender_key_version the envelope declares (#1581). Any other
-	// declared version, older (in flight across a sender rotation) or
-	// newer (a rotation this receiver has not learned yet), is not
-	// available here: no other version is tried and nothing is
-	// fetched. The reason and row text are fixed, so neither the
-	// cached version nor any lookup detail is disclosed.
-	if senderVersion < 1 || senderVersion != block.SenderKeyVersion {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"sender_key_version_unavailable", 0,
-			"sender key version unavailable")
-		return 0, false
-	}
-
-	// 3. Open with exactly the recipient key version the envelope
-	// names (#1581): the recipient's current key, or a retained key
-	// still inside its grace window. No other version is tried.
-	result, err := DecryptForUser(ctx, d.rawPool, recipientRef,
-		block.RecipientKeyVersion,
-		senderPub, []byte(block.Nonce), []byte(block.Ciphertext))
-	if err != nil {
-		reason := "no_key_worked"
-		lastErr := "decrypt: " + err.Error()
-		switch {
-		case errors.Is(err, ErrNoReceiverKey):
-			reason = "no_keys_walked"
-		case errors.Is(err, ErrRecipientKeyVersionUnavailable):
-			reason = "recipient_key_version_unavailable"
-		case errors.Is(err, ErrSenderKeyMissing):
-			reason = "sender_key_missing"
-		case errors.Is(err, federation.ErrEncryptionDecryptFailed):
-			reason = "no_key_worked"
-		default:
-			// A key lookup failure: the row keeps the bounded text,
-			// the detail goes to the server log only.
-			lastErr = "decrypt: recipient key lookup failed"
-			if d.logger != nil {
-				d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.recipient_key_lookup",
-					slog.String("activity_id", env.ID),
-					slog.String("err", err.Error()),
-				)
-			}
-		}
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			reason, block.RecipientKeyVersion, lastErr)
-		return 0, false
-	}
-
-	// 4. Restore env.Extra from the plaintext payload so every
-	// downstream verb handler sees the same view it would on a
-	// plaintext envelope. Outbox sealed json.Marshal(env.Extra)
-	// (delivery.go §5); receiver Unmarshal-into-Extra is the
-	// inverse. Empty/null plaintext maps to an empty Extra so
-	// handlers that don't read Extra keep working.
-	var restored map[string]json.RawMessage
-	if len(result.Plaintext) > 0 && string(result.Plaintext) != "null" {
-		// A repeated member name in the sealed payload is refused
-		// like one in clear (#1580), before the map hides it.
-		if err := federation.CheckDuplicateMembers(result.Plaintext); err != nil {
+	// Steps 1 to 4 (the recipient key, the sender key id and version, the
+	// open with exactly the declared recipient key version, and the
+	// logical members) are the shared authenticated open (sealedOpener,
+	// decrypt.go), which writes nothing. Each refusal is applied here as
+	// before: a decrypt_failed row and audit with the same reason, key
+	// version and row text, or invalid_member for a sealed payload that
+	// repeats a member name.
+	opened, fail := sealedOpener{
+		recipientUserRef: d.recipientUserRef,
+		senderEncKey:     d.senderEncKey,
+		rawPool:          d.rawPool,
+		localBaseURL:     d.localBaseURL,
+	}.open(ctx, env)
+	if fail != nil {
+		if fail.invalidMember {
 			_, _ = d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
 				ID:           row.ID,
 				RejectReason: ptrTo(string(federation.InboxStatusInvalidMember)),
-				LastError:    "sealed payload: " + err.Error(),
+				LastError:    fail.lastErr,
 			})
-			return 0, false
+			return 0, 0, false
 		}
-		if err := json.Unmarshal(result.Plaintext, &restored); err != nil {
-			d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-				"no_key_worked", block.RecipientKeyVersion,
-				"plaintext re-parse: "+err.Error())
-			return 0, false
+		if fail.logErr != nil && d.logger != nil {
+			d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.recipient_key_lookup",
+				slog.String("activity_id", env.ID),
+				slog.String("err", fail.logErr.Error()),
+			)
 		}
+		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
+			fail.reason, fail.keyVersion, fail.lastErr)
+		return 0, 0, false
 	}
-	env.Extra = restored
+
+	// Restore env.Extra from the opened payload so every downstream verb
+	// handler sees the same view it would on a plaintext envelope; only an
+	// authenticated open installs members.
+	env.Extra = opened.extra
 	env.Encryption = nil // handlers don't need to re-check
 
 	// 5. Audit happy-path.
@@ -887,12 +770,12 @@ func (d *Dispatcher) tryDecryptInbound(
 			string(env.Type),
 			env.ID,
 			block.SenderKeyVersion,
-			result.DecryptedWithKeyVersion,
-			result.AttemptCount,
+			opened.keyVersion,
+			opened.attempts,
 		)
 	}
 
-	return result.DecryptedWithKeyVersion, true
+	return opened.keyVersion, opened.recipientRef, true
 }
 
 // markRejectedDecryptFailed transitions the inbox row to

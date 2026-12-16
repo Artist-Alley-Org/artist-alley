@@ -70,16 +70,16 @@ func (r *Resolver) postRetractionRecipients(ctx context.Context, in Input) (Resu
 	if ev == evidenceNone {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
-	var scope, enc string
+	var scope, enc, target string
 	var enabled, connected bool
 	var caps []string
 	err = tx.QueryRow(ctx, `SELECT s.scope, p.encryption_policy, p.enabled, p.status = 'connected',
-		       ARRAY(SELECT jsonb_array_elements_text(p.capabilities))
+		       ARRAY(SELECT jsonb_array_elements_text(p.capabilities)), COALESCE(s.target_user_url, '')
 		  FROM federation_shares s
 		  JOIN federation_peers p ON p.id = s.peer_id
 		  JOIN activities a ON a.id = s.granted_activity_id
 		 WHERE s.id = $1 AND s.peer_id = $2 AND s.object_kind = 'post' AND s.object_id = $3 AND a.activity_uri = $4`,
-		shareID, peerID, in.TargetID, route.Audience).Scan(&scope, &enc, &enabled, &connected, &caps)
+		shareID, peerID, in.TargetID, route.Audience).Scan(&scope, &enc, &enabled, &connected, &caps, &target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
@@ -95,8 +95,10 @@ func (r *Resolver) postRetractionRecipients(ctx context.Context, in Input) (Resu
 		}
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
+	// A named association's retraction goes to the share's named
+	// recipient, as its snapshot did ("" for a peer-wide share).
 	return Result{Recipients: []Recipient{{
-		PeerID: peerID, Scope: scope, EncryptionTier: enc, Sensitivity: SensitivityPublic,
+		PeerID: peerID, TargetUserURL: target, Scope: scope, EncryptionTier: enc, Sensitivity: SensitivityPublic,
 		Conversation: &ConversationRoute{ShareID: shareID, AudienceURI: route.Audience},
 	}}}, nil
 }
@@ -111,7 +113,7 @@ func (r *Resolver) postRetractionRecipients(ctx context.Context, in Input) (Resu
 // whose delivery is still retried, and is refused for good
 // (federation.ErrNotFederated) otherwise. Never a check of the grant or
 // the post.
-func (s ConversationSource) postRetraction(ctx context.Context, activityID, peerID uuid.UUID, objectURI string, payload []byte) ([]byte, error) {
+func (s ConversationSource) postRetraction(ctx context.Context, activityID, peerID, outboxID uuid.UUID, recipientActor, objectURI string, payload []byte) ([]byte, error) {
 	local := map[string]json.RawMessage{}
 	if err := json.Unmarshal(payload, &local); err != nil {
 		return nil, fmt.Errorf("%w: post retraction payload: %v", federation.ErrNotFederated, err)
@@ -125,10 +127,7 @@ func (s ConversationSource) postRetraction(ctx context.Context, activityID, peer
 	if !ok || route.PeerID != peerID.String() {
 		return nil, fmt.Errorf("%w: a retraction of a post is sent only to the association it names", federation.ErrNotFederated)
 	}
-	var shareID uuid.UUID
-	var audience string
-	err := s.Pool.QueryRow(ctx, `SELECT share_id, audience_activity_uri FROM federation_conversation_deliveries
-		 WHERE activity_id = $1 AND peer_id = $2`, activityID, peerID).Scan(&shareID, &audience)
+	shareID, audience, _, err := s.deliveryRoute(ctx, activityID, peerID, outboxID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: a retraction of a post is sent only under its route", federation.ErrNotFederated)
 	}
@@ -166,13 +165,19 @@ func (s ConversationSource) postRetraction(ctx context.Context, activityID, peer
 	// replayed). While it is queued the retraction waits; once it failed,
 	// was refused or was never queued, the retraction is never sent.
 	var shareActivity uuid.UUID
-	err = s.Pool.QueryRow(ctx, `SELECT s.granted_activity_id FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id
-		 WHERE s.id = $1 AND s.peer_id = $2 AND a.activity_uri = $3`, shareID, peerID, audience).Scan(&shareActivity)
+	var target string
+	err = s.Pool.QueryRow(ctx, `SELECT s.granted_activity_id, COALESCE(s.target_user_url, '') FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id
+		 WHERE s.id = $1 AND s.peer_id = $2 AND a.activity_uri = $3`, shareID, peerID, audience).Scan(&shareActivity, &target)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: the share row of the aa:Share a retraction of a post names is gone", federation.ErrNotFederated)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// The delivery row's own recipient is the association's: its named
+	// user (also once that grant ended), or the peer as a whole.
+	if recipientActor != target {
+		return nil, fmt.Errorf("%w: a retraction of a post is sent only to its association's own recipient", federation.ErrNotFederated)
 	}
 	if err := s.deliveredTo(ctx, shareActivity, peerID, "the aa:Share this retraction of a post names"); err != nil {
 		return nil, fmt.Errorf("%w (§16.8 sender prerequisite: a retraction of a post is sent only after its aa:Share was recorded sent to the peer)", err)

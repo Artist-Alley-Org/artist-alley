@@ -1404,14 +1404,23 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// is unaffected. The remoteHandler reuses the same instance
 	// the upserter cached above so a key-write the inbox just
 	// stored is immediately visible to the decrypt walk.
-	s.inboxDispatcher.SetSenderEncKey(func(ctx context.Context, actorURI string) ([]byte, int32, error) {
+	senderEncKey := func(ctx context.Context, actorURI string) ([]byte, int32, error) {
 		k, err := remoteHandler.GetEncryptionKey(ctx, actorURI)
 		if err != nil {
 			return nil, 0, err
 		}
 		return k.Key[:], k.Version, nil
-	})
+	}
+	s.inboxDispatcher.SetSenderEncKey(senderEncKey)
 	s.inboxDispatcher.SetRecipientUserRef(recipientUserRefFor(pool))
+	// #1608: receipt opens a sealed conversation-1 post record with the
+	// same authenticated open and the same resolvers as dispatch. A sender
+	// key lookup error is temporary (the sender retries) unless the actor
+	// or its key is definitely missing or malformed.
+	s.inboxHandler.SetSealedPostOpener(recipientUserRefFor(pool), senderEncKey, func(err error) bool {
+		return !errors.Is(err, remote.ErrNoActor) && !errors.Is(err, remote.ErrNoEncryptionKey) &&
+			!errors.Is(err, remote.ErrEncryptionKeyMalformed)
+	}, pool, sysconfigBaseURLFn(sysCfg))
 	s.inboxDispatcher.SetAudit(auditRec)
 	// Phase 1.22.I-i — activates the I-h receiver-side
 	// encryption policy gate. The lookup resolves "asset" and
@@ -2224,11 +2233,13 @@ func newOutboxDispatcher(pool *pgxpool.Pool, cacheReg *cache.Registry, peers *pe
 	resolver := outbox.NewResolver(pool, cacheReg,
 		func(context.Context) bool { return atrest.Initialised() })
 	// #1611: a Like of another instance's object is sent only under a
-	// live grant received from its owner covering the liking user. nil
-	// grants (a caller without the record) refuses every such Like.
+	// live grant received from its owner covering the liking user at view
+	// scope; #1608: a comment bound to a received post's peer only under
+	// one covering the commenting user at comment scope. nil grants (a
+	// caller without the record) refuses every such Like and comment.
 	if grants != nil {
-		resolver.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string) (bool, error) {
-			_, err := grants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI})
+		resolver.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope) (bool, error) {
+			_, err := grants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope})
 			switch {
 			case err == nil:
 				return true, nil

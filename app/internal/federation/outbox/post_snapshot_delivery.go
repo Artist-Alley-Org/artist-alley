@@ -343,6 +343,46 @@ func snapshotEvidence(ctx context.Context, q Pooler, peerID uuid.UUID, audience 
 	return evidenceNone, nil
 }
 
+// NamedPostRevisionRoutes is every named (user-bound) association a
+// revision of the post is sent under (#1608, §16.8), read through q inside
+// the transaction of the author's edit: each live named share of the post
+// at view scope or above on an enabled, connected peer whose snapshot was
+// delivered, or may have been delivered, under it for its author (the
+// evidence PostRetractionRoutes reads). One route per share; the resolver
+// and the worker check everything again. Peer-wide shares are not listed:
+// their revision keeps the peer-wide addressing (postRevisionRecipients).
+func NamedPostRevisionRoutes(ctx context.Context, q interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}, postID uuid.UUID, authorRef int64) ([]federation.PostRetractionRoute, error) {
+	rows, err := q.Query(ctx, `SELECT s.peer_id, s.id, a.activity_uri
+		  FROM federation_shares s
+		  JOIN federation_peers p ON p.id = s.peer_id
+		  JOIN activities a ON a.id = s.granted_activity_id
+		 WHERE s.object_kind = 'post' AND s.object_id = $1 AND s.target_user_url IS NOT NULL
+		   AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+		   AND s.scope IN ('view', 'comment', 'annotate', 'remix')
+		   AND p.enabled = TRUE AND p.status = 'connected'
+		   AND EXISTS (SELECT 1 FROM federation_conversation_snapshot_deliveries d
+		        WHERE d.peer_id = s.peer_id AND d.share_id = s.id AND d.audience_activity_uri = a.activity_uri
+		          AND d.post_id = $1 AND d.author_user_ref = $2 AND d.carried_snapshot
+		          AND (d.delivered_at IS NOT NULL OR d.unconfirmed_attempts > 0))
+		 ORDER BY s.peer_id, a.activity_uri, s.id`, postID, authorRef)
+	if err != nil {
+		return nil, fmt.Errorf("named post revision routes: %w", err)
+	}
+	defer rows.Close()
+	var out []federation.PostRetractionRoute
+	for rows.Next() {
+		var peer, share uuid.UUID
+		var audience string
+		if err := rows.Scan(&peer, &share, &audience); err != nil {
+			return nil, err
+		}
+		out = append(out, federation.PostRetractionRoute{PeerID: peer.String(), ShareID: share.String(), Audience: audience})
+	}
+	return out, rows.Err()
+}
+
 // PostRetractionRoutes is every association the post's snapshot was
 // delivered, or may have been delivered, under for its author, read
 // through q inside the transaction that deletes or unpublishes the post

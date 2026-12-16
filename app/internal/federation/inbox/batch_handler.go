@@ -163,6 +163,12 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 	// batch answers 503, which the sender's outbox retries; on the
 	// retry, siblings already stored are answered from their stored
 	// rows (replayed, or the same rejection).
+	// #1608: a peer with conversation-1 in effect is held to the pending
+	// bound for the batch as a whole (batch_pending.go).
+	if h.boundsBatch(peer) {
+		h.postBoundedBatch(ctx, w, peer, sigParams.KeyID, batch.Envelopes)
+		return
+	}
 	results := make([]batchResult, 0, len(batch.Envelopes))
 	for _, raw := range batch.Envelopes {
 		res, err := h.processBatchEnvelope(ctx, peer, sigParams.KeyID, raw)
@@ -181,7 +187,7 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 // processBatchEnvelope runs the per-envelope subset of the
 // PostInbox pipeline (stages 7-12 — stored-id answer, host check,
 // encryption gate, structural-sig check, unsupported-type gate,
-// INSERT).
+// INSERT): prepareBatchEnvelope, then storeBatchEnvelope.
 //
 // Stages 1-6 (HTTP-level: rate limit, sig verify, body parse)
 // already ran ONCE for the whole batch in PostInboxBatch above.
@@ -192,16 +198,50 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 // could not be read: a transient failure the caller turns into a
 // whole-batch 503 (#1569), never a result.
 func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID string, raw json.RawMessage) (batchResult, error) {
+	p, err := h.prepareBatchEnvelope(ctx, peer, keyID, raw)
+	if err != nil {
+		return batchResult{}, err
+	}
+	return h.storeBatchEnvelope(ctx, peer, keyID, p)
+}
+
+// batchPrep is one envelope after prepareBatchEnvelope: answered already
+// (done, with its result), or verified and waiting for its storage stage
+// (storeBatchEnvelope) with what that stage needs.
+type batchPrep struct {
+	activityURI string
+	done        bool
+	result      batchResult
+	raw         json.RawMessage
+	env         *federation.Envelope
+	verified    VerifiedActorKey
+	// unsupported: stage 10a found an activity this release does not
+	// apply; storeBatchEnvelope records it.
+	unsupported bool
+	// opening is a sealed post record's open, made here (#1608).
+	opening sealedOpening
+}
+
+func answered(activityURI, status string, reason federation.InboxStatus) batchPrep {
+	return batchPrep{activityURI: activityURI, done: true,
+		result: batchResult{ActivityURI: activityURI, Status: status, Reason: string(reason)}}
+}
+
+// prepareBatchEnvelope is everything of one envelope that reads no state
+// another envelope of the same batch may write, and every network lookup:
+// the stored-id answer from what is committed, the envelope's parse and
+// structural checks, its actor signature (the actor key resolution and its
+// pending key list), stage 10a's member validation, and a sealed post
+// record's open. It stores no inbox row. A bounded batch prepares every
+// envelope before it takes the peer's admission lock (batch_pending.go).
+// A non-nil error is transient, as in processBatchEnvelope.
+func (h *Handler) prepareBatchEnvelope(ctx context.Context, peer PeerInfo, keyID string, raw json.RawMessage) (batchPrep, error) {
 	// Peek activity_uri for the result envelope (even on
 	// rejection we want to surface the id so the sender can
 	// pair the result with its source).
 	activityURI, err := peekActivityID([]byte(raw))
 	if err != nil {
-		return batchResult{
-			ActivityURI: "",
-			Status:      "rejected",
-			Reason:      string(federation.InboxStatusInvalidContext),
-		}, nil
+		return answered("", "rejected", federation.InboxStatusInvalidContext), nil
 	}
 
 	// A stored id is answered from its stored row before any parse,
@@ -213,11 +253,13 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	// in full and compared below, never answered from the row alone.
 	conv, cerr := h.storedConversation(ctx, activityURI)
 	if cerr != nil {
-		return batchResult{}, fmt.Errorf("stored lookup %s: %w", activityURI, cerr)
+		return batchPrep{}, fmt.Errorf("stored lookup %s: %w", activityURI, cerr)
 	}
 	if !conv {
-		if res, answered, err := h.storedBatchResult(ctx, activityURI); err != nil || answered {
-			return res, err
+		if res, answeredNow, err := h.storedBatchResult(ctx, activityURI); err != nil {
+			return batchPrep{}, err
+		} else if answeredNow {
+			return batchPrep{activityURI: activityURI, done: true, result: res}, nil
 		}
 	}
 
@@ -226,16 +268,16 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	if err != nil {
 		rej := mapEnvelopeErr(err).(rejection)
 		h.auditReject(ctx, peer.ID, rej.status, activityURI, err.Error())
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
+		return answered(activityURI, "rejected", rej.status), nil
 	}
 	if env.Context != federation.ContextV1 {
 		h.auditReject(ctx, peer.ID, federation.InboxStatusInvalidContext, activityURI, env.Context)
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(federation.InboxStatusInvalidContext)}, nil
+		return answered(activityURI, "rejected", federation.InboxStatusInvalidContext), nil
 	}
 	if env.Encrypted != nil {
 		h.auditReject(ctx, peer.ID, federation.InboxStatusEncryptionNotSupported, activityURI,
 			"encrypted envelope received; X25519 decryption ships in 1.22.I")
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(federation.InboxStatusEncryptionNotSupported)}, nil
+		return answered(activityURI, "rejected", federation.InboxStatusEncryptionNotSupported), nil
 	}
 	// Structural envelope-sig check (spec §5.6).
 	if env.Signature == nil ||
@@ -244,12 +286,12 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 		env.Signature.Value == "" {
 		h.auditReject(ctx, peer.ID, federation.InboxStatusEnvelopeSigMissing, activityURI,
 			"envelope signature block absent or malformed")
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(federation.InboxStatusEnvelopeSigMissing)}, nil
+		return answered(activityURI, "rejected", federation.InboxStatusEnvelopeSigMissing), nil
 	}
 	if env.Signature.Type != federation.SignatureAlgEd25519 {
 		h.auditReject(ctx, peer.ID, federation.InboxStatusUnsupportedAlgorithm, activityURI,
 			"signature.type="+string(env.Signature.Type))
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(federation.InboxStatusUnsupportedAlgorithm)}, nil
+		return answered(activityURI, "rejected", federation.InboxStatusUnsupportedAlgorithm), nil
 	}
 
 	// Actor signature (#1526): same check and answers as PostInbox
@@ -264,39 +306,71 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	if err != nil {
 		var transient actorKeyTransientError
 		if errors.As(err, &transient) {
-			return batchResult{}, fmt.Errorf("actor key for %s: %w", activityURI, err)
+			return batchPrep{}, fmt.Errorf("actor key for %s: %w", activityURI, err)
 		}
 		rej := err.(rejection)
 		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
+		return answered(activityURI, "rejected", rej.status), nil
 	}
 	// #1581: as in PostInbox, this envelope's own pending list, applied
 	// once, before stage 10a and the insert. Siblings never see it.
 	h.applyPendingKeyList(ctx, peer, env.Actor, verified, pending)
 
+	p := batchPrep{activityURI: activityURI, raw: raw, env: env, verified: verified}
 	// Unsupported activity type (#1569): same gate, same stored row
 	// and same answer as PostInbox stage 10a.
 	// Stage 10a, as in PostInbox (#1569, #1580).
 	if err := federation.ValidateMembers(env, h.memberContext(ctx, peer)); err != nil {
 		if errors.Is(err, federation.ErrUnsupportedActivity) {
-			outcome, _, err := h.recordUnsupported(ctx, peer.ID, keyID, activityURI, env, []byte(raw))
-			switch {
-			case err != nil:
-				return batchResult{}, fmt.Errorf("record unsupported %s: %w", activityURI, err)
-			case outcome == storedAccepted:
-				return batchResult{ActivityURI: activityURI, Status: "replayed"}, nil
-			}
-			return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(federation.InboxStatusUnsupportedActivity)}, nil
+			p.unsupported = true
+			return p, nil
 		}
 		status, _ := MemberReason(err)
 		h.auditReject(ctx, peer.ID, status, activityURI, err.Error())
-		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(status)}, nil
+		return answered(activityURI, "rejected", status), nil
+	}
+	// #1608: a sealed post record's authenticated open (its key and
+	// account lookups), before any storage.
+	p.opening = h.openSealedPost(ctx, peer, env)
+	return p, nil
+}
+
+// storeBatchEnvelope is the rest of one prepared envelope: the stored-id
+// answer again (an earlier envelope of the same batch may have stored the
+// id), the unsupported record, the object reference, the conversation-1
+// admission at receipt (which sees what earlier envelopes of the same
+// batch stored: an admitted aa:Share, for a dependent activity) and the
+// insert or the repeated-id answer. In a bounded batch it runs inside the
+// batch's transaction (h bound to it).
+func (h *Handler) storeBatchEnvelope(ctx context.Context, peer PeerInfo, keyID string, p batchPrep) (batchResult, error) {
+	if p.done {
+		return p.result, nil
+	}
+	activityURI, env, raw, verified := p.activityURI, p.env, p.raw, p.verified
+	conv, cerr := h.storedConversation(ctx, activityURI)
+	if cerr != nil {
+		return batchResult{}, fmt.Errorf("stored lookup %s: %w", activityURI, cerr)
+	}
+	if !conv {
+		if res, answered, err := h.storedBatchResult(ctx, activityURI); err != nil || answered {
+			return res, err
+		}
+	}
+	if p.unsupported {
+		outcome, _, err := h.recordUnsupported(ctx, peer.ID, keyID, activityURI, env, []byte(raw))
+		switch {
+		case err != nil:
+			return batchResult{}, fmt.Errorf("record unsupported %s: %w", activityURI, err)
+		case outcome == storedAccepted:
+			return batchResult{ActivityURI: activityURI, Status: "replayed"}, nil
+		}
+		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(federation.InboxStatusUnsupportedActivity)}, nil
 	}
 
 	// Object-ref extraction (host check via the singleton
 	// PostInbox path; surfaces unknown_object for foreign-host
 	// or bad-shape URLs).
-	objectKindPtr, objectIDPtr, err := h.objectRefFor(ctx, env)
+	objectKindPtr, objectIDPtr, err := h.objectRefFor(ctx, env, peer.Capabilities)
 	if err != nil {
 		if errors.Is(err, ErrUnknownObject) {
 			h.auditReject(ctx, peer.ID, federation.InboxStatusUnknownObject, activityURI,
@@ -309,18 +383,26 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 	}
 
 	// INSERT (idempotent via UNIQUE on activity_uri).
-	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) ||
-		federation.IsConversationPostRevision(env) || federation.IsConversationPostRetraction(env) ||
-		federation.IsConversationLike(env) || federation.IsConversationLikeUndo(env) {
-		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
-			if rej.status == federation.InboxStatusError {
-				return batchResult{}, fmt.Errorf("admit %s: %s", activityURI, rej.message)
-			}
-			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
-			return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
-		}
+	// #1608: the same conversation-1 admission as PostInbox
+	// (receiptAdmission). A transient failure, a sealed open included, is
+	// the whole-batch 503: this envelope is not stored.
+	sealed, rej, err := h.receiptAdmission(ctx, peer, env, p.opening)
+	if err != nil {
+		return batchResult{}, fmt.Errorf("admit %s: %w", activityURI, err)
 	}
-	_, err = h.pool.InsertInbox(ctx, InsertInboxParams{
+	if rej != nil {
+		if rej.status == federation.InboxStatusError {
+			return batchResult{}, fmt.Errorf("admit %s: %s", activityURI, rej.message)
+		}
+		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
+	}
+	if sealed != nil && sealed.repeat {
+		// An identical repeat of an admitted sealed post record, as
+		// PostInbox answers it.
+		return batchResult{ActivityURI: activityURI, Status: "replayed"}, nil
+	}
+	_, err = h.storeReceipt(ctx, InsertInboxParams{
 		ActivityUri:  activityURI,
 		PeerID:       pgtype.UUID{Bytes: peer.ID, Valid: true},
 		ActorUri:     env.Actor,
@@ -332,10 +414,16 @@ func (h *Handler) processBatchEnvelope(ctx context.Context, peer PeerInfo, keyID
 		// #1581: the key stage 10b verified under, with its lifetime.
 		VerifiedKeyLifetime: &verified.Lifetime,
 		VerifiedSigningKey:  verified.PublicKey,
-	})
+	}, sealed, conversationReceiptFor(env, sealed))
 	if err != nil {
-		if isUniqueViolation(err) && federation.IsConversationActivity(env) {
-			if rej := h.conversationReplay(ctx, peer.ID, env); rej != nil {
+		if repeat, _ := repeatFor(env, sealed); isUniqueViolation(err) && federation.IsConversationActivity(repeat) {
+			// #1608: as PostInbox (conversation_claim_intake.go). A claim that
+			// cannot be stored now is the whole-batch 503.
+			rej, cerr := h.repeatedDelivery(ctx, peer.ID, keyID, []byte(raw), env, sealed, verified)
+			if cerr != nil {
+				return batchResult{}, fmt.Errorf("claim %s: %w", activityURI, cerr)
+			}
+			if rej != nil {
 				if rej.status == federation.InboxStatusError {
 					return batchResult{}, fmt.Errorf("replay %s: %s", activityURI, rej.message)
 				}

@@ -116,6 +116,9 @@ func (s Service) AuthorizeComment(ctx context.Context, tx pgx.Tx, caller int64, 
 	if !ok {
 		return CommentTarget{}, CommentNotFound, nil
 	}
+	// A grant bound to one user is read only by that user (authorizedSQL),
+	// so its conversation, and with it the comment action, is that
+	// user's alone; a named view grant shows no conversation (#1608).
 	if !p.conversation {
 		return CommentTarget{}, CommentOutOfScope, nil
 	}

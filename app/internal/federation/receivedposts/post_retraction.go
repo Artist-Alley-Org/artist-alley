@@ -38,21 +38,102 @@ func postTombstone(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, grantURI, o
 // bootstrapAuthor is the author named by the aa:post of this peer's
 // admitted bootstrap aa:Share grantURI of objectURI, read from its stored
 // envelope with federation.BootstrapSnapshotAuthor: known as soon as that
-// aa:Share is stored, before its grant is applied or its snapshot is. ""
-// when that aa:Share carries no snapshot (a grant made before the
-// profile), was refused, or is not stored.
+// aa:Share is stored, before its grant is applied or its snapshot is. A
+// sealed aa:Share is read through the evidence its receipt stored
+// (federation_inbox_sealed_post_evidence, #1608): the author of the
+// snapshot it opened, for this very object. "" when that aa:Share carries
+// no snapshot (a grant made before the profile), was refused, is not
+// stored, or is sealed without evidence.
 func bootstrapAuthor(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, grantURI, objectURI string) (string, error) {
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT envelope_json FROM federation_inbox
-		 WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'aa:Share' AND status <> 'rejected'`,
-		peerID, grantURI).Scan(&raw)
+	var sealed bool
+	var object string
+	var sealedAuthor *string
+	err := tx.QueryRow(ctx, `SELECT i.envelope_json, i.envelope_json ? 'encryption', COALESCE(i.envelope_json->>'object', ''),
+	        e.snapshot_author_uri
+		 FROM federation_inbox i
+		 LEFT JOIN federation_inbox_sealed_post_evidence e ON e.inbox_id = i.id AND e.kind = 'share'
+		 WHERE i.peer_id = $1 AND i.activity_uri = $2 AND i.activity_type = 'aa:Share' AND i.status <> 'rejected'`,
+		peerID, grantURI).Scan(&raw, &sealed, &object, &sealedAuthor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
+	if sealed {
+		if sealedAuthor == nil || object != objectURI {
+			return "", nil
+		}
+		return *sealedAuthor, nil
+	}
 	return federation.BootstrapSnapshotAuthor(raw, grantURI, objectURI), nil
+}
+
+// The kinds of sealed receipt evidence (inbox, migration 00123).
+const (
+	evidenceKindShare      = "share"
+	evidenceKindRevision   = "revision"
+	evidenceKindRetraction = "retraction"
+)
+
+// sealedRecipient is the local account the sealed receipt evidence of this
+// peer's stored activityURI, of kind, names (the account the envelope was
+// opened for at receipt), nil when it has none: sent in clear, or sealed
+// without evidence.
+func sealedRecipient(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI, kind string) (*int64, error) {
+	var ref int64
+	err := tx.QueryRow(ctx, `SELECT e.recipient_user_ref
+		 FROM federation_inbox i JOIN federation_inbox_sealed_post_evidence e ON e.inbox_id = i.id AND e.kind = $3
+		 WHERE i.peer_id = $1 AND i.activity_uri = $2`, peerID, activityURI, kind).Scan(&ref)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ref, nil
+}
+
+// namedBound reports whether a delivery may act on grant g: always for a
+// peer-wide grant; for a grant bound to one user (#1608 named view) only
+// when the delivery activityURI was sealed to exactly that user, as its
+// receipt evidence of kind records. A delivery in clear, or sealed to
+// another account, never reaches a named grant's received post.
+func namedBound(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI, kind string, g grantRow) (bool, error) {
+	if g.target == nil {
+		return true, nil
+	}
+	if g.recipient == nil {
+		return false, nil
+	}
+	rec, err := sealedRecipient(ctx, tx, peerID, activityURI, kind)
+	if err != nil || rec == nil {
+		return false, err
+	}
+	return *rec == *g.recipient, nil
+}
+
+// namedPendingBound reports whether a retraction (retractionURI) may act
+// under the pending aa:Share shareURI bound to one user: that aa:Share was
+// sealed to a named recipient (its receipt evidence names a target_user)
+// and the retraction was sealed to the same account.
+func namedPendingBound(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, shareURI, retractionURI string) (bool, error) {
+	var shareRef *int64
+	err := tx.QueryRow(ctx, `SELECT e.recipient_user_ref
+		 FROM federation_inbox i JOIN federation_inbox_sealed_post_evidence e ON e.inbox_id = i.id AND e.kind = 'share'
+		 WHERE i.peer_id = $1 AND i.activity_uri = $2 AND e.share_target_user_uri IS NOT NULL`, peerID, shareURI).Scan(&shareRef)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	rec, err := sealedRecipient(ctx, tx, peerID, retractionURI, evidenceKindRetraction)
+	if err != nil || rec == nil || shareRef == nil {
+		return false, err
+	}
+	return *rec == *shareRef, nil
 }
 
 // lockAudienceGrant is the exact grant aa:audience names, as one dispatch
@@ -92,13 +173,20 @@ func lockAudienceGrant(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, audienc
 // pendingShareObject is the object of this peer's admitted aa:Share
 // activityURI while it is still pending, with its scope and whether it is
 // a post shared peer-wide (no target_user). ok is false when no such
-// aa:Share is pending.
+// aa:Share is pending. A sealed aa:Share is read through the route facts
+// its receipt stored (#1608): the object stays in clear, the scope and
+// target_user come from its evidence, and one without evidence has no
+// scope and is no peer-wide post.
 func pendingShareObject(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI string) (object string, scope federation.ShareScope, peerWidePost, ok bool, err error) {
 	var sc string
-	err = tx.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', ''), COALESCE(envelope_json->>$6::text, ''),
-	        COALESCE(envelope_json->>$3::text, '') = $4::text AND NOT envelope_json ? $5::text
-		 FROM federation_inbox
-		 WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'aa:Share' AND status = 'pending'`,
+	err = tx.QueryRow(ctx, `SELECT COALESCE(i.envelope_json->>'object', ''),
+	        CASE WHEN i.envelope_json ? 'encryption' THEN COALESCE(e.share_scope, '')
+	             ELSE COALESCE(i.envelope_json->>$6::text, '') END,
+	        CASE WHEN i.envelope_json ? 'encryption' THEN e.inbox_id IS NOT NULL AND e.share_target_user_uri IS NULL
+	             ELSE COALESCE(i.envelope_json->>$3::text, '') = $4::text AND NOT i.envelope_json ? $5::text END
+		 FROM federation_inbox i
+		 LEFT JOIN federation_inbox_sealed_post_evidence e ON e.inbox_id = i.id AND e.kind = 'share'
+		 WHERE i.peer_id = $1 AND i.activity_uri = $2 AND i.activity_type = 'aa:Share' AND i.status = 'pending'`,
 		peerID, activityURI, federation.MemberObjectKind, string(federation.ShareObjectKindPost),
 		federation.MemberTargetUser, federation.MemberScope).Scan(&object, &sc, &peerWidePost)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -183,7 +271,11 @@ func (s Service) applyPostRetraction(ctx context.Context, tx pgx.Tx, peerID uuid
 		if g.kind != string(federation.ShareObjectKindPost) || g.objectURI != env.Object {
 			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is for another object"), nil
 		}
-		if g.target != nil {
+		// A grant bound to one user is retracted only by a retraction
+		// sealed to that user (#1608 named view, namedBound).
+		if bound, err := namedBound(ctx, tx, peerID, env.ID, evidenceKindRetraction, g); err != nil {
+			return inbox.ConversationDecision{}, err
+		} else if !bound {
 			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is bound to one user, outside this slice"), nil
 		}
 	} else {
@@ -196,7 +288,15 @@ func (s Service) applyPostRetraction(ctx context.Context, tx pgx.Tx, peerID uuid
 		if !pending {
 			return refused(federation.InboxStatusAudienceRefused, "aa:audience names no applied grant and no pending aa:Share of this peer"), nil
 		}
-		if object != env.Object || !peerWidePost {
+		namedPending := false
+		if object == env.Object && !peerWidePost {
+			// A pending share bound to one user: the retraction must be
+			// sealed to the same user its sealed aa:Share was (#1608).
+			if namedPending, err = namedPendingBound(ctx, tx, peerID, audience, env.ID); err != nil {
+				return inbox.ConversationDecision{}, err
+			}
+		}
+		if object != env.Object || (!peerWidePost && !namedPending) {
 			return refused(federation.InboxStatusAudienceRefused, "the pending aa:Share aa:audience names is not a peer-wide share of this post"), nil
 		}
 	}

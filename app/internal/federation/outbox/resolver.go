@@ -304,8 +304,9 @@ type Resolver struct {
 	emissionSkippedForPeer EmissionSkippedForPeerHook
 
 	// receivedGrant answers whether a live grant this instance received
-	// from peerID covers actorURI's use of objectURI at view scope
-	// (#1611). nil refuses every Like of another instance's object.
+	// from peerID covers actorURI's use of objectURI at a scope: view for
+	// a Like (#1611), comment for a comment bound to a received post's
+	// peer (#1608). nil refuses every such Like and bound comment.
 	receivedGrant ReceivedGrantLookup
 
 	// conversationSensitivity is the commented post's tier for the
@@ -320,14 +321,16 @@ type Querier interface {
 }
 
 // ReceivedGrantLookup reports whether this instance holds, from peerID,
-// a live grant covering actorURI (a local user) on objectURI at view
-// scope or above. A refusal is (false, nil); an error is a lookup
-// failure, which never authorises. Boot wires it to
-// inboundgrants.Store.Allows.
-type ReceivedGrantLookup func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string) (bool, error)
+// a live grant covering actorURI (a local user) on objectURI at minScope
+// or above: a peer-wide grant, or one bound to that user. A refusal is
+// (false, nil); an error is a lookup failure, which never authorises.
+// Boot wires it to inboundgrants.Store.Allows with minScope as the
+// query's MinScope.
+type ReceivedGrantLookup func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope) (bool, error)
 
 // SetReceivedGrants installs the received-grant check for Likes of
-// another instance's objects (#1611).
+// another instance's objects (#1611, view scope) and for comments bound
+// to a received post's peer (#1608, comment scope).
 func (r *Resolver) SetReceivedGrants(f ReceivedGrantLookup) { r.receivedGrant = f }
 
 const (
@@ -684,7 +687,12 @@ func (r *Resolver) assetWithdrawalRecipient(ctx context.Context, in Input) (Resu
 // A comment whose emitter named its peer (target_peer_id: a comment on a
 // received post is bound to the peer that sent the post, #1608) goes to
 // exactly that peer, and only while it is enabled, connected and the
-// target's origin. Otherwise it goes to nobody: a named peer that is
+// target's origin, and while a live grant received from that peer still
+// covers the commenting actor on the target at comment scope (a
+// peer-wide grant, or one bound to that actor): the grant
+// CreateReceivedPostComment authorised can end between the comment's
+// acceptance and this resolution, and then nothing is queued
+// (no_received_grant). Otherwise it goes to nobody: a named peer that is
 // missing, unusable or of another origin never falls back to the origin
 // match below, so another peer of the same origin is never sent it.
 func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, error) {
@@ -705,6 +713,16 @@ func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, erro
 		}
 		if !usable || federation.OriginOf(instanceURL) != target {
 			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		}
+		if r.receivedGrant == nil {
+			return Result{Skipped: SkippedNoReceivedGrant}, nil
+		}
+		ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment)
+		if err != nil {
+			return Result{}, fmt.Errorf("resolve comment recipient: received grant: %w", err)
+		}
+		if !ok {
+			return Result{Skipped: SkippedNoReceivedGrant}, nil
 		}
 		rec := Recipient{PeerID: in.TargetPeerID, EncryptionTier: enc}
 		if federation.OriginOf(in.RecipientActor) == target {
@@ -784,7 +802,7 @@ func (r *Resolver) likeRecipient(ctx context.Context, in Input) (Result, error) 
 	if !usable || federation.OriginOf(instanceURL) != origin || r.receivedGrant == nil {
 		return Result{Skipped: SkippedNoReceivedGrant}, nil
 	}
-	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI)
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeView)
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve like recipient: received grant: %w", err)
 	}

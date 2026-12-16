@@ -544,6 +544,8 @@ type FederationConversationDelivery struct {
 	AudienceActivityUri string             `json:"audience_activity_uri"`
 	ParentActivityUri   *string            `json:"parent_activity_uri"`
 	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	// conversation-1 sender (#1608): the one outbox row this route belongs to. NULL only for a route 00124 could not link to a row; the delivery worker then reads it by activity and peer, as before.
+	OutboxID pgtype.UUID `json:"outbox_id"`
 }
 
 // conversation-1 sender (#1608, spec v1 §16.8): one outbox delivery (activity, peer) of a bootstrap aa:Share of a post or a revision of it, with its association (share, aa:Share id), post and author. carried_snapshot: the first attempt carried aa:post (fixed for the delivery). delivered_at: an acknowledged attempt carried it; unconfirmed_attempts: attempts that carried it whose storage is unknown. Deleting or unpublishing the post retracts it under exactly the associations that carried one.
@@ -706,6 +708,60 @@ type FederationInbox struct {
 	VerifiedSigningKey []byte `json:"verified_signing_key"`
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8 Repeated id): a second authenticated claim of a stored conversation activity under one more exact grant, stored at receipt and applied by the dispatcher, owned by that delivery's receipt (00125), with its own verified envelope as received (plaintext, or sealed to the account its receipt names), dispatch outcome and bounded wait. The first claim stays the inbox row.
+type FederationInboxConversationClaim struct {
+	InboxID             pgtype.UUID        `json:"inbox_id"`
+	GrantActivityUri    string             `json:"grant_activity_uri"`
+	EnvelopeJson        []byte             `json:"envelope_json"`
+	HttpSigKey          string             `json:"http_sig_key"`
+	VerifiedKeyLifetime int64              `json:"verified_key_lifetime"`
+	VerifiedSigningKey  []byte             `json:"verified_signing_key"`
+	ReceivedAt          pgtype.Timestamptz `json:"received_at"`
+	Status              string             `json:"status"`
+	RejectReason        *string            `json:"reject_reason"`
+	DispatchAttempts    int32              `json:"dispatch_attempts"`
+	LastAttemptAt       pgtype.Timestamptz `json:"last_attempt_at"`
+	LastError           string             `json:"last_error"`
+	ProcessedAt         pgtype.Timestamptz `json:"processed_at"`
+	WaitReason          *string            `json:"wait_reason"`
+	WaitingFor          *string            `json:"waiting_for"`
+	WaitNotBefore       pgtype.Timestamptz `json:"wait_not_before"`
+	WaitExpiresAt       pgtype.Timestamptz `json:"wait_expires_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the authenticated logical identity of a stored sealed conversation comment (its logical digest and the grant of its first delivery), written once with the inbox row. It keeps no recipient and no content and outlives the account the first delivery was sealed to, so a claim of another named grant is compared with it.
+type FederationInboxConversationIdentity struct {
+	InboxID               pgtype.UUID        `json:"inbox_id"`
+	Kind                  string             `json:"kind"`
+	LogicalDigest         string             `json:"logical_digest"`
+	FirstGrantActivityUri string             `json:"first_grant_activity_uri"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the authenticated receipt of a stored conversation activity under one exact grant (its aa:audience), with its logical digest and, for a sealed delivery, the local account it was opened for (NULL: plaintext), written once with the inbox row or with a secondary claim and read by the repeated-id comparison. No content is kept here.
+type FederationInboxConversationReceipt struct {
+	InboxID          pgtype.UUID        `json:"inbox_id"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	LogicalDigest    string             `json:"logical_digest"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	RecipientUserRef *int64             `json:"recipient_user_ref"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the derived facts of a sealed aa:Share of a post, revision or retraction of a post, opened and admitted at receipt: its logical digest, audience, the local account it was opened for and, for a share, its snapshot author and route. The inbox row keeps the sealed envelope as received; no content is kept here.
+type FederationInboxSealedPostEvidence struct {
+	InboxID             pgtype.UUID        `json:"inbox_id"`
+	Kind                string             `json:"kind"`
+	LogicalDigest       string             `json:"logical_digest"`
+	AudienceActivityUri *string            `json:"audience_activity_uri"`
+	RecipientUserRef    int64              `json:"recipient_user_ref"`
+	ShareHasSnapshot    *bool              `json:"share_has_snapshot"`
+	SnapshotAuthorUri   *string            `json:"snapshot_author_uri"`
+	ShareScope          *string            `json:"share_scope"`
+	ShareTargetUserUri  *string            `json:"share_target_user_uri"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+}
+
 // Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): 'asset' rows (send asset_id's current metadata to its peers, from peer_cursor on) and 'all' rows (add an 'asset' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.
 type FederationMetadataWork struct {
 	ID          pgtype.UUID        `json:"id"`
@@ -735,6 +791,8 @@ type FederationOutbox struct {
 	WasEncrypted  bool    `json:"was_encrypted"`
 	Sensitivity   *string `json:"sensitivity"`
 	RefusedReason *string `json:"refused_reason"`
+	// conversation-1 sender (#1608, spec v1 §16.8): the exact share a conversation row is queued under, with its route (federation_conversation_deliveries.outbox_id). NULL for every other row, which keeps the one-row dedup per (activity, peer[, target_user_url]).
+	ConversationShareID pgtype.UUID `json:"conversation_share_id"`
 }
 
 type FederationPeer struct {
@@ -878,6 +936,20 @@ type FederationReceivedAssetRevision struct {
 	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8): a received comment associated with the received post (one grant's record) it was applied under, with what that grant shows: the latest edit admitted under it and its retraction.
+type FederationReceivedCommentAssociation struct {
+	CommentID                pgtype.UUID        `json:"comment_id"`
+	ReceivedPostID           pgtype.UUID        `json:"received_post_id"`
+	GrantActivityUri         string             `json:"grant_activity_uri"`
+	Content                  string             `json:"content"`
+	RevisionPublishedSeconds *int64             `json:"revision_published_seconds"`
+	RevisionPublishedNanos   *int32             `json:"revision_published_nanos"`
+	RevisionActivityUri      *string            `json:"revision_activity_uri"`
+	DeletedAt                pgtype.Timestamptz `json:"deleted_at"`
+	DeletedActivityUri       *string            `json:"deleted_activity_uri"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users' Likes of a received post (federation_received_post_likes) and from Likes of local objects.
 type FederationReceivedConversationLike struct {
 	ID               pgtype.UUID        `json:"id"`
@@ -890,6 +962,16 @@ type FederationReceivedConversationLike struct {
 	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
 	UndoneAt         pgtype.Timestamptz `json:"undone_at"`
 	UndoActivityUri  *string            `json:"undo_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a received conversation Like associated with the received post (one grant's record) it was applied under, and that grant's Undo.
+type FederationReceivedConversationLikeAssociation struct {
+	LikeID           pgtype.UUID        `json:"like_id"`
+	ReceivedPostID   pgtype.UUID        `json:"received_post_id"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	UndoneAt         pgtype.Timestamptz `json:"undone_at"`
+	UndoActivityUri  *string            `json:"undo_activity_uri"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 }
 
 // conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.

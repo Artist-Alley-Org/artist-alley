@@ -13,6 +13,7 @@ package inbox_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -144,7 +145,6 @@ func TestConversationLike_SignedReceiptDispatchAndUndo(t *testing.T) {
 		reason federation.InboxStatus
 	}{
 		{"other content", fx.convLike(like, grant, post, fx.alice(), base.Add(time.Second)), http.StatusBadRequest, federation.InboxStatusConversationInvalid},
-		{"another grant of the same post", fx.convLike(like, second, post, fx.alice(), base), http.StatusUnprocessableEntity, federation.InboxStatusAudienceRefused},
 	} {
 		rr := fx.postSingle(c.env)
 		if rr.Code != c.code {
@@ -157,6 +157,36 @@ func TestConversationLike_SignedReceiptDispatchAndUndo(t *testing.T) {
 	}
 	if likes, _ := fx.convLikes(); likes != 1 {
 		t.Fatalf("%d Likes stored", likes)
+	}
+
+	// #1608: the same Like under another live peer-wide comment grant of the
+	// same post is that grant's claim: answered as a replay by either
+	// ingress, stored once as one exact secondary record beside the one
+	// stored primary, never as another primary.
+	underSecond := fx.convLike(like, second, post, fx.alice(), base)
+	if rr := fx.postSingle(underSecond); rr.Code != http.StatusOK {
+		t.Fatalf("another grant of the same post: %d %s; want 200", rr.Code, rr.Body.String())
+	}
+	if res := fx.postBatch(underSecond); res[0].ActivityURI != like || res[0].Status != "replayed" || res[0].Reason != "" {
+		t.Fatalf("another grant of the same post, batch: %+v; want replayed", res[0])
+	}
+	if n := fx.countRows(like); n != 1 {
+		t.Fatalf("%d inbox rows for one Like; want the one primary", n)
+	}
+	var receipts, claims int
+	var claimGrant string
+	if err := fx.pool.QueryRow(context.Background(), `SELECT
+		  (SELECT count(*) FROM federation_inbox_conversation_receipts r JOIN federation_inbox i ON i.id = r.inbox_id WHERE i.activity_uri = $1),
+		  (SELECT count(*) FROM federation_inbox_conversation_claims c JOIN federation_inbox i ON i.id = c.inbox_id WHERE i.activity_uri = $1),
+		  COALESCE((SELECT max(c.grant_activity_uri) FROM federation_inbox_conversation_claims c JOIN federation_inbox i ON i.id = c.inbox_id WHERE i.activity_uri = $1), '')`,
+		like).Scan(&receipts, &claims, &claimGrant); err != nil {
+		t.Fatal(err)
+	}
+	if receipts != 2 || claims != 1 || claimGrant != second {
+		t.Fatalf("%d receipts, %d claims under %q; want the primary's and the second grant's receipt and one claim under it", receipts, claims, claimGrant)
+	}
+	if likes, _ := fx.convLikes(); likes != 1 {
+		t.Fatalf("%d Likes stored after the second grant's delivery", likes)
 	}
 
 	// The Undo, by the batch ingress, and its replay.
@@ -380,9 +410,11 @@ func TestConversationLike_PendingWakeAndReorder(t *testing.T) {
 // bound to one user), an early Undo under a view grant, and under a pending
 // aa:Share whose stored envelope is of an asset, named, or at view scope are
 // refused with audience_refused; an Undo of a Like this receiver accepted,
-// by another actor or naming another grant, with conversation_invalid. An
-// early Undo under a live comment grant or a pending peer-wide comment share
-// is admitted and dispatched as a tombstone. The original actor's Undo of
+// by another actor or under an eligible pending share, with
+// conversation_invalid. An early Undo under a live comment grant or a
+// pending peer-wide comment share is admitted and dispatched as a
+// tombstone, and so is the accepted Like's actor's Undo under the other
+// live comment grant of the same post (that grant's early Undo, #1608). The original actor's Undo of
 // the Like accepted under a grant later downgraded or ended is admitted and
 // undoes it, and a stored Undo's replay is still answered as a replay after
 // its grant ended.
@@ -456,8 +488,6 @@ func TestConversationLike_UndoAdmission(t *testing.T) {
 		{"a pending view share", early(pendingView, fx.alice), http.StatusUnprocessableEntity, federation.InboxStatusAudienceRefused},
 		{"another actor's Undo of the accepted Like", func() []byte { return fx.convUndo(fx.newID(), like, grant, fx.bob()) },
 			http.StatusBadRequest, federation.InboxStatusConversationInvalid},
-		{"the accepted Like named under another grant", func() []byte { return fx.convUndo(fx.newID(), like, second, fx.alice()) },
-			http.StatusBadRequest, federation.InboxStatusConversationInvalid},
 		{"the accepted Like named under an eligible pending share", func() []byte { return fx.convUndo(fx.newID(), like, pendingOK, fx.alice()) },
 			http.StatusBadRequest, federation.InboxStatusConversationInvalid},
 	} {
@@ -496,6 +526,30 @@ func TestConversationLike_UndoAdmission(t *testing.T) {
 		t.Fatalf("%d tombstones; want %d", n, tombs+2)
 	}
 
+	// #1608: the accepted Like named by its actor under the other live
+	// peer-wide comment grant of the same post, before that grant's Like, is
+	// that grant's early Undo (the Like proven of the post by its first
+	// grant): admitted by both ingresses and recorded for that grant only;
+	// the Like under its own grant stays as it was.
+	earlySingle, earlyBatch := fx.newID(), fx.newID()
+	if rr := fx.postSingle(fx.convUndo(earlySingle, like, second, fx.alice())); rr.Code != http.StatusAccepted {
+		t.Fatalf("the accepted Like named under the other live grant: %d %s", rr.Code, rr.Body.String())
+	}
+	if res := fx.postBatch(fx.convUndo(earlyBatch, like, second, fx.alice())); res[0].Status != "accepted" {
+		t.Fatalf("the accepted Like named under the other live grant, batch: %+v", res[0])
+	}
+	fx.mustDispatch(earlySingle, inbox.OutcomeProcessed)
+	fx.mustDispatch(earlyBatch, inbox.OutcomeProcessed)
+	var secondTombs int
+	if err := fx.pool.QueryRow(context.Background(), `SELECT count(*) FROM federation_received_conversation_like_tombstones
+		 WHERE peer_id = $1 AND original_activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4`,
+		fx.peerID, like, fx.alice(), second).Scan(&secondTombs); err != nil || secondTombs != 1 {
+		t.Fatalf("%d early Undos recorded for the other grant (%v); want one", secondTombs, err)
+	}
+	if _, g, undone, _ := fx.liked(like); undone || g != grant {
+		t.Fatalf("the early Undo under the other grant changed the Like: grant %s undone %v", g, undone)
+	}
+
 	// The original actor's Undo of the accepted Like after a downgrade.
 	exec(`UPDATE federation_inbound_grants SET scope = 'view' WHERE peer_id = $1 AND grant_activity_uri = $2`, fx.peerID, grant)
 	undo := fx.newID()
@@ -526,7 +580,8 @@ func TestConversationLike_UndoAdmission(t *testing.T) {
 
 // grantReadBarrier is a test-only inbox.DBTX over the real shared pool. It
 // passes every call through, and the first time the handler scans the
-// result of a QueryRow that reads federation_inbound_grants (at receipt of
+// result of a QueryRow that reads federation_inbound_grants, on the pool or
+// in a transaction or savepoint opened through it (at receipt of
 // an Undo of a conversation Like, the grant admission read), it runs
 // advance once, right after that read has captured its result and before
 // the handler reads anything else. There is no sleep: the interleaving is
@@ -536,6 +591,50 @@ type grantReadBarrier struct {
 	once    sync.Once
 	fired   bool
 	advance func()
+}
+
+// Begin opens a transaction on the wrapped pool: the receipt store writes
+// an inbox row and its receipt in one (#1608, migration 00125), and a
+// bounded batch stores the whole batch, admission reads included, in one
+// with a savepoint per envelope (batch_pending.go). The transaction, and
+// every savepoint opened in it, carries the same barrier: only the
+// admission read of the grant (QueryRow) is intercepted, wherever it runs.
+func (b *grantReadBarrier) Begin(ctx context.Context) (pgx.Tx, error) {
+	beginner, ok := b.DBTX.(interface {
+		Begin(context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		return nil, errors.New("grantReadBarrier: the wrapped database cannot begin a transaction")
+	}
+	tx, err := beginner.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return barrierTx{Tx: tx, b: b}, nil
+}
+
+// barrierTx is a real transaction (or savepoint) opened through the
+// barrier, observed by the same once.
+type barrierTx struct {
+	pgx.Tx
+	b *grantReadBarrier
+}
+
+func (t barrierTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	row := t.Tx.QueryRow(ctx, sql, args...)
+	if !strings.Contains(sql, "federation_inbound_grants") {
+		return row
+	}
+	return barrierRow{row: row, b: t.b}
+}
+
+// Begin opens a savepoint, carrying the barrier.
+func (t barrierTx) Begin(ctx context.Context) (pgx.Tx, error) {
+	sp, err := t.Tx.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return barrierTx{Tx: sp, b: t.b}, nil
 }
 
 func (b *grantReadBarrier) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {

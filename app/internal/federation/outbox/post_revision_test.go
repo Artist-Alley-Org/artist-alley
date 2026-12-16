@@ -243,10 +243,29 @@ func (f *revFixture) payload(r revision) []byte {
 	return p
 }
 
-// members is what the delivery worker builds for the peer at send.
+// members is what the delivery worker builds for the peer at send, for
+// the revision's own delivery row: its id and recipient ("" for the peer
+// as a whole; no row when none was queued).
 func (f *revFixture) members(r revision) ([]byte, error) {
+	var recipient string
+	var row uuid.UUID
+	_ = f.pool.QueryRow(context.Background(), `SELECT id, COALESCE(target_user_url, '') FROM federation_outbox WHERE activity_id = $1 AND peer_id = $2`,
+		r.id, f.peer).Scan(&row, &recipient)
+	return f.membersFor(r, row, recipient)
+}
+
+// rowID is the revision's delivery row to the peer (zero when none).
+func (f *revFixture) rowID(r revision) uuid.UUID {
+	var row uuid.UUID
+	_ = f.pool.QueryRow(context.Background(), `SELECT id FROM federation_outbox WHERE activity_id = $1 AND peer_id = $2`, r.id, f.peer).Scan(&row)
+	return row
+}
+
+// membersFor is what the delivery worker builds for the delivery row of
+// the revision to recipient.
+func (f *revFixture) membersFor(r revision, row uuid.UUID, recipient string) ([]byte, error) {
 	src := outbox.ConversationSource{Pool: f.pool, Sensitivity: f.tier}
-	return src.Members(context.Background(), r.id, f.peer, federation.ActivityUpdate, "post", f.postURI, f.payload(r))
+	return src.Members(context.Background(), r.id, f.peer, row, recipient, federation.ActivityUpdate, "post", f.postURI, f.payload(r))
 }
 
 // wire projects built for the peer and checks the envelope as the
@@ -530,7 +549,7 @@ func TestPostRevision_RecheckedAtSend(t *testing.T) {
 	_ = json.Unmarshal(f.payload(r), &local)
 	local[federation.MemberPost] = local[federation.PostRevisionCaptureKey]
 	forged, _ := json.Marshal(local)
-	if _, err := src.Members(context.Background(), r.id, f.peer, federation.ActivityUpdate, "post", f.postURI, forged); !errors.Is(err, federation.ErrNotFederated) {
+	if _, err := src.Members(context.Background(), r.id, f.peer, uuid.UUID{}, "", federation.ActivityUpdate, "post", f.postURI, forged); !errors.Is(err, federation.ErrNotFederated) {
 		t.Errorf("a stored aa:post: %v", err)
 	}
 }
@@ -568,9 +587,15 @@ func TestPostRevision_SourceLookupFailureIsRetried(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Members: %v", err)
 	}
+	// The revision's own queued delivery row, as the worker passes it: the
+	// source lookup is reached only through its linked route.
+	row := f.rowID(r)
+	if row == (uuid.UUID{}) {
+		t.Fatal("the revision has no queued delivery row")
+	}
 	for _, injected := range []error{errors.New("connection reset by peer"), context.DeadlineExceeded, context.Canceled} {
 		src := outbox.ConversationSource{Pool: failingSourcePool{Pooler: f.pool, err: injected}, Sensitivity: f.tier}
-		b, err := src.Members(context.Background(), r.id, f.peer, federation.ActivityUpdate, "post", f.postURI, f.payload(r))
+		b, err := src.Members(context.Background(), r.id, f.peer, row, "", federation.ActivityUpdate, "post", f.postURI, f.payload(r))
 		if !errors.Is(err, injected) || errors.Is(err, federation.ErrNotFederated) || errors.Is(err, federation.ErrWaitingForDelivery) || b != nil {
 			t.Fatalf("source lookup failing with %v: %v (built %s), want the failure itself, retryable", injected, err, b)
 		}
@@ -584,7 +609,7 @@ func TestPostRevision_SourceLookupFailureIsRetried(t *testing.T) {
 		}
 	}
 	src := outbox.ConversationSource{Pool: failingSourcePool{Pooler: f.pool, err: pgx.ErrNoRows}, Sensitivity: f.tier}
-	if _, err := src.Members(context.Background(), r.id, f.peer, federation.ActivityUpdate, "post", f.postURI, f.payload(r)); !errors.Is(err, federation.ErrNotFederated) {
+	if _, err := src.Members(context.Background(), r.id, f.peer, row, "", federation.ActivityUpdate, "post", f.postURI, f.payload(r)); !errors.Is(err, federation.ErrNotFederated) {
 		t.Fatalf("no source row: %v, want refused for good", err)
 	}
 	// The outbox row is untouched by any of this: still queued for retry.
@@ -592,5 +617,145 @@ func TestPostRevision_SourceLookupFailureIsRetried(t *testing.T) {
 	if err := f.pool.QueryRow(context.Background(), `SELECT status FROM federation_outbox WHERE activity_id = $1 AND peer_id = $2`,
 		r.id, f.peer).Scan(&status); err != nil || status != "queued" {
 		t.Fatalf("outbox row %q (%v)", status, err)
+	}
+}
+
+// A named (user-bound) association of the post (#1608): with the evidence
+// that its snapshot was delivered under it, the edit's routes list it
+// (NamedPostRevisionRoutes); that association's own revision resolves to
+// exactly its peer and named user under its aa:Share id, and is built
+// with that aa:audience only while the route it names is the one it was
+// queued under. Without the evidence nothing is listed, and the peer-wide
+// revision of the same edit still addresses no named grant.
+func TestPostRevision_NamedAssociationRoute(t *testing.T) {
+	f := newRevFixture(t, bothProfiles)
+	ctx := context.Background()
+	target := "https://rev.example/users/viewer"
+	g := f.grant("view", target)
+	f.shareStatus(g, "sent")
+	if routes, err := outbox.NamedPostRevisionRoutes(ctx, f.pool, f.post, f.ref); err != nil || len(routes) != 0 {
+		t.Fatalf("routes without snapshot evidence: %v %v", routes, err)
+	}
+	f.exec(`INSERT INTO federation_conversation_snapshot_deliveries
+		    (activity_id, peer_id, share_id, audience_activity_uri, post_id, author_user_ref, carried_snapshot, delivered_at)
+		    VALUES ($1, $2, $3, $4, $5, $6, TRUE, now())`, g.activity, f.peer, g.id, g.activityURI, f.post, f.ref)
+	routes, err := outbox.NamedPostRevisionRoutes(ctx, f.pool, f.post, f.ref)
+	if err != nil || len(routes) != 1 || routes[0].ShareID != g.id.String() || routes[0].PeerID != f.peer.String() || routes[0].Audience != g.activityURI {
+		t.Fatalf("named routes: %+v %v", routes, err)
+	}
+
+	wide := f.revise("Edited", true, true)
+	named := func(route federation.PostRetractionRoute) revision {
+		t.Helper()
+		var posted, updated time.Time
+		if err := f.pool.QueryRow(ctx, `SELECT posted_at, updated_at FROM posts WHERE id = $1`, f.post).Scan(&posted, &updated); err != nil {
+			t.Fatal(err)
+		}
+		em, ok := emit.NamedPostRevision(emit.ActorContext{UserRef: f.ref, Username: f.name, BaseURL: dispatcherTestBase},
+			emit.PostRef{ID: f.post.String(), Title: "Edited", AuthorUserRef: f.ref}, emit.PostVisibilityPublic,
+			&emit.PostRevision{Published: posted, Updated: updated, Title: "Edited", CommentsEnabled: true}, route)
+		if !ok {
+			t.Fatal("no named revision")
+		}
+		tx, err := f.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		rec, err := f.w.RecordActivity(ctx, tx, em.Activity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return revision{id: rec.ID, uri: em.Activity.ActivityURI}
+	}
+	r := named(routes[0])
+	f.drain()
+	if n := f.outboxRows(wide); n != 0 {
+		t.Fatalf("the peer-wide revision was queued to %d rows under a named grant", n)
+	}
+	var rowTarget string
+	if err := f.pool.QueryRow(ctx, `SELECT target_user_url FROM federation_outbox WHERE activity_id = $1 AND peer_id = $2`, r.id, f.peer).Scan(&rowTarget); err != nil || rowTarget != target {
+		t.Fatalf("the named revision's row is addressed to %q (%v)", rowTarget, err)
+	}
+	var routedShare uuid.UUID
+	var routedAudience string
+	if err := f.pool.QueryRow(ctx, `SELECT share_id, audience_activity_uri FROM federation_conversation_deliveries WHERE activity_id = $1 AND peer_id = $2`,
+		r.id, f.peer).Scan(&routedShare, &routedAudience); err != nil || routedShare != g.id || routedAudience != g.activityURI {
+		t.Fatalf("named route %s %s (%v)", routedShare, routedAudience, err)
+	}
+	built, err := f.members(r)
+	if err != nil {
+		t.Fatalf("named revision members: %v", err)
+	}
+	// Built only for the row's own recipient: not for the peer as a whole,
+	// nor for another user of the peer.
+	for _, other := range []string{"", "https://rev.example/users/someone-else"} {
+		if _, err := f.membersFor(r, f.rowID(r), other); !errors.Is(err, federation.ErrNotFederated) {
+			t.Fatalf("the named revision built for recipient %q: %v", other, err)
+		}
+	}
+	// And the peer-wide revision is never built for a named recipient.
+	if _, err := f.membersFor(wide, uuid.UUID{}, target); !errors.Is(err, federation.ErrNotFederated) {
+		t.Fatalf("the peer-wide revision built for a named recipient: %v", err)
+	}
+	wire := f.wire(r, built)
+	var audience string
+	if err := json.Unmarshal(wire[federation.MemberAudience], &audience); err != nil || audience != g.activityURI {
+		t.Fatalf("named revision aa:audience %q (%v)", audience, err)
+	}
+	// A record whose route names another association is never sent under
+	// this route.
+	f.exec(`UPDATE activities SET payload = jsonb_set(payload, '{`+federation.PostRevisionRouteKey+`,audience}', to_jsonb($2::text)) WHERE id = $1`,
+		r.id, dispatcherTestBase+"/activities/"+uuid.NewString())
+	if _, err := f.members(r); !errors.Is(err, federation.ErrNotFederated) {
+		t.Fatalf("a named revision under another route: %v", err)
+	}
+}
+
+// The bootstrap snapshot of a named (user-bound) share (#1608): built for
+// the share's own aa:Share only when the delivery row's recipient is the
+// share's named user, and also while the post's comments are disabled
+// (the snapshot depends on the view grant alone). A peer-wide share keeps
+// its rules: delivered to the peer as a whole, and only while comments
+// are enabled.
+func TestPostRevision_NamedBootstrapRecipient(t *testing.T) {
+	f := newRevFixture(t, bothProfiles)
+	ctx := context.Background()
+	src := outbox.ConversationSource{Pool: f.pool, Sensitivity: f.tier}
+	target := "https://rev.example/users/viewer"
+	named := f.grant("view", target)
+	wide := f.grant("view", "")
+	f.exec(`UPDATE posts SET comments_enabled = FALSE WHERE id = $1`, f.post)
+	carries := func(g revGrant, recipient string) bool {
+		t.Helper()
+		payload := []byte(`{"share_id":"` + g.id.String() + `"}`)
+		out, err := src.Members(ctx, g.activity, f.peer, uuid.UUID{}, recipient, federation.ActivityAAShare, "post", f.postURI, payload)
+		if err != nil {
+			t.Fatalf("bootstrap for %q: %v", recipient, err)
+		}
+		var local map[string]json.RawMessage
+		if err := json.Unmarshal(out, &local); err != nil {
+			t.Fatal(err)
+		}
+		_, ok := local[federation.MemberPost]
+		return ok
+	}
+	if !carries(named, target) {
+		t.Fatal("the named share's own delivery to its user carries no snapshot while comments are disabled")
+	}
+	for _, other := range []string{"", "https://rev.example/users/someone-else"} {
+		if carries(named, other) {
+			t.Fatalf("the named share's snapshot was built for recipient %q", other)
+		}
+	}
+	if carries(wide, "") {
+		t.Fatal("a peer-wide share carries a snapshot while comments are disabled")
+	}
+	f.exec(`UPDATE posts SET comments_enabled = TRUE WHERE id = $1`, f.post)
+	if !carries(wide, "") || carries(wide, target) {
+		t.Fatal("the peer-wide bootstrap rules changed")
 	}
 }

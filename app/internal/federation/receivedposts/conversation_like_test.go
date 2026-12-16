@@ -652,3 +652,216 @@ func TestGetReceivedPost_ConversationLikeCount(t *testing.T) {
 	f.endGrant(f.grant)
 	refused("after the grant was revoked", id)
 }
+
+// likeAssocAt is the association of this peer's Like likeID with the
+// received post post of grant: how many (0 or 1), whether it is undone and
+// by which Undo.
+func (f *convFx) likeAssocAt(likeID string, post uuid.UUID, grant string) (n int, undone bool, undoneBy string) {
+	f.t.Helper()
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*), COALESCE(bool_or(a.undone_at IS NOT NULL), FALSE), COALESCE(max(a.undo_activity_uri), '')
+		  FROM federation_received_conversation_like_associations a JOIN federation_received_conversation_likes l ON l.id = a.like_id
+		 WHERE l.peer_id = $1 AND l.activity_uri = $2 AND a.received_post_id = $3 AND a.grant_activity_uri = $4`,
+		f.peerID, likeID, post, grant).Scan(&n, &undone, &undoneBy); err != nil {
+		f.t.Fatal(err)
+	}
+	return n, undone, undoneBy
+}
+
+// likeAssociations is how many associations this peer's Like likeID has.
+func (f *convFx) likeAssociations(likeID string) int {
+	f.t.Helper()
+	var n int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM federation_received_conversation_like_associations a
+		  JOIN federation_received_conversation_likes l ON l.id = a.like_id WHERE l.peer_id = $1 AND l.activity_uri = $2`,
+		f.peerID, likeID).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	return n
+}
+
+// likeRootUndo is whether the Like's own row (its compatibility columns)
+// is undone, and by which Undo.
+func (f *convFx) likeRootUndo(likeID string) (undone bool, undoneBy string) {
+	f.t.Helper()
+	var by *string
+	if err := f.pool.QueryRow(context.Background(), `SELECT undone_at IS NOT NULL, undo_activity_uri FROM federation_received_conversation_likes
+		 WHERE peer_id = $1 AND activity_uri = $2`, f.peerID, likeID).Scan(&undone, &by); err != nil {
+		f.t.Fatal(err)
+	}
+	if by != nil {
+		undoneBy = *by
+	}
+	return undone, undoneBy
+}
+
+// One logical Like, two exact grants (#1608, ADR 0108 "One activity,
+// several audiences"): the fixture's peer-wide comment grant of the post
+// and the successor that supersedes it in the same tuple, applied one after
+// the other. The same Like applied under each is one root with two
+// associations; each grant's reader counts it through its own. The Undo of
+// the original after its grant ended undoes the original's association
+// only (and the root's mirror of it); the successor still counts it. A
+// repeated Like never resets an Undo or a live association, another
+// activity under the id is refused, another actor's or another object's
+// Undo is refused, and the successor's association survives the removal of
+// the first received post.
+func TestApplyLike_OriginalAndSuccessorGrants(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	reader, actor, original, originalPost := f.commenter(), f.alice(), f.grant, f.receivedID()
+	like := f.likeOf(original, f.post, actor)
+	wantApplied(t, "Like under the original", f.applyLike(like))
+	wantApplied(t, "repeated Like under the original", f.applyLike(like))
+	f.wantLikeCount("the original", reader, originalPost, 1)
+
+	next, _ := f.successor(original, "comment", false)
+	f.storeBootstrap(next, f.post, actor, time.Now().UTC().Truncate(time.Second), "Harbour")
+	nextPost := f.receivedPostOf(next)
+	wantRefused(t, "Like under the ended original", f.applyLike(like), federation.InboxStatusAudienceRefused)
+	wantApplied(t, "the same Like under the successor", f.applyLike(under(like, next)))
+	if all, _ := f.likeCount(); all != 1 {
+		t.Fatalf("%d Like roots; want one logical Like", all)
+	}
+	if n := f.likeAssociations(like.ID); n != 2 {
+		t.Fatalf("%d associations; want one per grant", n)
+	}
+	if n, undone, _ := f.likeAssocAt(like.ID, nextPost, next); n != 1 || undone {
+		t.Fatalf("the successor's association: %d undone %v", n, undone)
+	}
+	f.wantLikeCount("the successor", reader, nextPost, 1)
+	other := under(like, next)
+	other.Published = like.Published.Add(time.Second)
+	wantRefused(t, "another activity under the Like's id", f.applyLike(other), federation.InboxStatusConversationInvalid)
+
+	// The original's Undo after its grant ended: that association only.
+	undo1 := f.undoOf(like.ID, original, actor)
+	wantApplied(t, "Undo under the ended original", f.applyUndo(undo1))
+	wantApplied(t, "the same Undo again", f.applyUndo(undo1))
+	if n, undone, by := f.likeAssocAt(like.ID, originalPost, original); n != 1 || !undone || by != undo1.ID {
+		t.Fatalf("the original's association after its Undo: %d undone %v by %q", n, undone, by)
+	}
+	if undone, by := f.likeRootUndo(like.ID); !undone || by != undo1.ID {
+		t.Fatalf("the Like's own row does not mirror its first association: undone %v by %q", undone, by)
+	}
+	if _, undone, _ := f.likeAssocAt(like.ID, nextPost, next); undone {
+		t.Fatal("the original's Undo undid the successor's association")
+	}
+	f.wantLikeCount("the successor after the original's Undo", reader, nextPost, 1)
+	wantApplied(t, "repeated Like under the successor", f.applyLike(under(like, next)))
+	f.wantLikeCount("the successor after a repeated Like", reader, nextPost, 1)
+
+	// Refused, and nothing changes: another actor's Undo, an Undo under a
+	// grant of another post.
+	wantRefused(t, "bob's Undo under the successor", f.applyUndo(f.undoOf(like.ID, next, f.bob())), federation.InboxStatusConversationInvalid)
+	elsewhere := f.grantOf(f.newPost(), "comment")
+	wantRefused(t, "an Undo under a grant of another post", f.applyUndo(f.undoOf(like.ID, elsewhere, actor)), federation.InboxStatusConversationInvalid)
+	if f.likeTombstones(like.ID) != 0 {
+		t.Fatal("a refused Undo recorded a tombstone")
+	}
+	f.wantLikeCount("the successor after the refusals", reader, nextPost, 1)
+
+	// The first received post goes: the successor's association survives
+	// and its Undo applies to it, finally.
+	f.exec(`DELETE FROM federation_received_posts WHERE id = $1`, originalPost)
+	if n := f.likeAssociations(like.ID); n != 1 {
+		t.Fatalf("%d associations after the first post went; want the successor's", n)
+	}
+	f.wantLikeCount("the successor after the first post went", reader, nextPost, 1)
+	undo2 := f.undoOf(like.ID, next, actor)
+	wantApplied(t, "Undo under the successor", f.applyUndo(undo2))
+	if n, undone, by := f.likeAssocAt(like.ID, nextPost, next); n != 1 || !undone || by != undo2.ID {
+		t.Fatalf("the successor's association after its Undo: %d undone %v by %q", n, undone, by)
+	}
+	if _, by := f.likeRootUndo(like.ID); by != undo1.ID {
+		t.Fatalf("the successor's Undo changed the Like's own row: by %q", by)
+	}
+	f.wantLikeCount("the successor after its Undo", reader, nextPost, 0)
+	wantApplied(t, "repeated Like under the successor after its Undo", f.applyLike(under(like, next)))
+	if _, undone, _ := f.likeAssocAt(like.ID, nextPost, next); !undone {
+		t.Fatal("a repeated Like reset the successor's Undo")
+	}
+	f.wantLikeCount("the successor after a repeated Like", reader, nextPost, 0)
+}
+
+// The Like is already stored under the original grant when its actor's
+// Undo under the successor (applied, live, peer-wide, comment scope, of the
+// same post) arrives before the successor's Like: it is the successor's
+// early Undo, recorded for that grant only. The original's association and
+// the Like's own row are untouched; the Like then applied under the
+// successor is associated already undone, and that grant counts nothing.
+// Refused and recorded nowhere: another actor's Undo, and an Undo under an
+// eligible pending aa:Share (the known Like is under another grant).
+func TestApplyLikeUndo_EarlyUnderAFurtherGrant(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	reader, actor, original, originalPost := f.commenter(), f.alice(), f.grant, f.receivedID()
+	like := f.likeOf(original, f.post, actor)
+	wantApplied(t, "Like under the original", f.applyLike(like))
+	next, _ := f.successor(original, "comment", false)
+	untouched := func(what string) {
+		t.Helper()
+		if n, undone, _ := f.likeAssocAt(like.ID, originalPost, original); n != 1 || undone {
+			t.Fatalf("%s: the original's association %d undone %v", what, n, undone)
+		}
+		if undone, _ := f.likeRootUndo(like.ID); undone {
+			t.Fatalf("%s: the Like's own row is undone", what)
+		}
+	}
+
+	wantRefused(t, "bob's Undo under the successor", f.applyUndo(f.undoOf(like.ID, next, f.bob())), federation.InboxStatusConversationInvalid)
+	pending := f.origin + "/activities/" + uuid.NewString()
+	f.admitShare(pending, f.newPost(), actor)
+	f.pendingScope(pending, "comment")
+	wantRefused(t, "an Undo under an eligible pending aa:Share", f.applyUndo(f.undoOf(like.ID, pending, actor)), federation.InboxStatusConversationInvalid)
+	if f.likeTombstones(like.ID) != 0 {
+		t.Fatal("a refused Undo recorded a tombstone")
+	}
+	untouched("after the refusals")
+
+	undo := f.undoOf(like.ID, next, actor)
+	wantApplied(t, "early Undo under the successor", f.applyUndo(undo))
+	wantApplied(t, "the same early Undo again", f.applyUndo(undo))
+	if n := f.likeTombstones(like.ID); n != 1 {
+		t.Fatalf("%d tombstones; want the successor's", n)
+	}
+	untouched("after the early Undo")
+
+	f.storeBootstrap(next, f.post, actor, time.Now().UTC().Truncate(time.Second), "Harbour")
+	nextPost := f.receivedPostOf(next)
+	wantApplied(t, "the Like under the successor", f.applyLike(under(like, next)))
+	if n, undone, by := f.likeAssocAt(like.ID, nextPost, next); n != 1 || !undone || by != undo.ID {
+		t.Fatalf("the successor's association: %d undone %v by %q; want it undone by its early Undo", n, undone, by)
+	}
+	if n := f.likeAssociations(like.ID); n != 2 {
+		t.Fatalf("%d associations; want 2", n)
+	}
+	untouched("after the successor's Like")
+	f.wantLikeCount("the successor", reader, nextPost, 0)
+}
+
+// An association with a received post under another grant than that
+// post's own is never taken for that grant's: a Like and an Undo under that
+// grant are refused, nothing is stored, and the stored row is unchanged
+// (fail closed). The mismatched row is installed by the fixture; the
+// receiver never writes one.
+func TestApplyLike_MismatchedAssociationFailsClosed(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	actor, original := f.alice(), f.grant
+	like := f.likeOf(original, f.post, actor)
+	wantApplied(t, "Like under the original", f.applyLike(like))
+	next, _ := f.successor(original, "comment", false)
+	f.storeBootstrap(next, f.post, actor, time.Now().UTC().Truncate(time.Second), "Harbour")
+	nextPost := f.receivedPostOf(next)
+	f.exec(`INSERT INTO federation_received_conversation_like_associations (like_id, received_post_id, grant_activity_uri)
+		 SELECT id, $3, $4 FROM federation_received_conversation_likes WHERE peer_id = $1 AND activity_uri = $2`,
+		f.peerID, like.ID, nextPost, original)
+	wantRefused(t, "Like under the successor", f.applyLike(under(like, next)), federation.InboxStatusConversationInvalid)
+	wantRefused(t, "Undo under the successor", f.applyUndo(f.undoOf(like.ID, next, actor)), federation.InboxStatusConversationInvalid)
+	if n, undone, _ := f.likeAssocAt(like.ID, nextPost, original); n != 1 || undone {
+		t.Fatalf("the mismatched row changed: %d undone %v", n, undone)
+	}
+	if n, _, _ := f.likeAssocAt(like.ID, nextPost, next); n != 0 {
+		t.Fatal("a successor association was written")
+	}
+	if f.likeTombstones(like.ID) != 0 {
+		t.Fatal("a refused Undo recorded a tombstone")
+	}
+}

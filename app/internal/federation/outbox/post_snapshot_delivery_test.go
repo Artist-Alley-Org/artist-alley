@@ -312,6 +312,15 @@ type share struct {
 // aa:Share (emit.Share), as the grant handler does, and queues it.
 func (f *retrFx) grant(grantor int64, grantorName string, post uuid.UUID, p *fakePeer, scope string) share {
 	f.t.Helper()
+	g := f.recordGrant(grantor, grantorName, post, p, scope)
+	f.drain()
+	return g
+}
+
+// recordGrant commits an aa:Share of post to p and its share row, as the
+// grant handler does, without dispatching it.
+func (f *retrFx) recordGrant(grantor int64, grantorName string, post uuid.UUID, p *fakePeer, scope string) share {
+	f.t.Helper()
 	g := share{id: uuid.New()}
 	ctx := context.Background()
 	tx, err := f.pool.Begin(ctx)
@@ -335,7 +344,34 @@ func (f *retrFx) grant(grantor int64, grantorName string, post uuid.UUID, p *fak
 	if err := tx.Commit(ctx); err != nil {
 		f.t.Fatal(err)
 	}
-	f.drain()
+	return g
+}
+
+// legacyQueuedGrant records a grant (recordGrant) and queues it as a
+// sender before migration 00121 did, on that older schema: one outbox row
+// to the peer as a whole, with the columns that schema has, and the
+// activity's dispatch work acknowledged in the same transaction (the
+// dispatcher's AckDispatchWork). Today's dispatcher names columns that
+// schema does not have, so it is not run against it.
+func (f *retrFx) legacyQueuedGrant(grantor int64, grantorName string, post uuid.UUID, p *fakePeer, scope string) share {
+	f.t.Helper()
+	g := f.recordGrant(grantor, grantorName, post, p, scope)
+	ctx := context.Background()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity)
+		 VALUES ($1, $2, NULL, 'queued', NOW(), 'public')`, g.activity, p.id); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM federation_dispatch_work WHERE activity_id = $1`, g.activity); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		f.t.Fatal(err)
+	}
 	return g
 }
 
@@ -994,7 +1030,7 @@ func TestSnapshotDelivery_LegacyShareOnlyAcrossTheUpgrade(t *testing.T) {
 	lifecycle := []string{federation.ProfileShareLifecycle1}
 	qp, fp := f.peer(lifecycle), f.peer(lifecycle)
 	a, b, c := f.post(f.ref, true), f.post(f.ref, true), f.post(f.ref, true)
-	ga, gb, gc := f.grant(f.ref, f.name, a, qp, "view"), f.grant(f.ref, f.name, b, fp, "view"), f.grant(f.ref, f.name, c, fp, "view")
+	ga, gb, gc := f.legacyQueuedGrant(f.ref, f.name, a, qp, "view"), f.legacyQueuedGrant(f.ref, f.name, b, fp, "view"), f.legacyQueuedGrant(f.ref, f.name, c, fp, "view")
 	f.exec(`UPDATE federation_outbox SET attempts = 2, last_attempt_at = now(), last_error = 'HTTP 503 from the peer' WHERE activity_id = $1`, ga.activity)
 	f.exec(`UPDATE federation_outbox SET status = 'failed', attempts = 8, last_attempt_at = now(), last_error = 'max attempts reached'
 		 WHERE activity_id = ANY($1)`, []uuid.UUID{gb.activity, gc.activity})
@@ -1051,6 +1087,17 @@ func TestSnapshotDelivery_LegacyShareOnlyAcrossTheUpgrade(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM federation_conversation_snapshot_deliveries`).Scan(&reserved); err != nil || reserved != len(legacy) {
 		t.Errorf("%d reservations (%v), want exactly the %d legacy deliveries", reserved, err, len(legacy))
 	}
+	// The remaining migrations, through this binary's schema, before any of
+	// today's sender code (worker, resolver, generated queries) runs; the
+	// legacy rows stay exactly as they were.
+	if _, err := migrations.Up(ctx); err != nil {
+		t.Fatalf("up to the current schema: %v", err)
+	}
+	for _, l := range legacy {
+		if got := rowOf(l.g); got != before[l.g.activity] {
+			t.Fatalf("%s: the remaining migrations changed the outbox row: %+v, was %+v", l.what, got, before[l.g.activity])
+		}
+	}
 
 	// After the upgrade: both peers negotiate conversation-1, the operator
 	// requeues the failed rows, and the ordinary worker resumes. The
@@ -1081,6 +1128,10 @@ func TestSnapshotDelivery_LegacyShareOnlyAcrossTheUpgrade(t *testing.T) {
 		}
 		if rec, _, _ := f.evidence(l.g.activity, l.p); rec || f.shape(l.g.activity, l.p) != "share-only" || f.status(l.g.activity, l.p) != "sent" {
 			t.Errorf("%s: snapshot evidence %v, shape %q, row %s; want none, share-only, sent", l.what, rec, f.shape(l.g.activity, l.p), f.status(l.g.activity, l.p))
+		}
+		var rows int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM federation_outbox WHERE activity_id = $1`, l.g.activity).Scan(&rows); err != nil || rows != 1 || rowOf(l.g).id != before[l.g.activity].id {
+			t.Errorf("%s: %d outbox rows (%v); want only the legacy row", l.what, rows, err)
 		}
 	}
 	if t.Failed() {

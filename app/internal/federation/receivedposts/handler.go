@@ -122,7 +122,10 @@ func (h *Handler) ListReceivedPosts(ctx context.Context, _ openapi.ListReceivedP
 // active (not undone) conversation Like of this record under its own grant
 // (§16.8). Several active Likes of one actor count once; no actor and no
 // other grant's Like is shown or counted. A view-only answer omits the
-// count, as it shows no comments.
+// count, as it shows no comments. A record of a grant bound to one user
+// shows the comments delivered sealed to that user under it, and the count
+// of the Likes delivered sealed to that user under it (#1608, 00131): its
+// own grant's associations only, zero included.
 func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPostRequestObject) (openapi.GetReceivedPostResponseObject, error) {
 	caller := callerRef(ctx)
 	if caller <= 0 {
@@ -138,11 +141,14 @@ func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPo
 		p := posts[0]
 		d := openapi.ReceivedPostDetail{Post: p.wire(), ConversationVisible: p.conversation, Comments: []openapi.ReceivedPostComment{}}
 		if p.conversation {
-			rows, err := tx.Query(ctx, `SELECT activity_uri, actor_uri, content, parent_activity_uri, published_at
-				 FROM federation_received_post_comments
-				 WHERE received_post_id = $1 AND peer_id = $2 AND grant_activity_uri = $3
-				   AND deleted_at IS NULL
-				 ORDER BY published_at, activity_uri`, p.id, p.peerID, p.grantURI)
+			// #1608 (00126): the conversation of exactly this record's
+			// grant, through its associations, with what that grant shows.
+			rows, err := tx.Query(ctx, `SELECT c.activity_uri, c.actor_uri, a.content, c.parent_activity_uri, c.published_at
+				 FROM federation_received_comment_associations a
+				 JOIN federation_received_post_comments c ON c.id = a.comment_id
+				 WHERE a.received_post_id = $1 AND c.peer_id = $2 AND a.grant_activity_uri = $3
+				   AND a.deleted_at IS NULL
+				 ORDER BY c.published_at, c.activity_uri`, p.id, p.peerID, p.grantURI)
 			if err != nil {
 				return err
 			}
@@ -158,10 +164,11 @@ func (h *Handler) GetReceivedPost(ctx context.Context, req openapi.GetReceivedPo
 				return err
 			}
 			var likes int
-			if err := tx.QueryRow(ctx, `SELECT count(DISTINCT actor_uri)
-				 FROM federation_received_conversation_likes
-				 WHERE received_post_id = $1 AND peer_id = $2 AND grant_activity_uri = $3
-				   AND undone_at IS NULL`, p.id, p.peerID, p.grantURI).Scan(&likes); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT count(DISTINCT l.actor_uri)
+				 FROM federation_received_conversation_like_associations a
+				 JOIN federation_received_conversation_likes l ON l.id = a.like_id
+				 WHERE a.received_post_id = $1 AND l.peer_id = $2 AND a.grant_activity_uri = $3
+				   AND a.undone_at IS NULL`, p.id, p.peerID, p.grantURI).Scan(&likes); err != nil {
 				return err
 			}
 			d.ConversationLikeCount = &likes

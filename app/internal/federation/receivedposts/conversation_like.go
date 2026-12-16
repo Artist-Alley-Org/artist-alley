@@ -35,9 +35,12 @@ import (
 //     while its admitted aa:Share is pending (awaiting_grant), and that
 //     grant's snapshot while it has none (awaiting_post).
 //   - The grant must be applied, live (by the database clock after its
-//     lock), peer-wide, at comment scope or above, and of this very post;
-//     anything else is refused with audience_refused, and nothing is ever
-//     bound to another grant. A view grant receives no conversation Like.
+//     lock), at comment scope or above, and of this very post, and the
+//     delivery bound to it by its own receipt: a peer-wide grant takes a
+//     Like in clear, a grant bound to one user only a Like sealed to that
+//     user (#1608, 00131; deliveryBinding); anything else is refused with
+//     audience_refused, and nothing is ever bound to another grant. A view
+//     grant receives no conversation Like.
 //   - The received post must be public and not retracted: a post its
 //     author retracted under this grant never acquires a Like
 //     (conversation_invalid), and a Like waiting for it is refused.
@@ -46,9 +49,15 @@ import (
 //     never counted. A tombstone of another actor or grant does not touch
 //     it.
 //
-// The Like is stored once per peer and id; a repeat of the same delivery
-// was answered at receipt and is never dispatched again, and a retried
-// dispatch of the same row stores nothing more.
+// The Like is stored once per peer and id, its logical root, and
+// associated with the received post of each exact grant it is applied
+// under (conversation_association.go): the same logical Like (its digest,
+// which leaves out aa:audience, equal to the root's) applied under a
+// further admissible grant adds that grant's association once, undone only
+// by that grant's own early Undo, and never touches another association. A
+// repeated delivery under a grant already associated changes nothing (an
+// Undo stays); another activity under the id, or an association with this
+// received post under another grant, is refused (conversation_invalid).
 func (s Service) ApplyLike(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
 	var dec inbox.ConversationDecision
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -83,12 +92,21 @@ func (s Service) applyLike(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env
 	if !g.live {
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), nil
 	}
-	if g.target != nil || !g.scope.Covers(federation.ShareScopeComment) {
-		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not peer-wide at comment scope"), nil
+	if !g.scope.Covers(federation.ShareScopeComment) {
+		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not at comment scope"), nil
 	}
-	// 3. The post is the grant's post.
+	// 3. The post is the grant's post, and this delivery is bound to that
+	// grant by its own receipt (#1608, 00131): under a grant bound to one
+	// user only a Like sealed to that user, under a peer-wide grant only
+	// one in clear (deliveryBinding).
 	if g.kind != string(federation.ShareObjectKindPost) || g.objectURI != env.Object {
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is for another object"), nil
+	}
+	if dec, err := deliveryBinding(ctx, tx, peerID, env.ID, audience, g); dec != nil || err != nil {
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		return *dec, nil
 	}
 	// 4. The grant's own snapshot of this post: public, not retracted.
 	var postID uuid.UUID
@@ -126,12 +144,43 @@ func (s Service) applyLike(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env
 		peerID, env.ID, env.Actor, audience).Scan(&undoneBy); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return inbox.ConversationDecision{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO federation_received_conversation_likes
+	// 6. The logical Like, under the identity lock: stored once; applied
+	// under a further grant only as the same logical activity.
+	l, found, err := lockReceivedLike(ctx, tx, peerID, env.ID)
+	if err != nil {
+		return inbox.ConversationDecision{}, err
+	}
+	if found {
+		if l.digest != digest {
+			return refused(federation.InboxStatusConversationInvalid, "another activity was applied under this Like's id"), nil
+		}
+		state, err := lockLikeAssociation(ctx, tx, &l, postID, audience)
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		switch state {
+		case associationExact:
+			// Applied under this grant already: a repeated delivery never
+			// changes that association, nor resets its Undo.
+			return inbox.ConversationDecision{Applied: true}, nil
+		case associationMismatch:
+			return refused(federation.InboxStatusConversationInvalid, "the Like is associated with this received post under another grant"), nil
+		}
+		if err := insertLikeAssociation(ctx, tx, l.id, postID, audience, undoneBy); err != nil {
+			return inbox.ConversationDecision{}, fmt.Errorf("associate received conversation like: %w", err)
+		}
+		return inbox.ConversationDecision{Applied: true}, nil
+	}
+	var id uuid.UUID
+	if err := tx.QueryRow(ctx, `INSERT INTO federation_received_conversation_likes
 		 (received_post_id, peer_id, activity_uri, grant_activity_uri, actor_uri, logical_digest, undone_at, undo_activity_uri)
 		 VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7::text IS NULL THEN NULL ELSE now() END, $7)
-		 ON CONFLICT (peer_id, activity_uri) DO NOTHING`,
-		postID, peerID, env.ID, audience, env.Actor, digest, undoneBy); err != nil {
+		 RETURNING id`,
+		postID, peerID, env.ID, audience, env.Actor, digest, undoneBy).Scan(&id); err != nil {
 		return inbox.ConversationDecision{}, fmt.Errorf("store received conversation like: %w", err)
+	}
+	if err := insertLikeAssociation(ctx, tx, id, postID, audience, undoneBy); err != nil {
+		return inbox.ConversationDecision{}, fmt.Errorf("associate received conversation like: %w", err)
 	}
 	return inbox.ConversationDecision{Applied: true}, nil
 }
@@ -142,21 +191,33 @@ func (s Service) applyLike(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env
 //
 // It takes the locks in the order every writer of a Like takes them: the
 // peer (enabled, connected, both profiles), the exact grant aa:audience
-// names (lockAudienceGrant), the Like's identity, then the Like row.
+// names (lockAudienceGrant), that applied grant's received post FOR SHARE
+// (when it has one), the Like's identity, the Like row, then the Like's
+// association with that received post.
 //
-//   - The grant must be a peer-wide grant of a post, applied, or the exact
-//     admitted aa:Share still pending as a peer-wide share of a post at
-//     comment scope or above (the only pending share a Like can later be
-//     accepted under); anything else is refused with audience_refused.
+//   - The grant must be a grant of a post, applied, with this Undo bound
+//     to it by its own receipt (in clear under a peer-wide grant, sealed to
+//     the grant's user under a grant bound to one user: #1608, 00131,
+//     deliveryBinding), or the exact admitted aa:Share still pending as a
+//     peer-wide share of a post at comment scope or above (the only
+//     pending share a Like can later be accepted under, and only in clear);
+//     anything else is refused with audience_refused.
 //   - With the Like received, the Undo must be signed by that Like's actor
-//     and name that Like's grant (conversation_invalid otherwise, and the
-//     Like is untouched). It then marks the Like undone, finally, also
-//     under a grant that has since ended (§16.8 Retraction: the Like this
-//     receiver accepted from that actor under that grant). A repeated
-//     Undo changes nothing.
+//     and name an applied grant whose received post the Like is associated
+//     with (conversation_invalid otherwise, and the Like is untouched). It
+//     then marks that association undone, finally, also under a grant that
+//     has since been downgraded or ended (§16.8 Retraction: the Like this
+//     receiver accepted from that actor under that grant); no other
+//     association changes. A repeated Undo changes nothing.
+//   - With the Like received but not under this applied grant yet, an Undo
+//     from the Like's actor under a live grant of the same post at comment
+//     scope or above (proven as for a comment: provenOfObject)
+//     is that grant's early Undo, the tombstone below, for that grant only.
+//     Under a pending aa:Share, or for another actor or object, it is
+//     refused (conversation_invalid).
 //   - With the Like not received yet, it is recorded as a tombstone for
 //     this peer, Like id, actor and grant, only while that grant is still
-//     pending or applied, live, peer-wide and at comment scope or above (the
+//     pending (peer-wide) or applied, live and at comment scope or above (the
 //     only grants a Like can still be accepted under), so the Like, if it
 //     arrives later from that actor under that grant, is stored undone. It
 //     never suppresses another actor's Like or a Like under another grant.
@@ -194,8 +255,14 @@ func (s Service) applyLikeUndo(ctx context.Context, tx pgx.Tx, peerID uuid.UUID,
 		if g.kind != string(federation.ShareObjectKindPost) {
 			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not a grant of a post"), nil
 		}
-		if g.target != nil {
-			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is bound to one user, outside this slice"), nil
+		// #1608 (00131): this Undo is bound to that grant by its own
+		// receipt: under a grant bound to one user only an Undo sealed to
+		// that user, under a peer-wide grant only one in clear.
+		if dec, err := deliveryBinding(ctx, tx, peerID, env.ID, audience, g); dec != nil || err != nil {
+			if err != nil {
+				return inbox.ConversationDecision{}, err
+			}
+			return *dec, nil
 		}
 	} else {
 		_, scope, peerWidePost, pending, err := pendingShareObject(ctx, tx, peerID, audience)
@@ -209,36 +276,68 @@ func (s Service) applyLikeUndo(ctx context.Context, tx pgx.Tx, peerID uuid.UUID,
 			return refused(federation.InboxStatusAudienceRefused, "the pending aa:Share aa:audience names is not a peer-wide share of a post at comment scope"), nil
 		}
 	}
-	// 3. The Like's identity, then the Like.
+	// 3. That applied grant's received post, the only post its Likes are
+	// associated with, before the Like's identity.
+	var postID uuid.UUID
+	hasPost := false
+	if applied {
+		err := tx.QueryRow(ctx, `SELECT id FROM federation_received_posts
+			 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3 FOR SHARE`,
+			peerID, audience, g.objectURI).Scan(&postID)
+		hasPost = err == nil
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return inbox.ConversationDecision{}, err
+		}
+	}
+	// 4. The Like's identity, the logical Like, then its association.
 	if err := lockActivityIdentity(ctx, tx, peerID, env.Object); err != nil {
 		return inbox.ConversationDecision{}, err
 	}
-	var actor, grant string
-	var undone bool
-	err = tx.QueryRow(ctx, `SELECT actor_uri, grant_activity_uri, undone_at IS NOT NULL FROM federation_received_conversation_likes
-		 WHERE peer_id = $1 AND activity_uri = $2 FOR UPDATE`, peerID, env.Object).Scan(&actor, &grant, &undone)
-	switch {
-	case err == nil:
-		if actor != env.Actor || grant != audience {
-			return refused(federation.InboxStatusConversationInvalid, "the Undo names a Like of another actor or grant"), nil
-		}
-		if undone {
-			return inbox.ConversationDecision{Applied: true}, nil // final already
-		}
-		if _, err := tx.Exec(ctx, `UPDATE federation_received_conversation_likes
-			 SET undone_at = now(), undo_activity_uri = $3
-			 WHERE peer_id = $1 AND activity_uri = $2 AND undone_at IS NULL`, peerID, env.Object, env.ID); err != nil {
-			return inbox.ConversationDecision{}, fmt.Errorf("apply received conversation like undo: %w", err)
-		}
-		return inbox.ConversationDecision{Applied: true}, nil
-	case !errors.Is(err, pgx.ErrNoRows):
+	l, found, err := lockReceivedLike(ctx, tx, peerID, env.Object)
+	if err != nil {
 		return inbox.ConversationDecision{}, err
 	}
-	// Not arrived yet (§16.8: an Undo waits for nothing): a tombstone, only
-	// where that Like can still be accepted.
+	if found {
+		state := associationNone
+		if l.actor == env.Actor && hasPost {
+			if state, err = lockLikeAssociation(ctx, tx, &l, postID, audience); err != nil {
+				return inbox.ConversationDecision{}, err
+			}
+		}
+		if l.actor != env.Actor || state == associationMismatch || !applied {
+			return refused(federation.InboxStatusConversationInvalid, "the Undo names a Like of another actor or grant"), nil
+		}
+		if state == associationExact {
+			if l.undone {
+				return inbox.ConversationDecision{Applied: true}, nil // final already for this association
+			}
+			if _, err := tx.Exec(ctx, `UPDATE federation_received_conversation_like_associations
+				 SET undone_at = now(), undo_activity_uri = $4
+				 WHERE like_id = $1 AND received_post_id = $2 AND grant_activity_uri = $3 AND undone_at IS NULL`,
+				l.id, postID, audience, env.ID); err != nil {
+				return inbox.ConversationDecision{}, fmt.Errorf("apply received conversation like undo: %w", err)
+			}
+			if err := mirrorFirstLikeAssociation(ctx, tx, l, postID, audience); err != nil {
+				return inbox.ConversationDecision{}, fmt.Errorf("mirror received conversation like undo: %w", err)
+			}
+			return inbox.ConversationDecision{Applied: true}, nil
+		}
+		// Not applied under this grant (yet): this actor's early Undo for
+		// this grant only, of a Like proven to be of this grant's post.
+		same, err := provenOfObject(ctx, tx, peerID, l.id, l.firstGrant, g.objectURI, likeAssociationOfObject)
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		if !same {
+			return refused(federation.InboxStatusConversationInvalid, "the Undo names a Like of another actor or grant"), nil
+		}
+	}
+	// Not arrived yet, or not applied under this grant yet (§16.8: an Undo
+	// waits for nothing): a tombstone for this grant only, only where that
+	// Like can still be accepted.
 	if applied && (!g.live || !g.scope.Covers(federation.ShareScopeComment)) {
 		return refused(federation.InboxStatusAudienceRefused,
-			"an Undo of a Like not received is recorded only under a pending aa:Share or a live, peer-wide grant of a post at comment scope"), nil
+			"an Undo of a Like not received is recorded only under a pending peer-wide aa:Share or a live grant of a post at comment scope"), nil
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO federation_received_conversation_like_tombstones
 		 (peer_id, original_activity_uri, actor_uri, grant_activity_uri, undo_activity_uri)

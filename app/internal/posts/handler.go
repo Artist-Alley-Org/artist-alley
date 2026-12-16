@@ -53,6 +53,8 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/coverfocal"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/notifications"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
@@ -940,6 +942,25 @@ func (h *Handler) UpdatePost(
 		em := emit.UpdatePost(actorCtx, postRef, emit.PostVisibility(vis), revision)
 		if _, err := h.activities.RecordActivity(ctx, tx, em.Activity); err != nil {
 			return nil, fmt.Errorf("posts: emit Update activity: %w", err)
+		}
+		// #1608: the same revision, once per named (user-bound)
+		// association its snapshot reached, each its own Update with its
+		// route (outbox.NamedPostRevisionRoutes). The Update above keeps
+		// the peer-wide addressing.
+		if _, captured := em.Activity.Payload[federation.PostRevisionCaptureKey]; captured {
+			routes, err := outbox.NamedPostRevisionRoutes(ctx, tx, uuid.UUID(pgID.Bytes), caller.UserRef)
+			if err != nil {
+				return nil, fmt.Errorf("posts: named revision routes: %w", err)
+			}
+			for _, route := range routes {
+				named, ok := emit.NamedPostRevision(actorCtx, postRef, emit.PostVisibility(vis), revision, route)
+				if !ok {
+					break
+				}
+				if _, err := h.activities.RecordActivity(ctx, tx, named.Activity); err != nil {
+					return nil, fmt.Errorf("posts: emit named revision: %w", err)
+				}
+			}
 		}
 	}
 

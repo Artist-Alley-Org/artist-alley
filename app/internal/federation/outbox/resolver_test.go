@@ -721,9 +721,13 @@ func TestResolver_TwoProcesses_AgreeOnGrantAndRevokeWithoutRestart(t *testing.T)
 // post is bound to the peer that sent the post, #1608) it goes to exactly
 // that peer, and to nobody when that peer is unknown, disabled, not
 // connected or of another origin: never to another peer of the same
-// origin.
+// origin. A bound comment also needs a live grant received from exactly
+// that peer covering the commenter on the post at comment scope (#1608):
+// a view grant, or a comment grant from another peer of the same origin,
+// queues nothing (no_received_grant).
 func TestResolver_CommentRecipient_BoundPeerOrOrigin(t *testing.T) {
 	r, pool, _, _, ref := newResolverFixture(t, false)
+	withReceivedGrants(r, pool)
 	ctx := context.Background()
 	host := "https://comments-" + randHex(4) + ".example"
 	seed := func(instanceURL string) uuid.UUID {
@@ -743,17 +747,43 @@ func TestResolver_CommentRecipient_BoundPeerOrOrigin(t *testing.T) {
 	second := seed(host + "/") // another row of the same origin
 	elsewhere := seed("https://elsewhere-" + randHex(4) + ".example")
 	author := host + "/users/alice"
-	resolve := func(bound uuid.UUID) outbox.Result {
+	commenter := localActorURI(t, pool, ref)
+	post := host + "/posts/" + uuid.NewString()
+	// grant records a live, peer-wide grant received from peer for
+	// object at scope, as an applied aa:Share would (#1571).
+	grant := func(peer uuid.UUID, object, scope string) {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, 'post', $4, $5, 'live') RETURNING id`,
+			peer, object+"#grant-"+randHex(6), object+"#owner-"+randHex(6), object, scope).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", scope, err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+	}
+	grant(first, post, "comment")
+	grant(second, post, "comment")
+	resolveOn := func(target string, bound uuid.UUID) outbox.Result {
 		t.Helper()
 		got, err := r.Resolve(ctx, outbox.Input{
 			Verb: string(federation.ActivityCreate), TargetKind: "comment",
-			TargetURI: host + "/posts/" + uuid.NewString(), TargetPeerID: bound, RecipientActor: author,
-			AuthorRef: ref, AuthorURI: "https://resolver-test.example/users/bob",
+			TargetURI: target, TargetPeerID: bound, RecipientActor: author,
+			AuthorRef: ref, AuthorURI: commenter,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
+	}
+	resolve := func(bound uuid.UUID) outbox.Result { t.Helper(); return resolveOn(post, bound) }
+	noGrant := func(label string, got outbox.Result) {
+		t.Helper()
+		if got.Skipped != outbox.SkippedNoReceivedGrant || len(got.Recipients) != 0 {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want no_received_grant with none", label, got.Skipped, got.Recipients)
+		}
 	}
 	peers := func(got outbox.Result) []uuid.UUID {
 		var out []uuid.UUID
@@ -777,6 +807,13 @@ func TestResolver_CommentRecipient_BoundPeerOrOrigin(t *testing.T) {
 	peers(resolve(first))
 	noRecipients(t, "bound to a peer of another origin", resolve(elsewhere))
 	noRecipients(t, "bound to an unknown peer", resolve(uuid.New()))
+	viewOnly := host + "/posts/" + uuid.NewString()
+	grant(first, viewOnly, "view")
+	noGrant("bound, under a view grant only", resolveOn(viewOnly, first))
+	otherPeers := host + "/posts/" + uuid.NewString()
+	grant(second, otherPeers, "comment")
+	noGrant("bound to the first, under a comment grant from the second only", resolveOn(otherPeers, first))
+	onlyPeer(t, "bound to the second, under its own comment grant", resolveOn(otherPeers, second), second)
 
 	if _, err := pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, first); err != nil {
 		t.Fatal(err)

@@ -79,6 +79,8 @@ type grantRow struct {
 	kind, objectURI string
 	scope           federation.ShareScope
 	target          *string
+	// recipient: the local account a grant bound to one user is bound to.
+	recipient *int64
 }
 
 // lockGrant reads the exact grant FOR SHARE inside tx. A revoke, a
@@ -95,9 +97,9 @@ func lockGrant(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI str
 	var g grantRow
 	var state, scope string
 	var expires pgtype.Timestamptz
-	err := tx.QueryRow(ctx, `SELECT state, expires_at, object_kind, object_uri, scope, target_user_uri
+	err := tx.QueryRow(ctx, `SELECT state, expires_at, object_kind, object_uri, scope, target_user_uri, recipient_user_ref
 		 FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2 FOR SHARE`,
-		peerID, activityURI).Scan(&state, &expires, &g.kind, &g.objectURI, &scope, &g.target)
+		peerID, activityURI).Scan(&state, &expires, &g.kind, &g.objectURI, &scope, &g.target, &g.recipient)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return grantRow{}, false, nil
 	}
@@ -126,9 +128,11 @@ func inboxState(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI, a
 }
 
 // StoreSnapshot binds a bootstrap aa:Share's aa:post to the grant that
-// aa:Share established, when that grant is applied, live, peer-wide, of a
-// post and for exactly this post. Anything else stores nothing.
-// Repeating it changes nothing.
+// aa:Share established, when that grant is applied, live, of a post and
+// for exactly this post, and peer-wide or, for a grant bound to one user
+// (#1608 named view), sealed to that very user (namedBound: the receipt
+// evidence of this aa:Share names the grant's recipient). Anything else
+// stores nothing. Repeating it changes nothing.
 //
 // The bootstrap is the first version of its grant's snapshot, at its own
 // signed (published, id). When a revision under that grant was applied
@@ -153,9 +157,12 @@ func (s Service) StoreSnapshot(ctx context.Context, peerID uuid.UUID, env *feder
 		if err != nil {
 			return err
 		}
-		if !ok || !g.live || g.target != nil || g.kind != string(federation.ShareObjectKindPost) ||
+		if !ok || !g.live || g.kind != string(federation.ShareObjectKindPost) ||
 			g.objectURI != env.Object || !g.scope.Covers(federation.ShareScopeView) {
 			return nil
+		}
+		if bound, err := namedBound(ctx, tx, peerID, env.ID, evidenceKindShare, g); err != nil || !bound {
+			return err
 		}
 		if err := lockSnapshotIdentity(ctx, tx, peerID, env.ID); err != nil {
 			return err
@@ -195,6 +202,15 @@ func waiting(reason, on string) inbox.ConversationDecision {
 // aa:Share is still pending, or a reply's parent. Anything that names a
 // wrong peer, post or grant, or that the current grant does not
 // authorise, is refused, and nothing is ever bound to another grant.
+//
+// The comment is one logical root per peer and Create id, associated with
+// each exact grant it is applied under (conversation_association.go). A
+// Create for a root already stored is applied under this grant only when
+// its logical digest equals the root's: it adds this grant's association
+// once, from this Create and this grant's own early retraction, and a
+// repeated delivery under a grant already associated changes nothing. A
+// reply's parent is resolved only through the parent's association with
+// this grant's received post.
 func (s Service) ApplyComment(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (inbox.ConversationDecision, error) {
 	var dec inbox.ConversationDecision
 	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
@@ -203,6 +219,49 @@ func (s Service) ApplyComment(ctx context.Context, peerID uuid.UUID, env *federa
 		return err
 	})
 	return dec, err
+}
+
+// deliveryBinding decides, inside the apply transaction and after grant g
+// (aa:audience) is locked, whether this peer's stored delivery of
+// activityURI under exactly that grant may apply to it, from that
+// delivery's own receipt (00125, 00129): under a grant bound to one user,
+// only a receipt that names exactly that user (a comment, a comment's edit
+// or retraction, a Like or an Undo sealed to that account, opened for it at
+// receipt and again at dispatch; 00129 to 00131); under a peer-wide grant,
+// only a delivery in clear (a receipt naming no account, or a plaintext
+// delivery stored before 00125 with no receipt). No other grant's receipt
+// and no other activity is read. nil admits it.
+func deliveryBinding(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, activityURI, grant string, g grantRow) (*inbox.ConversationDecision, error) {
+	var recipient *int64
+	err := tx.QueryRow(ctx, `SELECT r.recipient_user_ref
+		 FROM federation_inbox_conversation_receipts r JOIN federation_inbox i ON i.id = r.inbox_id
+		 WHERE i.peer_id = $1 AND i.activity_uri = $2 AND r.grant_activity_uri = $3`, peerID, activityURI, grant).Scan(&recipient)
+	found := err == nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("receivedposts: delivery receipt: %w", err)
+	}
+	if receiptBinds(g, found, recipient) {
+		return nil, nil
+	}
+	if g.target != nil {
+		d := refused(federation.InboxStatusAudienceRefused, "a grant bound to one user takes only deliveries sealed to that user")
+		return &d, nil
+	}
+	d := refused(federation.InboxStatusAudienceRefused, "a peer-wide grant takes only deliveries in clear")
+	return &d, nil
+}
+
+// receiptBinds is whether a delivery's receipt under grant g (found, naming
+// the account recipient, nil for none) may stand for g: under a grant bound
+// to one user only a receipt that names exactly that user, under a
+// peer-wide grant only a delivery in clear (a receipt naming no account, or
+// none for a plaintext row stored before 00125). deliveryBinding applies it
+// to the delivery being applied, parentUnder to a sealed reply's parent.
+func receiptBinds(g grantRow, found bool, recipient *int64) bool {
+	if g.target != nil {
+		return found && recipient != nil && g.recipient != nil && *recipient == *g.recipient
+	}
+	return !found || recipient == nil
 }
 
 // lockPeerLive reads the peer FOR SHARE inside tx and returns a refusal
@@ -269,8 +328,17 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	if !g.live {
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), nil
 	}
-	if g.target != nil || !g.scope.Covers(federation.ShareScopeComment) {
-		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not peer-wide at comment scope"), nil
+	if !g.scope.Covers(federation.ShareScopeComment) {
+		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not at comment scope"), nil
+	}
+	// The delivery's own receipt under exactly this grant, read under the
+	// grant's lock: a grant bound to one user takes only a comment sealed to
+	// that user, a peer-wide grant only one in clear (#1608, 00129).
+	if dec, err := deliveryBinding(ctx, tx, peerID, env.ID, audience, g); dec != nil || err != nil {
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		return *dec, nil
 	}
 	// 3. The post is the grant's post.
 	if g.kind != string(federation.ShareObjectKindPost) || g.objectURI != env.Object {
@@ -302,34 +370,31 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 	if !commentsEnabled {
 		return refused(federation.InboxStatusConversationInvalid, "the received post does not take comments"), nil
 	}
-	// 5. A reply's parent: accepted under the same grant on the same post.
+	// 5. A reply's parent: applied under this very grant on this very post,
+	// read through its association with this grant's received post only, so
+	// a parent applied under another grant, or whose association went with
+	// its post, is under no post this reply can name, unless the parent's
+	// own delivery under this very grant is still pending: then the reply
+	// waits for it (conversation_dependencies.go).
 	var parent *string
 	if raw, ok := env.Extra[federation.MemberInReplyTo]; ok {
 		var p string
 		if err := jsonString(raw, &p); err != nil {
 			return refused(federation.InboxStatusConversationInvalid, "inReplyTo is not a string"), nil
 		}
-		var parentPost uuid.UUID
-		var parentGrant string
-		err := tx.QueryRow(ctx, `SELECT received_post_id, grant_activity_uri FROM federation_received_post_comments
-			 WHERE peer_id = $1 AND activity_uri = $2`, peerID, p).Scan(&parentPost, &parentGrant)
-		switch {
-		case errors.Is(err, pgx.ErrNoRows):
-			st, err := inboxState(ctx, tx, peerID, p, string(federation.ActivityCreate))
-			if err != nil {
-				return inbox.ConversationDecision{}, err
-			}
-			if st == "rejected" || st == "failed" {
-				return refused(federation.InboxStatusConversationInvalid, "the reply's parent was refused"), nil
-			}
-			// Not received yet, or received and not yet applied: an exact
-			// in-profile dependency of this peer, under this grant.
-			return waiting("awaiting_parent", p), nil
-		case err != nil:
+		// Its existence, its exact association and its delivery under this
+		// grant, in one statement (one snapshot): a parent applied
+		// concurrently is read associated or still pending, never as
+		// processed without its association (conversation_dependencies.go).
+		pr, err := parentUnder(ctx, tx, peerID, p, audience, g, postID)
+		if err != nil {
 			return inbox.ConversationDecision{}, err
 		}
-		if parentPost != postID || parentGrant != audience {
-			return refused(federation.InboxStatusConversationInvalid, "the reply's parent is under another post or grant"), nil
+		if !pr.associated {
+			// Not received yet, received and not yet applied, or applied
+			// under another grant only: decided by its delivery under this
+			// very grant.
+			return dependencyDecision(pr.create, p, audience, env.Object, "awaiting_parent", nil, pr.rooted), nil
 		}
 		parent = &p
 	}
@@ -355,17 +420,49 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 		peerID, env.ID, env.Actor, audience).Scan(&deletedBy); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return inbox.ConversationDecision{}, err
 	}
-	if deletedBy != nil {
-		content = ""
+	// The logical comment, under the identity lock: stored once; applied
+	// under a further grant only as the same logical activity.
+	c, found, err := lockReceivedComment(ctx, tx, peerID, env.ID)
+	if err != nil {
+		return inbox.ConversationDecision{}, err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO federation_received_post_comments
+	if found {
+		if c.digest != digest {
+			return refused(federation.InboxStatusConversationInvalid, "another activity was applied under this comment's id"), nil
+		}
+		state, err := lockCommentAssociation(ctx, tx, &c, postID, audience)
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		switch state {
+		case associationExact:
+			// Applied under this grant already: a repeated delivery never
+			// changes what that association shows.
+			return inbox.ConversationDecision{Applied: true}, nil
+		case associationMismatch:
+			return refused(federation.InboxStatusConversationInvalid, "the comment is associated with this received post under another grant"), nil
+		}
+		if err := insertCommentAssociation(ctx, tx, c.id, postID, audience, content, deletedBy); err != nil {
+			return inbox.ConversationDecision{}, fmt.Errorf("associate received comment: %w", err)
+		}
+		return inbox.ConversationDecision{Applied: true}, nil
+	}
+	stored := content
+	if deletedBy != nil {
+		stored = ""
+	}
+	var id uuid.UUID
+	if err := tx.QueryRow(ctx, `INSERT INTO federation_received_post_comments
 		 (received_post_id, peer_id, activity_uri, grant_activity_uri, actor_uri, content, parent_activity_uri,
 		  published_at, published_seconds, published_nanos, logical_digest, deleted_at, deleted_activity_uri)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CASE WHEN $12::text IS NULL THEN NULL ELSE now() END, $12)
-		 ON CONFLICT (peer_id, activity_uri) DO NOTHING`,
-		postID, peerID, env.ID, audience, env.Actor, content, parent, env.Published,
-		env.Published.Unix(), int32(env.Published.Nanosecond()), digest, deletedBy); err != nil {
+		 RETURNING id`,
+		postID, peerID, env.ID, audience, env.Actor, stored, parent, env.Published,
+		env.Published.Unix(), int32(env.Published.Nanosecond()), digest, deletedBy).Scan(&id); err != nil {
 		return inbox.ConversationDecision{}, fmt.Errorf("store received comment: %w", err)
+	}
+	if err := insertCommentAssociation(ctx, tx, id, postID, audience, content, deletedBy); err != nil {
+		return inbox.ConversationDecision{}, fmt.Errorf("associate received comment: %w", err)
 	}
 	return inbox.ConversationDecision{Applied: true}, nil
 }
@@ -378,9 +475,19 @@ func (s Service) applyComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, 
 // order every writer of a comment uses: the peer (enabled, connected, both
 // profiles), the exact grant aa:audience names, that grant's received
 // post, the comment identity (peer and Create id), then the comment row.
-// The comment must be this peer's, this actor's, accepted under this very
-// grant on this very post; anything else is refused, and nothing is ever
-// bound to another grant.
+// The comment must be this peer's and this actor's, and applied under this
+// very grant on this very post: the follow-up applies to that exact
+// association (conversation_association.go) and to no other, compared with
+// the comment's shared Create time and that association's own latest edit.
+// A comment with no association for this grant and post (never applied
+// under it, or its post gone, 00127) is refused, and nothing is ever bound
+// to another grant, except that an edit waits (awaiting_original) while
+// the comment's own delivery under this very grant and post is pending
+// (conversation_dependencies.go), and one more exception: a retraction from the comment's own
+// actor under a further grant it was not applied under yet is that grant's
+// early retraction (the tombstone below), when the comment is proven to be
+// on that grant's very post (ofObject); its other associations are never
+// touched.
 //
 //   - An edit adds content: it needs the grant applied, live (by the
 //     database clock after its lock), peer-wide and at comment scope on a
@@ -405,39 +512,6 @@ func (s Service) ApplyCommentFollowUp(ctx context.Context, peerID uuid.UUID, env
 		return err
 	})
 	return dec, err
-}
-
-// receivedComment is the accepted comment a follow-up names, locked.
-type receivedComment struct {
-	postID       uuid.UUID
-	createID     string
-	actor, grant string
-	deleted      bool
-	// The Create's signed published time: to the nanosecond when stored,
-	// else (a row stored before the columns) publishedAt, to the
-	// microsecond.
-	pubSeconds  *int64
-	pubNanos    *int32
-	publishedAt time.Time
-	revSeconds  *int64
-	revNanos    *int32
-	revActivity *string
-}
-
-// lockReceivedComment reads the comment this peer delivered with the
-// Create id createURI, FOR UPDATE inside tx.
-func lockReceivedComment(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, createURI string) (receivedComment, bool, error) {
-	c := receivedComment{createID: createURI}
-	err := tx.QueryRow(ctx, `SELECT received_post_id, actor_uri, grant_activity_uri, deleted_at IS NOT NULL,
-		        published_seconds, published_nanos, published_at,
-		        revision_published_seconds, revision_published_nanos, revision_activity_uri
-		 FROM federation_received_post_comments WHERE peer_id = $1 AND activity_uri = $2 FOR UPDATE`,
-		peerID, createURI).Scan(&c.postID, &c.actor, &c.grant, &c.deleted, &c.pubSeconds, &c.pubNanos, &c.publishedAt,
-		&c.revSeconds, &c.revNanos, &c.revActivity)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return receivedComment{}, false, nil
-	}
-	return c, err == nil, err
 }
 
 // tombstoned reports whether a retraction of createURI was recorded for
@@ -498,12 +572,26 @@ func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uui
 	if g.kind != string(federation.ShareObjectKindPost) {
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not a grant of a post"), nil
 	}
+	// The delivery's own receipt under exactly this grant, read under the
+	// grant's lock (#1608, 00130): a grant bound to one user takes an edit or
+	// a retraction only sealed to that user (its receipt names exactly that
+	// account, also after the grant ended), a peer-wide grant only one in
+	// clear. Another grant's or another account's receipt never stands in.
+	if dec, err := deliveryBinding(ctx, tx, peerID, env.ID, audience, g); dec != nil || err != nil {
+		if err != nil {
+			return inbox.ConversationDecision{}, err
+		}
+		return *dec, nil
+	}
 	peerWideComment := g.target == nil && g.scope.Covers(federation.ShareScopeComment)
+	// namedComment: a grant bound to one user at comment scope (00130), the
+	// named counterpart of peerWideComment.
+	namedComment := g.target != nil && g.scope.Covers(federation.ShareScopeComment)
 	if !retraction {
 		if !g.live {
 			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), nil
 		}
-		if !peerWideComment {
+		if !peerWideComment && !namedComment {
 			return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not peer-wide at comment scope"), nil
 		}
 	}
@@ -531,16 +619,50 @@ func (s Service) applyCommentFollowUp(ctx context.Context, tx pgx.Tx, peerID uui
 	if err != nil {
 		return inbox.ConversationDecision{}, err
 	}
-	if found && (c.actor != env.Actor || c.grant != audience || !hasPost || c.postID != postID) {
-		return refused(federation.InboxStatusConversationInvalid, "the follow-up names a comment of another actor, grant or post"), nil
+	if found {
+		state := associationNone
+		if c.actor == env.Actor && hasPost {
+			if state, err = lockCommentAssociation(ctx, tx, &c, postID, audience); err != nil {
+				return inbox.ConversationDecision{}, err
+			}
+		}
+		if c.actor != env.Actor || state == associationMismatch {
+			return refused(federation.InboxStatusConversationInvalid, "the follow-up names a comment of another actor, grant or post"), nil
+		}
+		if state == associationNone {
+			// Not applied under this grant (yet): only this actor's
+			// retraction, of a comment proven to be on this grant's very
+			// post, is taken, as this grant's early retraction.
+			same := false
+			if retraction {
+				if same, err = ofObject(ctx, tx, peerID, c, g.objectURI); err != nil {
+					return inbox.ConversationDecision{}, err
+				}
+			}
+			if !same {
+				if !retraction {
+					// An edit of a comment applied under another grant only:
+					// waited for only while the comment's own delivery under
+					// this very grant is pending (conversation_dependencies.go).
+					sc, err := createUnderGrant(ctx, tx, peerID, env.Object, audience, g)
+					if err != nil {
+						return inbox.ConversationDecision{}, err
+					}
+					return dependencyDecision(sc, env.Object, audience, g.objectURI, "awaiting_original", &env.Actor, true), nil
+				}
+				return refused(federation.InboxStatusConversationInvalid, "the follow-up names a comment of another actor, grant or post"), nil
+			}
+			found = false
+		}
 	}
 	if retraction {
-		return applyRetraction(ctx, tx, peerID, env, audience, g, peerWideComment, c, found)
+		return applyRetraction(ctx, tx, peerID, env, audience, postID, g, peerWideComment || namedComment, c, found)
 	}
-	return applyEdit(ctx, tx, peerID, env, audience, c, found)
+	return applyEdit(ctx, tx, peerID, env, audience, g, postID, c, found)
 }
 
-func applyEdit(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, audience string, c receivedComment, found bool) (inbox.ConversationDecision, error) {
+func applyEdit(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, audience string, g grantRow, postID uuid.UUID, c receivedComment, found bool) (inbox.ConversationDecision, error) {
+	objectURI := g.objectURI
 	var content string
 	if err := jsonString(env.Extra[federation.MemberContent], &content); err != nil {
 		return refused(federation.InboxStatusConversationInvalid, "content is not a string"), nil
@@ -553,14 +675,13 @@ func applyEdit(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation
 		if gone {
 			return refused(federation.InboxStatusConversationInvalid, "the edited comment was retracted"), nil
 		}
-		st, err := inboxState(ctx, tx, peerID, env.Object, string(federation.ActivityCreate))
+		// Not received yet, or received and not yet applied: decided by the
+		// comment's delivery under this very grant.
+		sc, err := createUnderGrant(ctx, tx, peerID, env.Object, audience, g)
 		if err != nil {
 			return inbox.ConversationDecision{}, err
 		}
-		if st == "rejected" || st == "failed" {
-			return refused(federation.InboxStatusConversationInvalid, "the edited comment was refused"), nil
-		}
-		return waiting("awaiting_original", env.Object), nil
+		return dependencyDecision(sc, env.Object, audience, objectURI, "awaiting_original", &env.Actor, false), nil
 	}
 	if c.deleted {
 		return refused(federation.InboxStatusConversationInvalid, "the edited comment was retracted"), nil
@@ -569,34 +690,43 @@ func applyEdit(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation
 	if !editAfter(c, seconds, nanos, env.ID) {
 		return inbox.ConversationDecision{Applied: true}, nil // an older or equal edit changes nothing
 	}
-	if _, err := tx.Exec(ctx, `UPDATE federation_received_post_comments
-		 SET content = $3, revision_published_seconds = $4, revision_published_nanos = $5, revision_activity_uri = $6
-		 WHERE peer_id = $1 AND activity_uri = $2 AND deleted_at IS NULL`,
-		peerID, env.Object, content, seconds, nanos, env.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE federation_received_comment_associations
+		 SET content = $4, revision_published_seconds = $5, revision_published_nanos = $6, revision_activity_uri = $7
+		 WHERE comment_id = $1 AND received_post_id = $2 AND grant_activity_uri = $3 AND deleted_at IS NULL`,
+		c.id, postID, audience, content, seconds, nanos, env.ID); err != nil {
 		return inbox.ConversationDecision{}, fmt.Errorf("apply received comment edit: %w", err)
+	}
+	if err := mirrorFirstAssociation(ctx, tx, c, postID, audience); err != nil {
+		return inbox.ConversationDecision{}, fmt.Errorf("mirror received comment edit: %w", err)
 	}
 	return inbox.ConversationDecision{Applied: true}, nil
 }
 
-func applyRetraction(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, audience string, g grantRow, peerWideComment bool, c receivedComment, found bool) (inbox.ConversationDecision, error) {
+func applyRetraction(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, env *federation.Envelope, audience string, postID uuid.UUID, g grantRow, commentGrant bool, c receivedComment, found bool) (inbox.ConversationDecision, error) {
 	if found {
 		if c.deleted {
-			return inbox.ConversationDecision{Applied: true}, nil // final already
+			return inbox.ConversationDecision{Applied: true}, nil // final already for this association
 		}
-		if _, err := tx.Exec(ctx, `UPDATE federation_received_post_comments
-			 SET content = '', deleted_at = now(), deleted_activity_uri = $3
-			 WHERE peer_id = $1 AND activity_uri = $2 AND deleted_at IS NULL`,
-			peerID, env.Object, env.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE federation_received_comment_associations
+			 SET content = '', deleted_at = now(), deleted_activity_uri = $4
+			 WHERE comment_id = $1 AND received_post_id = $2 AND grant_activity_uri = $3 AND deleted_at IS NULL`,
+			c.id, postID, audience, env.ID); err != nil {
 			return inbox.ConversationDecision{}, fmt.Errorf("apply received comment retraction: %w", err)
+		}
+		if err := mirrorFirstAssociation(ctx, tx, c, postID, audience); err != nil {
+			return inbox.ConversationDecision{}, fmt.Errorf("mirror received comment retraction: %w", err)
 		}
 		return inbox.ConversationDecision{Applied: true}, nil
 	}
-	// Not arrived yet (§16.8: a Delete waits for nothing): recorded under
-	// an applied, live, peer-wide comment grant of a post, whether or not
+	// Not arrived yet, or not applied under this grant yet (§16.8: a Delete
+	// waits for nothing; the comment proven to be on this grant's post):
+	// recorded for this grant only, under an applied, live comment grant of
+	// a post, peer-wide or bound to one user (commentGrant; its delivery
+	// bound to that user's receipt, deliveryBinding), whether or not
 	// that grant's snapshot is stored yet; the snapshot is a Create's
 	// prerequisite, not a retraction's. Under a grant that ended, a
 	// retraction removes only a comment this receiver already accepted.
-	if !g.live || !peerWideComment {
+	if !g.live || !commentGrant {
 		return refused(federation.InboxStatusAudienceRefused, "a retraction of a comment not received is recorded only under a live grant of a post"), nil
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO federation_received_post_comment_tombstones
@@ -616,6 +746,13 @@ type authorizedPost struct {
 	commentsEnabled                bool
 	published, updated             time.Time
 	conversation                   bool
+	// named: the record's grant is bound to one user (the caller). Its
+	// conversation is the comments delivered sealed to that user under it,
+	// with the conversation Like count of exactly its own grant's
+	// associations (00131), and, while it is shown, the record takes that
+	// user's own top-level comment (AuthorizeComment); a named view grant
+	// shows no conversation and takes none.
+	named bool
 	// effectiveGrant is the grant that authorises the read now: the
 	// original one or its newest live successor (eg in authorizedSQL).
 	effectiveGrant string
@@ -631,7 +768,13 @@ type authorizedPost struct {
 // combined: each received post is one association, read on its own. The
 // limit applies to the rows kept. A successor never adds anything og did
 // not have: the conversation is readable only while og and eg both cover
-// comment scope.
+// comment scope. For a grant bound to one user (named), the conversation
+// is the comments delivered sealed to that user under og (#1608, 00129),
+// read only by that user (og's recipient, and eg in its tuple); named
+// marks it. Such a record's conversation Like count is of exactly its own
+// grant's associations (00131), and while its conversation is shown it
+// takes that user's own top-level comment (AuthorizeComment); at view
+// scope it shows neither.
 //
 // The list (no id) shows a post once per live grant: a row read through a
 // successor (eg is not its own grant) is left out when that successor's own
@@ -652,8 +795,9 @@ type authorizedPost struct {
 const authorizedSQL = `
 SELECT rp.id, rp.peer_id, rp.grant_activity_uri, rp.object_uri, rp.author_actor_uri, rp.title, rp.description,
        rp.comments_enabled, rp.published_at, rp.updated_at,
-       og.scope IN ('comment', 'annotate', 'remix') AND eg.scope IN ('comment', 'annotate', 'remix') AS conversation,
-       eg.grant_activity_uri
+       (og.target_user_uri IS NULL OR og.recipient_user_ref = $1)
+         AND og.scope IN ('comment', 'annotate', 'remix') AND eg.scope IN ('comment', 'annotate', 'remix') AS conversation,
+       eg.grant_activity_uri, og.target_user_uri IS NOT NULL AS named
   FROM federation_received_posts rp
   JOIN federation_peers p ON p.id = rp.peer_id AND p.enabled = TRUE AND p.status = 'connected'
   JOIN federation_inbound_grants og ON og.peer_id = rp.peer_id AND og.grant_activity_uri = rp.grant_activity_uri
@@ -715,7 +859,7 @@ func (s Service) Authorized(ctx context.Context, q pgx.Tx, caller int64, id *uui
 	for rows.Next() {
 		var p authorizedPost
 		if err := rows.Scan(&p.id, &p.peerID, &p.grantURI, &p.objectURI, &p.author, &p.title, &p.desc,
-			&p.commentsEnabled, &p.published, &p.updated, &p.conversation, &p.effectiveGrant); err != nil {
+			&p.commentsEnabled, &p.published, &p.updated, &p.conversation, &p.effectiveGrant, &p.named); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

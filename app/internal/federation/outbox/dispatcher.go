@@ -484,11 +484,6 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 
 		// Insert one outbox row per recipient.
 		for _, rec := range result.Recipients {
-			targetURLPtr := (*string)(nil)
-			if rec.TargetUserURL != "" {
-				u := rec.TargetUserURL
-				targetURLPtr = &u
-			}
 			rowSensitivity := sensitivityPtr
 			if rec.Conversation != nil {
 				// #1608: the commented post's tier, decided by the
@@ -501,34 +496,9 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 				st := string(stricterSensitivity(sen, rec.Sensitivity))
 				rowSensitivity = &st
 			}
-			_, err := qtx.InsertOutboxRow(ctx, InsertOutboxRowParams{
-				ActivityID:    row.ID,
-				PeerID:        pgtype.UUID{Bytes: rec.PeerID, Valid: true},
-				TargetUserUrl: targetURLPtr,
-				Sensitivity:   rowSensitivity,
-			})
-			// pgx.ErrNoRows on conflict (RETURNING + DO NOTHING)
-			// is the idempotent-no-op signal; not an error.
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			if err := EnqueueRecipient(ctx, qtx, tx, row.ID, rec, rowSensitivity); err != nil {
 				d.logErr(ctx, "outbox.dispatcher.insert.error", err)
 				return 0, 0, 0
-			}
-			if rec.Conversation != nil {
-				// #1608: the exact share this row is sent under, in the
-				// same transaction as the row itself.
-				var parent *string
-				if rec.Conversation.ParentActivity != "" {
-					p := rec.Conversation.ParentActivity
-					parent = &p
-				}
-				if _, err := tx.Exec(ctx, `INSERT INTO federation_conversation_deliveries
-					 (activity_id, peer_id, share_id, audience_activity_uri, parent_activity_uri)
-					 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (activity_id, peer_id) DO NOTHING`,
-					row.ID, pgtype.UUID{Bytes: rec.PeerID, Valid: true}, rec.Conversation.ShareID,
-					rec.Conversation.AudienceURI, parent); err != nil {
-					d.logErr(ctx, "outbox.dispatcher.conversation_route.error", err)
-					return 0, 0, 0
-				}
 			}
 			enqueued++
 		}
@@ -636,4 +606,54 @@ func (d *Dispatcher) logErr(ctx context.Context, msg string, err error) {
 	if d.logger != nil {
 		d.logger.LogAttrs(ctx, slog.LevelError, msg, slog.String("err", err.Error()))
 	}
+}
+
+// EnqueueRecipient writes one recipient's outbox row of activityID inside
+// the dispatcher's transaction (q bound to tx) and, for a conversation-1
+// recipient (#1608, 00124), the route of exactly that row: the row names
+// its share (conversation_share_id), so one activity may be queued to one
+// peer under several shares, even to one recipient URI, each its own row
+// with its own attempts and status; the route is linked to that row
+// (outbox_id). Every other row keeps the one-row dedup per (activity,
+// peer[, target_user_url]). Both inserts are idempotent: a retried batch
+// adds nothing and never rebinds a route to another row.
+func EnqueueRecipient(ctx context.Context, q *Queries, tx pgx.Tx, activityID pgtype.UUID, rec Recipient, sensitivity *string) error {
+	var target *string
+	if rec.TargetUserURL != "" {
+		u := rec.TargetUserURL
+		target = &u
+	}
+	var share pgtype.UUID
+	if rec.Conversation != nil {
+		share = pgtype.UUID{Bytes: rec.Conversation.ShareID, Valid: true}
+	}
+	peer := pgtype.UUID{Bytes: rec.PeerID, Valid: true}
+	// pgx.ErrNoRows on conflict (RETURNING + DO NOTHING) is the
+	// idempotent no-op signal, not an error.
+	if _, err := q.InsertOutboxRow(ctx, InsertOutboxRowParams{
+		ActivityID:          activityID,
+		PeerID:              peer,
+		TargetUserUrl:       target,
+		Sensitivity:         sensitivity,
+		ConversationShareID: share,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("outbox row: %w", err)
+	}
+	if rec.Conversation == nil {
+		return nil
+	}
+	var parent *string
+	if rec.Conversation.ParentActivity != "" {
+		p := rec.Conversation.ParentActivity
+		parent = &p
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO federation_conversation_deliveries
+		 (activity_id, peer_id, share_id, audience_activity_uri, parent_activity_uri, outbox_id)
+		 SELECT $1, $2, $3, $4, $5, o.id FROM federation_outbox o
+		  WHERE o.activity_id = $1 AND o.peer_id = $2 AND o.conversation_share_id = $3
+		 ON CONFLICT (activity_id, peer_id, share_id) DO NOTHING`,
+		activityID, peer, share, rec.Conversation.AudienceURI, parent); err != nil {
+		return fmt.Errorf("conversation route: %w", err)
+	}
+	return nil
 }

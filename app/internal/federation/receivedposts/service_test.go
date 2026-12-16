@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -708,6 +709,56 @@ func TestAuthorizeComment_ScopeSnapshotGrantAndPeerDecide(t *testing.T) {
 
 	f.exec(`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
 	decide("revoked", receivedposts.CommentNotFound)
+}
+
+// A grant bound to one user takes that user's comment, and only that
+// user's (#1608): the record is read by its recipient alone, so a named
+// grant at comment scope or above allows its user to comment while the
+// snapshot takes comments, a named view grant shows no conversation and
+// refuses the action as out of scope, and any other local user is
+// answered as for a read, not found. Rebinding the grant to another user
+// moves the action with it.
+func TestAuthorizeComment_NamedGrantIsItsUsersAlone(t *testing.T) {
+	f := newConvFx(t, "NULL")
+	caller, id := f.commenter(), f.receivedID()
+	ctx := context.Background()
+	var other int64
+	if err := f.pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'named other', 1) RETURNING ref`,
+		"named_other_"+uuid.NewString()[:8]).Scan(&other); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = f.pool.Exec(context.Background(), `DELETE FROM "user" WHERE ref = $1`, other) })
+	bind := func(ref int64) {
+		t.Helper()
+		f.exec(`UPDATE federation_inbound_grants SET target_user_uri = $3, recipient_user_ref = $4 WHERE peer_id = $1 AND grant_activity_uri = $2`,
+			f.peerID, f.grant, "https://named.example/users/"+strconv.FormatInt(ref, 10), ref)
+	}
+	decide := func(what string, who int64, want receivedposts.CommentDecision) {
+		t.Helper()
+		_, dec, err := f.authorizeComment(who, id)
+		if err != nil || dec != want {
+			t.Fatalf("%s: decision %d (%v), want %d", what, dec, err, want)
+		}
+	}
+	bind(caller)
+	decide("named comment grant, its user", caller, receivedposts.CommentAllowed)
+	decide("named comment grant, another user", other, receivedposts.CommentNotFound)
+
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'view' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	decide("named view grant, its user", caller, receivedposts.CommentOutOfScope)
+	f.exec(`UPDATE federation_inbound_grants SET scope = 'remix' WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	decide("named remix grant, its user", caller, receivedposts.CommentAllowed)
+
+	f.exec(`UPDATE federation_received_posts SET comments_enabled = FALSE WHERE id = $1`, id)
+	decide("named grant, comments disabled", caller, receivedposts.CommentsDisabled)
+	f.exec(`UPDATE federation_received_posts SET comments_enabled = TRUE WHERE id = $1`, id)
+
+	bind(other)
+	decide("rebound to another user, the first", caller, receivedposts.CommentNotFound)
+	decide("rebound to another user, that user", other, receivedposts.CommentAllowed)
+
+	f.exec(`UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE peer_id = $1 AND grant_activity_uri = $2`, f.peerID, f.grant)
+	decide("named grant revoked", other, receivedposts.CommentNotFound)
 }
 
 // authorizeBlocked runs AuthorizeComment under blockedOnGrants and

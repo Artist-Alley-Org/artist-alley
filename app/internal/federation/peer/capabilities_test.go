@@ -301,3 +301,23 @@ func TestCapDerivedTransfer1_NotAdvertised(t *testing.T) {
 		t.Error("derived-transfer-1 has a dispatch purpose; it must stay undispatched until implemented")
 	}
 }
+
+// TestConversation1_NotAdvertised pins #1608's rule: the conversation-1
+// profile (spec v1 §16.8, ADR 0108) is reserved but not advertised while
+// its receiver and sender are built in slices (the named sealed comment
+// receiver among them), so a handshake never offers it and a negotiated
+// intersection never contains it, even when the other side claims it. The
+// two-instance tests add it in process only.
+func TestConversation1_NotAdvertised(t *testing.T) {
+	conv := PeerCapability("conversation-1")
+	if KnownCapabilities.Has(conv) {
+		t.Fatal("conversation-1 is in KnownCapabilities before the profile is complete and frozen")
+	}
+	theirs := append(CapabilitySet{conv}, KnownCapabilities...)
+	if Intersect(KnownCapabilities, theirs).Has(conv) {
+		t.Fatal("conversation-1 reached a negotiated intersection")
+	}
+	if purposeOf(conv) != "" {
+		t.Error("conversation-1 has a dispatch purpose; it must stay undispatched until advertised")
+	}
+}
