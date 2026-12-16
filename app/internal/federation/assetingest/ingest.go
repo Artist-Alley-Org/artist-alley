@@ -484,7 +484,14 @@ func (s *Service) validate(ctx context.Context, a Announcement, want federation.
 	an := &announced{peer: p, env: env, asset: asset, raw: raw, originAssetID: assetID, signer: a.Signer}
 	seen := map[string]bool{}
 	for i, f := range asset.Files {
-		hash := strings.TrimPrefix(f.ContentURI, "cas://")
+		// A file is identified by the bare hash of its content URI
+		// (§8.5, §17.2.2). Query parameters on that URI are advisory
+		// metadata: they never name the file, a destination, a size or a
+		// media type. The signed member itself is kept as received (raw).
+		hash, err := federation.ArchivalContentHash(f.ContentURI)
+		if err != nil {
+			return nil, &Error{Reason: ReasonArchivalInvalid, Err: err}
+		}
 		fl := file{pos: i, role: f.Role, hash: hash, size: *f.Size, checksums: f.Checksums,
 			mediaType: f.MediaType, filename: f.OriginalFilename}
 		an.files = append(an.files, fl)

@@ -47,16 +47,18 @@ type assetInboxGate struct {
 func (g *assetInboxGate) assetURI(o original) string { return g.a.url + "/assets/" + o.asset.String() }
 
 // announce builds and signs, as the A actor, an aa:AssetVersion of o's
-// version 1 whose object (and aa:asset id) is object.
-func (g *assetInboxGate) announce(o original, object string, signWith []byte) (string, []byte) {
+// version 1 whose object (and aa:asset id) is object. A query, when
+// given, is appended to the content URI as advisory qualifiers (§8.5).
+func (g *assetInboxGate) announce(o original, object string, signWith []byte, query ...string) (string, []byte) {
 	g.t.Helper()
+	contentURI := "cas://" + o.hash + strings.Join(query, "")
 	member := map[string]any{
 		"id": object,
 		// A version is immutable once announced (§17.2.1): every
 		// announcement of version 1 states the same creation time.
 		"version": map[string]any{"id": object + "/versions/1", "number": 1,
 			"created": "2026-11-22T10:00:00Z", "predecessor": nil},
-		"files": []map[string]any{{"role": "original", "contentUri": "cas://" + o.hash,
+		"files": []map[string]any{{"role": "original", "contentUri": contentURI,
 			"checksums": []map[string]string{{"algorithm": "sha256", "value": o.hash}}, "size": len(o.body),
 			"mediaType": "image/png", "originalFilename": "inbox-gate.png"}},
 		"sensitivity": "public", "mature": false,
@@ -225,6 +227,60 @@ func TestTwoStack_AssetInbox(t *testing.T) {
 		}
 		if g.a.casGETs.Load() != gets+1 {
 			t.Fatal("B fetched a complete record again")
+		}
+	})
+
+	t.Run("a qualified content URI is the bare hash; its qualifiers decide nothing", func(t *testing.T) {
+		// §8.5, §17.2.2: the qualifiers contradict the signed size and
+		// media type and name another location. A serves the original
+		// only at its asset, bare hash and real size.
+		o := g.newOriginal("public")
+		g.grantWith(o, map[string]any{"allow_original": true})
+		g.waitOnB(g.assetURI(o), "live")
+		gets := g.a.casGETs.Load()
+		q1 := "?content-type=text/plain&size=1&url=https%3A%2F%2Felsewhere.example%2Fbytes"
+		id, body := g.announce(o, g.assetURI(o), nil, q1)
+		if st := g.post(body, g.aPriv); st != http.StatusAccepted {
+			t.Fatalf("B answered %d", st)
+		}
+		if got := g.inboxOnB(id); got != "processed" {
+			t.Fatalf("B's inbox row: %s", got)
+		}
+		g.recordOnB(id, "complete")
+		if g.a.casGETs.Load() != gets+1 {
+			t.Fatalf("A served %d GETs, want 1", g.a.casGETs.Load()-gets)
+		}
+		if recordPins(o) != 1 {
+			t.Fatal("B does not hold the original under its record")
+		}
+		if n := g.countOnB(`SELECT count(*) FROM federation_received_asset_files f
+			JOIN federation_received_assets r ON r.id = f.received_asset_id
+			WHERE r.peer_id = $1 AND r.activity_uri = $2 AND f.role = 'original' AND f.object_hash = $3
+			  AND f.size_bytes = $4 AND f.declared_media_type = 'image/png' AND f.state = 'verified'`,
+			g.peerAonB, id, o.hash, len(o.body)); n != 1 {
+			t.Fatal("B's verified original is not the bare hash with the signed size and media type")
+		}
+		if n := g.countOnB(`SELECT count(*) FROM federation_received_assets WHERE peer_id = $1 AND activity_uri = $2
+			AND record->'files'->0->>'contentUri' = $3`, g.peerAonB, id, "cas://"+o.hash+q1); n != 1 {
+			t.Fatal("B's record does not keep the content URI as signed")
+		}
+
+		// Another activity for the same version, with other qualifiers:
+		// the same version and file set, nothing fetched again.
+		id2, body2 := g.announce(o, g.assetURI(o), nil, "?content-type=image/jpeg&size=7")
+		if st := g.post(body2, g.aPriv); st != http.StatusAccepted {
+			t.Fatalf("reannouncement: %d", st)
+		}
+		if got := g.inboxOnB(id2); got != "processed" {
+			t.Fatalf("reannouncement row: %s", got)
+		}
+		time.Sleep(300 * time.Millisecond) // the worker was woken; give it the chance to misbehave
+		if n := g.countOnB(`SELECT count(*) FROM federation_received_assets WHERE peer_id = $1 AND origin_asset_uri = $2`,
+			g.peerAonB, g.assetURI(o)); n != 1 {
+			t.Fatalf("%d records on B for one version", n)
+		}
+		if g.a.casGETs.Load() != gets+1 || recordPins(o) != 1 {
+			t.Fatal("B fetched or pinned the version again")
 		}
 	})
 

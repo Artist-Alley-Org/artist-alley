@@ -588,6 +588,117 @@ func TestReceive_AllowedOriginalImport(t *testing.T) {
 	})
 }
 
+// §8.5, §17.2.2: a content URI may carry advisory query parameters. Each
+// file is its bare hash; the peer, the signed size, media type and
+// checksums, and the live grant decide the transfer; the qualifiers decide
+// nothing. The record keeps the member exactly as signed.
+func TestReceive_QualifiedContentURI(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	a := f.newAsset(1)
+	presBody := []byte("preservation copy")
+	pres := f.origin.add(presBody)
+	a.files = append(a.files, fileEntry("preservation", pres, len(presBody), ""))
+	// Qualifiers that contradict the signed fields and name another
+	// location. Were the size taken from them the origin would refuse
+	// (it serves only ?size=<the real size>); were the hash, nothing
+	// would match.
+	qualify := func(q string) {
+		a.files[0]["contentUri"] = "cas://" + a.hash[0] + q
+		a.files[1]["contentUri"] = "cas://" + pres + q
+	}
+	q1 := "?content-type=text/plain&size=1&url=https%3A%2F%2Felsewhere.example%2Fbytes"
+	qualify(q1)
+	f.grant(f.peerID, a.uri, nil)
+	e := f.envelope(a, a.member(f.version(a), 1, "public"))
+
+	out, err := f.receive(e)
+	if err != nil || out.State != assetingest.StateComplete || out.Duplicate {
+		t.Fatalf("receive: %+v %v", out, err)
+	}
+	if f.origin.getCount(a.hash[0]) != 1 || f.origin.getCount(pres) != 0 {
+		t.Fatalf("GETs: original %d, preservation %d; want 1 and 0", f.origin.getCount(a.hash[0]), f.origin.getCount(pres))
+	}
+	type row struct {
+		role, hash, media, state string
+		size                     int64
+	}
+	files := func() []row {
+		t.Helper()
+		rows, err := f.pool.Query(ctx, `SELECT role, object_hash, declared_media_type, state, size_bytes
+			FROM federation_received_asset_files WHERE received_asset_id = $1 ORDER BY position`, out.RecordID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.role, &r.hash, &r.media, &r.state, &r.size); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	want := []row{
+		{"original", a.hash[0], "image/png", "verified", int64(32 << 10)},
+		{"preservation", pres, "image/png", "not_transferred", int64(len(presBody))},
+	}
+	if got := files(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("file set %+v, want %+v", got, want)
+	}
+	if f.pins(a.hash[0], assetingest.PinSubjectType) != 1 || f.pins(a.hash[0], casfetch.IngestPinType) != 0 ||
+		f.pins(pres, assetingest.PinSubjectType) != 0 {
+		t.Fatal("the original is not held under the record alone, or the preservation entry is pinned")
+	}
+	rc, info, err := f.svc.Download(ctx, a.hash[0], storage.VariantOriginal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := io.ReadAll(rc)
+	_ = rc.Close()
+	f.origin.mu.Lock()
+	sent := f.origin.files[a.hash[0]]
+	f.origin.mu.Unlock()
+	if err != nil || !bytes.Equal(held, sent) || info.Size != int64(len(sent)) {
+		t.Fatalf("held bytes differ from the origin's (%d of %d, %v)", len(held), len(sent), err)
+	}
+	var same bool
+	var claimed string
+	if err := f.pool.QueryRow(ctx, `SELECT record = $2::jsonb, record->'files'->0->>'contentUri'
+		FROM federation_received_assets WHERE id = $1`, out.RecordID, []byte(e.Extra[federation.MemberArchivalAsset])).
+		Scan(&same, &claimed); err != nil || !same || claimed != "cas://"+a.hash[0]+q1 {
+		t.Fatalf("record claim kept as signed: %v, contentUri %q (%v)", same, claimed, err)
+	}
+
+	t.Run("another activity with other qualifiers is the same version", func(t *testing.T) {
+		qualify("?content-type=image/jpeg&size=7")
+		records := f.count(`SELECT count(*) FROM federation_received_assets WHERE peer_id = $1`, f.peerID)
+		dup, err := f.receive(f.envelope(a, a.member(f.version(a), 1, "public")))
+		if err != nil || dup.RecordID != out.RecordID || !dup.Duplicate || dup.State != assetingest.StateComplete {
+			t.Fatalf("reannouncement: %+v %v", dup, err)
+		}
+		if n := f.count(`SELECT count(*) FROM federation_received_assets WHERE peer_id = $1`, f.peerID); n != records {
+			t.Fatalf("%d records written for a reannouncement", n-records)
+		}
+		if f.origin.getCount(a.hash[0]) != 1 || f.origin.getCount(pres) != 0 {
+			t.Fatal("a reannouncement fetched again")
+		}
+		if got := files(); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("file set after the reannouncement %+v", got)
+		}
+		var claimed string
+		if err := f.pool.QueryRow(ctx, `SELECT record->'files'->0->>'contentUri' FROM federation_received_assets WHERE id = $1`,
+			out.RecordID).Scan(&claimed); err != nil || claimed != "cas://"+a.hash[0]+q1 {
+			t.Fatalf("the stored claim became %q (%v)", claimed, err)
+		}
+	})
+}
+
 func TestReceive_FixityFailuresKeepNothing(t *testing.T) {
 	for _, tc := range []struct{ mode, reason string }{
 		{"tamper", casfetch.ReasonFixityMismatch},
