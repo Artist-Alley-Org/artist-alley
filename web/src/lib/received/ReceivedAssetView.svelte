@@ -65,12 +65,27 @@
   // earlier id or account is dropped. With no signed-in account (signed
   // out, or between two accounts) nothing is read and nothing of a record
   // is shown.
+  //
+  // The top-level comment form (ReceivedAssetCommentComposer) is shown only
+  // while the record read for this id and account says `can_comment` and the
+  // signed-in account holds posts.comment (or system.admin); a detail without
+  // the flag keeps it closed. Each read renders a fresh form, so a draft, a
+  // pending answer and a refusal never outlive the record, account or read.
+  // The form is bound to the read that authorised it (commentCtx: the
+  // record's id, the account and the read's number): it may start a request
+  // and act on an answer only while that read still owns the page
+  // (ownsComment: the same loaded record, the current id, the signed-in
+  // account, the newest read, its flag and the capability, read now). A
+  // comment refused 404 then hides the record and reads it again once, as a
+  // Like refused 404 does; a 401 hides the record. An answer for a read that
+  // no longer owns the page changes nothing.
   import { untrack } from 'svelte';
   import { api } from '$api/client';
   import type { components } from '$api/schema';
   import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
   import ReceivedMetadata from '$lib/received/ReceivedMetadata.svelte';
+  import ReceivedAssetCommentComposer from '$lib/received/ReceivedAssetCommentComposer.svelte';
   import {
     declaredEntries,
     formatBytes,
@@ -107,6 +122,12 @@
   // likeReading, so a second retry is not started.
   let likeRetrying = $state(false);
   let likeReading = false;
+
+  // Bumped by every record read that answered 200: the comment form is
+  // rendered afresh for each.
+  let detailKey = $state(0);
+  // The read the comment form belongs to, set with each 200.
+  let commentCtx = $state<{ id: string; viewer: number; read: number } | null>(null);
 
   // The id and account the shown record was read for.
   let loadedId: string | null = null;
@@ -210,6 +231,8 @@
       detail = r.data as ReceivedAssetDetail;
       loadedId = want;
       loadedViewer = who;
+      detailKey++;
+      commentCtx = who === null ? null : { id: want, viewer: who, read: detailKey };
       void loadLike(want, who, mine, opts);
     } catch (e) {
       if (!isCurrent(mine, want, who)) return;
@@ -363,6 +386,49 @@
     }
   }
 
+  // The comment form: the read's own flag, for the signed-in account, while it
+  // may comment. A missing or false flag keeps it closed.
+  const commentShown = $derived(
+    detail !== null && detail.can_comment === true && viewer !== null && (auth.can('posts.comment') || auth.can('system.admin')),
+  );
+
+  /**
+   * Whether the comment form bound to read `ctx` still owns the page, read
+   * now: the record shown is the one that read loaded, for the current id
+   * and the signed-in account, no later read replaced it, its detail says
+   * can_comment, and the account holds posts.comment or system.admin.
+   */
+  function ownsComment(ctx: { id: string; viewer: number; read: number }): boolean {
+    return (
+      detail !== null &&
+      detail.can_comment === true &&
+      ctx.read === detailKey &&
+      ctx.id === id &&
+      ctx.id === loadedId &&
+      ctx.viewer === loadedViewer &&
+      ctx.viewer === currentViewer() &&
+      (auth.can('posts.comment') || auth.can('system.admin'))
+    );
+  }
+
+  /** A comment refused 404 for read `ctx`: hide the record now and read it again, once. */
+  function commentGone(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsComment(ctx)) return;
+    void load(ctx.id, ctx.viewer, { mayRecheck: false, notice: null });
+  }
+
+  /** A comment refused 401 for read `ctx`: hide the record. */
+  function commentSignedOut(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsComment(ctx)) return;
+    hideRecord();
+  }
+
+  /** "Check again" after a refused comment of read `ctx`: a new read of the record. */
+  function commentCheckAgain(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsComment(ctx)) return;
+    void load(ctx.id, ctx.viewer);
+  }
+
   const likeShown = $derived(likeLoadFailed || (likeLoaded && (liked || canLike || likeRefused || likeNotice !== null)));
 
   function stateLabel(state: string): string {
@@ -501,6 +567,18 @@
         {/if}
       {/if}
     </section>
+  {/if}
+
+  {#if commentShown && commentCtx !== null}
+    {#key detailKey}
+      <ReceivedAssetCommentComposer
+        ctx={commentCtx}
+        owns={ownsComment}
+        onGone={commentGone}
+        onSignedOut={commentSignedOut}
+        onCheckAgain={commentCheckAgain}
+      />
+    {/key}
   {/if}
 
   <h3 class="mb-1 text-lg font-semibold">{t('account.received.files')}</h3>

@@ -36,6 +36,9 @@
       "like_withdrawn": "Tu me gusta quedó retirado aquí, y la retirada se enviará en segundo plano al estudio que compartió este recurso. Esta página no puede saber si ha llegado.",
       "like_refused": "Tu cuenta no puede marcar recursos con me gusta.",
       "like_state_failed": "No se pudo cargar tu me gusta de este recurso.",
+      "comment_note": "Tu comentario se envía al estudio que compartió este recurso, que decide si lo añade allí. Las respuestas no están disponibles para los recursos.",
+      "comment_recorded": "Tu comentario quedó registrado y se enviará al estudio que compartió este recurso. Esta página no puede saber si ha llegado.",
+      "comment_refused": "Ya no puedes comentar este recurso.",
       "search_empty": "Nada de lo recibido coincide con «{q}».",
       "search_hint": "La búsqueda mira el nombre de archivo de cada recurso y su título actual."
     },

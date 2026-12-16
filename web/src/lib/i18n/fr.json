@@ -303,6 +303,9 @@
       "like_withdrawn": "Votre j'aime est retiré ici, et ce retrait sera envoyé en arrière-plan au studio qui a partagé cette ressource. Cette page ne peut pas savoir s'il est arrivé.",
       "like_refused": "Votre compte ne peut pas aimer de ressources.",
       "like_state_failed": "Votre j'aime pour cette ressource n'a pas pu être chargé.",
+      "comment_note": "Votre commentaire est envoyé au studio qui a partagé cette ressource, qui décide de l'y ajouter ou non. Les réponses ne sont pas disponibles pour les ressources.",
+      "comment_recorded": "Votre commentaire a été enregistré et sera envoyé au studio qui a partagé cette ressource. Cette page ne peut pas savoir s'il est arrivé.",
+      "comment_refused": "Vous ne pouvez plus commenter cette ressource.",
       "search_empty": "Aucune ressource reçue ne correspond à « {q} ».",
       "search_hint": "La recherche porte sur le nom de fichier de chaque ressource et sur son titre actuel."
     },

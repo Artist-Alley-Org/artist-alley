@@ -91,6 +91,9 @@ const state = vi.hoisted(() => ({
   // Queue of POST and DELETE .../like answers, and the calls made.
   likeAnswers: [] as unknown[],
   likeCalls: [] as { method: string; path: string; id: string | undefined }[],
+  // Queue of POST .../comments answers, and the calls made with their bodies.
+  commentAnswers: [] as unknown[],
+  commentCalls: [] as { id: string | undefined; body: unknown }[],
   page: { params: { id: '7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c' }, url: new URL('http://x/account/received') },
   gotos: [] as { url: string; opts: unknown }[],
   // The afterNavigate callbacks of the mounted page.
@@ -130,7 +133,11 @@ vi.mock('$api/client', () => ({
       if (Array.isArray(next)) return (await (next.length > 1 ? next.shift() : next[0])) ?? gone();
       return (await next) ?? gone();
     },
-    POST: async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+    POST: async (path: string, opts?: { params?: { path?: { id?: string } }; body?: unknown }) => {
+      if (path === '/federation/received-assets/{id}/comments') {
+        state.commentCalls.push({ id: opts?.params?.path?.id, body: opts?.body });
+        return await state.commentAnswers.shift();
+      }
       state.likeCalls.push({ method: 'POST', path, id: opts?.params?.path?.id });
       return await state.likeAnswers.shift();
     },
@@ -202,6 +209,8 @@ beforeEach(() => {
   state.likeAsked = [];
   state.likeAnswers = [];
   state.likeCalls = [];
+  state.commentAnswers = [];
+  state.commentCalls = [];
   // The view reads a record only for a signed-in account: by default a
   // reader with no capabilities, so it offers no Like action.
   auth.user = { ref: 1, username: 'reader' } as AuthUser;
@@ -1533,5 +1542,262 @@ describe('ReceivedAssetView Like (rendered, #1608)', () => {
     button.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     await settle();
     expect(state.likeCalls).toEqual([]);
+  });
+});
+
+describe('ReceivedAssetView comment form (rendered, #1608)', () => {
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const bob = { ref: 7, username: 'bob' } as AuthUser;
+  const carol = { ref: 8, username: 'carol' } as AuthUser;
+  const created = (id: string): Answer => ({
+    data: { received_asset_id: id, activity_uri: 'https://receiver.example/activities/1', content: 'Hello.' },
+    error: undefined,
+    response: { status: 201 },
+  });
+  const refused = (status: number, error: string): Answer => ({ data: undefined, error: { error }, response: { status } });
+  const withdrawal = (id: string): Answer => ({
+    data: undefined,
+    error: { id, origin_asset_uri: `https://studio-a.example/assets/${id}`, withdrawn_at: '2026-11-21T09:00:00Z', deleted: '2026-11-21T09:00:00Z', last_version: `https://studio-a.example/assets/${id}/versions/1` },
+    response: { status: 410 },
+  });
+  function signIn(user: AuthUser | null, caps: string[] = ['posts.comment']): void {
+    auth.user = user;
+    auth.caps = caps;
+    auth.capsStatus = 'resolved';
+    auth.ready = true;
+  }
+  afterEach(() => {
+    signIn(null, []);
+    auth.ready = false;
+  });
+  // can 'absent' leaves can_comment out of the answer (an older server).
+  const commentable = (id: string, name: string, can: boolean | 'absent' = true) =>
+    ok(detailOf(id, name, can === 'absent' ? {} : { can_comment: can }));
+  const form = (c: HTMLElement) => c.querySelector('[data-testid="received-comment-form"]');
+  async function shown(id = ID) {
+    const r = render(ReceivedAssetView, { props: { id } });
+    await waitFor(() => expect(r.container.querySelector('[data-testid="received-title"]')).not.toBeNull());
+    await settle();
+    return r;
+  }
+  async function type(text: string): Promise<void> {
+    await fireEvent.input(screen.getByTestId('received-comment-body'), { target: { value: text } });
+  }
+
+  it('an eligible account comments once with the trimmed body only, and sees the recorded notice with the draft cleared', async () => {
+    signIn(bob);
+    state.detail.set(ID, commentable(ID, 'harbour.jpg'));
+    const answer = deferred();
+    state.commentAnswers = [answer.promise];
+    const { container } = await shown();
+    expect(form(container)).not.toBeNull();
+    expect(screen.getByTestId('received-comment-body').getAttribute('aria-describedby')).toBe('received-comment-note');
+    await type('  Hello from bob.  ');
+    const submit = screen.getByTestId('received-comment-submit') as HTMLButtonElement;
+    await fireEvent.click(submit);
+    await fireEvent.click(submit);
+    await settle();
+    expect(state.commentCalls).toEqual([{ id: ID, body: { body: 'Hello from bob.' } }]);
+    expect(submit.disabled).toBe(true);
+    expect(container.querySelector('[data-testid="received-comment-recorded"]')).toBeNull();
+    answer.resolve(created(ID));
+    await waitFor(() => expect(screen.getByTestId('received-comment-recorded').textContent).toContain('account.received.comment_recorded'));
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('');
+    expect(state.commentCalls.length).toBe(1);
+    // The record's own details and actions are all still there.
+    expect(screen.getByTestId('received-title').textContent).toContain('harbour.jpg');
+    expect(screen.getByTestId('received-download')).toBeTruthy();
+  });
+
+  it('the form stays closed for a view-only account, a detail without the flag, a missing capability and a signed-out visitor', async () => {
+    for (const [what, can, caps] of [
+      ['can_comment false (view-only)', false, ['posts.comment']],
+      ['no can_comment in the answer', 'absent', ['posts.comment']],
+      ['no posts.comment', true, ['posts.like']],
+    ] as const) {
+      signIn(bob, [...caps]);
+      state.detail.set(ID, commentable(ID, 'harbour.jpg', can));
+      const { container, unmount } = await shown();
+      expect(form(container), what).toBeNull();
+      expect(container.querySelector('[data-testid="received-commenting"]'), what).toBeNull();
+      unmount();
+    }
+    signIn(bob, ['system.admin']);
+    state.detail.set(ID, commentable(ID, 'harbour.jpg'));
+    const admin = await shown();
+    expect(form(admin.container)).not.toBeNull();
+    admin.unmount();
+    signIn(null, []);
+    const anon = render(ReceivedAssetView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-missing')).toBeTruthy());
+    expect(form(anon.container)).toBeNull();
+    expect(state.commentCalls).toEqual([]);
+  });
+
+  it('a body over 10,000 characters is caught before sending; a failed post keeps the draft for a retry the user starts', async () => {
+    signIn(bob);
+    state.detail.set(ID, commentable(ID, 'harbour.jpg'));
+    await shown();
+    await type('é'.repeat(10001));
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await settle();
+    expect(screen.getByTestId('received-comment-invalid').textContent).toContain('account.received_posts.my_comments_edit_too_long');
+    expect(state.commentCalls).toEqual([]);
+    state.commentAnswers = [refused(500, 'boom'), created(ID)];
+    await type('A retry.');
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await waitFor(() => expect(screen.getByTestId('received-comment-error').textContent).toContain('boom'));
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('A retry.');
+    await settle();
+    expect(state.commentCalls.length).toBe(1);
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await waitFor(() => expect(screen.getByTestId('received-comment-recorded')).toBeTruthy());
+    expect(state.commentCalls.length).toBe(2);
+  });
+
+  it('a comment refused 403 closes the form until a new read authorises it', async () => {
+    signIn(bob);
+    state.detail.set(ID, commentable(ID, 'harbour.jpg'));
+    state.commentAnswers = [refused(403, 'commenting on this received asset is not allowed')];
+    const { container } = await shown();
+    await type('Hello.');
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await waitFor(() => expect(screen.getByTestId('received-comment-refused').textContent).toContain('account.received.comment_refused'));
+    expect(form(container)).toBeNull();
+    expect(state.asked).toEqual([ID]);
+    await settle();
+    expect(state.commentCalls.length).toBe(1);
+    await fireEvent.click(screen.getByTestId('received-comment-check-again'));
+    await waitFor(() => expect(state.asked).toEqual([ID, ID]));
+    await waitFor(() => expect(form(container)).not.toBeNull());
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('');
+    expect(state.commentCalls.length).toBe(1);
+  });
+
+  it('a comment refused 404 hides the record at once and reads it once: a withdrawal shows its notice, nothing is posted again', async () => {
+    signIn(bob);
+    state.detail.set(ID, [commentable(ID, 'harbour.jpg')]);
+    state.commentAnswers = [refused(404, 'received asset not found')];
+    const { container } = await shown();
+    const held = deferred();
+    state.detail.set(ID, held.promise);
+    await type('Hello.');
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await waitFor(() => expect(state.asked).toEqual([ID, ID]));
+    expect(container.querySelector('[data-testid="received-title"]')).toBeNull();
+    expect(form(container)).toBeNull();
+    held.resolve(withdrawal(ID));
+    await waitFor(() => expect(screen.getByTestId('received-withdrawn')).toBeTruthy());
+    for (let i = 0; i < 3; i++) await settle();
+    expect(state.asked).toEqual([ID, ID]);
+    expect(state.commentCalls.length).toBe(1);
+  });
+
+  it('a comment refused 401 hides the record', async () => {
+    signIn(bob);
+    state.detail.set(ID, commentable(ID, 'harbour.jpg'));
+    state.commentAnswers = [refused(401, 'authentication required')];
+    const { container } = await shown();
+    await type('Hello.');
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await waitFor(() => expect(screen.getByTestId('received-missing')).toBeTruthy());
+    expect(container.querySelector('[data-testid="received-title"]')).toBeNull();
+    expect(form(container)).toBeNull();
+  });
+
+  it('an answer late for an account or asset that changed meanwhile is dropped, and the new form starts empty', async () => {
+    signIn(bob);
+    state.detail.set(ID, commentable(ID, 'first.jpg'));
+    state.detail.set(ID2, commentable(ID2, 'second.jpg'));
+    const late = deferred();
+    state.commentAnswers = [late.promise];
+    const { container, rerender } = await shown();
+    await type('For the first asset.');
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await settle();
+    await rerender({ id: ID2 });
+    await waitFor(() => expect(screen.getByTestId('received-title').textContent).toContain('second.jpg'));
+    await waitFor(() => expect(form(container)).not.toBeNull());
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('');
+    late.resolve(created(ID));
+    await settle();
+    expect(container.querySelector('[data-testid="received-comment-recorded"]')).toBeNull();
+
+    // A post pending when the account changes: the new account's form is empty
+    // and the late answer shows nothing.
+    const late2 = deferred();
+    state.commentAnswers = [late2.promise];
+    await type('From bob.');
+    await fireEvent.click(screen.getByTestId('received-comment-submit'));
+    await settle();
+    signIn(carol);
+    await waitFor(() => expect(state.asked.filter((x) => x === ID2).length).toBe(2));
+    await waitFor(() => expect(form(container)).not.toBeNull());
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('');
+    late2.resolve(created(ID2));
+    await settle();
+    expect(container.querySelector('[data-testid="received-comment-recorded"]')).toBeNull();
+    // Losing posts.comment closes the form and drops its draft.
+    await type('Draft to drop.');
+    auth.caps = [];
+    await settle();
+    expect(form(container)).toBeNull();
+    auth.caps = ['posts.comment'];
+    await settle();
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('');
+  });
+  it('a pending 404 or 401 whose answer arrives after posts.comment was removed in the same turn neither hides nor reads the record again', async () => {
+    for (const status of [404, 401]) {
+      signIn(bob);
+      state.asked = [];
+      state.commentCalls = [];
+      state.detail.set(ID, commentable(ID, 'harbour.jpg'));
+      const late = deferred();
+      state.commentAnswers = [late.promise];
+      const { container, unmount } = await shown();
+      await type('Hello.');
+      await fireEvent.click(screen.getByTestId('received-comment-submit'));
+      await settle();
+      expect(state.commentCalls.length, String(status)).toBe(1);
+      // The capability goes, and the answer arrives, in the same turn.
+      auth.caps = [];
+      late.resolve(refused(status, 'no'));
+      for (let i = 0; i < 3; i++) await settle();
+      expect(state.asked, String(status)).toEqual([ID]);
+      expect(container.querySelector('[data-testid="received-title"]'), String(status)).not.toBeNull();
+      expect(container.querySelector('[data-testid="received-missing"]'), String(status)).toBeNull();
+      expect(container.querySelector('[data-testid="received-comment-recorded"]'), String(status)).toBeNull();
+      expect(form(container), String(status)).toBeNull();
+      unmount();
+    }
+  });
+
+  it('a stale form submitted during an account or asset change starts no request for the new account or asset', async () => {
+    signIn(bob);
+    state.detail.set(ID, commentable(ID, 'first.jpg'));
+    state.detail.set(ID2, commentable(ID2, 'second.jpg'));
+    const { container, rerender } = await shown();
+    await type('A draft for the first asset.');
+    const old = form(container) as HTMLFormElement;
+    // The account changes; the old form's submit fires in the same turn,
+    // before it is disposed, and again once it is detached.
+    signIn(carol);
+    old.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    old.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(state.commentCalls).toEqual([]);
+    // Carol's own form, after her read, starts empty.
+    await waitFor(() => expect(form(container)).not.toBeNull());
+    expect((screen.getByTestId('received-comment-body') as HTMLTextAreaElement).value).toBe('');
+    // The asset changes: the replaced form's submit sends nothing for the new asset.
+    await type('A draft before navigating.');
+    const replaced = form(container) as HTMLFormElement;
+    await rerender({ id: ID2 });
+    replaced.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await waitFor(() => expect(screen.getByTestId('received-title').textContent).toContain('second.jpg'));
+    replaced.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(state.commentCalls).toEqual([]);
   });
 });
