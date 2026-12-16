@@ -306,6 +306,8 @@
       "comment_note": "Votre commentaire est envoyé au studio qui a partagé cette ressource, qui décide de l'y ajouter ou non. Les réponses ne sont pas disponibles pour les ressources.",
       "comment_recorded": "Votre commentaire a été enregistré et sera envoyé au studio qui a partagé cette ressource. Cette page ne peut pas savoir s'il est arrivé.",
       "comment_refused": "Vous ne pouvez plus commenter cette ressource.",
+      "my_comments_intro": "Les commentaires que vous avez publiés sur des ressources que d'autres studios ont partagées avec vous. Vous pouvez en retirer un ici, même lorsque la ressource n'est plus partagée avec vous.",
+      "my_comments_empty_hint": "Lorsque vous commentez une ressource qu'un autre studio a partagée avec vous, votre commentaire apparaît ici jusqu'à ce que vous le retiriez.",
       "search_empty": "Aucune ressource reçue ne correspond à « {q} ».",
       "search_hint": "La recherche porte sur le nom de fichier de chaque ressource et sur son titre actuel."
     },

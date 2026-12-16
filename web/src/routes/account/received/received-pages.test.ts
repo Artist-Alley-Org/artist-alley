@@ -239,6 +239,14 @@ describe('/account/received (rendered)', () => {
     render(ListPage);
     await waitFor(() => expect(screen.getByTestId('received-empty')).toBeTruthy());
   });
+
+  it('links to the own comments on received assets (#1608), apart from the received-post pages', async () => {
+    render(ListPage);
+    await waitFor(() => expect(screen.getByTestId('received-empty')).toBeTruthy());
+    const link = screen.getByTestId('received-my-comments-link') as HTMLAnchorElement;
+    expect(link.getAttribute('href')).toBe('/account/received/my-comments');
+    expect(link.textContent).toContain('account.received_posts.my_comments_link');
+  });
 });
 
 // The page's search reads its query only from the committed address: a

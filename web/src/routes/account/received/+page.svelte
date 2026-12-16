@@ -150,7 +150,17 @@
 <svelte:head><title>{t('account.received.title')} — {site.name}</title></svelte:head>
 
 <header class="mb-6">
-  <h2 class="text-2xl font-semibold">{t('account.received.title')}</h2>
+  <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
+    <h2 class="text-2xl font-semibold">{t('account.received.title')}</h2>
+    <!-- The caller's own comments on received assets, retractable even after an asset is gone from this list. -->
+    <a
+      href="/account/received/my-comments"
+      class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+      data-testid="received-my-comments-link"
+    >
+      {t('account.received_posts.my_comments_link')}
+    </a>
+  </div>
   <p class="mt-1 text-sm text-fg-muted">{t('account.received.intro')}</p>
 </header>
 

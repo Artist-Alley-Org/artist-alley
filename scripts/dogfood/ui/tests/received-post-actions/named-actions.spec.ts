@@ -35,11 +35,20 @@
 // retracts it again through the same session so the later cases see only
 // her first comment. rpa_bob's view record, and every other account, shows
 // no Reply. Also in phase 1, on the received-asset page of the fixture's one
-// received asset (a named direct asset grant to rpa_alice and one to
-// rpa_bob, #1608): each of them likes it there through the real API, each
-// sees only their own state, rpa_bob withdraws his Like while rpa_alice's
-// stays, and rpa_carol, with no grant, gets not available and every Like
-// endpoint refused.
+// received asset (a named direct asset grant to rpa_alice at comment scope
+// and one to rpa_bob at view scope, #1608): each of them likes it there
+// through the real API, each sees only their own state, rpa_bob withdraws
+// his Like while rpa_alice's stays, and rpa_carol, with no grant, gets not
+// available and every Like endpoint refused. Then rpa_alice, the detail
+// saying she may comment, posts one comment from the asset page's form (the
+// comment is recorded) and edits it from My comments of received assets
+// (/account/received/my-comments, reached by its link on Received); rpa_bob
+// sees the asset with no form and none of her comment, and rpa_carol gets
+// not available. Before phase 2 the runner also ends rpa_alice's asset grant
+// (rpa_bob's stays). In phase 2 rpa_alice gets not available on the asset
+// with no form, can no longer read or edit the comment's text, and still
+// finds it on that list and retracts it there, after which the list is
+// empty; rpa_bob still sees the asset, with no form.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -387,6 +396,103 @@ test.describe('named received-post actions', () => {
     summary('received asset Likes', { ...out, bob_delete: del.status(), alice_after: 'liked', bob_after: 'not liked', carol: [cd.status(), cs.status, cpost.status()] });
   });
 
+  test('rpa_alice comments on the received asset and edits it from My comments of received assets; rpa_bob sees no form and none of it; rpa_carol gets not available', async ({ browser }) => {
+    test.skip(PHASE !== '1', 'phase 1 only');
+    const ASSET = `/api/v1/federation/received-assets/${REC_ASSET}`;
+    const COMMENTS = `${ASSET}/comments`;
+    const MINE = '/api/v1/federation/received-asset-contributions/comments';
+    const text = 'A comment on the harbour print.';
+    const openAsset = async (ctx: BrowserContext) => {
+      const page = await ctx.newPage();
+      const detailP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === ASSET);
+      await page.goto(`/account/received/${REC_ASSET}`);
+      const detail = await detailP;
+      return { page, detail, body: detail.ok() ? await detail.json() : null };
+    };
+    // rpa_alice, at comment scope: the form, one recorded comment.
+    const alice = await signedIn(browser, 'alice');
+    const a = await openAsset(alice);
+    expect(a.detail.status()).toBe(200);
+    expect(a.body.can_comment).toBe(true);
+    const form = a.page.getByTestId('received-comment-form');
+    await expect(form).toBeVisible();
+    await form.getByRole('textbox', { name: 'Your comment' }).fill(`  ${text}  `);
+    const postP = a.page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === COMMENTS);
+    await form.getByRole('button', { name: 'Post comment' }).click();
+    const post = await postP;
+    expect(post.status()).toBe(201);
+    expect(post.headers()['cache-control']).toBe('no-store');
+    expect(post.request().postDataJSON()).toEqual({ body: text });
+    expect((await post.json()).content).toBe(text);
+    await expect(a.page.getByTestId('received-comment-recorded')).toBeVisible();
+    await expect(form.getByRole('textbox', { name: 'Your comment' })).toHaveValue('');
+    await a.page.close();
+    // Her own list of comments on received assets, from Received.
+    const page = await alice.newPage();
+    await page.goto('/account/received');
+    const link = page.getByTestId('received-my-comments-link');
+    await expect(link).toHaveAttribute('href', '/account/received/my-comments');
+    const listP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === MINE);
+    await link.click();
+    const list = await listP;
+    expect(list.status()).toBe(200);
+    expect(list.headers()['cache-control']).toBe('no-store');
+    const items = (await list.json()).items as { id: string; recorded_at: string }[];
+    expect(items.length).toBe(1);
+    expect(Object.keys(items[0]).sort()).toEqual(['id', 'recorded_at']);
+    const commentID = items[0].id;
+    const row = page.getByTestId('own-asset-comment');
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute('data-id', commentID);
+    await expect(page.getByText(text)).toHaveCount(0);
+    const onePath = `${MINE}/${commentID}`;
+    const openEditor = async (): Promise<string> => {
+      const readP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === onePath);
+      await row.getByRole('button', { name: 'Edit comment' }).click();
+      const read = await readP;
+      expect(read.status()).toBe(200);
+      expect(read.headers()['cache-control']).toBe('no-store');
+      const body = await read.json();
+      expect(Object.keys(body)).toEqual(['body']);
+      return body.body as string;
+    };
+    expect(await openEditor()).toBe(text);
+    await row.getByRole('textbox', { name: 'Your comment' }).fill(`  ${text} Edited.  `);
+    const patchP = page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === onePath);
+    await row.getByRole('button', { name: 'Save edit' }).click();
+    const patch = await patchP;
+    expect(patch.status()).toBe(204);
+    expect(patch.request().postDataJSON()).toEqual({ body: `${text} Edited.` });
+    await expect(page.getByTestId('own-received-comment-edit-recorded')).toBeVisible();
+    expect(await openEditor()).toBe(`${text} Edited.`);
+    await row.getByRole('button', { name: 'Cancel' }).click();
+    await expect(page.getByTestId('own-received-comment-edit-body')).toHaveCount(0);
+    // The post and asset lists stay apart: her received-post comment list does not hold it.
+    const posts = await alice.request.get('/api/v1/federation/received-post-contributions/comments');
+    expect(((await posts.json()).items as { id: string }[]).map((c) => c.id)).not.toContain(commentID);
+    await alice.close();
+    // rpa_bob, at view scope: the asset, no form, none of her comment, an empty own list.
+    const bob = await signedIn(browser, 'bob');
+    const b = await openAsset(bob);
+    expect(b.detail.status()).toBe(200);
+    expect(b.body.can_comment).toBe(false);
+    await expect(b.page.getByTestId('received-title')).toBeVisible();
+    await expect(b.page.getByTestId('received-comment-form')).toHaveCount(0);
+    await expect(b.page.getByText(text)).toHaveCount(0);
+    const bobList = await bob.request.get(MINE);
+    expect(bobList.status()).toBe(200);
+    expect((await bobList.json()).items).toEqual([]);
+    await bob.close();
+    // rpa_carol, with no grant: not available, no form.
+    const carol = await signedIn(browser, 'carol');
+    const c = await openAsset(carol);
+    expect(c.detail.status()).toBe(404);
+    await expect(c.page.getByTestId('received-missing')).toBeVisible();
+    await expect(c.page.getByTestId('received-comment-form')).toHaveCount(0);
+    await carol.close();
+    summary('received asset comment', { alice_detail: a.detail.status(), alice_post: post.status(), listed: 1, read: 200, patch: patch.status(), bob_detail: b.detail.status(), bob_form: false, carol_detail: c.detail.status() });
+  });
+
   test('after the revoke and the expiry both records are gone with their actions', async ({ browser }) => {
     test.skip(PHASE !== '2', 'phase 2 only');
     for (const [who, id, why] of [['alice', REC_ALICE, 'revoked'], ['bob', REC_BOB, 'expired']] as const) {
@@ -509,5 +615,68 @@ test.describe('named received-post actions', () => {
     await expect(page.getByTestId('own-received-comments-empty')).toBeVisible();
     summary('rpa_alice retracts from My comments after the revoke', { get: status, listed: 1, delete: del.status(), listed_after: 0 });
     await ctx.close();
+  });
+
+  test('after rpa_alice\'s asset grant ended: no asset or form, no text, still listed and retracted; rpa_bob still sees the asset', async ({ browser }) => {
+    test.skip(PHASE !== '2', 'phase 2 only');
+    const ASSET = `/api/v1/federation/received-assets/${REC_ASSET}`;
+    const MINE = '/api/v1/federation/received-asset-contributions/comments';
+    const alice = await signedIn(browser, 'alice');
+    const ap = await alice.newPage();
+    const detailP = ap.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === ASSET);
+    await ap.goto(`/account/received/${REC_ASSET}`);
+    const detail = await detailP;
+    expect(detail.status()).toBe(404);
+    await expect(ap.getByTestId('received-missing')).toBeVisible();
+    await expect(ap.getByTestId('received-comment-form')).toHaveCount(0);
+    await ap.close();
+    const page = await alice.newPage();
+    await page.goto('/account/received');
+    const listP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === MINE);
+    await page.getByTestId('received-my-comments-link').click();
+    const list = await listP;
+    expect(list.status()).toBe(200);
+    const items = (await list.json()).items as { id: string }[];
+    expect(items.length).toBe(1);
+    const commentID = items[0].id;
+    const row = page.getByTestId('own-asset-comment');
+    await expect(row).toHaveAttribute('data-id', commentID);
+    // The text can no longer be read or edited: the editor closes with none of it.
+    const onePath = `${MINE}/${commentID}`;
+    const readP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === onePath);
+    await row.getByRole('button', { name: 'Edit comment' }).click();
+    const read = await readP;
+    expect(read.status()).toBe(404);
+    expect(read.headers()['cache-control']).toBe('no-store');
+    await expect(page.getByTestId('own-received-comment-edit-unavailable')).toBeVisible();
+    await expect(page.getByTestId('own-received-comment-edit-body')).toHaveCount(0);
+    await expect(page.getByText('A comment on the harbour print.')).toHaveCount(0);
+    const patch = await alice.request.patch(onePath, { data: { body: 'Too late.' } });
+    expect(patch.status()).toBe(404);
+    expect(await patch.json()).toEqual({ error: 'comment not found' });
+    // Still hers to retract.
+    const delP = page.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === onePath);
+    await row.getByRole('button', { name: 'Retract comment' }).click();
+    const del = await delP;
+    expect(del.status()).toBe(204);
+    await expect(page.getByTestId('own-asset-comment-withdrawn')).toBeVisible();
+    await expect(page.getByTestId('own-asset-comment')).toHaveCount(0);
+    await expect(page.getByTestId('own-asset-comments-empty')).toBeVisible();
+    const againP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === MINE);
+    await page.reload();
+    const again = await againP;
+    expect((await again.json()).items).toEqual([]);
+    await alice.close();
+    // rpa_bob's view grant remains: the asset, still with no form.
+    const bob = await signedIn(browser, 'bob');
+    const bp = await bob.newPage();
+    const bobDetailP = bp.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === ASSET);
+    await bp.goto(`/account/received/${REC_ASSET}`);
+    const bobDetail = await bobDetailP;
+    expect(bobDetail.status()).toBe(200);
+    expect((await bobDetail.json()).can_comment).toBe(false);
+    await expect(bp.getByTestId('received-comment-form')).toHaveCount(0);
+    await bob.close();
+    summary('rpa_alice after her asset grant ended', { detail: detail.status(), listed: 1, read: read.status(), patch: patch.status(), delete: del.status(), listed_after: 0, bob_detail: bobDetail.status() });
   });
 });

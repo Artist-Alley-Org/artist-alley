@@ -23,10 +23,12 @@
 #      loads ui/fixtures/received-post-actions.sql into that database only:
 #      three synthetic local accounts and two received posts from a reserved
 #      .invalid peer, each bound to one account, and one received asset with
-#      a named grant to two of them (#1608);
+#      a named grant to two of them (#1608: rpa_alice at comment scope,
+#      rpa_bob at view scope);
 #   3. runs ui/tests/received-post-actions/named-actions.spec.ts from this
 #      checkout with ui/playwright.received-post-actions.config.ts, phase 1;
-#      revokes one grant and expires the other; runs phase 2;
+#      revokes one post grant and expires the other, and ends rpa_alice's
+#      asset grant (rpa_bob's stays live); runs phase 2;
 #   4. on any exit (failure and interrupt included) removes only what this
 #      run created: first its browser containers (they attach to the project
 #      network), then its Compose project (compose down -v), its image and
@@ -38,7 +40,7 @@
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 
@@ -188,7 +190,8 @@ run_phase() {
 echo "-- phase 1: named comment scope, named view scope, other accounts"
 run_phase 1
 psql -c "UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE grant_activity_uri = '${PEER_URL}/activities/share-alice';
-         UPDATE federation_inbound_grants SET expires_at = now() - interval '1 second' WHERE grant_activity_uri = '${PEER_URL}/activities/share-bob';"
-echo "-- phase 2: after the revoke (rpa_alice) and the expiry (rpa_bob)"
+         UPDATE federation_inbound_grants SET expires_at = now() - interval '1 second' WHERE grant_activity_uri = '${PEER_URL}/activities/share-bob';
+         UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE grant_activity_uri = '${PEER_URL}/activities/share-asset-alice';"
+echo "-- phase 2: after the revoke (rpa_alice), the expiry (rpa_bob) and the end of rpa_alice's asset grant"
 run_phase 2
 echo "== received-post action gate: PASS"

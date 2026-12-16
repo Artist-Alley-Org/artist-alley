@@ -23,11 +23,22 @@
   // closes the editor and drops its text at once, and an answer for an
   // earlier opening, account, eligibility or a removed row is dropped. Once
   // eligible again, only a new opening reads the text again.
+  //
+  // `kind` names which contribution the row is, fixed when the editor is
+  // created: 'post' (the default, My comments of received posts) reads and
+  // edits through /federation/received-post-contributions/comments/{id};
+  // 'asset' (My comments of received assets, #1608) through
+  // /federation/received-asset-contributions/comments/{id}. Each kind only
+  // ever calls its own typed path, so an edit can never go to the other.
+  import { untrack } from 'svelte';
   import { api } from '$api/client';
   import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
 
-  let { id, viewer }: { id: string; viewer: number } = $props();
+  let { id, viewer, kind = 'post' }: { id: string; viewer: number; kind?: 'post' | 'asset' } = $props();
+
+  // Fixed for this editor's life: a later prop change never retargets it.
+  const target: 'post' | 'asset' = untrack(() => kind);
 
   /** The server's bound on a comment body, in code points (runes). */
   const maxBody = 10000;
@@ -106,7 +117,10 @@
     loading = true;
     const mine = seq;
     try {
-      const r = await api.GET('/federation/received-post-contributions/comments/{id}', { params: { path: { id } } });
+      const r =
+        target === 'asset'
+          ? await api.GET('/federation/received-asset-contributions/comments/{id}', { params: { path: { id } } })
+          : await api.GET('/federation/received-post-contributions/comments/{id}', { params: { path: { id } } });
       if (!isCurrent(mine)) return;
       const status = r.response?.status;
       if (status === 200 && typeof r.data?.body === 'string') {
@@ -147,10 +161,10 @@
     saving = true;
     const mine = seq;
     try {
-      const r = await api.PATCH('/federation/received-post-contributions/comments/{id}', {
-        params: { path: { id } },
-        body: { body },
-      });
+      const r =
+        target === 'asset'
+          ? await api.PATCH('/federation/received-asset-contributions/comments/{id}', { params: { path: { id } }, body: { body } })
+          : await api.PATCH('/federation/received-post-contributions/comments/{id}', { params: { path: { id } }, body: { body } });
       if (!isCurrent(mine)) return;
       const status = r.response?.status;
       if (status === 204) {

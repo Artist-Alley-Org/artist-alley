@@ -17,8 +17,9 @@
 -- received comment and its association with her record and grant), the
 -- parent her Reply names; rpa_bob's view record shows no conversation.
 -- Last, one complete public received asset from the same peer, with a
--- named direct asset grant to rpa_alice and one to rpa_bob (rpa_carol has
--- none). Its URI is the canonical form, the asset's fixed UUID under
+-- named direct asset grant to rpa_alice at comment scope (she may like and
+-- comment on it) and one to rpa_bob at view scope (he may see and like it,
+-- not comment); rpa_carol has none. Its URI is the canonical form, the asset's fixed UUID under
 -- /assets/, and origin_asset_id is that same UUID. Its record carries a
 -- verified, pinned original row and the normal view fields, enough for
 -- the received-asset page and its Like (#1608). It is synthetic, for the UI only: no bytes are stored or
@@ -76,10 +77,10 @@ INSERT INTO federation_inbound_grants
   (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state, target_user_uri, recipient_user_ref)
 SELECT p.id, 'https://received-post-actions.invalid/activities/share-asset-' || g.who,
        'https://received-post-actions.invalid/users/owner', 'asset',
-       'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80', 'view', 'live',
+       'https://received-post-actions.invalid/assets/5b7e2c1a-9d34-4f60-8a21-3c4d5e6f7a80', g.scope, 'live',
        'http://app.aa:8080/users/rpa_' || g.who, u.ref
   FROM federation_peers p
-  CROSS JOIN (VALUES ('alice'), ('bob')) AS g(who)
+  CROSS JOIN (VALUES ('alice', 'comment'), ('bob', 'view')) AS g(who, scope)
   JOIN "user" u ON u.username = 'rpa_' || g.who
  WHERE p.instance_url = 'https://received-post-actions.invalid';
 

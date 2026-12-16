@@ -706,6 +706,8 @@
       "comment_note": "Your comment is sent to the studio that shared this asset, which decides whether to add it there. Replies aren't available for assets.",
       "comment_recorded": "Your comment was recorded and will be sent to the studio that shared this asset. This page can't tell whether it has arrived.",
       "comment_refused": "You can't comment on this asset anymore.",
+      "my_comments_intro": "Comments you posted on assets other studios shared with you. You can retract one here, even after the asset is no longer shared with you.",
+      "my_comments_empty_hint": "When you comment on an asset another studio shared with you, it appears here until you retract it.",
       "withdrawn_title": "Withdrawn by the sending studio",
       "withdrawn_body": "The studio that shared this asset has withdrawn it. Its files are no longer kept or available here.",
       "withdrawn_on": "Withdrawn",
