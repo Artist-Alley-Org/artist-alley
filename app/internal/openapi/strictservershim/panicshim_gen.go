@@ -1300,6 +1300,16 @@ func (*PanicShim) GetFederationPeersVisible(context.Context, openapi.GetFederati
 	panic("PanicShim: GetFederationPeersVisible called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// ListOwnReceivedAssetComments panics by default; test shims override.
+func (*PanicShim) ListOwnReceivedAssetComments(context.Context, openapi.ListOwnReceivedAssetCommentsRequestObject) (openapi.ListOwnReceivedAssetCommentsResponseObject, error) {
+	panic("PanicShim: ListOwnReceivedAssetComments called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// RetractOwnReceivedAssetComment panics by default; test shims override.
+func (*PanicShim) RetractOwnReceivedAssetComment(context.Context, openapi.RetractOwnReceivedAssetCommentRequestObject) (openapi.RetractOwnReceivedAssetCommentResponseObject, error) {
+	panic("PanicShim: RetractOwnReceivedAssetComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListReceivedAssets panics by default; test shims override.
 func (*PanicShim) ListReceivedAssets(context.Context, openapi.ListReceivedAssetsRequestObject) (openapi.ListReceivedAssetsResponseObject, error) {
 	panic("PanicShim: ListReceivedAssets called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

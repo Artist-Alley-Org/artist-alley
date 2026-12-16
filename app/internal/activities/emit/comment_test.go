@@ -83,3 +83,52 @@ func TestCreateComment_ReceivedAsset(t *testing.T) {
 		t.Fatalf("wire members %v, want content and object_type only", names)
 	}
 }
+
+// The retraction of a comment on a received asset (#1608) is the comment
+// Delete naming its Create, to the Create's recorded `to`, with the
+// comment's own identity and actor and the local received record; it never
+// names a post (no target_post_id, empty or otherwise) and fires no
+// notification. On the wire it is the v1 Delete of that Create: object the
+// Create's id, member object_type only.
+func TestDeleteReceivedAssetComment(t *testing.T) {
+	actor := ActorContext{UserRef: 7, Username: "bob", BaseURL: "https://b.example"}
+	create := "https://b.example/activities/c-create"
+	em := DeleteReceivedAssetComment(actor, "c-3", "rec-1", create, []string{"https://a.example/users/alice"})
+	a := em.Activity
+	if a.Type != federation.ActivityDelete || a.ActorURI != "https://b.example/users/bob" || a.Object == nil ||
+		a.Object.Kind != activities.ObjectKindComment || a.Object.LocalID != "c-3" || a.Object.URI != "https://b.example/comments/c-3" {
+		t.Fatalf("asset comment Delete %+v object %+v", a, a.Object)
+	}
+	if !reflect.DeepEqual(a.To, []string{"https://a.example/users/alice"}) || len(em.Notifications) != 0 {
+		t.Fatalf("asset comment Delete to %v notifications %+v", a.To, em.Notifications)
+	}
+	want := map[string]any{"object_type": "Note", "create_activity_uri": create, ReceivedAssetIDKey: "rec-1"}
+	if !reflect.DeepEqual(a.Payload, want) {
+		t.Fatalf("asset comment Delete payload %v, want %v", a.Payload, want)
+	}
+	raw, err := json.Marshal(a.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := federation.WireObject(federation.ActivityDelete, string(activities.ObjectKindComment), a.Object.URI, raw)
+	if err != nil || obj != create {
+		t.Fatalf("wire object %q (%v), want %s", obj, err, create)
+	}
+	members, err := federation.WireMembers(federation.ActivityDelete, string(activities.ObjectKindComment), raw, func(string) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for k := range members {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	if !reflect.DeepEqual(names, []string{"object_type"}) {
+		t.Fatalf("wire members %v, want object_type only", names)
+	}
+	// The post comment Delete is unchanged: it still names its post.
+	post := DeleteComment(actor, "c-4", "p-1", create, []string{"https://a.example/users/alice"})
+	if post.Activity.Payload["target_post_id"] != "p-1" {
+		t.Fatalf("post comment Delete payload %v", post.Activity.Payload)
+	}
+}

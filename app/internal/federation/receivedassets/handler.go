@@ -362,18 +362,29 @@ func noStore() *string {
 // PathPrefix is where the received-asset routes are served.
 const PathPrefix = "/api/v1/federation/received-assets"
 
+// ContributionsPathPrefix is where the caller's own contributions on
+// received assets are served (own_comment.go, #1608).
+const ContributionsPathPrefix = "/api/v1/federation/received-asset-contributions"
+
 // NoStore sets Cache-Control: no-store on EVERY answer under
-// [PathPrefix], before any handler runs: the 200s, this package's 400,
-// 401 and 404, and the generated parameter binder's 400 for a malformed
-// id. Each answer is decided on its request. A cached refusal would hide
-// a later regrant, and a cached positive answer would show a record
-// after its grant ended. no-store keeps HTTP caches from keeping a copy;
-// it cannot recall bytes a client already received.
+// [PathPrefix] or [ContributionsPathPrefix], before any handler runs: the
+// 200s and 204s, this package's 400, 401 and 404, and the generated
+// parameter binder's 400 for a malformed id. Each answer is decided on its
+// request. A cached refusal would hide a later regrant, and a cached
+// positive answer would show a record after its grant ended. no-store keeps
+// HTTP caches from keeping a copy; it cannot recall bytes a client already
+// received.
 func NoStore(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := r.URL.Path; p == PathPrefix || strings.HasPrefix(p, PathPrefix+"/") {
+		if p := r.URL.Path; underPrefix(p, PathPrefix) || underPrefix(p, ContributionsPathPrefix) {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// underPrefix is whether path is prefix itself or below it (never a longer
+// name that merely starts with it).
+func underPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }

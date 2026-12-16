@@ -285,3 +285,18 @@ func DeleteComment(actor ActorContext, commentID, postID, createActivityURI stri
 		},
 	}
 }
+
+// DeleteReceivedAssetComment builds the Emission for the retraction of a
+// top-level comment on a received asset (#1608): DeleteComment for the
+// comment's local identity, naming its Create (createActivityURI) and
+// addressed to that Create's recorded `to`, with the local received asset
+// record (ReceivedAssetIDKey) in place of a post id. It never names a post:
+// no target_post_id is recorded, empty or otherwise. The outbox sends it
+// where its Create went (priorRecipients); on the wire it is the v1
+// Delete of that Create (object_type "Note", object the Create's id).
+func DeleteReceivedAssetComment(actor ActorContext, commentID, receivedAssetID, createActivityURI string, to []string) Emission {
+	em := DeleteComment(actor, commentID, "", createActivityURI, to)
+	delete(em.Activity.Payload, "target_post_id")
+	em.Activity.Payload[ReceivedAssetIDKey] = receivedAssetID
+	return em
+}

@@ -3667,6 +3667,16 @@ func (s *apiServer) CreateReceivedAssetComment(ctx context.Context, req openapi.
 	return s.receivedAssets.CreateReceivedAssetComment(ctx, req)
 }
 
+// #1608: the caller's own comments on received assets, and the retraction
+// of one (receivedassets own_comment.go).
+func (s *apiServer) ListOwnReceivedAssetComments(ctx context.Context, req openapi.ListOwnReceivedAssetCommentsRequestObject) (openapi.ListOwnReceivedAssetCommentsResponseObject, error) {
+	return s.receivedAssets.ListOwnReceivedAssetComments(ctx, req)
+}
+
+func (s *apiServer) RetractOwnReceivedAssetComment(ctx context.Context, req openapi.RetractOwnReceivedAssetCommentRequestObject) (openapi.RetractOwnReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.RetractOwnReceivedAssetComment(ctx, req)
+}
+
 // #1575: a received version's IIIF manifest, under the viewing rule
 // (receivedassets manifest.go).
 func (s *apiServer) GetReceivedAssetManifest(ctx context.Context, req openapi.GetReceivedAssetManifestRequestObject) (openapi.GetReceivedAssetManifestResponseObject, error) {
