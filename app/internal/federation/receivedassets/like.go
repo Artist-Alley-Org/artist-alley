@@ -27,11 +27,12 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
-// LikeTarget is a received asset a caller may like now, bound from the
-// received record and never from a request: the peer it came from, the
-// asset's URI on that peer's origin, and the verified actor of the
-// record's announcement, the Like's recipient. It is never the local
-// identity the files were fetched as (signer_actor_uri).
+// LikeTarget is a received asset a caller may like (or, comment.go,
+// comment on) now, bound from the received record and never from a
+// request: the peer it came from, the asset's URI on that peer's origin,
+// and the verified actor of the record's announcement, the Like's (or the
+// comment's) recipient. It is never the local identity the files were
+// fetched as (signer_actor_uri).
 type LikeTarget struct {
 	PeerID         uuid.UUID
 	OriginAssetURI string
@@ -82,51 +83,91 @@ func readViewable(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (L
 // rule Resolver.likeRecipient applies to an asset Like). ok false is the
 // read's own not-found answer.
 func AuthorizeLike(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (LikeTarget, bool, error) {
-	if caller <= 0 {
-		return LikeTarget{}, false, nil
-	}
-	before, ok, err := readViewable(ctx, tx, caller, id)
+	t, held, instanceURL, ok, err := lockViewable(ctx, tx, caller, id)
 	if err != nil || !ok {
 		return LikeTarget{}, false, err
 	}
-	var instanceURL string
-	err = tx.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1 FOR SHARE`, before.PeerID).Scan(&instanceURL)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return LikeTarget{}, false, nil
-	}
-	if err != nil {
-		return LikeTarget{}, false, fmt.Errorf("receivedassets: lock peer: %w", err)
-	}
-	held, err := lockAssetGrants(ctx, tx, before.PeerID, before.OriginAssetURI)
+	live, _, err := heldScope(ctx, tx, t, caller, held)
 	if err != nil {
 		return LikeTarget{}, false, err
 	}
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM federation_received_assets WHERE id = $1 FOR SHARE`, id); err != nil {
-		return LikeTarget{}, false, fmt.Errorf("receivedassets: lock record: %w", err)
-	}
-	t, ok, err := readViewable(ctx, tx, caller, id)
-	if err != nil || !ok || t.PeerID != before.PeerID || t.OriginAssetURI != before.OriginAssetURI || len(held) == 0 {
-		return LikeTarget{}, false, err
-	}
-	var live bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_inbound_grants g
-		 WHERE g.id = ANY($4::uuid[])
-		   AND g.peer_id = $1 AND g.object_kind = 'asset' AND g.object_uri = $2 AND g.state = 'live'
-		   AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
-		   AND ((g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL) OR g.recipient_user_ref = $3))`,
-		t.PeerID, t.OriginAssetURI, caller, held).Scan(&live); err != nil {
-		return LikeTarget{}, false, fmt.Errorf("receivedassets: grant clock: %w", err)
-	}
-	origin := federation.OriginOf(instanceURL)
-	if !live || origin == "" || federation.OriginOf(t.OriginAssetURI) != origin || !RecipientOK(t.RecipientURI, instanceURL) {
+	if !live || !boundToItsOrigin(t, instanceURL) {
 		return LikeTarget{}, false, nil
 	}
 	return t, true, nil
 }
 
+// lockViewable is the locking part of AuthorizeLike and AuthorizeComment:
+// it reads record id under the viewing rule for caller, then takes, in
+// this order, the peer row, every grant of the asset received from that
+// peer (lockAssetGrants) and the record FOR SHARE, and reads the rule
+// again. It answers the record's target as the second read saw it, the
+// grant ids this transaction holds and the peer's instance URL; ok false
+// when the record is not viewable at either read, it changed between
+// them, the peer is gone, or no grant of it is held. The decision itself
+// is the caller's, over exactly those held ids (heldScope).
+func lockViewable(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (t LikeTarget, held []uuid.UUID, instanceURL string, ok bool, err error) {
+	if caller <= 0 {
+		return LikeTarget{}, nil, "", false, nil
+	}
+	before, ok, err := readViewable(ctx, tx, caller, id)
+	if err != nil || !ok {
+		return LikeTarget{}, nil, "", false, err
+	}
+	err = tx.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1 FOR SHARE`, before.PeerID).Scan(&instanceURL)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return LikeTarget{}, nil, "", false, nil
+	}
+	if err != nil {
+		return LikeTarget{}, nil, "", false, fmt.Errorf("receivedassets: lock peer: %w", err)
+	}
+	held, err = lockAssetGrants(ctx, tx, before.PeerID, before.OriginAssetURI)
+	if err != nil {
+		return LikeTarget{}, nil, "", false, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM federation_received_assets WHERE id = $1 FOR SHARE`, id); err != nil {
+		return LikeTarget{}, nil, "", false, fmt.Errorf("receivedassets: lock record: %w", err)
+	}
+	t, ok, err = readViewable(ctx, tx, caller, id)
+	if err != nil || !ok || t.PeerID != before.PeerID || t.OriginAssetURI != before.OriginAssetURI || len(held) == 0 {
+		return LikeTarget{}, nil, "", false, err
+	}
+	return t, held, instanceURL, true, nil
+}
+
+// heldScope reads, over only the grant ids in held (the rows lockViewable's
+// FOR SHARE returned, locked until commit), whether one of them is a live
+// direct grant of t's asset from t's peer that covers caller (peer-wide, or
+// bound to caller) and is unexpired by clock_timestamp(), read in this
+// statement once those locks are held (the rule's now() is the
+// transaction's start): live; and whether such a grant is also at comment
+// scope or above (comment, annotate or remix): comment. A grant committed
+// after the locking statement began is not in held and counts for neither.
+func heldScope(ctx context.Context, tx pgx.Tx, t LikeTarget, caller int64, held []uuid.UUID) (live, comment bool, err error) {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(bool_or(TRUE), FALSE), COALESCE(bool_or(g.scope IN ('comment', 'annotate', 'remix')), FALSE)
+		  FROM federation_inbound_grants g
+		 WHERE g.id = ANY($4::uuid[])
+		   AND g.peer_id = $1 AND g.object_kind = 'asset' AND g.object_uri = $2 AND g.state = 'live'
+		   AND (g.expires_at IS NULL OR g.expires_at > clock_timestamp())
+		   AND ((g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL) OR g.recipient_user_ref = $3)`,
+		t.PeerID, t.OriginAssetURI, caller, held).Scan(&live, &comment); err != nil {
+		return false, false, fmt.Errorf("receivedassets: grant clock: %w", err)
+	}
+	return live, comment, nil
+}
+
+// boundToItsOrigin reports whether t's record, its announcing actor and its
+// peer (instanceURL) share one origin and that actor is a recipient the
+// outbox can address (RecipientOK), failing closed.
+func boundToItsOrigin(t LikeTarget, instanceURL string) bool {
+	origin := federation.OriginOf(instanceURL)
+	return origin != "" && federation.OriginOf(t.OriginAssetURI) == origin && RecipientOK(t.RecipientURI, instanceURL)
+}
+
 // lockAssetGrants takes every grant of the asset uri received from peer
 // FOR SHARE, in grant_activity_uri order, and returns the ids it holds
-// until the transaction ends: the only grants AuthorizeLike decides on.
+// until the transaction ends: the only grants AuthorizeLike and
+// AuthorizeComment decide on.
 func lockAssetGrants(ctx context.Context, tx pgx.Tx, peer uuid.UUID, uri string) ([]uuid.UUID, error) {
 	rows, err := tx.Query(ctx, `SELECT id FROM federation_inbound_grants
 		 WHERE peer_id = $1 AND object_kind = 'asset' AND object_uri = $2

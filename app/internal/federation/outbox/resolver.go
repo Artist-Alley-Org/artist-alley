@@ -210,6 +210,15 @@ type Input struct {
 	TargetPeerID   uuid.UUID
 	RecipientActor string
 
+	// TargetObjectKind is the kind of a comment Create's target on its
+	// origin when its emitter named one (#1608: "asset" for a comment on a
+	// received asset, emit.TargetObjectKindKey); "" for every other
+	// activity, a comment on a post included. A comment on a received
+	// asset goes only to its bound peer (TargetPeerID), under a direct
+	// asset grant of the target at comment scope, to a canonical actor of
+	// that peer's origin (boundCommentPeer); any other value refuses it.
+	TargetObjectKind string
+
 	// ObjectURI is the activity's own object URI: for a revision or a
 	// retraction of a post (#1608), the post on this instance.
 	ObjectURI string
@@ -703,9 +712,16 @@ func (r *Resolver) assetWithdrawalRecipient(ctx context.Context, in Input) (Resu
 // (no_received_grant). Otherwise it goes to nobody: a named peer that is
 // missing, unusable or of another origin never falls back to the origin
 // match below, so another peer of the same origin is never sent it.
+//
+// A comment on a received asset (TargetObjectKind "asset", #1608) is only
+// ever bound: without its peer it goes to nobody, never to the origin
+// match.
 func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, error) {
 	target := federation.OriginOf(in.TargetURI)
 	if target == "" {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if in.TargetObjectKind != "" && in.TargetPeerID == (uuid.UUID{}) {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
 	if in.TargetPeerID != (uuid.UUID{}) {
@@ -765,6 +781,15 @@ func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, erro
 // no_received_grant without such a grant. It is read when the activity is
 // resolved, so a grant or peer lost after the activity was accepted is
 // seen, and nothing is queued.
+//
+// A comment on a received asset (in.TargetObjectKind "asset", #1608) is
+// held to the rules its recording applied (receivedassets.AuthorizeComment):
+// the grant must be a direct asset grant of exactly the target (no
+// collection membership, no grant of another kind with the same URI), and
+// its recipient (in.RecipientActor, the record's verified announcing actor)
+// a canonical actor of the peer's origin, as federation.LocalUsername reads
+// one (receivedassets.RecipientOK); otherwise recipient_set_empty. Any
+// other non-empty kind is refused the same way.
 func (r *Resolver) boundCommentPeer(ctx context.Context, in Input) (enc string, skipped SkippedReason, err error) {
 	target := federation.OriginOf(in.TargetURI)
 	if target == "" {
@@ -783,10 +808,21 @@ func (r *Resolver) boundCommentPeer(ctx context.Context, in Input) (enc string, 
 	if !usable || federation.OriginOf(instanceURL) != target {
 		return "", SkippedRecipientSetEmpty, nil
 	}
+	var directKind federation.ShareObjectKind
+	switch in.TargetObjectKind {
+	case "":
+	case string(federation.ShareObjectKindAsset):
+		if _, ok := federation.LocalUsername(in.RecipientActor, target); !ok {
+			return "", SkippedRecipientSetEmpty, nil
+		}
+		directKind = federation.ShareObjectKindAsset
+	default:
+		return "", SkippedRecipientSetEmpty, nil
+	}
 	if r.receivedGrant == nil {
 		return "", SkippedNoReceivedGrant, nil
 	}
-	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment, "")
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment, directKind)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve comment recipient: received grant: %w", err)
 	}

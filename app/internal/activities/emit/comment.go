@@ -35,7 +35,33 @@ type CommentRef struct {
 	// activity id of a comment that was itself federated. Empty for a
 	// reply means the local parent comment (ParentID on this instance).
 	ParentURI string
+
+	// ReceivedAssetID, when set, makes this a top-level comment on a
+	// received asset (#1608): the local received record (the commented
+	// asset is TargetURI, on its origin, and PostAuthorURI is the record's
+	// verified announcing actor). Its payload names that record
+	// (ReceivedAssetIDKey) and the asset kind (TargetObjectKindKey) in
+	// place of target_post_id and target_post_title, so the post-only
+	// lists of a user's own comments never select it; it has no local
+	// inReplyTo and no parent, and fires no notification (the asset's
+	// owner is on another instance). PostID, PostTitle, PostAuthorRef and
+	// the parent fields are ignored.
+	ReceivedAssetID string
 }
+
+// The local payload keys of a comment on a received asset (#1608). They
+// are routing and record metadata only: federation.WireMembers never
+// projects them onto the wire, so a receiver sees an ordinary v1 comment
+// Create of the asset's URI.
+const (
+	// ReceivedAssetIDKey names the local received asset record.
+	ReceivedAssetIDKey = "target_received_asset_id"
+	// TargetObjectKindKey names the kind of the commented object on its
+	// origin, "asset"; the outbox reads it to hold the comment to the
+	// received-asset rules (a direct asset grant at comment scope, a
+	// canonical recipient). A comment on a post has none.
+	TargetObjectKindKey = "target_object_kind"
+)
 
 // Excerpt returns the first 120 chars of the comment body,
 // suitable for the inbox-card render. Centralised here so the
@@ -61,6 +87,9 @@ func (c CommentRef) Excerpt() string {
 //     from the post author — the writer's notifier guards on
 //     actor != recipient but doesn't dedup across notifications).
 func CreateComment(actor ActorContext, comment CommentRef) Emission {
+	if comment.ReceivedAssetID != "" {
+		return createReceivedAssetComment(actor, comment)
+	}
 	actorRef := actor.UserRef
 	commentObjectURI := actor.ObjectURI(activities.ObjectKindComment, comment.ID)
 	postObjectURI := actor.ObjectURI(activities.ObjectKindPost, comment.PostID)
@@ -144,6 +173,37 @@ func CreateComment(actor ActorContext, comment CommentRef) Emission {
 		})
 	}
 	return em
+}
+
+// createReceivedAssetComment is CreateComment for a top-level comment on a
+// received asset (comment.ReceivedAssetID set): the comment Create of
+// comment.TargetURI, to comment.PostAuthorURI, with object_type, content
+// and target_uri as for any comment, the record and kind keys, and nothing
+// that names a post, a parent or a notification.
+func createReceivedAssetComment(actor ActorContext, comment CommentRef) Emission {
+	actorRef := actor.UserRef
+	return Emission{
+		Activity: activities.Input{
+			Type:         federation.ActivityCreate,
+			ActivityURI:  actor.MintActivityURI(),
+			ActorUserRef: &actorRef,
+			ActorURI:     actor.URI(),
+			Object: &activities.ObjectRef{
+				URI:     actor.ObjectURI(activities.ObjectKindComment, comment.ID),
+				Kind:    activities.ObjectKindComment,
+				LocalID: comment.ID,
+			},
+			To: []string{comment.PostAuthorURI},
+			Payload: map[string]any{
+				"object_type":       "Note",
+				"content":           comment.Body,
+				"comment_depth":     1,
+				"target_uri":        comment.TargetURI,
+				ReceivedAssetIDKey:  comment.ReceivedAssetID,
+				TargetObjectKindKey: string(activities.ObjectKindAsset),
+			},
+		},
+	}
 }
 
 // UpdateComment builds the Emission for an Update of a comment (#1572):

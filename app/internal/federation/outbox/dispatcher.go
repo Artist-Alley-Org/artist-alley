@@ -338,19 +338,25 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 		// its target (and a Like its owning peer), #1604 / #1611.
 		// A local Like of a post of this instance names the like row it
 		// is bound to (#1608).
+		// A comment Create on a received asset names the commented
+		// object's kind (#1608, emit.TargetObjectKindKey), a local key.
 		var shareID, targetPeerID, likeID uuid.UUID
-		var targetURI string
+		var targetURI, targetObjectKind string
 		if len(row.Payload) > 0 {
 			var p struct {
-				ShareID      string `json:"share_id"`
-				TargetURI    string `json:"target_uri"`
-				TargetPeerID string `json:"target_peer_id"`
-				LikeID       string `json:"like_id"` // federation.LocalLikeIDKey
+				ShareID          string `json:"share_id"`
+				TargetURI        string `json:"target_uri"`
+				TargetPeerID     string `json:"target_peer_id"`
+				LikeID           string `json:"like_id"`            // federation.LocalLikeIDKey
+				TargetObjectKind string `json:"target_object_kind"` // emit.TargetObjectKindKey
 			}
 			if json.Unmarshal(row.Payload, &p) == nil {
 				shareID, _ = uuid.Parse(p.ShareID)
 				targetURI = p.TargetURI
 				targetPeerID, _ = uuid.Parse(p.TargetPeerID)
+				if federation.ActivityType(row.ActivityType) == federation.ActivityCreate && targetKind == "comment" {
+					targetObjectKind = p.TargetObjectKind
+				}
 				if federation.ActivityType(row.ActivityType) == federation.ActivityLike {
 					likeID, _ = uuid.Parse(p.LikeID)
 				}
@@ -401,6 +407,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			ShareID:          shareID,
 			TargetURI:        targetURI,
 			TargetPeerID:     targetPeerID,
+			TargetObjectKind: targetObjectKind,
 			RecipientActor:   recipientActor,
 			PriorActivityURI: priorURI,
 			PriorType:        priorType,

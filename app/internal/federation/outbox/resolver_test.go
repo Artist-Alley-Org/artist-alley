@@ -1216,3 +1216,136 @@ func TestResolver_LikeRecipient_ReceivedAssetNeedsADirectAssetGrant(t *testing.T
 	}
 	skipped("asset, the direct grant ended", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
 }
+
+// A comment Create on a received asset (#1608: TargetObjectKind "asset",
+// the local key its emitter records) is addressed only to its bound peer,
+// under a live direct asset grant of exactly that URI from that peer that
+// covers the commenter at comment scope or above, and only to a canonical
+// actor of that peer's origin (the record's announcing actor, its `to`;
+// receivedassets.RecipientOK). A view grant, a collection grant whose
+// membership lists the asset, a grant of another kind with the same URI or
+// a grant from another peer of the same origin does not substitute; an
+// asset comment without a bound peer, or with another kind named, goes to
+// nobody (never to the origin match). The same comment without the asset
+// kind (a comment on a post) is decided as before.
+func TestResolver_CommentRecipient_ReceivedAssetNeedsADirectAssetGrantAtCommentScope(t *testing.T) {
+	r, pool, _, _, ref := newResolverFixture(t, false)
+	withReceivedGrants(r, pool)
+	ctx := context.Background()
+	host := "https://asset-comments-" + randHex(4) + ".example"
+	seedPeer := func(instanceURL string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+			    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+			 VALUES ($1, 'Asset Comment Peer', '', 'connected', 'plaintext', TRUE, 'connected', $2)
+			 RETURNING id`, instanceURL, ref).Scan(&id); err != nil {
+			t.Fatalf("seed peer %s: %v", instanceURL, err)
+		}
+		t.Cleanup(func() { _, _ = pool.Exec(context.Background(), `DELETE FROM federation_peers WHERE id = $1`, id) })
+		return id
+	}
+	peerA := seedPeer(host)
+	peerB := seedPeer(host + "/") // another row of the same origin
+	owner := host + "/users/alice"
+	commenter := localActorURI(t, pool, ref)
+	asset := host + "/assets/" + uuid.NewString()
+	collection := host + "/collections/" + uuid.NewString()
+	// grant records a live, peer-wide grant from peer of object, of kind, at scope.
+	grant := func(peer uuid.UUID, kind, object, scope string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, $4, $5, $6, 'live') RETURNING id`,
+			peer, object+"#grant-"+randHex(6), owner, kind, object, scope).Scan(&id); err != nil {
+			t.Fatalf("seed %s %s grant: %v", kind, scope, err)
+		}
+		t.Cleanup(func() {
+			_, _ = pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolve := func(kind, recipient string, bound uuid.UUID) outbox.Result {
+		t.Helper()
+		got, err := r.Resolve(ctx, outbox.Input{
+			Verb: string(federation.ActivityCreate), TargetKind: "comment", TargetObjectKind: kind,
+			TargetURI: asset, TargetPeerID: bound, RecipientActor: recipient,
+			AuthorRef: ref, AuthorURI: commenter,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	skipped := func(label string, got outbox.Result, want outbox.SkippedReason) {
+		t.Helper()
+		if got.Skipped != want || len(got.Recipients) != 0 {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want %q with none", label, got.Skipped, got.Recipients, want)
+		}
+	}
+	only := func(label string, got outbox.Result, peer uuid.UUID, target string) {
+		t.Helper()
+		if got.Skipped != "" || len(got.Recipients) != 1 || got.Recipients[0].PeerID != peer || got.Recipients[0].TargetUserURL != target {
+			t.Fatalf("%s: skipped=%q recipients=%+v, want only peer %s to %q", label, got.Skipped, got.Recipients, peer, target)
+		}
+	}
+
+	skipped("asset comment, no grant", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+
+	// A collection grant at comment scope whose recorded membership lists the asset.
+	coll := grant(peerA, "collection", collection, "comment")
+	if _, err := pool.Exec(ctx, `INSERT INTO federation_inbound_memberships (peer_id, container_uri, member_uri) VALUES ($1, $2, $3)`,
+		peerA, collection, asset); err != nil {
+		t.Fatal(err)
+	}
+	skipped("asset comment, collection membership only", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+	only("comment without the asset kind, collection membership (unchanged)", resolve("", owner, peerA), peerA, owner)
+	end(coll)
+
+	// A grant of another kind naming the same URI, at comment scope.
+	post := grant(peerA, "post", asset, "comment")
+	skipped("asset comment, a post grant of the same URI", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+	only("comment without the asset kind, its post grant (unchanged)", resolve("", owner, peerA), peerA, owner)
+	end(post)
+
+	// A direct asset grant at view scope only.
+	view := grant(peerA, "asset", asset, "view")
+	skipped("asset comment, a direct view grant only", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+	end(view)
+
+	// The direct asset grant at comment scope.
+	direct := grant(peerA, "asset", asset, "comment")
+	only("asset comment, direct asset grant at comment scope", resolve("asset", owner, peerA), peerA, owner)
+	for _, actor := range []string{owner, host + "/users/bob", host + "/users/alice/", host + "/actors/alice",
+		host + "/users/alice?x=1", host + "/users/alice#key", host + "/users",
+		"https://elsewhere-" + randHex(4) + ".example/users/alice", host + "/assets/" + uuid.NewString(), ""} {
+		got := resolve("asset", actor, peerA)
+		if receivedassets.RecipientOK(actor, host) {
+			only("asset comment, a recipient recording accepts: "+actor, got, peerA, actor)
+		} else {
+			skipped("asset comment, a recipient recording refuses: "+actor, got, outbox.SkippedRecipientSetEmpty)
+		}
+	}
+	skipped("asset comment, bound to another peer of the same origin", resolve("asset", owner, peerB), outbox.SkippedNoReceivedGrant)
+	skipped("asset comment without a bound peer (no origin fallback)", resolve("asset", owner, uuid.UUID{}), outbox.SkippedRecipientSetEmpty)
+	skipped("a comment naming another kind", resolve("collection", owner, peerA), outbox.SkippedRecipientSetEmpty)
+
+	if _, err := pool.Exec(ctx, `UPDATE federation_peers SET enabled = FALSE WHERE id = $1`, peerA); err != nil {
+		t.Fatal(err)
+	}
+	skipped("asset comment, bound to a disabled peer", resolve("asset", owner, peerA), outbox.SkippedRecipientSetEmpty)
+	if _, err := pool.Exec(ctx, `UPDATE federation_peers SET enabled = TRUE WHERE id = $1`, peerA); err != nil {
+		t.Fatal(err)
+	}
+	only("asset comment, the peer enabled again", resolve("asset", owner, peerA), peerA, owner)
+	end(direct)
+	skipped("asset comment, the direct grant ended", resolve("asset", owner, peerA), outbox.SkippedNoReceivedGrant)
+}

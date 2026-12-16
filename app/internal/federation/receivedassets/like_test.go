@@ -429,8 +429,9 @@ func TestUnlikeReceivedAsset_OnceAfterGrantLoss(t *testing.T) {
 
 // completeAs is f.complete with the announcement's actor named: a complete,
 // verified, pinned public record from p whose actor_uri is actor (a
-// record's actor is fixed when it is inserted).
-func (f *likeFx) completeAs(p peer, actor string) record {
+// record's actor is fixed when it is inserted). object, when given, is the
+// record's origin asset URI (also fixed at insert); by default one on p.
+func (f *likeFx) completeAs(p peer, actor string, object ...string) record {
 	f.t.Helper()
 	ctx := context.Background()
 	body := make([]byte, 4096)
@@ -439,6 +440,9 @@ func (f *likeFx) completeAs(p peer, actor string) record {
 	sum := sha256.Sum256(body)
 	r := record{id: uuid.New(), hash: hex.EncodeToString(sum[:]), body: body, peer: p}
 	r.object = p.url + "/assets/" + uuid.NewString()
+	if len(object) > 0 {
+		r.object = object[0]
+	}
 	temp := storage.PinRef{SubjectType: "ra-test", SubjectID: r.id.String()}
 	if _, err := f.svc.UploadOriginal(ctx, bytes.NewReader(body), "image/png", temp); err != nil {
 		f.t.Fatal(err)

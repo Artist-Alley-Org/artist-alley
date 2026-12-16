@@ -34,11 +34,13 @@ type Handler struct {
 	// SiteBaseURL is this instance's configured site base URL (sysconfig
 	// site.base_url), read per request; the manifest's ids are built on
 	// it, never on the request (manifest.go). A caller's Like and its Undo
-	// (#1608, like.go) are minted under it too.
+	// (#1608, like.go) and a caller's comment (comment.go) are minted under
+	// it too.
 	SiteBaseURL func(context.Context) string
 	// Activities records a caller's Like of a received asset, or its Undo,
-	// in the transaction that authorises it (the writer every social
-	// handler uses). A Like is refused (500) while it is unset.
+	// or a caller's comment on one, in the transaction that authorises it
+	// (the writer every social handler uses). A Like or a comment is refused
+	// (500) while it is unset.
 	Activities *activities.Writer
 }
 

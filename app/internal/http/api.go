@@ -3661,6 +3661,12 @@ func (s *apiServer) UnlikeReceivedAsset(ctx context.Context, req openapi.UnlikeR
 	return s.receivedAssets.UnlikeReceivedAsset(ctx, req)
 }
 
+// #1608: the caller's top-level comment on a received asset (receivedassets
+// comment.go).
+func (s *apiServer) CreateReceivedAssetComment(ctx context.Context, req openapi.CreateReceivedAssetCommentRequestObject) (openapi.CreateReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.CreateReceivedAssetComment(ctx, req)
+}
+
 // #1575: a received version's IIIF manifest, under the viewing rule
 // (receivedassets manifest.go).
 func (s *apiServer) GetReceivedAssetManifest(ctx context.Context, req openapi.GetReceivedAssetManifestRequestObject) (openapi.GetReceivedAssetManifestResponseObject, error) {
