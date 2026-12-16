@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,6 +102,14 @@ func dispatchAnnotation(t *testing.T, caps []string, member map[string]any, asse
 // left pending.
 func dispatchAnnotationOutcome(t *testing.T, caps []string, member map[string]any, asset uuid.UUID, sealed bool, recv *recordingAnnotations) (inboxRowState, inbox.DispatchOutcome) {
 	t.Helper()
+	media := map[string]any{"version": decryptLocalBase + "/assets/" + asset.String() + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)}
+	return dispatchMembers(t, caps, map[string]any{federation.MemberArchivalAnnotation: member, federation.MemberArchivalAnnotationMedia: media}, asset, sealed, recv)
+}
+
+// dispatchMembers stores an aa:Annotation carrying exactly members about a
+// local asset, sealed when sealed is set, and dispatches it.
+func dispatchMembers(t *testing.T, caps []string, members map[string]any, asset uuid.UUID, sealed bool, recv *recordingAnnotations) (inboxRowState, inbox.DispatchOutcome) {
+	t.Helper()
 	fx := newDecryptFx(t)
 	d := annotationDispatcher(t, fx, caps, recv)
 	env := &federation.Envelope{
@@ -109,19 +118,23 @@ func dispatchAnnotationOutcome(t *testing.T, caps []string, member map[string]an
 		To:        []string{fx.recipientURI},
 		Signature: &federation.Signature{Type: federation.SignatureAlgEd25519, PublicKey: fx.senderActor + "#main-key", Value: "AAAAAAAAAAAA"},
 	}
-	raw, err := json.Marshal(member)
-	if err != nil {
-		t.Fatal(err)
+	extra := map[string]json.RawMessage{}
+	for k, v := range members {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extra[k] = raw
 	}
 	if sealed {
-		plaintext, _ := json.Marshal(map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw})
+		plaintext, _ := json.Marshal(extra)
 		nonce, ct := fx.encryptPayload(plaintext, fetchUserCurrentPub(t, fx.pool, fx.recipientRef))
 		env.Encryption = &federation.EncryptionBlock{Algorithm: federation.EncryptionAlgNaClBoxV1,
 			SenderKeyID: fx.senderActor + "#encryption-key", SenderKeyVersion: 1,
 			RecipientKeyID: fx.recipientURI + "#encryption-key", RecipientKeyVersion: 1,
 			Nonce: federation.Base64Bytes(nonce), Ciphertext: federation.Base64Bytes(ct)}
 	} else {
-		env.Extra = map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw}
+		env.Extra = extra
 	}
 	body, err := env.Marshal()
 	if err != nil {
@@ -201,5 +214,28 @@ func TestAnnotationInbox_ReceiverOutcomes(t *testing.T) {
 	if _, outcome := dispatchAnnotationOutcome(t, archival, annotationMember(decryptLocalBase, asset, ""), asset, false, failing); outcome != inbox.OutcomeFailed ||
 		len(failing.calls()) != 1 {
 		t.Fatalf("a failure: outcome %v after %d calls, want failed (retried)", outcome, len(failing.calls()))
+	}
+}
+
+// #1578: aa:annotationMedia is required beside aa:annotation, sealed or
+// plain, and must name a version of the envelope's own asset; checked on the
+// verified plaintext before the receiver runs.
+func TestAnnotationInbox_TheMediaSiblingIsRequired(t *testing.T) {
+	archival := []string{federation.ProfileArchival1}
+	asset := uuid.New()
+	member := annotationMember(decryptLocalBase, asset, "")
+	other := map[string]any{"version": decryptLocalBase + "/assets/" + uuid.NewString() + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)}
+	for _, sealed := range []bool{true, false} {
+		for name, members := range map[string]map[string]any{
+			"without the media":          {federation.MemberArchivalAnnotation: member},
+			"with another asset's media": {federation.MemberArchivalAnnotation: member, federation.MemberArchivalAnnotationMedia: other},
+		} {
+			recv := &recordingAnnotations{}
+			st, _ := dispatchMembers(t, archival, members, asset, sealed, recv)
+			if n := len(recv.calls()); n != 0 || st.status != "rejected" || st.rejectReason == nil ||
+				*st.rejectReason != string(federation.InboxStatusArchivalInvalid) {
+				t.Fatalf("sealed=%v %s: row %q %v, receiver %d", sealed, name, st.status, st.rejectReason, n)
+			}
+		}
 	}
 }

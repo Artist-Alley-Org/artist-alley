@@ -167,6 +167,21 @@ in place of the 1200 x 900 default. The federation section above
 (remote canvas URIs, no proxy) describes assets referenced on another
 instance, not records this instance received and holds.
 
+## Amendment 2026-12-16: an annotation names its media (#1578)
+
+A federated annotation under `archival-1` now names the exact media it
+was made on: the required `aa:annotationMedia` sibling (spec §17.5)
+gives the asset version URI and the `cas://` sha256 of that version's
+original. The receiver keeps an annotation only when that version is the
+asset's current sealed version with that original, which is also the
+asset's backing file; the IIIF view (#1578) then shows it only while the
+manifest is built from that same media. A delivery made before the
+asset moved on, even to a new version of the same bytes, is refused
+`archival_invalid` and nothing is written, so an annotation is never
+shown on media its author did not see. A replay is decided on the kept
+binding. Time selectors stay a wire contract the current receiver
+refuses (no verified duration).
+
 ## Reference
 
 - IIIF Image API 3.0 specification: https://iiif.io/api/image/3.0/

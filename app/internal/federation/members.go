@@ -403,7 +403,10 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		if err := checkAnnotationObject(env, mc.LocalOrigin); err != nil {
 			return err
 		}
+		// #1578: with its required media sibling, which
+		// ValidateArchivalMembers above has checked against the object.
 		allowed[MemberArchivalAnnotation] = true
+		allowed[MemberArchivalAnnotationMedia] = true
 	case ActivityAAProvenance:
 		// #1577, §17.4: applied only under archival-1 with
 		// original-transfer-1 (the receiver's registry gate), so

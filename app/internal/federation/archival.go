@@ -44,7 +44,9 @@ import (
 // capability in the handshake's supported_capabilities (§16).
 const ProfileArchival1 = "archival-1"
 
-// The three top-level envelope members archival-1 defines (§17.1).
+// The top-level envelope members archival-1 defines (§17.1): the four
+// members (at most one per envelope) and aa:annotation's required sibling
+// aa:annotationMedia, which is not counted as a member.
 const (
 	MemberArchivalAsset     = "aa:asset"
 	MemberArchivalTombstone = "aa:tombstone"
@@ -52,7 +54,81 @@ const (
 	// MemberArchivalAnnotation is a W3C Web Annotation on aa:Annotation
 	// (§17.5).
 	MemberArchivalAnnotation = "aa:annotation"
+	// MemberArchivalAnnotationMedia is aa:annotation's required sibling on
+	// aa:Annotation (§17.5, #1578): the exact immutable media the
+	// annotation was made on, the asset's version and its original's bytes.
+	// It is legal only beside aa:annotation, and only on aa:Annotation.
+	MemberArchivalAnnotationMedia = "aa:annotationMedia"
 )
+
+// ArchivalAnnotationMedia is the aa:annotationMedia object: the version of
+// the envelope's asset (§17.2.1: the object's URI, "/versions/" and its
+// number) and the cas:// URI of that version's original, both required,
+// nothing else. Its JSON names are exactly "version" and "contentUri",
+// matched case-sensitively (ParseArchivalAnnotationMedia).
+type ArchivalAnnotationMedia struct {
+	Version    string `json:"version"`
+	ContentURI string `json:"contentUri"`
+}
+
+// annotationMediaContent is a bare cas:// URI: no qualifier.
+var annotationMediaContent = regexp.MustCompile(`^cas://([0-9a-f]{64})$`)
+
+// annotationVersionNumber is a canonical positive decimal: no sign, no
+// leading zero, at most 19 digits (a signed 64-bit range check follows).
+var annotationVersionNumber = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
+
+// ParseArchivalAnnotationMedia strictly decodes and validates an
+// aa:annotationMedia member against the envelope object it names the
+// media of, returning the version number and the original's sha256. The
+// version must be exactly objectURI + "/versions/" + a canonical positive
+// signed 64-bit number (no query, fragment, trailing slash, alias or other
+// asset); the content URI exactly cas:// and 64 lowercase hex. Nothing is
+// fetched.
+//
+// The object must have exactly the two literal, case-sensitive names
+// "version" and "contentUri", each once, with string values. Go's struct
+// decoder folds case even with DisallowUnknownFields (so "Version" or
+// "contentURI" would decode), so the names are matched as exact map keys,
+// and a repeated name is refused (CheckDuplicateMembers) before decoding.
+func ParseArchivalAnnotationMedia(raw json.RawMessage, objectURI string) (number int64, sha256 string, err error) {
+	p := MemberArchivalAnnotationMedia
+	if err := CheckDuplicateMembers(raw); err != nil {
+		return 0, "", invalid(p, "%v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := strictDecode(raw, &fields, p); err != nil {
+		return 0, "", err
+	}
+	version, hasVersion := fields["version"]
+	content, hasContent := fields["contentUri"]
+	if len(fields) != 2 || !hasVersion || !hasContent {
+		return 0, "", invalid(p, "must have exactly the members version and contentUri")
+	}
+	var m ArchivalAnnotationMedia
+	if json.Unmarshal(version, &m.Version) != nil || json.Unmarshal(content, &m.ContentURI) != nil {
+		return 0, "", invalid(p, "version and contentUri must be strings")
+	}
+	if m.Version == "" || m.ContentURI == "" {
+		return 0, "", invalid(p, "requires version and contentUri")
+	}
+	if objectURI == "" {
+		return 0, "", invalid(p+".version", "needs the envelope object")
+	}
+	digits, ok := strings.CutPrefix(m.Version, objectURI+"/versions/")
+	if !ok || !annotationVersionNumber.MatchString(digits) {
+		return 0, "", invalid(p+".version", "must be the envelope object's /versions/<number>")
+	}
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || n < 1 {
+		return 0, "", invalid(p+".version", "the version number is out of range")
+	}
+	c := annotationMediaContent.FindStringSubmatch(m.ContentURI)
+	if c == nil {
+		return 0, "", invalid(p+".contentUri", "must be cas://<64 lowercase hex>")
+	}
+	return n, c[1], nil
+}
 
 // Bounds (§17.2).
 const (
@@ -392,6 +468,15 @@ func ValidateArchivalMembers(env *Envelope, negotiated bool) error {
 	tomb, hasTomb := env.Extra[MemberArchivalTombstone]
 	event, hasEvent := env.Extra[MemberArchivalEvent]
 	annotation, hasAnnotation := env.Extra[MemberArchivalAnnotation]
+	media, hasMedia := env.Extra[MemberArchivalAnnotationMedia]
+	// #1578: aa:annotationMedia is aa:annotation's sibling on aa:Annotation
+	// only; anywhere else, or alone, it is refused like any other member.
+	if hasMedia && (env.Type != ActivityAAAnnotation || !hasAnnotation) {
+		if !negotiated {
+			return fmt.Errorf("%w: %s carries archival-1 members", ErrProfileNotNegotiated, env.Type)
+		}
+		return invalid(MemberArchivalAnnotationMedia, "is allowed only beside %s on %s", MemberArchivalAnnotation, ActivityAAAnnotation)
+	}
 	if !hasAsset && !hasTomb && !hasEvent && !hasAnnotation {
 		// The activities that require a member are themselves
 		// profile-gated.
@@ -468,6 +553,13 @@ func ValidateArchivalMembers(env *Envelope, negotiated bool) error {
 		}
 		if !sameOrigin(a.Target.Source, env.Object) {
 			return invalid(MemberArchivalAnnotation+".target.source", "must be a canvas on the annotated asset's origin")
+		}
+		// #1578: the exact media the annotation was made on, required.
+		if !hasMedia {
+			return invalid(string(env.Type), "requires %s beside %s", MemberArchivalAnnotationMedia, MemberArchivalAnnotation)
+		}
+		if _, _, err := ParseArchivalAnnotationMedia(media, env.Object); err != nil {
+			return err
 		}
 	default:
 		return invalid(string(env.Type), "carries no archival-1 member")

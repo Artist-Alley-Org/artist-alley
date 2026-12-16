@@ -855,7 +855,13 @@ func TestValidateMembers_AssetAnnotation(t *testing.T) {
 			`"target":{"source":"` + source + `","selector":{"type":"FragmentSelector","conformsTo":"http://www.w3.org/TR/media-frags/","value":"xywh=1,2,3,4"}}}`)
 	}
 	canvas := "https://studio-a.example/iiif/3/asset/0b8f3e2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b/manifest.json/canvas/1"
+	// plain adds the required aa:annotationMedia (#1578) beside an
+	// aa:annotation: version 1 of the object and some original.
 	plain := func(actor, object string, extra map[string]json.RawMessage) *federation.Envelope {
+		if _, ok := extra[federation.MemberArchivalAnnotation]; ok {
+			extra[federation.MemberArchivalAnnotationMedia] = json.RawMessage(`{"version":"` + object + `/versions/1","contentUri":"cas://` +
+				strings.Repeat("ab", 32) + `"}`)
+		}
 		return &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: actor, Object: object, Extra: extra}
 	}
 	bob := "https://studio-b.example/users/bob"
@@ -873,6 +879,8 @@ func TestValidateMembers_AssetAnnotation(t *testing.T) {
 		{"no member", plain(bob, asset, nil), mc, federation.ErrArchivalInvalid},
 		{"without archival-1", plain(bob, asset, map[string]json.RawMessage{federation.MemberArchivalAnnotation: member(canvas)}),
 			federation.MemberContext{Applied: applied, LocalOrigin: mc.LocalOrigin}, federation.ErrProfileNotNegotiated},
+		{"without its media", &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: bob, Object: asset,
+			Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotation: member(canvas)}}, mc, federation.ErrArchivalInvalid},
 		{"sealed", &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: bob, Object: asset, Encryption: &federation.EncryptionBlock{}}, mc, nil},
 		{"sealed without archival-1", &federation.Envelope{Type: federation.ActivityAAAnnotation, Actor: bob, Object: asset, Encryption: &federation.EncryptionBlock{}},
 			federation.MemberContext{Applied: applied, LocalOrigin: mc.LocalOrigin}, federation.ErrProfileNotNegotiated},

@@ -34,9 +34,10 @@
 //
 //  1. The activity's identity (peer, envelope id) under an advisory lock: the
 //     same activity already kept with the same actor, asset, canvas, signed
-//     published time (to the nanosecond) and member is a duplicate and
-//     nothing more is written; the same id with anything else is refused
-//     (replay). An accepted annotation is never overwritten.
+//     published time (to the nanosecond), member and media binding (the kept
+//     hash and version number, never the asset's media now) is a duplicate
+//     and nothing more is written; the same id with anything else is
+//     refused (replay). An accepted annotation is never overwritten.
 //  2. shares.Registry.AuthorizeInboundWrite at `annotate` scope: the peer row,
 //     the asset row (live) and every share row it relies on are read FOR
 //     SHARE, and a live share admits this peer's actor (a named share to it,
@@ -51,6 +52,11 @@
 //     the peer still holds archival-1; and the actor is on the peer's
 //     origin. Share expiry was judged by the database clock after the
 //     share locks (AuthorizeInboundWrite).
+//     The annotation's media (aa:annotationMedia) must be exactly the
+//     asset's current version, sealed, of this asset, with that number and
+//     that original, which is also the asset's backing file; a moved
+//     version (even to the same bytes), other bytes or an unfinished
+//     version is refused as invalid, and nothing is written.
 //  4. A region is checked against the asset's measured canvas in the same
 //     transaction (presentation.CanvasDimensionsTx: the computed pixel
 //     dimensions IIIF uses, never the placeholder size): unmeasured, or a
@@ -128,6 +134,11 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 	if err != nil {
 		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
+	// The exact media it was made on (§17.5 aa:annotationMedia).
+	mediaNumber, mediaHash, err := federation.ParseArchivalAnnotationMedia(env.Extra[federation.MemberArchivalAnnotationMedia], env.Object)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %w", ErrInvalid, err)
+	}
 	// The same canonical https origin rule as the envelope's (OriginOf); a
 	// configured base that is not exactly its own canonical origin applies
 	// nothing.
@@ -165,11 +176,16 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 			"annotation "+peerID.String()+" "+env.ID); err != nil {
 			return err
 		}
+		// A replay is compared with what was kept, the media binding
+		// included (the kept hash and the kept version's number), never with
+		// the asset's media now: the same binding stays a duplicate after the
+		// asset moved on, and a changed binding under the same id conflicts.
 		var same bool
-		err := tx.QueryRow(ctx, `SELECT id, (actor_uri = $3 AND asset_id = $4 AND canvas_uri = $5 AND published_seconds = $6
-		        AND published_nanos = $7 AND annotation = $8::jsonb)
+		err := tx.QueryRow(ctx, `SELECT id, COALESCE(actor_uri = $3 AND asset_id = $4 AND canvas_uri = $5 AND published_seconds = $6
+		        AND published_nanos = $7 AND annotation = $8::jsonb AND asset_file_hash = $9
+		        AND (SELECT v.number FROM asset_versions v WHERE v.id = asset_version_id) = $10, FALSE)
 		  FROM federation_asset_annotations WHERE peer_id = $1 AND activity_uri = $2`,
-			peerID, env.ID, env.Actor, assetID, canvas, seconds, nanos, []byte(raw)).Scan(&out.ID, &same)
+			peerID, env.ID, env.Actor, assetID, canvas, seconds, nanos, []byte(raw), mediaHash, mediaNumber).Scan(&out.ID, &same)
 		switch {
 		case err == nil && same:
 			out.Duplicate = true
@@ -215,6 +231,27 @@ func (s Service) Apply(ctx context.Context, peerID uuid.UUID, env *federation.En
 		}
 		if tier != "public" && tier != "team" {
 			return fmt.Errorf("%w: the asset's tier is not applied by this receiver", ErrUnshared)
+		}
+		// The bound media is the asset's current, sealed version of this
+		// asset, with that number and that original, which is the asset's
+		// backing file. A version moved since (even to the same bytes),
+		// other bytes, an unfinished version or another asset's version is
+		// refused; nothing is written and nothing is relabelled.
+		var (
+			vAsset  uuid.UUID
+			vNumber int64
+			vHash   string
+			vSealed bool
+		)
+		if err := tx.QueryRow(ctx, `SELECT asset_id, number, original_hash, sealed_at IS NOT NULL FROM asset_versions WHERE id = $1`,
+			*versionID).Scan(&vAsset, &vNumber, &vHash, &vSealed); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: the asset's current version is not readable", ErrInvalid)
+			}
+			return err
+		}
+		if vAsset != assetID || !vSealed || vNumber != mediaNumber || vHash != mediaHash || *fileHash != mediaHash {
+			return fmt.Errorf("%w: the annotation's media is not the asset's current media", ErrInvalid)
 		}
 		if !slices.Contains(caps, federation.ProfileArchival1) {
 			return ErrProfile

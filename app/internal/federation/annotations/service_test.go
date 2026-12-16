@@ -18,6 +18,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +95,13 @@ func (f *fx) exec(sql string, args ...any) {
 // asset is a local live asset; measured records its canvas as w x h.
 func (f *fx) asset(w, h int, measured bool) uuid.UUID {
 	f.t.Helper()
+	return f.assetSealed(w, h, measured, true)
+}
+
+// assetSealed is asset with its version 1 sealed (the authoritative,
+// shareable state) or left unfinished.
+func (f *fx) assetSealed(w, h int, measured, sealed bool) uuid.UUID {
+	f.t.Helper()
 	b := make([]byte, 32)
 	_, _ = rand.Read(b)
 	hash := hex.EncodeToString(b)
@@ -114,7 +123,25 @@ func (f *fx) asset(w, h int, measured bool) uuid.UUID {
 				VALUES ($1, (SELECT id FROM field_definition WHERE code = $2 LIMIT 1), $3, 'computed')`, id, code, v)
 		}
 	}
+	if sealed {
+		f.exec(`SELECT asset_version_seal(current_version_id, '[]'::jsonb) FROM assets WHERE id = $1`, id)
+	}
 	return id
+}
+
+// media is the aa:annotationMedia of asset's current version (#1578), or
+// of version 1 and some bytes when it has none.
+func (f *fx) media(asset uuid.UUID) map[string]any {
+	f.t.Helper()
+	number, hash := int64(1), strings.Repeat("ab", 32)
+	_ = f.pool.QueryRow(context.Background(), `SELECT v.number, v.original_hash FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+		WHERE a.id = $1`, asset).Scan(&number, &hash)
+	return map[string]any{"version": origin + "/assets/" + asset.String() + "/versions/" + strconv.FormatInt(number, 10), "contentUri": "cas://" + hash}
+}
+
+// setMedia replaces e's aa:annotationMedia.
+func setMedia(e *federation.Envelope, m map[string]any) {
+	e.Extra[federation.MemberArchivalAnnotationMedia], _ = json.Marshal(m)
 }
 
 // share grants asset to the fixture's peer at scope, to target (or the
@@ -161,10 +188,14 @@ func (f *fx) envelope(actor string, asset uuid.UUID, m map[string]any) *federati
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	media, err := json.Marshal(f.media(asset))
+	if err != nil {
+		f.t.Fatal(err)
+	}
 	return &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityAAAnnotation,
 		ID: f.peerAt + "/activities/" + uuid.NewString(), Actor: actor, Object: origin + "/assets/" + asset.String(),
 		Published: time.Date(2026, 12, 16, 10, 0, 0, 123456789, time.UTC),
-		Extra:     map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw}}
+		Extra:     map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw, federation.MemberArchivalAnnotationMedia: media}}
 }
 
 type row struct {
@@ -377,6 +408,7 @@ func TestApply_Authorization(t *testing.T) {
 				other := uuid.New()
 				e.Object = origin + "/assets/" + other.String()
 				e.Extra[federation.MemberArchivalAnnotation], _ = json.Marshal(member(canvas(other), "", "x"))
+				setMedia(e, map[string]any{"version": e.Object + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)})
 			}
 		}, annotations.ErrUnknownTarget},
 		{"an object on another origin", func(f *fx, a uuid.UUID) (string, func(*federation.Envelope)) {
@@ -384,6 +416,7 @@ func TestApply_Authorization(t *testing.T) {
 			return f.actor(), func(e *federation.Envelope) {
 				e.Object = "https://elsewhere.example/assets/" + a.String()
 				e.Extra[federation.MemberArchivalAnnotation], _ = json.Marshal(member("https://elsewhere.example/iiif/3/asset/"+a.String()+"/manifest.json/canvas/1", "", "x"))
+				setMedia(e, map[string]any{"version": e.Object + "/versions/1", "contentUri": "cas://" + strings.Repeat("ab", 32)})
 			}
 		}, annotations.ErrUnknownTarget},
 	}
@@ -535,7 +568,7 @@ func TestApply_KeepsTheAnnotatedMedia(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{`SELECT asset_version_seal($1, '[]'::jsonb)`, []any{v1}},
+		{`SELECT asset_version_seal($1, '[]'::jsonb) WHERE NOT EXISTS (SELECT 1 FROM asset_versions WHERE id = $1 AND sealed_at IS NOT NULL)`, []any{v1}},
 		{`SELECT asset_version_create($1, $2, 2, $3, 'replacement', $4, 'png', NULL, 'unknown', NULL)`, []any{a, v2, v1, hash2}},
 		{`UPDATE assets SET current_version_id = $2, file_hash = $3 WHERE id = $1`, []any{a, v2, hash2}},
 		{`SELECT asset_version_seal($1, '[]'::jsonb)`, []any{v2}},
@@ -568,5 +601,123 @@ func TestApply_KeepsTheAnnotatedMedia(t *testing.T) {
 	if err := f.pool.QueryRow(ctx, `SELECT asset_file_hash, asset_version_id FROM federation_asset_annotations WHERE activity_uri = $1`,
 		next.ID).Scan(&gotHash, &gotVersion); err != nil || gotHash != hash2 || gotVersion == nil || *gotVersion != v2 {
 		t.Fatalf("the new row: %s %v (%v), want %s %s", gotHash, gotVersion, err, hash2, v2)
+	}
+}
+
+// replaceWith makes a new sealed version of asset current, with original
+// hash (the same bytes as before, or new ones), returning its id.
+func (f *fx) replaceWith(asset uuid.UUID, hash string) uuid.UUID {
+	f.t.Helper()
+	ctx := context.Background()
+	var v1 uuid.UUID
+	var number int64
+	if err := f.pool.QueryRow(ctx, `SELECT v.id, v.number FROM assets a JOIN asset_versions v ON v.id = a.current_version_id WHERE a.id = $1`,
+		asset).Scan(&v1, &number); err != nil {
+		f.t.Fatal(err)
+	}
+	var exists bool
+	_ = f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM storage_objects WHERE hash = $1)`, hash).Scan(&exists)
+	if !exists {
+		f.exec(`INSERT INTO storage_objects (hash, size_bytes, content_type, backend) VALUES ($1, 3, 'image/png', 'fs')`, hash)
+		f.exec(`INSERT INTO storage_variants (object_hash, variant_key, size_bytes, content_type, content_sha256, content_size_bytes,
+		    digest_source, fixity_status) VALUES ($1, 'original', 3, 'image/png', $1, 3, 'write', 'verified')`, hash)
+		f.t.Cleanup(func() {
+			c := context.Background()
+			_, _ = f.pool.Exec(c, `DELETE FROM assets WHERE id = $1`, asset)
+			_, _ = f.pool.Exec(c, `DELETE FROM storage_pins WHERE object_hash = $1`, hash)
+			_, _ = f.pool.Exec(c, `DELETE FROM storage_variants WHERE object_hash = $1`, hash)
+			_, _ = f.pool.Exec(c, `DELETE FROM storage_objects WHERE hash = $1`, hash)
+		})
+	}
+	v2 := uuid.New()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`SELECT asset_version_create($1, $2, $3, $4, 'replacement', $5, 'png', NULL, 'unknown', NULL)`, []any{asset, v2, number + 1, v1, hash}},
+		{`UPDATE assets SET current_version_id = $2, file_hash = $3 WHERE id = $1`, []any{asset, v2, hash}},
+		{`SELECT asset_version_seal($1, '[]'::jsonb)`, []any{v2}},
+	} {
+		if _, err := tx.Exec(ctx, q.sql, q.args...); err != nil {
+			_ = tx.Rollback(ctx)
+			f.t.Fatalf("replacement: %v", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		f.t.Fatal(err)
+	}
+	return v2
+}
+
+// #1578: the annotation's media (aa:annotationMedia) must be the asset's
+// current sealed version and its original, exactly; a moved version (even
+// to the same bytes), other bytes, another number or an unfinished version
+// is refused as invalid with nothing written, and a replay is decided on
+// the kept binding, not the asset's media now.
+func TestApply_TheMediaMustBeTheCurrentVersion(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	a := f.asset(800, 600, true)
+	f.share(a, "annotate", "", nil)
+	var hash1 string
+	if err := f.pool.QueryRow(ctx, `SELECT file_hash FROM assets WHERE id = $1`, a).Scan(&hash1); err != nil {
+		t.Fatal(err)
+	}
+	// Another number, or other bytes, for the current version.
+	wrongNumber := f.envelope(f.actor(), a, member(canvas(a), "", "x"))
+	setMedia(wrongNumber, map[string]any{"version": origin + "/assets/" + a.String() + "/versions/7", "contentUri": "cas://" + hash1})
+	wrongBytes := f.envelope(f.actor(), a, member(canvas(a), "", "x"))
+	setMedia(wrongBytes, map[string]any{"version": origin + "/assets/" + a.String() + "/versions/1", "contentUri": "cas://" + strings.Repeat("cd", 32)})
+	for name, e := range map[string]*federation.Envelope{"another number": wrongNumber, "other bytes": wrongBytes} {
+		if _, err := f.svc.Apply(ctx, f.peer, e); !errors.Is(err, annotations.ErrInvalid) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	// Kept on version 1.
+	kept := f.envelope(f.actor(), a, member(canvas(a), "", "on version 1"))
+	first, err := f.svc.Apply(ctx, f.peer, kept)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queued := f.envelope(f.actor(), a, member(canvas(a), "", "queued for version 1"))
+	// The media moves to a new version of the SAME bytes.
+	f.replaceWith(a, hash1)
+	if _, err := f.svc.Apply(ctx, f.peer, queued); !errors.Is(err, annotations.ErrInvalid) {
+		t.Fatalf("a version moved to the same bytes: %v", err)
+	}
+	// The kept one is a duplicate still, on its own binding.
+	if again, err := f.svc.Apply(ctx, f.peer, kept); err != nil || !again.Duplicate || again.ID != first.ID {
+		t.Fatalf("the replay after the move: %+v %v", again, err)
+	}
+	// The same id with the new binding conflicts.
+	rebound := *kept
+	rebound.Extra = map[string]json.RawMessage{federation.MemberArchivalAnnotation: kept.Extra[federation.MemberArchivalAnnotation]}
+	setMedia(&rebound, f.media(a))
+	if _, err := f.svc.Apply(ctx, f.peer, &rebound); !errors.Is(err, annotations.ErrConflict) {
+		t.Fatalf("the same id with another binding: %v", err)
+	}
+	// The media moves to other bytes: refused too.
+	stale := f.envelope(f.actor(), a, member(canvas(a), "", "queued for version 2"))
+	f.replaceWith(a, strings.Repeat("ef", 32))
+	if _, err := f.svc.Apply(ctx, f.peer, stale); !errors.Is(err, annotations.ErrInvalid) {
+		t.Fatalf("a version moved to other bytes: %v", err)
+	}
+	// Only the kept annotation, on version 1's media.
+	rs := f.rows(a)
+	var keptHash string
+	var keptVersion int64
+	if err := f.pool.QueryRow(ctx, `SELECT x.asset_file_hash, v.number FROM federation_asset_annotations x JOIN asset_versions v ON v.id = x.asset_version_id
+		WHERE x.activity_uri = $1`, kept.ID).Scan(&keptHash, &keptVersion); err != nil || len(rs) != 1 || keptHash != hash1 || keptVersion != 1 {
+		t.Fatalf("rows %d, kept %s %d (%v)", len(rs), keptHash, keptVersion, err)
+	}
+	// An unfinished (unsealed) current version: refused.
+	draft := f.assetSealed(800, 600, true, false)
+	f.share(draft, "annotate", "", nil)
+	if _, err := f.svc.Apply(ctx, f.peer, f.envelope(f.actor(), draft, member(canvas(draft), "", "x"))); !errors.Is(err, annotations.ErrInvalid) {
+		t.Fatalf("an unsealed version: %v", err)
 	}
 }

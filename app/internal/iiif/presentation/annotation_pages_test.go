@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -118,6 +119,8 @@ func (f *annFx) asset() uuid.UUID {
 		f.exec(`INSERT INTO asset_field_value (asset_id, field_id, value_num, set_by)
 			SELECT $1, id, $2, 'computed' FROM field_definition WHERE code = $3`, id, v, code)
 	}
+	// The authoritative version is sealed before it is shared (#1578).
+	f.exec(`SELECT asset_version_seal(current_version_id, '[]'::jsonb) FROM assets WHERE id = $1`, id)
 	var act uuid.UUID
 	if err := f.pool.QueryRow(context.Background(), `INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
 		VALUES ($1, 'aa:Share', $2, $3, '{}'::jsonb) RETURNING id`, annBase+"/activities/"+uuid.NewString(), annBase+"/users/owner", f.owner).Scan(&act); err != nil {
@@ -126,6 +129,21 @@ func (f *annFx) asset() uuid.UUID {
 	f.exec(`INSERT INTO federation_shares (grantor_user_ref, object_kind, object_id, peer_id, scope, granted_activity_id)
 		VALUES ($1, 'asset', $2, $3, 'annotate', $4)`, f.owner, id, f.peer, act)
 	return id
+}
+
+// media is the aa:annotationMedia (#1578) of id's current version: the
+// exact version reference and its original, from the sealed fixture.
+func (f *annFx) media(id uuid.UUID) json.RawMessage {
+	f.t.Helper()
+	var number int64
+	var hash string
+	if err := f.pool.QueryRow(context.Background(), `SELECT v.number, v.original_hash FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+		WHERE a.id = $1`, id).Scan(&number, &hash); err != nil {
+		f.t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]string{"version": annBase + "/assets/" + id.String() + "/versions/" + strconv.FormatInt(number, 10),
+		"contentUri": "cas://" + hash})
+	return raw
 }
 
 // annotate applies one annotation through the real receiver.
@@ -139,7 +157,7 @@ func (f *annFx) annotate(id uuid.UUID, selector, text string) {
 		"body": map[string]any{"type": "TextualBody", "value": text, "format": "text/plain", "language": "en"}, "target": target})
 	env := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityAAAnnotation, ID: f.peerAt + "/activities/" + uuid.NewString(),
 		Actor: f.peerAt + "/users/grantee", Object: annBase + "/assets/" + id.String(), Published: time.Now().UTC(),
-		Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw}}
+		Extra: map[string]json.RawMessage{federation.MemberArchivalAnnotation: raw, federation.MemberArchivalAnnotationMedia: f.media(id)}}
 	if _, err := f.svc.Apply(context.Background(), f.peer, env); err != nil {
 		f.t.Fatalf("apply: %v", err)
 	}
@@ -312,7 +330,7 @@ func TestAnnotationPages_OnlyTheCurrentMedia(t *testing.T) {
 		sql  string
 		args []any
 	}{
-		{`SELECT asset_version_seal($1, '[]'::jsonb)`, []any{v1}},
+		{`SELECT asset_version_seal($1, '[]'::jsonb) WHERE NOT EXISTS (SELECT 1 FROM asset_versions WHERE id = $1 AND sealed_at IS NOT NULL)`, []any{v1}},
 		{`SELECT asset_version_create($1, $2, 2, $3, 'replacement', $4, 'png', NULL, 'unknown', NULL)`, []any{id, v2, v1, hash2}},
 		{`UPDATE assets SET current_version_id = $2, file_hash = $3 WHERE id = $1`, []any{id, v2, hash2}},
 		{`SELECT asset_version_seal($1, '[]'::jsonb)`, []any{v2}},

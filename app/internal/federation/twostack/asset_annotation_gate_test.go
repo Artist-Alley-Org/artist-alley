@@ -25,6 +25,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,9 +110,87 @@ func (g *annGate) sign(t federation.ActivityType, actor, object string, extra ma
 	return env, body
 }
 
+// mediaOnA is the aa:annotationMedia (#1578) of o's current version on A:
+// the exact version reference and its original.
+func (g *annGate) mediaOnA(o original) map[string]any {
+	g.t.Helper()
+	var number int64
+	var hash string
+	if err := g.a.pool.QueryRow(context.Background(), `SELECT v.number, v.original_hash FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+		WHERE a.id = $1`, o.asset).Scan(&number, &hash); err != nil {
+		g.t.Fatal(err)
+	}
+	return map[string]any{"version": g.a.url + "/assets/" + o.asset.String() + "/versions/" + strconv.FormatInt(number, 10), "contentUri": "cas://" + hash}
+}
+
 func (g *annGate) annotate(o original, selector, text string) (*federation.Envelope, []byte) {
+	return g.annotateOn(o, g.mediaOnA(o), selector, text)
+}
+
+// annotateOn is annotate bound to media.
+func (g *annGate) annotateOn(o original, media map[string]any, selector, text string) (*federation.Envelope, []byte) {
 	return g.sign(federation.ActivityAAAnnotation, g.actor, g.a.url+"/assets/"+o.asset.String(),
-		map[string]any{federation.MemberArchivalAnnotation: annotationOf(g.canvas(o), selector, text)})
+		map[string]any{federation.MemberArchivalAnnotation: annotationOf(g.canvas(o), selector, text), federation.MemberArchivalAnnotationMedia: media})
+}
+
+// postBatch delivers bodies to A's batch inbox, HTTP-signed with B's
+// instance key, and returns the status and the per-envelope results.
+func (g *annGate) postBatch(bodies ...[]byte) (int, []map[string]string) {
+	g.t.Helper()
+	envs := make([]json.RawMessage, 0, len(bodies))
+	for _, b := range bodies {
+		envs = append(envs, b)
+	}
+	body, _ := json.Marshal(map[string]any{"envelopes": envs})
+	req, err := http.NewRequest(http.MethodPost, g.a.url+"/federation/inbox/batch", bytes.NewReader(body))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/activity+json")
+	req.Header.Set("Host", req.URL.Host)
+	if err := httpsig.SignAndAttach(req, body, g.instKeyID, g.instKey); err != nil {
+		g.t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: g.tr, Timeout: 30 * time.Second}).Do(req)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var out struct {
+		Results []map[string]string `json:"results"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out.Results
+}
+
+// moveToSameBytesOnA makes a new sealed version of o, with the SAME
+// original, current on A: TEST-HELD (written to A's database directly, as
+// the version machinery would), the deliberate same-hash version change.
+func (g *annGate) moveToSameBytesOnA(o original) {
+	g.t.Helper()
+	ctx := context.Background()
+	var v1 uuid.UUID
+	var number int64
+	var hash string
+	if err := g.a.pool.QueryRow(ctx, `SELECT v.id, v.number, v.original_hash FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+		WHERE a.id = $1`, o.asset).Scan(&v1, &number, &hash); err != nil {
+		g.t.Fatal(err)
+	}
+	v2 := uuid.New()
+	if err := pgx.BeginFunc(ctx, g.a.pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT asset_version_create($1, $2, $3, $4, 'replacement', $5, 'png', NULL, 'unknown', NULL)`,
+			o.asset, v2, number+1, v1, hash); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE assets SET current_version_id = $2 WHERE id = $1`, o.asset, v2); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `SELECT asset_version_seal($1, '[]'::jsonb)`, v2)
+		return err
+	}); err != nil {
+		g.t.Fatalf("the same-bytes version: %v", err)
+	}
 }
 
 // post delivers body to A's inbox, HTTP-signed with B's instance key.
@@ -209,6 +289,7 @@ func TestTwoStack_AssetAnnotationIsKeptByTheOrigin(t *testing.T) {
 	ctx := context.Background()
 	o := g.uploadAsset(pngBytes(t))
 	w, h := g.measuredOnA(o)
+	g.sealedOnA(o)
 	share := g.grantWith(o, map[string]any{"scope": "annotate"})
 
 	// The whole canvas, and a region inside it.
@@ -289,7 +370,7 @@ func TestTwoStack_AssetAnnotationIsKeptByTheOrigin(t *testing.T) {
 	}
 	// Another actor's name over B's admin key fails authentication.
 	_, forged := g.sign(federation.ActivityAAAnnotation, g.b.url+"/users/nobody-"+uuid.NewString()[:6], g.a.url+"/assets/"+o.asset.String(),
-		map[string]any{federation.MemberArchivalAnnotation: annotationOf(g.canvas(o), "", "forged")})
+		map[string]any{federation.MemberArchivalAnnotation: annotationOf(g.canvas(o), "", "forged"), federation.MemberArchivalAnnotationMedia: g.mediaOnA(o)})
 	if st := g.post(forged); st == http.StatusAccepted {
 		t.Fatalf("a forged actor accepted: %d", st)
 	}
@@ -309,8 +390,65 @@ func TestTwoStack_AssetAnnotationIsKeptByTheOrigin(t *testing.T) {
 		t.Fatalf("the annotation after a comment Delete naming it: %d (%v)", still, err)
 	}
 
+	// #1578: the annotation's media. Other bytes, or another version of
+	// the asset, are refused with the opaque archival reason; nothing kept.
+	current := g.mediaOnA(o)
+	for name, media := range map[string]map[string]any{
+		"other bytes":     {"version": current["version"], "contentUri": "cas://" + strings.Repeat("cd", 32)},
+		"another version": {"version": g.a.url + "/assets/" + o.asset.String() + "/versions/99", "contentUri": current["contentUri"]},
+	} {
+		bad, badBody := g.annotateOn(o, media, "", name)
+		if st := g.post(badBody); st != http.StatusAccepted {
+			t.Fatalf("%s receipt: %d", name, st)
+		}
+		if st, reason := g.settledOnA(bad.ID); st != "rejected" || reason != string(federation.InboxStatusArchivalInvalid) {
+			t.Fatalf("%s: %s %s", name, st, reason)
+		}
+	}
+	// A batch delivery of a current annotation is kept.
+	batched, batchBody := g.annotate(o, "", "by batch")
+	if st, results := g.postBatch(batchBody); st != http.StatusOK || len(results) != 1 || results[0]["status"] != "accepted" {
+		t.Fatalf("batch receipt: %d %v", st, results)
+	}
+	if st, reason := g.settledOnA(batched.ID); st != "processed" {
+		t.Fatalf("batch: %s %s", st, reason)
+	}
+	// Made on version N, delivered after A moved to version N+1 of the
+	// same bytes: refused, nothing relabelled; a fresh one on N+1 is kept.
+	stale, staleBody := g.annotate(o, "", "made before the move")
+	g.moveToSameBytesOnA(o)
+	if st := g.post(staleBody); st != http.StatusAccepted {
+		t.Fatalf("stale receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(stale.ID); st != "rejected" || reason != string(federation.InboxStatusArchivalInvalid) {
+		t.Fatalf("a stale binding: %s %s", st, reason)
+	}
+	fresh, freshBody := g.annotate(o, "", "on the new version")
+	if st := g.post(freshBody); st != http.StatusAccepted {
+		t.Fatalf("fresh receipt: %d", st)
+	}
+	if st, reason := g.settledOnA(fresh.ID); st != "processed" {
+		t.Fatalf("a current binding after the move: %s %s", st, reason)
+	}
+	var keptVersions []int64
+	rows, err := g.a.pool.Query(ctx, `SELECT v.number FROM federation_asset_annotations x JOIN asset_versions v ON v.id = x.asset_version_id
+		WHERE x.asset_id = $1 ORDER BY x.received_at`, o.asset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var n int64
+		_ = rows.Scan(&n)
+		keptVersions = append(keptVersions, n)
+	}
+	rows.Close()
+	if len(keptVersions) != 4 || keptVersions[3] != keptVersions[0]+1 || keptVersions[2] != keptVersions[0] {
+		t.Fatalf("A's kept versions: %v", keptVersions)
+	}
+
 	// A lower scope, and an ended grant, refuse.
 	lower := g.uploadAsset(pngBytes(t))
+	g.sealedOnA(lower)
 	g.grantWith(lower, map[string]any{"scope": "comment"})
 	low, body5 := g.annotate(lower, "", "only commenting")
 	if st := g.post(body5); st != http.StatusAccepted {
@@ -327,7 +465,7 @@ func TestTwoStack_AssetAnnotationIsKeptByTheOrigin(t *testing.T) {
 	if st, reason := g.settledOnA(ended.ID); st != "rejected" || reason != string(federation.InboxStatusUnsharedObject) {
 		t.Fatalf("ended grant: %s %s", st, reason)
 	}
-	if n := g.annotationsOnA(o); n != 2 || g.annotationsOnA(lower) != 0 {
+	if n := g.annotationsOnA(o); n != 4 || g.annotationsOnA(lower) != 0 {
 		t.Fatalf("A kept %d and %d annotations", n, g.annotationsOnA(lower))
 	}
 }
