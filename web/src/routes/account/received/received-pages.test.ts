@@ -247,6 +247,14 @@ describe('/account/received (rendered)', () => {
     expect(link.getAttribute('href')).toBe('/account/received/my-comments');
     expect(link.textContent).toContain('account.received_posts.my_comments_link');
   });
+
+  it('links to the own Likes of received assets (#1608) even with nothing received, apart from the received-post My likes', async () => {
+    render(ListPage);
+    await waitFor(() => expect(screen.getByTestId('received-empty')).toBeTruthy());
+    const link = screen.getByTestId('received-my-likes-link') as HTMLAnchorElement;
+    expect(link.getAttribute('href')).toBe('/account/received/my-likes');
+    expect(link.textContent).toContain('account.received_posts.my_likes_link');
+  });
 });
 
 // The page's search reads its query only from the committed address: a

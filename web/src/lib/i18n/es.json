@@ -41,6 +41,8 @@
       "comment_refused": "Ya no puedes comentar este recurso.",
       "my_comments_intro": "Comentarios que publicaste en recursos que otros estudios compartieron contigo. Puedes retirar uno aquí, incluso cuando el recurso ya no se comparta contigo.",
       "my_comments_empty_hint": "Cuando comentas un recurso que otro estudio compartió contigo, aparece aquí hasta que lo retires.",
+      "my_likes_intro": "Los me gusta que enviaste a recursos que otros estudios compartieron contigo. Puedes retirar cualquiera aquí, incluso cuando el recurso ya no esté compartido contigo.",
+      "my_likes_empty_hint": "Cuando des me gusta a un recurso que otro estudio compartió contigo, aparecerá aquí hasta que lo retires.",
       "search_empty": "Nada de lo recibido coincide con «{q}».",
       "search_hint": "La búsqueda mira el nombre de archivo de cada recurso y su título actual."
     },

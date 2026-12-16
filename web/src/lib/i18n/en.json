@@ -708,6 +708,8 @@
       "comment_refused": "You can't comment on this asset anymore.",
       "my_comments_intro": "Comments you posted on assets other studios shared with you. You can retract one here, even after the asset is no longer shared with you.",
       "my_comments_empty_hint": "When you comment on an asset another studio shared with you, it appears here until you retract it.",
+      "my_likes_intro": "Likes you sent to assets other studios shared with you. You can withdraw one here, even after the asset is no longer shared with you.",
+      "my_likes_empty_hint": "When you like an asset another studio shared with you, it appears here until you withdraw it.",
       "withdrawn_title": "Withdrawn by the sending studio",
       "withdrawn_body": "The studio that shared this asset has withdrawn it. Its files are no longer kept or available here.",
       "withdrawn_on": "Withdrawn",

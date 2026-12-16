@@ -48,7 +48,13 @@
 // (rpa_bob's stays). In phase 2 rpa_alice gets not available on the asset
 // with no form, can no longer read or edit the comment's text, and still
 // finds it on that list and retracts it there, after which the list is
-// empty; rpa_bob still sees the asset, with no form.
+// empty; rpa_bob still sees the asset, with no form. Also in phase 2,
+// rpa_alice's phase-1 Like of the asset is still hers on My likes of
+// received assets (/account/received/my-likes, reached by its link on
+// Received), listed by its Like record id and time only, with no asset
+// detail or received-post request; she withdraws it there by that id and a
+// reload lists none. rpa_bob, who withdrew his on the asset page in phase 1,
+// lists none before or after, and his own Like state stays not liked.
 //
 // Each account signs in with a one-shot password the bootstrap admin
 // issues through POST /admin/users/{ref}/password-reset; no password is
@@ -678,5 +684,86 @@ test.describe('named received-post actions', () => {
     await expect(bp.getByTestId('received-comment-form')).toHaveCount(0);
     await bob.close();
     summary('rpa_alice after her asset grant ended', { detail: detail.status(), listed: 1, read: read.status(), patch: patch.status(), delete: del.status(), listed_after: 0, bob_detail: bobDetail.status() });
+  });
+
+  test('after rpa_alice\'s asset grant ended: her phase-1 asset Like is listed only for her on My likes and withdrawn there; rpa_bob\'s state is unchanged', async ({ browser }) => {
+    test.skip(PHASE !== '2', 'phase 2 only');
+    const ASSET = `/api/v1/federation/received-assets/${REC_ASSET}`;
+    const LIKE = `${ASSET}/like`;
+    const MINE = '/api/v1/federation/received-asset-contributions/likes';
+    const ownList = async (ctx: BrowserContext) => {
+      const r = await ctx.request.get(MINE);
+      expect(r.status()).toBe(200);
+      expect(r.headers()['cache-control']).toBe('no-store');
+      return (await r.json()).items as { id: string; liked_at: string }[];
+    };
+    const bob = await signedIn(browser, 'bob');
+    // rpa_bob withdrew his on the asset page in phase 1: none listed, not liked.
+    expect(await ownList(bob)).toEqual([]);
+    const bobState = await bob.request.get(LIKE);
+    expect(bobState.status()).toBe(200);
+    expect(await bobState.json()).toEqual({ liked: false });
+
+    const alice = await signedIn(browser, 'alice');
+    // Her asset is gone from view: the asset and its Like state are not available.
+    expect((await alice.request.get(ASSET)).status()).toBe(404);
+    expect((await alice.request.get(LIKE)).status()).toBe(404);
+    const page = await alice.newPage();
+    const seen: string[] = [];
+    page.on('request', (r) => {
+      const path = new URL(r.url()).pathname;
+      if (path.startsWith('/api/v1/federation/')) seen.push(`${r.method()} ${path}`);
+    });
+    await page.goto('/account/received');
+    const link = page.getByTestId('received-my-likes-link');
+    await expect(link).toBeVisible();
+    await expect(link).toHaveAttribute('href', '/account/received/my-likes');
+    const listP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === MINE);
+    await link.click();
+    const list = await listP;
+    expect(list.status()).toBe(200);
+    expect(list.headers()['cache-control']).toBe('no-store');
+    const items = (await list.json()).items as Record<string, string>[];
+    // Her one Like from phase 1, as only its record id and time.
+    expect(items.length).toBe(1);
+    expect(Object.keys(items[0]).sort()).toEqual(['id', 'liked_at']);
+    const likeID = items[0].id;
+    expect(likeID).not.toBe(REC_ASSET);
+    await expect(page).toHaveURL(/\/account\/received\/my-likes$/);
+    const row = page.getByTestId('own-asset-like');
+    await expect(row).toHaveCount(1);
+    await expect(row).toHaveAttribute('data-id', likeID);
+    await expect(row.locator('time')).toHaveAttribute('datetime', items[0].liked_at);
+    await expect(page.locator('a[href*=".invalid"]')).toHaveCount(0);
+    await expect(page.getByText('harbour-print.png')).toHaveCount(0);
+    // Hers only: rpa_bob's list does not hold it.
+    expect((await ownList(bob)).map((l) => l.id)).not.toContain(likeID);
+    const onePath = `${MINE}/${likeID}`;
+    const delP = page.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === onePath);
+    await row.getByRole('button', { name: 'Withdraw like' }).click();
+    const del = await delP;
+    expect(del.status()).toBe(204);
+    expect(del.headers()['cache-control']).toBe('no-store');
+    await expect(page.getByTestId('own-asset-like-withdrawn')).toBeVisible();
+    await expect(page.getByTestId('own-asset-like')).toHaveCount(0);
+    await expect(page.getByTestId('own-asset-likes-empty')).toBeVisible();
+    // A fresh load lists nothing: the withdrawal is recorded.
+    const againP = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === MINE);
+    await page.reload();
+    const again = await againP;
+    expect(again.status()).toBe(200);
+    expect((await again.json()).items).toEqual([]);
+    await expect(page.getByTestId('own-asset-likes-empty')).toBeVisible();
+    // The page read only the Received list and the asset Like contributions:
+    // no asset detail or Like state, and no received-post endpoint.
+    const onMyLikes = seen.filter((r) => r !== 'GET /api/v1/federation/received-assets');
+    for (const r of onMyLikes) expect(r.split(' ')[1].startsWith(MINE), r).toBe(true);
+    expect(seen.some((r) => r.includes('/received-post'))).toBe(false);
+    await alice.close();
+    // rpa_bob's own state is as it was.
+    expect(await ownList(bob)).toEqual([]);
+    expect(await (await bob.request.get(LIKE)).json()).toEqual({ liked: false });
+    await bob.close();
+    summary('rpa_alice withdraws her asset Like from My likes after her grant ended', { listed: 1, delete: del.status(), listed_after: 0, bob_listed: 0, bob_state: 'not liked' });
   });
 });

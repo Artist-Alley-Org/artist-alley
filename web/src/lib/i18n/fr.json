@@ -308,6 +308,8 @@
       "comment_refused": "Vous ne pouvez plus commenter cette ressource.",
       "my_comments_intro": "Les commentaires que vous avez publiés sur des ressources que d'autres studios ont partagées avec vous. Vous pouvez en retirer un ici, même lorsque la ressource n'est plus partagée avec vous.",
       "my_comments_empty_hint": "Lorsque vous commentez une ressource qu'un autre studio a partagée avec vous, votre commentaire apparaît ici jusqu'à ce que vous le retiriez.",
+      "my_likes_intro": "Les j'aime que vous avez envoyés à des ressources que d'autres studios ont partagées avec vous. Vous pouvez en retirer un ici, même quand la ressource n'est plus partagée avec vous.",
+      "my_likes_empty_hint": "Quand vous aimez une ressource qu'un autre studio a partagée avec vous, elle apparaît ici jusqu'à ce que vous retiriez votre j'aime.",
       "search_empty": "Aucune ressource reçue ne correspond à « {q} ».",
       "search_hint": "La recherche porte sur le nom de fichier de chaque ressource et sur son titre actuel."
     },
