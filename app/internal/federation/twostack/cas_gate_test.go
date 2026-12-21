@@ -4,13 +4,12 @@
 // #72 gate: original-file transfer between two production instances on
 // separate databases and storage roots.
 //
-// Two test-only stand-ins, both labelled where they are installed:
+// original-transfer-1 is in peer.KnownCapabilities, beside archival-1
+// (#1574), so the pairing's real handshake negotiates it from the normal
+// set; the gate only checks that it did.
 //
-//   - TEST-ONLY ADVERTISEMENT. original-transfer-1 is not in
-//     peer.KnownCapabilities in production (it waits for #1574). The
-//     gate adds it for the duration of the test, BEFORE the real
-//     handshake, so the profile is negotiated by the production
-//     handshake code rather than written into a row.
+// One test-only stand-in, labelled where it is installed:
+//
 //   - TEST-ONLY INBOUND GRANT ANSWER. These tests are about the origin
 //     (#72, #1573), so the receiver's own decision is scripted
 //     (fixtureInbound). The receiver's real record (#1571,
@@ -84,11 +83,6 @@ type casGate struct {
 
 func newCASGate(t *testing.T) *casGate {
 	t.Helper()
-	// TEST-ONLY ADVERTISEMENT, before the real handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapOriginalTransfer1)
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
-
 	c := newCluster(t)
 	g := &casGate{cluster: c, inbound: &fixtureInbound{allow: true}}
 	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {

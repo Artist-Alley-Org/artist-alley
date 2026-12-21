@@ -43,9 +43,11 @@ checks, are not part of this release.
 The normative rule is erratum E8, §17.9 of the
 [federation protocol v1](../spec/federation/v1.md), and §16.1 records it
 as the one exception to the freeze of published profiles. This record
-changes no code and no capability set. `archival-1` and
-`original-transfer-1` stay out of the reference implementation's normal
-advertisement; turning them on is a later decision with its own gate.
+changes no code and no capability set by itself. No published build
+advertises `archival-1` or `original-transfer-1`; the private review
+candidate's activation is recorded under *Implementation status* below,
+and a release that advertises them is a later decision with its own
+gate.
 
 ## Context
 
@@ -145,18 +147,27 @@ contract refuses such announcements.
 
 ## Implementation status (2026-12-21)
 
-`peer.KnownCapabilities` holds neither `archival-1` nor
-`original-transfer-1`, and `asset-metadata-1` and `derived-transfer-1`
-are each gated separately and not advertised. The sender emits only
-peer-wide, unsealed announcements in the second addressing form. In the
-private review candidate, which no release contains, the receiver now
-enforces the rule (v1 *Implementation status* S1): a sealed
-`aa:AssetVersion` is refused `unsupported_activity` at receipt on its
-type without being opened, the addressing forms are checked by the shared
-member validation at receipt and again before dispatch, and a row opened
-as sealed is refused before the asset receiver is asked. Advertising the
-tokens still needs an ordinary pairing that negotiates them without
-test-only advertisement.
+No release advertises `archival-1` or `original-transfer-1`, and
+`asset-metadata-1` and `derived-transfer-1` are each gated separately and
+not advertised. The sender emits only peer-wide, unsealed announcements
+in the second addressing form. In the private review candidate, which no
+release contains (v1 *Implementation status* S1):
+
+- the receiver enforces the rule: a sealed `aa:AssetVersion` is refused
+  `unsupported_activity` at receipt on its type without being opened, the
+  addressing forms are checked by the shared member validation at receipt
+  and again before dispatch, and a row opened as sealed is refused before
+  the asset receiver is asked;
+- `archival-1` and `original-transfer-1` are in the normal capability
+  set, once each. Two candidate builds negotiate them in the ordinary
+  handshake with no test-only advertisement, and an ordinary upload,
+  grant, verified original fetch and received record complete. A pairing
+  made earlier gains them only when an operator negotiates again, on the
+  same peer rows and with its grants kept.
+
+Both instances must run a build that advertises the tokens before either
+is in effect. The published v0.11.1 binary is rehearsed separately
+(#1582).
 
 ## Peer-facing expectation
 

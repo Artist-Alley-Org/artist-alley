@@ -868,9 +868,12 @@ func TestAssetMetadata_WholeEnvelopeDuplicateKeepsItsLegacyReason(t *testing.T) 
 }
 
 func TestAssetMetadata_NotAdvertisedAndNeverSent(t *testing.T) {
+	// asset-metadata-1 stays out of the normal set; archival-1 and
+	// original-transfer-1, which it needs, are advertised since #1574
+	// (peer.TestCapArchival1_Advertised), so it is the metadata profile
+	// alone that keeps the member from being sent.
 	for _, c := range peer.KnownCapabilities {
-		switch string(c) {
-		case federation.ProfileAssetMetadata1, federation.ProfileArchival1, federation.ProfileOriginalTransfer1:
+		if string(c) == federation.ProfileAssetMetadata1 {
 			t.Errorf("KnownCapabilities advertises %s", c)
 		}
 	}

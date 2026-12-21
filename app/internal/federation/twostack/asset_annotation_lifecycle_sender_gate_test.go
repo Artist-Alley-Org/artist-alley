@@ -160,13 +160,15 @@ func TestTwoStack_ReceivedAssetAnnotationLifecycleSender(t *testing.T) {
 	outboxRows := func(uri string) int {
 		return c.countRows(c.b, `SELECT count(*) FROM federation_outbox x JOIN activities a ON a.id = x.activity_id WHERE a.activity_uri = $1`, uri)
 	}
-	// pull brings B's queued delivery of uri forward (TEST-HELD).
+	// pull brings B's queued delivery of uri forward (TEST-HELD) and wakes
+	// B's delivery worker, which an UPDATE alone would leave to its tick.
 	pull := func(uri string) {
 		t.Helper()
 		if _, err := c.b.pool.Exec(ctx, `UPDATE federation_outbox x SET next_attempt_at = now() FROM activities a
 			 WHERE a.id = x.activity_id AND a.activity_uri = $1 AND x.status = 'queued'`, uri); err != nil {
 			t.Fatal(err)
 		}
+		c.b.wakeOutbox(t)
 	}
 	// delivered waits until B sent uri to A (to the owner, one row) and A
 	// settled it with want ("processed" or "rejected/<reason>").

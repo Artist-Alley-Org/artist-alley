@@ -8,9 +8,9 @@
 //
 // Test-only, labelled where installed:
 //
-//   - TEST-ONLY ADVERTISEMENT of archival-1 (here) and
-//     original-transfer-1 (newCASGate), before the real handshake. Neither
-//     is advertised in production until the rest of #1574 lands.
+//   - No test-only advertisement: archival-1 and original-transfer-1 are
+//     in the normal capability set (#1574), and the real handshake
+//     negotiates them.
 //   - THE ANNOUNCEMENT. The test builds the envelope from A's real asset
 //     and hands it to B's receiver core directly; A's own sender (#1574)
 //     is switched off for this gate (senderOffOnA). Everything it relies on is production: the pairing, A's
@@ -41,11 +41,8 @@ import (
 )
 
 func TestTwoStack_AssetIngest(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of archival-1, before newCASGate adds
-	// original-transfer-1 and pairs the instances.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapArchival1)
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// archival-1 and original-transfer-1 are negotiated from the normal
+	// capability set (#1574); newCASGate pairs the instances.
 	g := newCASGate(t)
 	for _, side := range []struct{ in, other *instance }{{g.a, g.b}, {g.b, g.a}} {
 		caps := g.capabilities(side.in, side.other)

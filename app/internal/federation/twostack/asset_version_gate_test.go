@@ -18,9 +18,9 @@
 // position (the PNG version 1 is not); version 2's original is 404 while
 // it is fetched and 410 after the withdrawal.
 //
-// Test-only, as in TestTwoStack_UploadToView: archival-1 and
-// original-transfer-1 are advertised for the gate only. Neither is in
-// production's peer.KnownCapabilities.
+// As in TestTwoStack_UploadToView, archival-1 and original-transfer-1
+// are negotiated from the normal set in peer.KnownCapabilities, with no
+// test-only advertisement.
 
 package twostack_test
 
@@ -671,6 +671,7 @@ func TestTwoStack_AnAssetsFlagsFollowItsOrigin(t *testing.T) {
 		o.asset.String()); err != nil {
 		t.Fatal(err)
 	}
+	g.a.wakeOutbox(t)
 	ann := g.announcementsOnA(o)
 	ann2 := ann[len(ann)-1]
 	g.recordStateOnB(ann2, "complete")

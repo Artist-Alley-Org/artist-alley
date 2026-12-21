@@ -380,13 +380,16 @@ design is deferred. The rule does not change annotations, preservation
 events, the signed original-file fetch or the encryption of any other
 activity.
 
-The profile is implemented in part in the reference implementation's
-development line and is **not advertised**: no release of the reference
-implementation, and none of its official builds checked on 2026-12-21,
-offers `archival-1` or `original-transfer-1`, so no reference instance
-has them in effect with a peer, and `asset-metadata-1` and
-`derived-transfer-1` stay separately gated. `v1.md` *Implementation status* (S1) lists what
-remains, including where the implementation does not yet match §17.9.
+The profile is implemented in part in the reference implementation and
+is **not advertised by any published build**: no release of the
+reference implementation, and none of its official builds checked on
+2026-12-21, offers `archival-1` or `original-transfer-1`, so no
+production instance has them in effect with a peer. The private review
+candidate of #1574, which no release contains, advertises both in its
+normal capability set, so two candidate builds negotiate them in the
+ordinary handshake and enforce §17.9. `asset-metadata-1` and
+`derived-transfer-1` stay separately gated and are advertised by no
+build. `v1.md` *Implementation status* (S1) lists what remains.
 When a release does advertise the tokens, an existing pairing gains them
 only after the two instances negotiate again (`v1.md` §16.2: the
 operator's re-offer to a connected peer); until then nothing archival is

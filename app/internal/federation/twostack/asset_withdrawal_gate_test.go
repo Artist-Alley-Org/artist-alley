@@ -16,9 +16,9 @@
 // request is in flight when A deletes the asset reaches B, and the
 // withdrawal waits for it and names that version (rev630).
 //
-// Test-only, as in TestTwoStack_UploadToView: archival-1 and
-// original-transfer-1 are advertised for the gate only. Neither is in
-// production's peer.KnownCapabilities.
+// As in TestTwoStack_UploadToView, archival-1 and original-transfer-1
+// are negotiated from the normal set in peer.KnownCapabilities, with no
+// test-only advertisement.
 
 package twostack_test
 
@@ -178,6 +178,7 @@ func TestTwoStack_AssetWithdrawal(t *testing.T) {
 		if _, err := g.a.pool.Exec(context.Background(), `UPDATE federation_outbox SET status = 'queued', next_attempt_at = now() WHERE id = $1::uuid`, wd); err != nil {
 			t.Fatal(err)
 		}
+		g.a.wakeOutbox(t)
 		g.outboxStatusOnA(wd, "sent")
 		if deaccessions(id) != 1 || tombstones(o) != 1 {
 			t.Fatalf("after a redelivery: %d deaccessions, %d tombstones", deaccessions(id), tombstones(o))
@@ -330,6 +331,7 @@ func TestTwoStack_AssetWithdrawal(t *testing.T) {
 		if _, err := g.a.pool.Exec(ctx, `UPDATE federation_outbox SET next_attempt_at = now() WHERE id = $1::uuid AND status = 'queued'`, wd); err != nil {
 			t.Fatal(err)
 		}
+		g.a.wakeOutbox(t)
 		g.outboxStatusOnA(wd, "sent")
 		g.recordStateOnB(ann, "withdrawn/withdrawn")
 		if st, _ := g.getOnB(member, "/federation/received-assets/"+id); st != http.StatusGone || recordPins(id) != 0 || deaccessions(id) != 1 {

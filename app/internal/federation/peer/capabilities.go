@@ -84,28 +84,29 @@ const (
 )
 
 // CapArchival1 is the archival-1 profile token (docs/spec/federation/
-// v1.md §16-§17; #1513). It is SPECIFIED but NOT IMPLEMENTED: no
-// sender emits archival-1 members and the inbox does not validate or
-// gate them yet (#1580), the CAS byte fetch is #72 and asset ingest is
-// #1574. It is therefore deliberately absent from KnownCapabilities,
-// so the handshake never advertises it and the negotiated intersection
-// never contains it (TestCapArchival1_NotAdvertised). Advertising it
-// before both paths enforce it would repeat the #1526 false claim.
+// v1.md §16-§17; #1513), with the peer-wide asset-state announcements of
+// erratum E8 (§17.9, ADR 0109). Advertised in this private review
+// candidate (#1574), together with CapOriginalTransfer1: the sender emits
+// archival-1 members only on peer-wide, unsealed deliveries, and the
+// receiver validates them (#1580), refuses a sealed or otherwise addressed
+// asset-state announcement and imports a received asset under a peer-wide
+// grant. Its asset types are applied only when original-transfer-1 is in
+// the stored intersection as well. Published builds before this change do
+// not advertise it, and a pairing with one never holds it; a pairing made
+// before both sides advertised it gains it only by negotiating again
+// (§16.2). asset-metadata-1 and derived-transfer-1 stay unadvertised.
 const CapArchival1 PeerCapability = "archival-1"
 
 // CapOriginalTransfer1 is the original-transfer-1 profile token
 // (docs/spec/federation/v1.md §7.5.7 and §16; #1573). Holding it in the
 // stored negotiated intersection is a precondition of every
-// original-byte fetch decision (shares.CanPeerFetchOriginal). It is
-// RESERVED, NOT ADVERTISED: the per-asset signed fetch that enforces the
-// decision exists (#72, federation/cas), but the receiving side's grant
-// record is #1571 and ingest is #1574, and the production receiver
-// refuses everything until then. Until both land it stays out of
-// KnownCapabilities, so no handshake advertises it, no intersection
-// contains it, and every original-byte decision answers
-// profile_not_negotiated (TestCapOriginalTransfer1_NotAdvertised). The
-// two-instance gate (federation/twostack) adds it in-process, labelled,
-// only for its own handshake.
+// original-byte fetch decision (shares.CanPeerFetchOriginal). Advertised
+// in this private review candidate (#1574), together with CapArchival1:
+// the origin decides each signed fetch (#72, federation/cas), the receiver
+// records the grant (#1571) and imports the original under a peer-wide
+// grant (#1574). Published builds before this change do not advertise it,
+// so every original-byte decision with such a peer still answers
+// profile_not_negotiated.
 const CapOriginalTransfer1 PeerCapability = "original-transfer-1"
 
 // CapDerivedTransfer1 is the derived-transfer-1 profile token
@@ -142,8 +143,7 @@ const CapShareLifecycle1 PeerCapability = "share-lifecycle-1"
 // with a peer that advertises it too. Published builds before this change
 // do not advertise it, and a pairing with one never holds it. The draft
 // wire contract is not frozen by this (Implementation status, S5), and it
-// enables no asset profile: archival-1, original-transfer-1,
-// derived-transfer-1 and asset-metadata-1 stay unadvertised.
+// enables no asset profile by itself.
 const CapConversation1 = PeerCapability(federation.ProfileConversation1)
 
 // KnownCapabilities is the closed set this reference implementation
@@ -188,6 +188,10 @@ var KnownCapabilities = CapabilitySet{
 	CapHTTP2BatchedInbox,
 	CapShareLifecycle1,
 	CapConversation1,
+	// #1574: the peer-wide archive profiles, advertised together (§17.9,
+	// ADR 0109). derived-transfer-1 and asset-metadata-1 stay out.
+	CapArchival1,
+	CapOriginalTransfer1,
 }
 
 // purposeOf maps a known Capability to a short human-readable
@@ -216,6 +220,10 @@ func purposeOf(c PeerCapability) string {
 		return "aa:Share / aa:Unshare applied as inbound grants, ordered by signed aa:supersedes / aa:revokes (#1571)"
 	case CapConversation1:
 		return "conversation of a shared post (aa:post, aa:audience) sent and applied only with share-lifecycle-1 also negotiated (#1608)"
+	case CapArchival1:
+		return "archival-1 members on peer-wide, unsealed asset-state announcements, validated and applied with original-transfer-1 also negotiated (§17.9, #1574)"
+	case CapOriginalTransfer1:
+		return "signed original-file fetch under a grant carrying aa:originalTransfer, decided per request by the origin (§7.5.7, §8.5, #1573)"
 	default:
 		return ""
 	}

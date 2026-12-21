@@ -9,9 +9,9 @@
 //
 // Test-only, labelled where installed:
 //
-//   - TEST-ONLY ADVERTISEMENT of archival-1 and asset-metadata-1 (here)
-//     and original-transfer-1 (newCASGate), before the real handshake. None
-//     is advertised in production.
+//   - TEST-ONLY ADVERTISEMENT of asset-metadata-1 (here), before the real
+//     handshake; it is not advertised in production. archival-1 and
+//     original-transfer-1 are in the normal capability set (#1574).
 //   - THE UPDATES. A has no metadata sender yet: the test builds each
 //     Update from A's real asset and signs it as the A actor. A's own
 //     sender is switched off (senderOffOnA).
@@ -77,9 +77,11 @@ func (g *assetInboxGate) body(env *federation.Envelope) []byte {
 }
 
 func TestTwoStack_MetadataInbox(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT, before newCASGate pairs the instances.
+	// TEST-ONLY ADVERTISEMENT of asset-metadata-1, before newCASGate pairs
+	// the instances; archival-1 and original-transfer-1 are in the normal
+	// set (#1574).
 	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapArchival1, peer.PeerCapability(federation.ProfileAssetMetadata1))
+	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileAssetMetadata1))
 	t.Cleanup(func() { peer.KnownCapabilities = prev })
 	cg := newCASGate(t)
 	for _, side := range []struct{ in, other *instance }{{cg.a, cg.b}, {cg.b, cg.a}} {

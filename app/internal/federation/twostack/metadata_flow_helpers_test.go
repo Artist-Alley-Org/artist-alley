@@ -47,9 +47,10 @@ func flowDirections(t *testing.T, body func(t *testing.T, g *flowGate)) {
 }
 
 // newFlowGate pairs a new cluster through the real handshake with
-// asset-metadata-1, archival-1 and original-transfer-1 advertised
-// (TEST-ONLY ADVERTISEMENT, before the handshake; restored after the
-// workers stop, as cleanups run in reverse order) and orients it.
+// asset-metadata-1 advertised (TEST-ONLY ADVERTISEMENT, before the
+// handshake; restored after the workers stop, as cleanups run in reverse
+// order) beside archival-1 and original-transfer-1 from the normal set
+// (#1574), and orients it.
 func newFlowGate(t *testing.T, dir string) *flowGate {
 	t.Helper()
 	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)

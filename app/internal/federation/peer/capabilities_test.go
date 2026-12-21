@@ -243,44 +243,61 @@ func TestCapabilitySet_UnmarshalUnknownCapability_Preserves(t *testing.T) {
 	}
 }
 
-// #1513: archival-1 is specified (v1.md §16-§17) but not implemented,
-// so it must not be advertised in the handshake nor land in any
-// negotiated intersection, even when the other side advertises it.
-func TestCapArchival1_NotAdvertised(t *testing.T) {
-	if CapArchival1 != "archival-1" {
-		t.Fatalf("token drifted: %q", CapArchival1)
+// archivalNegotiation is the advertised-set check shared by the two
+// archive profiles of #1574: c is in KnownCapabilities exactly once, has
+// a dispatch purpose, lands exactly once in the intersection two
+// instances of this build store, and is absent from it when either side
+// does not advertise it (an older build).
+func archivalNegotiation(t *testing.T, c PeerCapability) {
+	t.Helper()
+	once := func(set CapabilitySet) bool {
+		n := 0
+		for _, x := range set {
+			if x == c {
+				n++
+			}
+		}
+		return n == 1
 	}
-	if KnownCapabilities.Has(CapArchival1) {
-		t.Fatal("archival-1 is in KnownCapabilities before the profile is implemented (#1580 / #72 / #1574)")
+	if !once(KnownCapabilities) {
+		t.Fatalf("%s is not in KnownCapabilities exactly once: %v", c, KnownCapabilities)
 	}
-	theirs := append(CapabilitySet{CapArchival1}, KnownCapabilities...)
-	if Intersect(KnownCapabilities, theirs).Has(CapArchival1) {
-		t.Fatal("archival-1 reached a negotiated intersection")
+	if purposeOf(c) == "" {
+		t.Errorf("%s has no dispatch purpose", c)
 	}
-	if purposeOf(CapArchival1) != "" {
-		t.Error("archival-1 has a dispatch purpose; it must stay undispatched until implemented")
+	if got := Intersect(KnownCapabilities, KnownCapabilities); !once(got) {
+		t.Errorf("two instances of this build store %v, want %s exactly once", got, c)
+	}
+	var older CapabilitySet
+	for _, x := range KnownCapabilities {
+		if x != c {
+			older = append(older, x)
+		}
+	}
+	if Intersect(KnownCapabilities, older).Has(c) || Intersect(older, KnownCapabilities).Has(c) {
+		t.Errorf("%s was negotiated with a peer that does not advertise it", c)
 	}
 }
 
-// TestCapOriginalTransfer1_NotAdvertised pins #1573's rule: the
-// original-transfer-1 profile is reserved but not advertised until #72,
-// #1571 and #1574 support it end to end, so a handshake never offers it
-// and a negotiated intersection never contains it, even when the other
-// side claims it.
-func TestCapOriginalTransfer1_NotAdvertised(t *testing.T) {
-	if CapOriginalTransfer1 != "original-transfer-1" {
+// #1574 (§16, §17.9, ADR 0109): archival-1 is advertised in the normal
+// capability set of this private review candidate, together with
+// original-transfer-1, and negotiated only with a peer that advertises it.
+func TestCapArchival1_Advertised(t *testing.T) {
+	if CapArchival1 != "archival-1" || string(CapArchival1) != federation.ProfileArchival1 {
+		t.Fatalf("token drifted: %q", CapArchival1)
+	}
+	archivalNegotiation(t, CapArchival1)
+}
+
+// #1574 (§7.5.7, §16): original-transfer-1 is advertised in the normal
+// capability set of this private review candidate, together with
+// archival-1, as the exact federation.ProfileOriginalTransfer1, and
+// negotiated only with a peer that advertises it.
+func TestCapOriginalTransfer1_Advertised(t *testing.T) {
+	if CapOriginalTransfer1 != "original-transfer-1" || string(CapOriginalTransfer1) != federation.ProfileOriginalTransfer1 {
 		t.Fatalf("token drifted: %q", CapOriginalTransfer1)
 	}
-	if KnownCapabilities.Has(CapOriginalTransfer1) {
-		t.Fatal("original-transfer-1 is in KnownCapabilities before #72, #1571 and #1574 support it end to end")
-	}
-	theirs := append(CapabilitySet{CapOriginalTransfer1}, KnownCapabilities...)
-	if Intersect(KnownCapabilities, theirs).Has(CapOriginalTransfer1) {
-		t.Fatal("original-transfer-1 reached a negotiated intersection")
-	}
-	if purposeOf(CapOriginalTransfer1) != "" {
-		t.Error("original-transfer-1 has a dispatch purpose; it must stay undispatched until implemented")
-	}
+	archivalNegotiation(t, CapOriginalTransfer1)
 }
 
 // TestCapDerivedTransfer1_NotAdvertised pins #1597's rule: the
@@ -304,24 +321,26 @@ func TestCapDerivedTransfer1_NotAdvertised(t *testing.T) {
 	}
 }
 
-// TestConversation1_Advertised pins #1608's private review candidate:
-// conversation-1, the exact federation.ProfileConversation1, is in the
-// normal capability set once, with a dispatch purpose, and nothing else in
-// the set changed. The asset profiles stay unadvertised.
+// TestConversation1_Advertised pins the private review candidate's exact
+// normal capability set: conversation-1 (#1608), the exact
+// federation.ProfileConversation1, once with a dispatch purpose, and the
+// two archive profiles of #1574 after it. derived-transfer-1 and
+// asset-metadata-1 stay unadvertised.
 func TestConversation1_Advertised(t *testing.T) {
 	if CapConversation1 != "conversation-1" || string(CapConversation1) != federation.ProfileConversation1 {
 		t.Fatalf("token drifted: %q", CapConversation1)
 	}
-	want := CapabilitySet{CapE2EEncrypted, CapNaClBox, CapX25519, CapEd25519EnvelopeSig, CapHTTP2BatchedInbox, CapShareLifecycle1, CapConversation1}
+	want := CapabilitySet{CapE2EEncrypted, CapNaClBox, CapX25519, CapEd25519EnvelopeSig, CapHTTP2BatchedInbox, CapShareLifecycle1, CapConversation1,
+		CapArchival1, CapOriginalTransfer1}
 	if !slices.Equal(KnownCapabilities, want) {
 		t.Fatalf("KnownCapabilities = %v, want %v", KnownCapabilities, want)
 	}
 	if purposeOf(CapConversation1) == "" {
 		t.Error("conversation-1 has no dispatch purpose")
 	}
-	for _, c := range []PeerCapability{CapArchival1, CapOriginalTransfer1, CapDerivedTransfer1, PeerCapability(federation.ProfileAssetMetadata1)} {
+	for _, c := range []PeerCapability{CapDerivedTransfer1, PeerCapability(federation.ProfileAssetMetadata1)} {
 		if KnownCapabilities.Has(c) || purposeOf(c) != "" {
-			t.Errorf("%s is advertised or dispatched; conversation-1 enables no asset profile", c)
+			t.Errorf("%s is advertised or dispatched; it stays out of the normal set", c)
 		}
 	}
 }
@@ -373,10 +392,12 @@ func TestConversation1_InEffectOnlyWithBothProfiles(t *testing.T) {
 				if got := inEffect(side.stored); got != c.effect {
 					t.Errorf("%s stored %v: in effect %v, want %v", side.who, side.stored, got, c.effect)
 				}
-				for _, asset := range []PeerCapability{CapArchival1, CapOriginalTransfer1, CapDerivedTransfer1} {
-					if side.stored.Has(asset) {
-						t.Errorf("%s stored %v: %s negotiated", side.who, side.stored, asset)
-					}
+				// derived-transfer-1 is never advertised, so never stored;
+				// the archive profiles (#1574) are covered by
+				// TestCapArchival1_Advertised and
+				// TestCapOriginalTransfer1_Advertised.
+				if side.stored.Has(CapDerivedTransfer1) {
+					t.Errorf("%s stored %v: %s negotiated", side.who, side.stored, CapDerivedTransfer1)
 				}
 			}
 		})

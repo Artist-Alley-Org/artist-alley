@@ -18,9 +18,9 @@
 // for its grant (awaiting_grant), fetching nothing; the share then wakes
 // it and it completes.
 //
-// Test-only, as in TestTwoStack_AssetSender: archival-1 and
-// original-transfer-1 are advertised for the gate only. Neither is in
-// production's peer.KnownCapabilities.
+// archival-1 and original-transfer-1 are in peer.KnownCapabilities
+// (#1574): both instances negotiate them from the normal set, with no
+// test-only advertisement (archivalGate checks the stored intersections).
 
 package twostack_test
 
@@ -42,16 +42,36 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
-// archivalGate is a CAS gate with archival-1 advertised (test-only).
+// archivalGate is a CAS gate whose pairing negotiated archival-1 and
+// original-transfer-1 from the normal capability set (#1574): both stored
+// intersections hold each exactly once.
 func archivalGate(t *testing.T) *casGate {
 	t.Helper()
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapArchival1)
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
-	return newCASGate(t)
+	g := newCASGate(t)
+	for _, side := range []struct{ in, other *instance }{{g.a, g.b}, {g.b, g.a}} {
+		caps := g.capabilities(side.in, side.other)
+		for _, c := range []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1} {
+			if n := countOf(caps, string(c)); n != 1 {
+				t.Fatalf("%s's intersection with %s holds %s %d times: %v", side.in.name, side.other.name, c, n, caps)
+			}
+		}
+	}
+	return g
+}
+
+// countOf is how many times x is in xs.
+func countOf(xs []string, x string) int {
+	n := 0
+	for _, s := range xs {
+		if s == x {
+			n++
+		}
+	}
+	return n
 }
 
 // pngBytes is a real, decodable PNG of random pixels.
@@ -151,7 +171,32 @@ func (g *casGate) ledgerOnB(recordID string) []string {
 }
 
 func TestTwoStack_UploadToView(t *testing.T) {
+	// #1574: discovery through the normal set alone. This process
+	// advertises archival-1 and original-transfer-1 once each and no
+	// optional asset profile, with nothing appended for the test; the
+	// pairing's real handshake then stores each once on both sides, and
+	// neither asset-metadata-1 nor derived-transfer-1.
+	known := strs(peer.KnownCapabilities)
+	optional := []string{string(federation.ProfileAssetMetadata1), string(peer.CapDerivedTransfer1)}
+	for _, c := range []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1} {
+		if countOf(known, string(c)) != 1 {
+			t.Fatalf("the normal capability set %v does not hold %s once", known, c)
+		}
+	}
+	for _, o := range optional {
+		if countOf(known, o) != 0 {
+			t.Fatalf("the normal capability set %v advertises %s", known, o)
+		}
+	}
 	g := archivalGate(t)
+	for _, side := range []struct{ in, other *instance }{{g.a, g.b}, {g.b, g.a}} {
+		caps := g.capabilities(side.in, side.other)
+		for _, o := range optional {
+			if countOf(caps, o) != 0 {
+				t.Fatalf("%s's intersection with %s holds %s: %v", side.in.name, side.other.name, o, caps)
+			}
+		}
+	}
 	g.runWorkers(g.a)
 	g.runWorkers(g.b)
 	assetURI := func(o original) string { return g.a.url + "/assets/" + o.asset.String() }

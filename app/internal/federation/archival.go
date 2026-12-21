@@ -4,12 +4,13 @@
 // Profile archival-1 (docs/spec/federation/v1.md §17; #1513).
 //
 // Pure, side-effect-free validators for the archival-1 envelope members
-// and the receiver's byte-stream fixity check. The profile is not
-// advertised (peer.CapArchival1 is deliberately absent from
-// KnownCapabilities). Since #1580 the inbox calls ValidateArchivalMembers
-// through ValidateMembers, before storing and again after decryption, so
-// a peer without the profile has every archival-1 member and aa:Provenance
-// refused with profile_not_negotiated. The byte fetch that feeds
+// and the receiver's byte-stream fixity check. peer.CapArchival1 is in
+// KnownCapabilities, so the profile is in effect only for a peer whose
+// stored intersection holds it. Since #1580 the inbox calls
+// ValidateArchivalMembers through ValidateMembers, before storing and
+// again after decryption, so a peer without the profile has every
+// archival-1 member and aa:Provenance refused with
+// profile_not_negotiated. The byte fetch that feeds
 // VerifyFileFixity is #72; receiving an asset, its withdrawal and its flag
 // Updates are #1574 / #1575, and keeping a peer's aa:Provenance event as
 // that peer's claim is #1577 (assetingest.Service.ApplyProvenance); they

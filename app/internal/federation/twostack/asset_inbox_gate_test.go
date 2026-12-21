@@ -9,9 +9,9 @@
 //
 // Test-only, labelled where installed:
 //
-//   - TEST-ONLY ADVERTISEMENT of archival-1 (here) and
-//     original-transfer-1 (newCASGate), before the real handshake. Neither
-//     is advertised in production.
+//   - No test-only advertisement: archival-1 and original-transfer-1 are
+//     in the normal capability set (#1574), and the real handshake
+//     negotiates them.
 //   - THE ANNOUNCEMENT. The test builds it from A's real asset, signs it
 //     with a real A actor's key (which B pins from A's real actor
 //     document) and posts it with A's instance key over TLS; A's own
@@ -34,7 +34,6 @@ import (
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/identity"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
@@ -152,11 +151,8 @@ func (g *assetInboxGate) countOnB(sql string, args ...any) int {
 }
 
 func TestTwoStack_AssetInbox(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of archival-1, before newCASGate adds
-	// original-transfer-1 and pairs the instances.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapArchival1)
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// archival-1 and original-transfer-1 are negotiated from the normal
+	// capability set (#1574); newCASGate pairs the instances.
 	cg := newCASGate(t)
 	// This gate posts its own announcements: A's own sender is off.
 	cg.senderOffOnA()

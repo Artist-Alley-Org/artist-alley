@@ -51,6 +51,45 @@ upgraded to v0.12.0 or later before they pair.
    connected, or either side still shows **outbound** or **inbound**, the
    pairing is not complete.
 
+## A connected peer after both instances upgrade
+
+A connected pairing keeps the capabilities the two instances agreed on
+when they paired. Upgrading does not change them, so a pairing made before
+both instances supported a newer capability (for example the archive
+profiles of a later build) does not gain it by itself.
+
+1. **Upgrade both instances.** A capability is used only when both
+   instances support it.
+2. **Negotiate again from one instance:** Admin, Federation, Peers,
+   "Negotiate again" on the peer's row
+   (`POST /admin/federation/peers/{id}/renegotiate`). The button is on
+   a connected peer's row and works only while that peer is enabled; a
+   paused peer's button is unavailable, with the hint "Enable this peer
+   before negotiating again." It keeps the pairing: the same peer record
+   and key, its grants and the assets already received from it. Only the
+   stored list of capabilities changes.
+3. **Read the result on the row.**
+   - "Capabilities updated on both instances." lists what was added and
+     what was removed.
+   - "No change: both instances already have the same capabilities in
+     common." means nothing changed on either instance.
+   - "The other instance did not complete the negotiation." means the
+     negotiation failed. When it is followed by "This instance already
+     recorded the new capabilities but the other instance may not have.
+     Negotiate again so both match.", this instance changed its stored
+     list (the added and removed lists show how) and the other instance
+     may still hold the old one. Choose "Negotiate again" on the same
+     row until the result is "Capabilities updated on both instances."
+     or "No change".
+
+   Each instance's stored list for the other is in
+   `GET /admin/federation/peers`; compare both before relying on a new
+   capability. A capability one instance does not support is not in the
+   list, and nothing that needs it is sent.
+
+Do not defederate and pair again to pick up a new capability: that ends
+the pairing and its grants.
+
 ## Reading the status of a pairing
 
 | What you see | What it means |

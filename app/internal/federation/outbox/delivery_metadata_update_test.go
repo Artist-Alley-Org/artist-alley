@@ -37,9 +37,18 @@ import (
 
 const mdProfiles = `["share-lifecycle-1","archival-1","original-transfer-1","asset-metadata-1"]`
 
-var mdAllProfiles = federation.MemberContext{
-	Negotiated: func(string) bool { return true },
-	Applied:    func(federation.ActivityType) bool { return true },
+// mdReceiver is the test receiver's member context: every profile and
+// activity in effect, and LocalOrigin the receiving peer's own origin. The
+// caller passes the fixture's configured peer URL (f.stub.srv.URL, the
+// peer row's instance_url), never a value read from the envelope under
+// test, so the E8 addressing check (§17.9.2) compares the sender's to with
+// the origin the test independently set up.
+func mdReceiver(localOrigin string) federation.MemberContext {
+	return federation.MemberContext{
+		Negotiated:  func(string) bool { return true },
+		Applied:     func(federation.ActivityType) bool { return true },
+		LocalOrigin: localOrigin,
+	}
 }
 
 // newMDFx is avFx with the metadata source wired, the peer holding all
@@ -146,8 +155,9 @@ func (f *avFx) envelope(uri string) []byte {
 // checkSent checks a plaintext metadata Update as it was received: its
 // actor signature verifies over the envelope, it carries exactly aa:asset
 // and aa:metadata and passes the receiver's member checks, nothing local
-// is on it, and its aa:metadata is want.
-func checkSent(t *testing.T, raw []byte, pub ed25519.PublicKey, want string) *federation.Envelope {
+// is on it, and its aa:metadata is want. localOrigin is the receiving
+// peer's configured origin (see mdReceiver).
+func checkSent(t *testing.T, raw []byte, pub ed25519.PublicKey, localOrigin, want string) *federation.Envelope {
 	t.Helper()
 	env, err := federation.Unmarshal(raw)
 	if err != nil {
@@ -174,7 +184,7 @@ func checkSent(t *testing.T, raw []byte, pub ed25519.PublicKey, want string) *fe
 	if string(env.Extra[federation.MemberAssetMetadata]) != want {
 		t.Fatalf("aa:metadata %s, want %s", env.Extra[federation.MemberAssetMetadata], want)
 	}
-	if err := federation.ValidateMembers(env, mdAllProfiles); err != nil {
+	if err := federation.ValidateMembers(env, mdReceiver(localOrigin)); err != nil {
 		t.Fatalf("the receiver's member checks: %v", err)
 	}
 	for _, local := range []string{"share_id", "share_activity_id", "version_id", federation.MetadataCaptureKey,
@@ -209,7 +219,7 @@ func TestDelivery_MetadataUpdate_SingletonSignedBeforeTheAnnouncement(t *testing
 		t.Fatalf("%d requests", f.stub.hits-hits)
 	}
 	want := `{"title":"Harbour \u003cat\u003e dawn \u0026 dusk","description":null,"rights":null,"requiredStatement":null}`
-	env := checkSent(t, raw, pub, want)
+	env := checkSent(t, raw, pub, f.stub.srv.URL, want)
 	if env.Actor != avLocal+"/users/alice" || env.Object != avLocal+"/assets/"+a.id.String() {
 		t.Fatalf("actor %s object %s", env.Actor, env.Object)
 	}
@@ -241,8 +251,8 @@ func TestDelivery_MetadataUpdate_TwoForOnePeerAreBatched(t *testing.T) {
 	if f.stub.hits != hits+1 {
 		t.Fatalf("%d requests for two Updates, want one batch", f.stub.hits-hits)
 	}
-	checkSent(t, f.envelope(uriA), pub, `{"title":"First","description":null,"rights":null,"requiredStatement":null}`)
-	checkSent(t, f.envelope(uriB), pub, `{"title":null,"description":null,"rights":null,"requiredStatement":null}`)
+	checkSent(t, f.envelope(uriA), pub, f.stub.srv.URL, `{"title":"First","description":null,"rights":null,"requiredStatement":null}`)
+	checkSent(t, f.envelope(uriB), pub, f.stub.srv.URL, `{"title":null,"description":null,"rights":null,"requiredStatement":null}`)
 }
 
 // A failed first request is retried by a fresh worker as the same
@@ -279,7 +289,7 @@ func TestDelivery_MetadataUpdate_ARetryIsTheSameUpdate(t *testing.T) {
 	if raw == nil {
 		t.Fatal("not sent on the retry")
 	}
-	env := checkSent(t, raw, pub, `{"title":"Frozen","description":"Body","rights":null,"requiredStatement":null}`)
+	env := checkSent(t, raw, pub, f.stub.srv.URL, `{"title":"Frozen","description":"Body","rights":null,"requiredStatement":null}`)
 	var published time.Time
 	_ = f.pool.QueryRow(ctx, `SELECT published_at FROM activities WHERE id = $1`, id).Scan(&published)
 	m, _ := federation.ParseArchivalAsset(env.Extra[federation.MemberArchivalAsset])
@@ -382,7 +392,7 @@ func TestDelivery_MetadataUpdate_ABatchSendsOnlyWhatIsStillEligible(t *testing.T
 	idB, uriB := f.recordMD(b, "")
 	f.revokeShare(gb)
 	f.worker.RunOnce(context.Background())
-	checkSent(t, f.envelope(uriA), pub, `{"title":"Kept","description":null,"rights":null,"requiredStatement":null}`)
+	checkSent(t, f.envelope(uriA), pub, f.stub.srv.URL, `{"title":"Kept","description":null,"rights":null,"requiredStatement":null}`)
 	if st, _, _ := f.row(idB); st != "failed" || f.envelope(uriB) != nil {
 		t.Fatalf("the refused Update is %s", st)
 	}
@@ -390,6 +400,13 @@ func TestDelivery_MetadataUpdate_ABatchSendsOnlyWhatIsStillEligible(t *testing.T
 
 // Sealed for the recipient, neither member is in clear; the sealed
 // payload holds exactly both, and the signature covers the ciphertext.
+// The row is a synthetic transport fixture: recordMD inserts a
+// person-targeted delivery that no production producer makes (both route
+// a metadata Update peer-wide), to prove the sealer keeps both members
+// inside the ciphertext. Receiving such a delivery is refused under E8
+// (§17.9.3); that refusal is proven on a stored sealed row, where the
+// dispatcher knows it was sealed (WasEncrypted), by the inbox's
+// TestDispatch_SealedMetadataUpdate.
 func TestDelivery_MetadataUpdate_SealedCarriesBothMembersInside(t *testing.T) {
 	f, pub := newMDFx(t)
 	ctx := context.Background()
@@ -438,12 +455,16 @@ func TestDelivery_MetadataUpdate_SealedCarriesBothMembersInside(t *testing.T) {
 			t.Errorf("%q in the sealed payload", local)
 		}
 	}
-	// The receiver's checks pass on the decrypted envelope.
+	// Opened member validation only, not asset application: the restored
+	// members pass the receiver's member checks under the test receiver's
+	// context. A copy with Encryption cleared cannot show that the
+	// delivery was sealed, so this says nothing about E8's sealed refusal
+	// (see the comment above).
 	clear := *env
 	clear.Encryption = nil
 	clear.Extra = sealed
-	if err := federation.ValidateMembers(&clear, mdAllProfiles); err != nil {
-		t.Fatalf("the decrypted envelope: %v", err)
+	if err := federation.ValidateMembers(&clear, mdReceiver(f.stub.srv.URL)); err != nil {
+		t.Fatalf("the decrypted envelope's restored members: %v", err)
 	}
 }
 

@@ -82,9 +82,10 @@
 // Worker.ScheduleAsset) for an aa:AssetVersion from a peer that
 // negotiated both profiles; steps 3 and 4 are Process, which the Worker
 // runs in the background for every pending record (worker.go). Receive
-// is both in one call. No production peer reaches it yet: archival-1 and
-// original-transfer-1 are not advertised (peer.KnownCapabilities), no
-// sender emits aa:AssetVersion, and a complete record is not shown.
+// is both in one call. A peer reaches it only when both instances
+// advertise archival-1 and original-transfer-1 (peer.KnownCapabilities)
+// and negotiated them; a complete record is shown only through the
+// grant-gated received-asset view (receivedassets).
 package assetingest
 
 import (

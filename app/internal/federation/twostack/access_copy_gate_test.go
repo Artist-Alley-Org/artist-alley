@@ -32,8 +32,9 @@
 // the copy.
 //
 // TEST-ONLY ADVERTISEMENT, before the real handshake and restored after:
-// archival-1 and derived-transfer-1 (here), original-transfer-1
-// (newCASGate). None of them is in production's peer.KnownCapabilities.
+// derived-transfer-1 (here), which is not in production's
+// peer.KnownCapabilities. archival-1 and original-transfer-1 are, since
+// #1574, and are negotiated from the normal set.
 // Nothing in the positive path is built by the test: the announcement,
 // its claims and B's inbound grant are the production sender's and
 // receiver's own writes.
@@ -56,13 +57,12 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
-// accessGate is a CAS gate with archival-1 and, unless legacy,
-// derived-transfer-1 advertised (test-only), negotiated through the
-// pairing's real handshake.
+// accessGate is a CAS gate with archival-1 and original-transfer-1 from
+// the normal set and, unless legacy, derived-transfer-1 advertised
+// (test-only), negotiated through the pairing's real handshake.
 func accessGate(t *testing.T, legacy bool) *casGate {
 	t.Helper()
 	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapArchival1)
 	if !legacy {
 		peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapDerivedTransfer1)
 	}

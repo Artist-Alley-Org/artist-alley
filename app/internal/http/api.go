@@ -1696,9 +1696,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// received asset record (no transfer on the dispatcher), and the
 	// worker (started in Server.Run) imports pending records in the
 	// background, fetching as this instance. Reached only from a peer
-	// whose stored intersection holds archival-1 and original-transfer-1,
-	// neither of which is in peer.KnownCapabilities, so no production
-	// peer has them yet; a complete record is held, not shown.
+	// whose stored intersection holds archival-1 and original-transfer-1
+	// (both in peer.KnownCapabilities, so both instances must advertise
+	// them); a complete record is shown only through s.receivedAssets.
 	s.assetIngest = assetingest.NewWorker(assetingest.New(assetingest.Deps{
 		Pool:    pool,
 		Storage: storageSvc,
