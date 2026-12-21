@@ -1040,7 +1040,7 @@ type FederationReceivedAssetProvenance struct {
 	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
 }
 
-// An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion or flag Update, ordered by the activity's signed published, then its URI. The flags shown are the greatest row's. Read by nothing that decides access.
+// An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion, Create of an asset (#1574, §17.1) or flag Update, ordered by the activity's signed published, then its URI. activity_type is the type the activity was signed as. The flags shown are the greatest row's. Read by nothing that decides access.
 type FederationReceivedAssetRevision struct {
 	ID             pgtype.UUID        `json:"id"`
 	PeerID         pgtype.UUID        `json:"peer_id"`

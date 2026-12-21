@@ -196,30 +196,36 @@ func keepRevision(ctx context.Context, tx pgx.Tx, an *announced, init *initialCa
 	return keepInitial(ctx, tx, an, init)
 }
 
-// keptAnnouncementRevision reports whether an aa:AssetVersion revision is
-// kept for an's activity. When it carries an initial snapshot, the
-// delivery must be the same activity: actor, object, version, file set,
-// every aa:asset claim and the published time to the nanosecond
-// (activity_conflict otherwise), for the same local recipient
-// (foreign_signer). A revision kept without one is left as it is.
+// keptAnnouncementRevision reports whether an announcement revision (an
+// aa:AssetVersion, or a Create of an asset, #1574) is kept for an's
+// activity. A revision kept for the activity under another type is
+// activity_conflict: the signed type is part of the activity, so an id
+// kept as one type is never taken as another, with or without a record.
+// When it carries an initial snapshot, the delivery must be the same
+// activity: actor, object, version, file set, every aa:asset claim and the
+// published time to the nanosecond (activity_conflict otherwise), for the
+// same local recipient (foreign_signer). A revision kept without one is
+// left as it is.
 func keptAnnouncementRevision(ctx context.Context, tx pgx.Tx, an *announced) (bool, error) {
 	var same, hasSnapshot bool
-	var recipient string
+	var typ, recipient string
 	p := an.env.Published
-	err := tx.QueryRow(ctx, `SELECT (r.actor_uri = $3 AND r.origin_asset_uri = $4 AND r.version_uri = $5
+	err := tx.QueryRow(ctx, `SELECT r.activity_type, (r.actor_uri = $3 AND r.origin_asset_uri = $4 AND r.version_uri = $5
 		        AND r.file_set_sha256 = $6 AND r.record = $7::jsonb
 		        AND COALESCE(m.published_seconds = $8 AND m.published_nanos = $9, TRUE)),
 		        m.revision_id IS NOT NULL, COALESCE(m.recipient_signer_key_id, '')
 		  FROM federation_received_asset_revisions r
 		  LEFT JOIN federation_received_asset_metadata m ON m.revision_id = r.id
-		 WHERE r.peer_id = $1 AND r.activity_uri = $2 AND r.activity_type = 'aa:AssetVersion'`,
+		 WHERE r.peer_id = $1 AND r.activity_uri = $2`,
 		an.peer.ID, an.env.ID, an.env.Actor, an.env.Object, an.asset.Version.ID, an.digest, []byte(an.raw),
-		p.Unix(), int32(p.Nanosecond())).Scan(&same, &hasSnapshot, &recipient)
+		p.Unix(), int32(p.Nanosecond())).Scan(&typ, &same, &hasSnapshot, &recipient)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return false, nil
 	case err != nil:
 		return false, err
+	case typ != string(an.env.Type):
+		return true, &Error{Reason: ReasonActivityConflict, Err: fmt.Errorf("the activity id was recorded as %s, not %s", typ, an.env.Type)}
 	case !hasSnapshot:
 		return true, nil
 	case !same:

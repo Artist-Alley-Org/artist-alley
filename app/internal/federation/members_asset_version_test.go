@@ -310,6 +310,71 @@ func TestValidateMembers_AssetFlagUpdate(t *testing.T) {
 	}
 }
 
+// #1574 (§17.1, §17.8): a Create carrying aa:asset is an origin's Create of
+// its own asset, admitted exactly where aa:AssetVersion is applied (the
+// registry's archival-1 and original-transfer-1 gate, read through Applied),
+// never as a comment. A Create without aa:asset is still a comment in the
+// same context.
+func TestValidateMembers_AssetCreate(t *testing.T) {
+	ctx := func(assetVersionApplied bool, profiles ...string) federation.MemberContext {
+		return federation.MemberContext{
+			Negotiated: func(tok string) bool { return slices.Contains(profiles, tok) },
+			Applied: func(typ federation.ActivityType) bool {
+				return typ != federation.ActivityAAAssetVersion || assetVersionApplied
+			},
+		}
+	}
+	both := ctx(true, federation.ProfileArchival1, federation.ProfileOriginalTransfer1)
+	create := func(object string, member json.RawMessage) *federation.Envelope {
+		return &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityCreate,
+			ID: "https://a.example/activities/c1", Actor: "https://a.example/users/alice", Object: object,
+			Extra: map[string]json.RawMessage{federation.MemberArchivalAsset: member}}
+	}
+	if e := create(avAsset, avMember(t)); !federation.IsAssetCreate(e) || federation.IsAssetCreate(&federation.Envelope{Type: federation.ActivityUpdate, Extra: e.Extra}) {
+		t.Fatal("IsAssetCreate: a Create carrying aa:asset, and only that")
+	}
+	if err := federation.ValidateMembers(create(avAsset, avMember(t)), both); err != nil {
+		t.Fatalf("a valid asset Create: %v", err)
+	}
+	if err := federation.ValidateMembers(create(avAsset, avMember(t)), ctx(false, federation.ProfileArchival1)); !errors.Is(err, federation.ErrUnsupportedActivity) {
+		t.Errorf("where aa:AssetVersion is not applied (no original-transfer-1): %v, want unsupported_activity", err)
+	}
+	if err := federation.ValidateMembers(create(avAsset, avMember(t)), ctx(true, federation.ProfileOriginalTransfer1)); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+		t.Errorf("without archival-1: %v, want profile_not_negotiated", err)
+	}
+	foreign := "https://b.example/assets/6f1c2b8e-2d4a-4c1e-9b7a-0c3d5e7f9a11"
+	var m map[string]any
+	_ = json.Unmarshal(avMember(t), &m)
+	m["id"] = foreign
+	foreignMember, _ := json.Marshal(m)
+	if err := federation.ValidateMembers(create(foreign, foreignMember), both); !errors.Is(err, federation.ErrInvalidMember) {
+		t.Errorf("an asset on another origin: %v, want invalid_member", err)
+	}
+	if err := federation.ValidateMembers(create(avAsset+"x", avMember(t)), both); !errors.Is(err, federation.ErrArchivalInvalid) {
+		t.Errorf("a member of another object: %v, want archival_invalid", err)
+	}
+	// An asset Create carries none of a comment's members.
+	for _, extra := range []string{federation.MemberObjectType, federation.MemberContent, federation.MemberInReplyTo} {
+		e := create(avAsset, avMember(t))
+		e.Extra[extra] = json.RawMessage(`"Note"`)
+		if err := federation.ValidateMembers(e, both); !errors.Is(err, federation.ErrUnknownField) {
+			t.Errorf("%s beside aa:asset: %v, want unknown_field", extra, err)
+		}
+	}
+	// A comment Create is unchanged, whatever the asset gate says.
+	comment := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityCreate,
+		ID: "https://a.example/activities/c2", Actor: "https://a.example/users/alice", Object: "https://b.example/posts/6f1c2b8e-2d4a-4c1e-9b7a-0c3d5e7f9a11",
+		Extra: map[string]json.RawMessage{federation.MemberObjectType: json.RawMessage(`"Note"`), federation.MemberContent: json.RawMessage(`"hello"`)}}
+	for _, c := range []federation.MemberContext{both, ctx(false), ctx(false, federation.ProfileArchival1)} {
+		if federation.IsAssetCreate(comment) {
+			t.Fatal("a comment is not an asset Create")
+		}
+		if err := federation.ValidateMembers(comment, c); err != nil {
+			t.Errorf("a comment Create: %v", err)
+		}
+	}
+}
+
 // §16.3 (#1574): an archival-only type (aa:AssetVersion, aa:Provenance,
 // aa:Annotation) from a peer without archival-1 is profile_not_negotiated
 // on its type alone: with or without a member in clear, sealed or not, and

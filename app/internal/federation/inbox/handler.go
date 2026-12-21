@@ -1049,8 +1049,9 @@ func isShareVerb(t federation.ActivityType) bool {
 }
 
 // objectRefFor is extractObjectRef for an activity about a local
-// object. A share activity, an aa:AssetVersion (#1574) and an
-// aa:Provenance (#1577, the origin's event about its own asset) name the
+// object. A share activity, an aa:AssetVersion or a Create of an asset
+// (#1574, federation.IsAssetCreate: a plaintext Create carrying aa:asset)
+// and an aa:Provenance (#1577, the origin's event about its own asset) name the
 // sender's object, an Undo, a Delete or an Update the sender's own
 // earlier activity (#1572), and a conversation-1 Create or Like (#1608)
 // the post the sender shared; ValidateMembers has checked that each is on
@@ -1064,7 +1065,7 @@ func isShareVerb(t federation.ActivityType) bool {
 func (h *Handler) objectRefFor(ctx context.Context, env *federation.Envelope, caps []string) (*string, pgtype.UUID, error) {
 	if isShareVerb(env.Type) || env.Type == federation.ActivityUndo || env.Type == federation.ActivityDelete ||
 		env.Type == federation.ActivityUpdate || env.Type == federation.ActivityAAAssetVersion ||
-		env.Type == federation.ActivityAAProvenance ||
+		env.Type == federation.ActivityAAProvenance || federation.IsAssetCreate(env) ||
 		federation.IsConversationCreate(env) || federation.IsConversationLike(env) ||
 		((env.Type == federation.ActivityCreate || env.Type == federation.ActivityLike) && isSealedPostCandidate(env, caps)) {
 		return nil, pgtype.UUID{}, nil

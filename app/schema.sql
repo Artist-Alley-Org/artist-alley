@@ -5664,7 +5664,7 @@ CREATE TABLE public.federation_received_asset_revisions (
     received_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT federation_received_asset_revisions_ai_check CHECK (((ai_provenance IS NULL) OR (ai_provenance = ANY (ARRAY['none'::text, 'assisted'::text, 'generated'::text])))),
     CONSTRAINT federation_received_asset_revisions_digest_check CHECK ((file_set_sha256 ~ '^[0-9a-f]{64}$'::text)),
-    CONSTRAINT federation_received_asset_revisions_type_check CHECK ((activity_type = ANY (ARRAY['aa:AssetVersion'::text, 'Update'::text])))
+    CONSTRAINT federation_received_asset_revisions_type_check CHECK ((activity_type = ANY (ARRAY['aa:AssetVersion'::text, 'Create'::text, 'Update'::text])))
 );
 
 
@@ -5672,7 +5672,7 @@ CREATE TABLE public.federation_received_asset_revisions (
 -- Name: TABLE federation_received_asset_revisions; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.federation_received_asset_revisions IS 'An origin''s mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion or flag Update, ordered by the activity''s signed published, then its URI. The flags shown are the greatest row''s. Read by nothing that decides access.';
+COMMENT ON TABLE public.federation_received_asset_revisions IS 'An origin''s mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion, Create of an asset (#1574, §17.1) or flag Update, ordered by the activity''s signed published, then its URI. activity_type is the type the activity was signed as. The flags shown are the greatest row''s. Read by nothing that decides access.';
 
 
 --

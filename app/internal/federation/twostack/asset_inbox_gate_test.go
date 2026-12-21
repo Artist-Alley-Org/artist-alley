@@ -46,12 +46,27 @@ type assetInboxGate struct {
 
 func (g *assetInboxGate) assetURI(o original) string { return g.a.url + "/assets/" + o.asset.String() }
 
-// announce builds and signs, as the A actor, an aa:AssetVersion of o's
-// version 1 whose object (and aa:asset id) is object. A query, when
-// given, is appended to the content URI as advisory qualifiers (§8.5).
-func (g *assetInboxGate) announce(o original, object string, signWith []byte, query ...string) (string, []byte) {
+// announceOpts varies an announcement: query is appended to the content
+// URI as advisory qualifiers (§8.5); typ is the signed type, aa:AssetVersion
+// when empty, or Create for a Create of the asset (§17.1, #1574).
+type announceOpts struct {
+	query string
+	typ   federation.ActivityType
+}
+
+// announce builds and signs, as the A actor, an aa:AssetVersion (or, with
+// opts, another announcement type) of o's version 1 whose object (and
+// aa:asset id) is object.
+func (g *assetInboxGate) announce(o original, object string, signWith []byte, opts ...announceOpts) (string, []byte) {
 	g.t.Helper()
-	contentURI := "cas://" + o.hash + strings.Join(query, "")
+	var opt announceOpts
+	for _, o := range opts {
+		opt = o
+	}
+	if opt.typ == "" {
+		opt.typ = federation.ActivityAAAssetVersion
+	}
+	contentURI := "cas://" + o.hash + opt.query
 	member := map[string]any{
 		"id": object,
 		// A version is immutable once announced (§17.2.1): every
@@ -65,7 +80,7 @@ func (g *assetInboxGate) announce(o original, object string, signWith []byte, qu
 	}
 	raw, _ := json.Marshal(member)
 	id := g.a.url + "/activities/" + uuid.NewString()
-	env := &federation.Envelope{Context: federation.ContextV1, Type: federation.ActivityAAAssetVersion, ID: id,
+	env := &federation.Envelope{Context: federation.ContextV1, Type: opt.typ, ID: id,
 		Actor: g.actor.uri, Object: object, Published: time.Now().UTC().Truncate(time.Second),
 		Extra: map[string]json.RawMessage{federation.MemberArchivalAsset: raw}}
 	if signWith == nil {
@@ -239,7 +254,7 @@ func TestTwoStack_AssetInbox(t *testing.T) {
 		g.waitOnB(g.assetURI(o), "live")
 		gets := g.a.casGETs.Load()
 		q1 := "?content-type=text/plain&size=1&url=https%3A%2F%2Felsewhere.example%2Fbytes"
-		id, body := g.announce(o, g.assetURI(o), nil, q1)
+		id, body := g.announce(o, g.assetURI(o), nil, announceOpts{query: q1})
 		if st := g.post(body, g.aPriv); st != http.StatusAccepted {
 			t.Fatalf("B answered %d", st)
 		}
@@ -267,7 +282,7 @@ func TestTwoStack_AssetInbox(t *testing.T) {
 
 		// Another activity for the same version, with other qualifiers:
 		// the same version and file set, nothing fetched again.
-		id2, body2 := g.announce(o, g.assetURI(o), nil, "?content-type=image/jpeg&size=7")
+		id2, body2 := g.announce(o, g.assetURI(o), nil, announceOpts{query: "?content-type=image/jpeg&size=7"})
 		if st := g.post(body2, g.aPriv); st != http.StatusAccepted {
 			t.Fatalf("reannouncement: %d", st)
 		}
@@ -281,6 +296,38 @@ func TestTwoStack_AssetInbox(t *testing.T) {
 		}
 		if g.a.casGETs.Load() != gets+1 || recordPins(o) != 1 {
 			t.Fatal("B fetched or pinned the version again")
+		}
+	})
+
+	t.Run("a Create of the asset is received as an announcement and kept as a Create", func(t *testing.T) {
+		// #1574 (§17.1, §17.8): a signed Create carrying aa:asset reaches
+		// B's dispatcher and worker, fetched once under the grant and held
+		// under its record, its type kept; never a comment or a local asset.
+		o := g.newOriginal("public")
+		g.grantWith(o, map[string]any{"allow_original": true})
+		g.waitOnB(g.assetURI(o), "live")
+		gets := g.a.casGETs.Load()
+		id, body := g.announce(o, g.assetURI(o), nil, announceOpts{typ: federation.ActivityCreate})
+		if st := g.post(body, g.aPriv); st != http.StatusAccepted {
+			t.Fatalf("B answered %d", st)
+		}
+		if got := g.inboxOnB(id); got != "processed" {
+			t.Fatalf("B's inbox row: %s", got)
+		}
+		g.recordOnB(id, "complete")
+		if g.a.casGETs.Load() != gets+1 || recordPins(o) != 1 {
+			t.Fatalf("A served %d GETs, B holds %d record pins; want 1 and 1", g.a.casGETs.Load()-gets, recordPins(o))
+		}
+		if n := g.countOnB(`SELECT count(*) FROM federation_inbox WHERE activity_uri = $1 AND activity_type = 'Create'`, id); n != 1 {
+			t.Fatal("B's inbox row is not the Create")
+		}
+		if n := g.countOnB(`SELECT count(*) FROM federation_received_asset_revisions WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'Create'`,
+			g.peerAonB, id); n != 1 {
+			t.Fatal("B's revision does not keep the type Create")
+		}
+		if g.onB(o, `SELECT count(*) FROM assets WHERE file_hash = $1`) != 0 ||
+			g.countOnB(`SELECT count(*) FROM comments WHERE activity_uri = $1`, id) != 0 {
+			t.Fatal("B made a local asset or a comment of the Create")
 		}
 	})
 

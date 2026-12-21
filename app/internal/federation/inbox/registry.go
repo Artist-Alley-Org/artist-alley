@@ -55,8 +55,13 @@ import (
 // a type added to federation.KnownActivityTypes later, is unsupported
 // by default.
 //
-// Create is applied only as a comment: CommentHandler rejects any other
-// Create with invalid_type at dispatch time.
+// Create is applied as a comment, and (#1574) as an origin's Create of
+// its own asset: a plaintext Create carrying aa:asset, which
+// federation.ValidateMembers admits only where aa:AssetVersion is applied
+// (that type's profileGated entry below: archival-1 and
+// original-transfer-1) and CommentHandler hands to the asset receiver
+// (handler_asset.go) with its type kept. Any other Create is refused
+// before a handler runs.
 //
 // Undo is applied only as an Undo of a Like (#1572): the verb is keyed
 // here, and federation.ValidateMembers answers any other Undo (of a

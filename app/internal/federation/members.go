@@ -160,7 +160,8 @@ type MemberContext struct {
 //  2. archival-1 members and gated types need the negotiated profile
 //     (ErrProfileNotNegotiated) and must match it (ErrArchivalInvalid).
 //  3. A type the receiver does not apply is ErrUnsupportedActivity;
-//     so is a Create that is not a comment, an Undo that is not of a
+//     so is a Create that is not a comment or (with its archival-1
+//     member, wherever aa:AssetVersion is applied) of an asset, an Undo that is not of a
 //     Like, and a Delete or an Update that is not of a comment or (with
 //     its archival-1 member) of an asset, or (conversation-1: an Update
 //     with aa:post, or a Delete with aa:audience and no object_type) of a
@@ -268,6 +269,23 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			allowed[MemberAudience] = true
 		}
 	case ActivityCreate:
+		if IsAssetCreate(env) {
+			// #1574, §17.1: an origin's Create of its own asset carries
+			// aa:asset, which ValidateArchivalMembers above has required
+			// archival-1 for and checked names the envelope object. It
+			// announces a version exactly as an aa:AssetVersion does, so it
+			// is applied exactly where that type is (archival-1 and
+			// original-transfer-1, the receiver's registry gate) and
+			// unsupported elsewhere. It carries none of a comment's members.
+			if !applied(ActivityAAAssetVersion) {
+				return fmt.Errorf("%w: a Create of an asset is applied only where aa:AssetVersion is", ErrUnsupportedActivity)
+			}
+			if err := checkOwnAssetObject(env); err != nil {
+				return err
+			}
+			allowed[MemberArchivalAsset] = true
+			break
+		}
 		if err := validateCommentCreate(env); err != nil {
 			return err
 		}
@@ -393,11 +411,8 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		// ValidateArchivalMembers above has required aa:asset and checked
 		// that it names the envelope object. A peer announces only its
 		// own assets: the object is on the actor's origin.
-		if env.Object == "" {
-			return fmt.Errorf("%w: aa:AssetVersion requires object", ErrInvalidMember)
-		}
-		if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
-			return fmt.Errorf("%w: aa:AssetVersion object is not on the actor's origin", ErrInvalidMember)
+		if err := checkOwnAssetObject(env); err != nil {
+			return err
 		}
 		allowed[MemberArchivalAsset] = true
 	case ActivityAAAnnotation:
@@ -502,6 +517,32 @@ func checkPriorActivityObject(env *Envelope) error {
 	if sender == "" || err != nil || env.Object == "" || originOf(env.Object) != sender ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || env.Object == env.ID {
 		return fmt.Errorf("%w: the %s object must be another activity URI on the actor's origin", ErrInvalidMember, env.Type)
+	}
+	return nil
+}
+
+// IsAssetCreate reports whether env is a Create of an asset (#1574,
+// §17.1): a Create carrying aa:asset. ValidateMembers admits it only
+// where aa:AssetVersion is applied, and the receiver hands it to the asset
+// receiver, never to the comment path. Any other Create is read as a
+// comment.
+func IsAssetCreate(env *Envelope) bool {
+	if env == nil || env.Type != ActivityCreate {
+		return false
+	}
+	_, ok := env.Extra[MemberArchivalAsset]
+	return ok
+}
+
+// checkOwnAssetObject: an asset announcement (aa:AssetVersion, or a Create
+// of an asset) names an asset of the actor's own origin as its object: a
+// peer announces only its own assets.
+func checkOwnAssetObject(env *Envelope) error {
+	if env.Object == "" {
+		return fmt.Errorf("%w: %s of an asset requires object", ErrInvalidMember, env.Type)
+	}
+	if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
+		return fmt.Errorf("%w: %s object is not on the actor's origin", ErrInvalidMember, env.Type)
 	}
 	return nil
 }

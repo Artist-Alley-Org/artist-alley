@@ -699,6 +699,76 @@ func TestReceive_QualifiedContentURI(t *testing.T) {
 	})
 }
 
+// #1574 (§17.1, §17.8): a Create of an asset (a Create carrying aa:asset) is
+// received as the same version announcement as an aa:AssetVersion, through
+// the same placement, grant, fetch and fixity, and keeps its signed type:
+// its revision is a Create. An activity id kept as one announcement type is
+// activity_conflict as the other, whether a record holds it (a delivered
+// Create) or only a revision does (a version announced again).
+func TestReceive_AssetCreate(t *testing.T) {
+	f := newFx(t)
+	ctx := context.Background()
+	a := f.newAsset(1)
+	f.grant(f.peerID, a.uri, nil)
+	as := func(e *federation.Envelope, typ federation.ActivityType) *federation.Envelope { e.Type = typ; return e }
+	revisionType := func(activity string) string {
+		t.Helper()
+		var typ string
+		if err := f.pool.QueryRow(ctx, `SELECT activity_type FROM federation_received_asset_revisions WHERE peer_id = $1 AND activity_uri = $2`,
+			f.peerID, activity).Scan(&typ); err != nil {
+			t.Fatalf("revision of %s: %v", activity, err)
+		}
+		return typ
+	}
+	c := as(f.envelope(a, a.member(f.version(a), 1, "public")), federation.ActivityCreate)
+	out, err := f.receive(c)
+	if err != nil || out.State != assetingest.StateComplete || out.Duplicate {
+		t.Fatalf("receive the Create: %+v %v", out, err)
+	}
+	if typ := revisionType(c.ID); typ != string(federation.ActivityCreate) {
+		t.Fatalf("the Create was kept as %q", typ)
+	}
+	if f.origin.getCount(a.hash[0]) != 1 || f.pins(a.hash[0], assetingest.PinSubjectType) != 1 ||
+		f.count(`SELECT count(*) FROM federation_received_asset_files WHERE received_asset_id = $1 AND state = 'verified'`, out.RecordID) != 1 {
+		t.Fatal("the Create's original was not fetched once, verified and held under its record")
+	}
+	if n := f.count(`SELECT count(*) FROM assets WHERE id = $1 OR file_hash = $2`, a.id, a.hash[0]); n != 0 {
+		t.Fatal("receiving a Create made a local asset")
+	}
+
+	t.Run("the same Create again is a duplicate", func(t *testing.T) {
+		again, err := f.receive(c)
+		if err != nil || again.RecordID != out.RecordID || !again.Duplicate || f.origin.getCount(a.hash[0]) != 1 {
+			t.Fatalf("redelivery: %+v %v", again, err)
+		}
+	})
+	t.Run("its id as an aa:AssetVersion is activity_conflict", func(t *testing.T) {
+		other := *c
+		_, err := f.receive(as(&other, federation.ActivityAAAssetVersion))
+		wantReason(t, err, assetingest.ReasonActivityConflict)
+		if st, _ := f.state(out.RecordID); st != assetingest.StateComplete || revisionType(c.ID) != string(federation.ActivityCreate) {
+			t.Fatalf("the Create's record became %s, its revision %s", st, revisionType(c.ID))
+		}
+	})
+	t.Run("the version announced again keeps that type, and its id as a Create conflicts", func(t *testing.T) {
+		v := f.envelope(a, a.member(f.version(a), 1, "public"))
+		dup, err := f.receive(v)
+		if err != nil || dup.RecordID != out.RecordID || !dup.Duplicate {
+			t.Fatalf("aa:AssetVersion of the held version: %+v %v", dup, err)
+		}
+		if typ := revisionType(v.ID); typ != string(federation.ActivityAAAssetVersion) {
+			t.Fatalf("the aa:AssetVersion was kept as %q", typ)
+		}
+		other := *v
+		_, err = f.receive(as(&other, federation.ActivityCreate))
+		wantReason(t, err, assetingest.ReasonActivityConflict)
+		if n := f.count(`SELECT count(*) FROM federation_received_assets WHERE peer_id = $1 AND origin_asset_uri = $2`, f.peerID, a.uri); n != 1 ||
+			f.origin.getCount(a.hash[0]) != 1 {
+			t.Fatalf("%d records, %d GETs", n, f.origin.getCount(a.hash[0]))
+		}
+	})
+}
+
 func TestReceive_FixityFailuresKeepNothing(t *testing.T) {
 	for _, tc := range []struct{ mode, reason string }{
 		{"tamper", casfetch.ReasonFixityMismatch},
@@ -869,11 +939,16 @@ func TestReceive_RefusedBeforeAnyRecord(t *testing.T) {
 		_, err := f.receive(f.envelope(a, m))
 		wantReason(t, err, assetingest.ReasonArchivalInvalid)
 	})
-	t.Run("not an aa:AssetVersion", func(t *testing.T) {
-		e := f.envelope(a, a.member(f.version(a), 1, "public"))
-		e.Type = federation.ActivityCreate
-		_, err := f.receive(e)
-		wantReason(t, err, assetingest.ReasonUnsupportedActivity)
+	// #1574: a Create of an asset is now an announcement too
+	// (TestReceive_AssetCreate); any other type, an asset's Update among
+	// them, is still refused before a record.
+	t.Run("not an announcement", func(t *testing.T) {
+		for _, typ := range []federation.ActivityType{federation.ActivityUpdate, federation.ActivityLike} {
+			e := f.envelope(a, a.member(f.version(a), 1, "public"))
+			e.Type = typ
+			_, err := f.receive(e)
+			wantReason(t, err, assetingest.ReasonUnsupportedActivity)
+		}
 	})
 	if records() != 0 {
 		t.Fatalf("%d records written for refused announcements", records())

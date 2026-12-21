@@ -59,6 +59,7 @@ type fakeScheduler struct {
 	mu    sync.Mutex
 	calls []string // activity ids
 	peers []uuid.UUID
+	types []federation.ActivityType // the type each announcement was handed over as
 	res   inbox.AssetScheduled
 	err   error
 }
@@ -68,6 +69,7 @@ func (s *fakeScheduler) ScheduleAsset(_ context.Context, peerID uuid.UUID, env *
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, env.ID)
 	s.peers = append(s.peers, peerID)
+	s.types = append(s.types, env.Type)
 	return s.res, s.err
 }
 
@@ -195,8 +197,8 @@ func TestDispatch_AssetVersion_SchedulesWithoutTransferring(t *testing.T) {
 		if out := dispatcher(s).DispatchRow(context.Background(), row); out != inbox.OutcomeProcessed {
 			t.Fatalf("dispatch: %v (%s)", out, reload(t, id).LastError)
 		}
-		if s.count() != 1 || s.calls[0] != id || s.peers[0] != fx.peerID {
-			t.Fatalf("scheduler calls %v peers %v", s.calls, s.peers)
+		if s.count() != 1 || s.calls[0] != id || s.peers[0] != fx.peerID || s.types[0] != federation.ActivityAAAssetVersion {
+			t.Fatalf("scheduler calls %v peers %v types %v", s.calls, s.peers, s.types)
 		}
 		if r := reload(t, id); r.Status != "processed" {
 			t.Fatalf("row %s", r.Status)
@@ -308,6 +310,155 @@ func TestDispatch_AssetVersion_SchedulesWithoutTransferring(t *testing.T) {
 			}
 		}
 		caps = assetProfiles
+	})
+}
+
+// #1574 (§17.1, §17.8): a plaintext Create of an asset, a Create carrying
+// aa:asset, through the real inbox and dispatcher. It is admitted exactly
+// where aa:AssetVersion is applied, stored with no local object reference
+// (a comment Create's object must be a local row), and handed to the asset
+// receiver as a Create, never to the comment path. A sealed one is not
+// applied: unknown_object at receipt (its clear object is not a local
+// row) and, were its plaintext to carry aa:asset, unsupported_activity at
+// dispatch with nothing scheduled.
+func (fx *fixture) assetCreateEnvelope(object string, members map[string]any) []byte {
+	fx.t.Helper()
+	if object == "" {
+		object = fx.peerURL + "/assets/" + uuid.NewString()
+	}
+	if members == nil {
+		members = assetMember(object)
+	}
+	return fx.shareEnvelope(federation.ActivityCreate, "", object, members)
+}
+
+func TestInbox_AssetCreate_ReceivedAsAnAssetAnnouncement(t *testing.T) {
+	fx := newFixture(t)
+	t.Run("admitted only where aa:AssetVersion is applied, with no local object", func(t *testing.T) {
+		for _, c := range []struct {
+			name   string
+			caps   []string
+			stored bool
+			reason federation.InboxStatus
+		}{
+			{"no profile", nil, false, federation.InboxStatusProfileNotNegotiated},
+			{"archival-1 only", []string{federation.ProfileArchival1, federation.ProfileShareLifecycle1}, true, federation.InboxStatusUnsupportedActivity},
+		} {
+			fx.withProfiles(c.caps...)
+			env := fx.assetCreateEnvelope("", nil)
+			rr := fx.postSingle(env)
+			if rr.Code != http.StatusUnprocessableEntity {
+				t.Fatalf("%s: status %d (%s), want 422", c.name, rr.Code, rr.Body.String())
+			}
+			assertReasonInBody(t, rr.Body.Bytes(), c.reason)
+			if c.stored {
+				fx.assertStoredUnsupported(activityIDOf(t, env), env)
+			} else if n := fx.countRows(activityIDOf(t, env)); n != 0 {
+				t.Fatalf("%s: %d rows stored", c.name, n)
+			}
+		}
+		fx.withProfiles(assetProfiles...)
+		env := fx.assetCreateEnvelope("", nil)
+		if rr := fx.postSingle(env); rr.Code != http.StatusAccepted {
+			t.Fatalf("status %d (%s)", rr.Code, rr.Body.String())
+		}
+		row, ok := fx.storedRow(activityIDOf(t, env))
+		if !ok || row.Status != "pending" || row.ObjectKind != nil || row.ActivityType != string(federation.ActivityCreate) {
+			t.Fatalf("stored %+v ok=%v; want a pending Create with no local object reference", row, ok)
+		}
+		if res := fx.postBatch(fx.assetCreateEnvelope("", nil)); res[0].Status != "accepted" {
+			t.Fatalf("batch: %+v", res[0])
+		}
+	})
+	t.Run("refused: a comment member beside aa:asset, another instance's asset, sealed", func(t *testing.T) {
+		fx.withProfiles(assetProfiles...)
+		own := fx.peerURL + "/assets/" + uuid.NewString()
+		withNote := assetMember(own)
+		withNote[federation.MemberObjectType] = federation.CommentObjectType
+		for _, c := range []struct {
+			name   string
+			env    []byte
+			status int
+			reason federation.InboxStatus
+		}{
+			{"object_type beside aa:asset", fx.assetCreateEnvelope(own, withNote), http.StatusBadRequest, federation.InboxStatusUnknownField},
+			{"another instance's asset", fx.assetCreateEnvelope("https://third.example/assets/"+uuid.NewString(), nil), http.StatusBadRequest, federation.InboxStatusInvalidMember},
+			{"sealed, its clear object not a local row", fx.sealedArchivalEnvelope(federation.ActivityCreate), http.StatusNotFound, federation.InboxStatusUnknownObject},
+		} {
+			if rr := fx.postSingle(c.env); rr.Code != c.status {
+				t.Fatalf("%s: status %d (%s), want %d", c.name, rr.Code, rr.Body.String(), c.status)
+			}
+			if n := fx.countRows(activityIDOf(t, c.env)); n != 0 {
+				t.Fatalf("%s: %d rows stored", c.name, n)
+			}
+			if last := fx.rejects.last(); last == nil || last.reason != c.reason {
+				t.Errorf("%s: last reject audited %+v, want %s", c.name, last, c.reason)
+			}
+		}
+	})
+
+	caps := assetProfiles
+	dispatcher := func(s inbox.AssetScheduler) *inbox.Dispatcher {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		d := inbox.NewDispatcher(inbox.DispatcherConfig{Interval: time.Hour, BatchSize: 100, MaxAttempts: 5}, fx.q,
+			func(_ context.Context, id uuid.UUID) (inbox.PeerInfo, error) {
+				return inbox.PeerInfo{ID: id, InstanceURL: fx.peerURL, Enabled: true, Connected: true, Capabilities: caps}, nil
+			}, nil, logger)
+		d.SetRegistry(inbox.BuildRegistry(d, logger))
+		d.SetLocalBaseURL(func(context.Context) string { return shareLocal })
+		d.SetAssetScheduler(s)
+		return d
+	}
+	stored := func(t *testing.T) (inbox.FederationInbox, string) {
+		t.Helper()
+		fx.withProfiles(assetProfiles...)
+		env := fx.assetCreateEnvelope("", nil)
+		if rr := fx.postSingle(env); rr.Code != http.StatusAccepted {
+			t.Fatalf("post: %d %s", rr.Code, rr.Body.String())
+		}
+		row, _ := fx.storedRow(activityIDOf(t, env))
+		return row, activityIDOf(t, env)
+	}
+	t.Run("dispatched to the asset receiver as a Create", func(t *testing.T) {
+		s := &fakeScheduler{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "pending"}}
+		row, id := stored(t)
+		if out := dispatcher(s).DispatchRow(context.Background(), row); out != inbox.OutcomeProcessed {
+			t.Fatalf("dispatch: %v", out)
+		}
+		if s.count() != 1 || s.calls[0] != id || s.peers[0] != fx.peerID || s.types[0] != federation.ActivityCreate {
+			t.Fatalf("scheduler calls %v peers %v types %v", s.calls, s.peers, s.types)
+		}
+		if r, _ := fx.storedRow(id); r.Status != "processed" {
+			t.Fatalf("row %s", r.Status)
+		}
+	})
+	t.Run("original-transfer-1 gone since receipt: unsupported, nothing scheduled", func(t *testing.T) {
+		s := &fakeScheduler{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "pending"}}
+		row, id := stored(t)
+		caps = []string{federation.ProfileArchival1}
+		defer func() { caps = assetProfiles }()
+		if out := dispatcher(s).DispatchRow(context.Background(), row); out != inbox.OutcomeRejected {
+			t.Fatalf("dispatch: %v", out)
+		}
+		if r, _ := fx.storedRow(id); r.RejectReason == nil || *r.RejectReason != string(federation.InboxStatusUnsupportedActivity) || s.count() != 0 {
+			t.Fatalf("reason %v, scheduler calls %d", r.RejectReason, s.count())
+		}
+	})
+	t.Run("a plaintext asset member from a sealed delivery is not applied", func(t *testing.T) {
+		env, err := federation.Unmarshal(fx.assetCreateEnvelope("", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &fakeScheduler{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "pending"}}
+		create := inbox.CommentHandler(dispatcher(s))
+		out, reason, _, err := create(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{WasEncrypted: true})
+		if out != inbox.OutcomeRejected || reason != federation.InboxStatusUnsupportedActivity || err == nil || s.count() != 0 {
+			t.Fatalf("sealed: %v %s %v, scheduler calls %d", out, reason, err, s.count())
+		}
+		if out, _, _, err := create(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{}); out != inbox.OutcomeProcessed || err != nil ||
+			s.count() != 1 || s.types[0] != federation.ActivityCreate {
+			t.Fatalf("the same Create in plaintext: %v %v, scheduler types %v", out, err, s.types)
+		}
 	})
 }
 

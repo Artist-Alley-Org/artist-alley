@@ -443,8 +443,15 @@ func UpdateHandler(d *Dispatcher) HandlerFn {
 // activity_uri) DO NOTHING — a retried delivery returns the
 // existing row's ID + alreadyExisted=true so we don't fire the
 // notification twice.
+//
+// A Create carrying aa:asset is not a comment: it is an origin's Create of
+// its own asset (#1574, spec v1 §17.1), handed to the asset receiver
+// (handler_asset.go) as a version announcement that keeps its type.
 func CommentHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		if federation.IsAssetCreate(env) {
+			return d.assetCreate(ctx, env, peerID, row)
+		}
 		// #1608, §16.8: a comment on a post of the sender's origin, under
 		// conversation-1, is applied to a received post, never locally.
 		if federation.IsConversationCreate(env) {

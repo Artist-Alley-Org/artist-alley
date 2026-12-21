@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // aa:AssetVersion scheduled for the asset receiver (#1574, spec v1
-// §17.1, §8.5).
+// §17.1, §8.5). A plaintext Create of an asset (a Create carrying
+// aa:asset) is the same version announcement and is scheduled the same way
+// (assetCreate), keeping its signed type.
 //
 // Reached only for a peer whose stored intersection holds archival-1
 // and original-transfer-1 (registry.go profileGated, checked at receipt
@@ -156,24 +158,53 @@ func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelo
 // AssetVersionHandler schedules one aa:AssetVersion; see the file header.
 func AssetVersionHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, _ string, _ FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
-		if d.assetScheduler == nil {
-			return OutcomeFailed, "", uuid.Nil, errors.New("inbox: no asset receiver wired for aa:AssetVersion")
-		}
-		res, err := d.assetScheduler.ScheduleAsset(ctx, peerID, env)
-		switch {
-		case res.Retryable:
-			if err == nil {
-				err = errors.New("asset receiver: retry")
-			}
-			return OutcomeFailed, "", uuid.Nil, err
-		case res.RecordID != uuid.Nil:
-			return OutcomeProcessed, "", uuid.Nil, nil
-		}
-		if err == nil {
-			err = errors.New("asset receiver: refused without a reason")
-		}
-		return OutcomeRejected, AssetRejectStatus(res.Reason), uuid.Nil, fmt.Errorf("asset receiver %s: %w", res.Reason, err)
+		return d.scheduleAsset(ctx, env, peerID)
 	}
+}
+
+// assetCreate schedules one Create of an asset (#1574, spec v1 §17.1):
+// CommentHandler's route for a Create carrying aa:asset, which
+// ValidateMembers admitted only where aa:AssetVersion is applied (archival-1
+// and original-transfer-1), with the asset on the actor's origin. It is the
+// same version announcement as an aa:AssetVersion, scheduled the same way;
+// the envelope keeps its signed type Create, which the receiver records.
+//
+// Only a plaintext one is applied. A sealed envelope has exactly one local
+// recipient (§6.6), while a received asset is held for the peer's grant
+// audience, peer-wide; and the receiver takes aa:asset only in clear (a
+// sealed aa:AssetVersion is archival_invalid at receipt). A Create of an
+// asset that arrived sealed is therefore refused unsupported_activity, and
+// nothing is scheduled.
+func (d *Dispatcher) assetCreate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if row.WasEncrypted {
+		return OutcomeRejected, federation.InboxStatusUnsupportedActivity, uuid.Nil,
+			errors.New("a Create of an asset is applied only in plaintext: a sealed one has one recipient, a received asset the peer's grant audience")
+	}
+	return d.scheduleAsset(ctx, env, peerID)
+}
+
+// scheduleAsset hands one version announcement (an aa:AssetVersion or a
+// Create of an asset) to the asset receiver: a record bound marks the row
+// processed, a refusal with no record rejects it with its §12.1 reason, a
+// transient failure leaves it for the dispatcher's retry.
+func (d *Dispatcher) scheduleAsset(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if d.assetScheduler == nil {
+		return OutcomeFailed, "", uuid.Nil, fmt.Errorf("inbox: no asset receiver wired for %s", env.Type)
+	}
+	res, err := d.assetScheduler.ScheduleAsset(ctx, peerID, env)
+	switch {
+	case res.Retryable:
+		if err == nil {
+			err = errors.New("asset receiver: retry")
+		}
+		return OutcomeFailed, "", uuid.Nil, err
+	case res.RecordID != uuid.Nil:
+		return OutcomeProcessed, "", uuid.Nil, nil
+	}
+	if err == nil {
+		err = errors.New("asset receiver: refused without a reason")
+	}
+	return OutcomeRejected, AssetRejectStatus(res.Reason), uuid.Nil, fmt.Errorf("asset receiver %s: %w", res.Reason, err)
 }
 
 // AssetRejectStatus is the §12.1 reason for an asset receiver refusal
