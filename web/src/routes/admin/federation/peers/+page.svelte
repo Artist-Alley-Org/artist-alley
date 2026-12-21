@@ -28,6 +28,7 @@
   import { site } from '$stores/site.svelte';
   import { api } from '$api/client';
   import { t } from '$stores/lang.svelte';
+  import Modal from '$lib/components/Modal.svelte';
 
   interface Peer {
     id: string;
@@ -226,12 +227,82 @@
     if (!r.error) await load();
   }
 
-  async function toggleEnabled(p: Peer): Promise<void> {
-    const r = await api.PATCH('/admin/federation/peers/{id}', {
-      params: { path: { id: p.id } },
-      body: { enabled: !p.enabled },
-    });
-    if (!r.error) await load();
+  // #73: pausing or resuming a peer goes through a confirmation with an
+  // optional note, sent in the SAME PATCH that changes `enabled`, so the
+  // server records it on the peer and in that change's
+  // federation.peer.enabled_changed audit row. A blank note sends no
+  // `notes` member, which keeps the peer's current note. Cancel sends
+  // nothing; a failure stays in the dialog with the note kept. On success
+  // the PATCH answers the updated peer (FederationPeer): that one keyed row
+  // is replaced with the server's values and the dialog closes, with no
+  // list reload, so the row's Status button stays in place for the Modal
+  // to return focus to. An answer that is not that peer with the requested
+  // state is never shown as saved.
+  let pauseFor = $state<Peer | null>(null);
+  let pauseNote = $state('');
+  let pauseBusy = $state(false);
+  let pauseError = $state<string | null>(null);
+
+  function openPauseDialog(p: Peer): void {
+    pauseFor = p;
+    pauseNote = '';
+    pauseError = null;
+    pauseBusy = false;
+  }
+
+  function closePauseDialog(): void {
+    if (pauseBusy) return;
+    pauseFor = null;
+    pauseNote = '';
+    pauseError = null;
+  }
+
+  // updatedPeer returns the PATCH answer as the row to show, only when it is
+  // the peer the request was for, in the state it asked for, with every
+  // field the row renders; otherwise null.
+  function updatedPeer(data: unknown, id: string, enabled: boolean): Peer | null {
+    if (!data || typeof data !== 'object') return null;
+    const d = data as Record<string, unknown>;
+    const strings = ['id', 'instance_url', 'display_name', 'instance_public_key', 'trust_tier', 'encryption_policy', 'status', 'notes'];
+    if (!strings.every((k) => typeof d[k] === 'string') || typeof d.enabled !== 'boolean') return null;
+    if (d.id !== id || d.enabled !== enabled) return null;
+    return d as unknown as Peer;
+  }
+
+  async function confirmPause(): Promise<void> {
+    if (!pauseFor || pauseBusy) return;
+    const p = pauseFor;
+    pauseBusy = true;
+    pauseError = null;
+    const body: { enabled: boolean; notes?: string } = { enabled: !p.enabled };
+    const note = pauseNote.trim();
+    if (note) body.notes = note;
+    try {
+      const r = await api.PATCH('/admin/federation/peers/{id}', {
+        params: { path: { id: p.id } },
+        body,
+      });
+      if (r.error) {
+        const detail = (r.error as { error?: string } | undefined)?.error ?? t('common.error_generic');
+        pauseError = `${t('admin.federation.pause_error')} ${detail}`;
+        return;
+      }
+      const updated = updatedPeer(r.data, p.id, body.enabled);
+      if (!updated) {
+        // The request may or may not have been applied: say only that
+        // something went wrong, keep the dialog and the note, and leave
+        // the row as it was.
+        pauseError = t('common.error_generic');
+        return;
+      }
+      peers = peers.map((x) => (x.id === updated.id ? updated : x));
+      pauseFor = null;
+      pauseNote = '';
+    } catch {
+      pauseError = t('common.error_generic');
+    } finally {
+      pauseBusy = false;
+    }
   }
 
   // #1574, spec v1 §16.2: negotiate a connected peer's capabilities
@@ -645,7 +716,10 @@
                 class={p.enabled
                   ? 'rounded bg-accent-container px-2 py-0.5 text-xs text-on-accent-container'
                   : 'rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted'}
-                onclick={() => toggleEnabled(p)}
+                data-testid="peer-enabled"
+                aria-haspopup="dialog"
+                title={p.enabled ? t('admin.federation.pause_action_help') : t('admin.federation.resume_action_help')}
+                onclick={() => openPauseDialog(p)}
               >{p.enabled ? t('admin.federation.enabled_yes') : t('admin.federation.enabled_no')}</button>
             </td>
             <td class="px-3 py-2">
@@ -843,3 +917,60 @@
     </div>
   </div>
 {/if}
+
+<!-- #73: pause or resume one peer, with an optional note recorded by the
+     same PATCH (see confirmPause). The shared Modal handles focus,
+     Escape and the backdrop. -->
+<Modal
+  title={pauseFor
+    ? t(pauseFor.enabled ? 'admin.federation.pause_title' : 'admin.federation.resume_title', { name: pauseFor.display_name })
+    : ''}
+  open={pauseFor !== null}
+  onclose={closePauseDialog}
+>
+  {#if pauseFor}
+    <form
+      id="peer-pause-form"
+      class="space-y-3 text-sm"
+      data-testid="peer-pause-dialog"
+      onsubmit={(e) => { e.preventDefault(); void confirmPause(); }}
+    >
+      <p class="text-fg">
+        {t(pauseFor.enabled ? 'admin.federation.pause_intro' : 'admin.federation.resume_intro', { name: pauseFor.display_name })}
+      </p>
+      <p class="font-mono text-xs text-fg-muted">{pauseFor.instance_url}</p>
+      <label class="block">
+        <span class="mb-1 block text-xs font-medium text-fg-muted">{t('admin.federation.pause_note_label')}</span>
+        <textarea
+          bind:value={pauseNote}
+          rows="3"
+          data-testid="peer-pause-note"
+          disabled={pauseBusy}
+          placeholder={t('common.optional_note_placeholder')}
+          class="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+        ></textarea>
+        <span class="mt-1 block text-xs text-fg-muted">{t('admin.federation.pause_note_help')}</span>
+      </label>
+      {#if pauseError}
+        <p role="alert" data-testid="peer-pause-error" class="rounded border border-danger/40 bg-danger/10 px-2 py-1 text-xs text-danger">
+          {pauseError}
+        </p>
+      {/if}
+    </form>
+  {/if}
+  {#snippet footer()}
+    <button
+      type="button"
+      class="rounded border border-border px-4 py-2 text-sm hover:bg-bg-soft disabled:opacity-50"
+      disabled={pauseBusy}
+      onclick={closePauseDialog}
+    >{t('common.cancel')}</button>
+    <button
+      type="submit"
+      form="peer-pause-form"
+      data-testid="peer-pause-confirm"
+      class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent/90 disabled:opacity-50"
+      disabled={pauseBusy}
+    >{pauseBusy ? t('common.saving') : pauseFor?.enabled ? t('common.pause') : t('common.resume')}</button>
+  {/snippet}
+</Modal>

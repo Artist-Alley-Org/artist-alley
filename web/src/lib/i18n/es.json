@@ -457,7 +457,16 @@
         "forecast_unavailable": "La preparación para la entrega no está disponible para esta cuenta.",
         "forecast_error": "No se pudo comprobar la preparación para la entrega: {error}",
         "forecast_note": "Es una instantánea de la preparación actual, no una promesa. Comprueba que tu clave de cifrado consta aquí, no que vaya a funcionar. Si se envía se decide al enviarlo, la lista de abajo muestra lo que ocurrió realmente, e incluso un permiso entregado no indica que el par lo haya aplicado. Puedes conceder el permiso en cualquier caso."
-      }
+      },
+      "pause_action_help": "Pausar este par, con una nota opcional para el registro de auditoría",
+      "resume_action_help": "Reanudar este par, con una nota opcional para el registro de auditoría",
+      "pause_title": "¿Pausar {name}?",
+      "resume_title": "¿Reanudar {name}?",
+      "pause_intro": "Mientras {name} está en pausa, esta instancia rechaza sus solicitudes y marca como fallidas las entregas en cola para él en su siguiente intento. Las entregas fallidas no se vuelven a enviar al reanudar.",
+      "resume_intro": "El tráfico con {name} vuelve a estar permitido. Las entregas que ya fallaron siguen fallidas hasta que las reintentes en la página de la bandeja de salida.",
+      "pause_note_label": "Nota (opcional)",
+      "pause_note_help": "Se guarda como la nota de este par, y sus primeros 500 caracteres se registran con este cambio en el registro de auditoría. Déjala en blanco para conservar la nota actual.",
+      "pause_error": "No se guardó."
     }
   },
   "collection_fields": {

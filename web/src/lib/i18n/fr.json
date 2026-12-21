@@ -274,7 +274,16 @@
         "forecast_unavailable": "La préparation de la livraison n'est pas disponible pour ce compte.",
         "forecast_error": "Impossible de vérifier la préparation de la livraison : {error}",
         "forecast_note": "C'est un instantané de la préparation actuelle, pas une promesse. Il vérifie que votre clé de chiffrement est enregistrée ici, pas qu'elle fonctionnera. L'envoi est décidé au moment de l'envoi, la liste ci-dessous montre ce qui s'est réellement passé, et même un partage livré ne montre pas que le pair l'a appliqué. Vous pouvez accorder le partage dans tous les cas."
-      }
+      },
+      "pause_action_help": "Mettre ce pair en pause, avec une note facultative pour le journal d'audit",
+      "resume_action_help": "Reprendre ce pair, avec une note facultative pour le journal d'audit",
+      "pause_title": "Mettre {name} en pause ?",
+      "resume_title": "Reprendre {name} ?",
+      "pause_intro": "Tant que {name} est en pause, cette instance refuse ses requêtes et marque en échec les livraisons en attente pour lui à leur prochaine tentative. Les livraisons en échec ne sont pas renvoyées à la reprise.",
+      "resume_intro": "Le trafic avec {name} est de nouveau autorisé. Les livraisons déjà en échec le restent jusqu'à ce que vous les relanciez depuis la page de la boîte d'envoi.",
+      "pause_note_label": "Note (facultative)",
+      "pause_note_help": "Enregistrée comme note de ce pair ; ses 500 premiers caractères sont consignés avec ce changement dans le journal d'audit. Laissez-la vide pour conserver la note actuelle.",
+      "pause_error": "Non enregistré."
     }
   },
   "collection_fields": {

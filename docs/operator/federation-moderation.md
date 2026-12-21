@@ -13,7 +13,7 @@ instance's `/api/v1` base.
 
 | Task | Admin UI | API |
 |---|---|---|
-| Pause or resume a peer | Admin, Federation, Peers: the Enabled toggle | `PATCH /admin/federation/peers/{id}` |
+| Pause or resume a peer, with an optional note | Admin, Federation, Peers: the peer's Status button (enabled or disabled), then Pause or Resume | `PATCH /admin/federation/peers/{id}` |
 | Cancel a peer's queued deliveries | not in the UI | `POST /admin/federation/peers/{id}/cancel-pending` |
 | Defederate a peer | Admin, Federation, Peers | `GET /admin/federation/peers/{id}/defederation-preview`, then `DELETE /admin/federation/peers/{id}` |
 | Inspect deliveries to peers | Admin, Federation, Outbox | `GET /admin/federation/outbox` |
@@ -31,9 +31,27 @@ PATCH /api/v1/admin/federation/peers/{id}
 {"enabled": false, "notes": "why it was paused"}
 ```
 
-The Enabled toggle on the Peers page sends only the flag. To keep a
-reason with the change, send `notes` in the same request through the
-API.
+On the Peers page, the Status column shows each peer as enabled or
+disabled. Select it to open a confirmation for that peer:
+
+1. Read which peer it names and what pausing or resuming does.
+2. Optionally type a note, such as why you are pausing the peer.
+3. Select Pause or Resume. Cancel changes nothing.
+
+The page sends one `PATCH` with the new `enabled` value and, when you
+typed a note, `notes` in the same request. The note replaces the
+peer's note (shown under its name) and is recorded in the audit row of
+this change. With no note, `notes` is not sent and the peer's current
+note stays as it was. If the request fails, the dialog stays open with
+your note and shows the error, and the row is unchanged; select Pause or
+Resume again to retry. The row shows the new state once the list
+reloads.
+
+To see who paused a peer and why, open Admin, Audit and filter on the
+event type `federation.peer.enabled_changed` (see
+[Audit log](#audit-log)). The peer's current note on the Peers page is
+only the latest one: a later note, or a notes-only edit through the
+API, replaces it there but never changes an earlier audit row.
 
 While a peer is paused:
 
@@ -246,6 +264,10 @@ This runbook describes the code and tests at the time of writing:
   `TestDelivery_Batch_RejectedReasonKeptOnlyWhenRecognized`.
 - `app/internal/federation/inbox/registry.go`: the applied activity
   types.
+- `web/src/routes/admin/federation/peers/+page.svelte`: the pause and
+  resume confirmation with its optional note;
+  `peers-moderation.test.ts`: the request it sends, Cancel and a failed
+  request.
 - `app/internal/federation/twostack/moderation_gate_test.go`:
   `TestTwoStack_ModerationPauseWithQueuedWorkAndRecovery`. Two
   instances pause each other while a share is queued, check the
