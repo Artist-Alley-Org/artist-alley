@@ -4,7 +4,10 @@
 // aa:AssetVersion scheduled for the asset receiver (#1574, spec v1
 // §17.1, §8.5). A plaintext Create of an asset (a Create carrying
 // aa:asset) is the same version announcement and is scheduled the same way
-// (assetCreate), keeping its signed type.
+// (assetCreate), keeping its signed type. A Create of an asset, an asset
+// Update or an asset withdrawal that arrived sealed to one recipient is
+// refused unsupported_activity without calling the peer-wide receiver
+// (refuseSealedAsset).
 //
 // Reached only for a peer whose stored intersection holds archival-1
 // and original-transfer-1 (registry.go profileGated, checked at receipt
@@ -103,11 +106,27 @@ func isAssetFlagUpdate(env *federation.Envelope) bool {
 	return ok
 }
 
+// refuseSealedAsset answers an asset announcement or mutation (a Create of
+// an asset, an Update carrying aa:asset, a Delete carrying aa:tombstone)
+// whose row arrived sealed, as the dispatcher marks a delivery it opened
+// (row.WasEncrypted). A sealed envelope has exactly one local recipient
+// (§6.6), while a received asset is held for the peer's grant audience,
+// peer-wide, so the peer-wide receiver is never called for it: the row is
+// rejected unsupported_activity. The message names only the activity.
+func refuseSealedAsset(what string) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	return OutcomeRejected, federation.InboxStatusUnsupportedActivity, uuid.Nil,
+		fmt.Errorf("%s is applied only in plaintext: a sealed one has one recipient, a received asset the peer's grant audience", what)
+}
+
 // assetFlagUpdate applies one asset Update, as assetWithdrawal does a
 // withdrawal: a revision kept (or already kept) marks the row processed, a
 // refusal rejects it with its §12.1 reason, a transient failure leaves it
-// for the dispatcher's retry.
-func (d *Dispatcher) assetFlagUpdate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+// for the dispatcher's retry. One that arrived sealed is refused
+// (refuseSealedAsset) before the receiver is asked.
+func (d *Dispatcher) assetFlagUpdate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if row.WasEncrypted {
+		return refuseSealedAsset("an Update of an asset")
+	}
 	if d.assetFlagUpdater == nil {
 		return OutcomeFailed, "", uuid.Nil, errors.New("inbox: no asset receiver wired for an asset Update")
 	}
@@ -137,8 +156,12 @@ func isAssetWithdrawal(env *federation.Envelope) bool {
 // assetWithdrawal applies one asset Delete. A tombstone kept (with or
 // without a record to withdraw, or already kept) marks the row processed;
 // a refusal with nothing kept rejects it with its §12.1 reason; a
-// transient failure leaves it for the dispatcher's retry.
-func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+// transient failure leaves it for the dispatcher's retry. One that arrived
+// sealed is refused (refuseSealedAsset) before the receiver is asked.
+func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if row.WasEncrypted {
+		return refuseSealedAsset("a withdrawal of an asset")
+	}
 	if d.assetWithdrawer == nil {
 		return OutcomeFailed, "", uuid.Nil, errors.New("inbox: no asset receiver wired for an asset Delete")
 	}
@@ -177,8 +200,7 @@ func AssetVersionHandler(d *Dispatcher) HandlerFn {
 // nothing is scheduled.
 func (d *Dispatcher) assetCreate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	if row.WasEncrypted {
-		return OutcomeRejected, federation.InboxStatusUnsupportedActivity, uuid.Nil,
-			errors.New("a Create of an asset is applied only in plaintext: a sealed one has one recipient, a received asset the peer's grant audience")
+		return refuseSealedAsset("a Create of an asset")
 	}
 	return d.scheduleAsset(ctx, env, peerID)
 }

@@ -619,6 +619,26 @@ func TestDispatch_AssetWithdrawal_GoesToTheAssetReceiver(t *testing.T) {
 			t.Fatalf("row %s attempts %d", r.Status, r.DispatchAttempts)
 		}
 	})
+	// As for an asset Update: a withdrawal the dispatcher opened as sealed
+	// is refused and never reaches the peer-wide receiver; in plaintext it
+	// is still applied.
+	t.Run("one opened as sealed is refused, the receiver never asked", func(t *testing.T) {
+		o := fx.peerURL + "/assets/" + uuid.NewString()
+		env, err := federation.Unmarshal(fx.shareEnvelope(federation.ActivityDelete, "", o, tombstoneMember(o)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := &fakeWithdrawer{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "withdrawn"}}
+		del := inbox.DeleteHandler(dispatcher(w))
+		out, reason, _, err := del(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{WasEncrypted: true})
+		if out != inbox.OutcomeRejected || reason != federation.InboxStatusUnsupportedActivity || w.count() != 0 || err == nil ||
+			err.Error() != "a withdrawal of an asset is applied only in plaintext: a sealed one has one recipient, a received asset the peer's grant audience" {
+			t.Fatalf("sealed: %v %s %v, receiver calls %d", out, reason, err, w.count())
+		}
+		if out, _, _, err := del(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{}); out != inbox.OutcomeProcessed || err != nil || w.count() != 1 {
+			t.Fatalf("the same withdrawal in plaintext: %v %v, receiver calls %d", out, err, w.count())
+		}
+	})
 	t.Run("an unwired receiver fails, never processed", func(t *testing.T) {
 		row, id := stored(t)
 		if out := dispatcher(nil).DispatchRow(context.Background(), row); out != inbox.OutcomeFailed {
@@ -764,6 +784,27 @@ func TestDispatch_AssetFlagUpdate_GoesToTheAssetReceiver(t *testing.T) {
 		}
 		if r := reload(t, id); r.Status != "pending" || r.DispatchAttempts != 1 {
 			t.Fatalf("row %s attempts %d", r.Status, r.DispatchAttempts)
+		}
+	})
+	// A delivery the dispatcher opened as sealed (its verified marker,
+	// row.WasEncrypted) has one recipient, while the received asset is
+	// peer-wide: the Update is refused and never reaches the receiver. The
+	// same envelope in plaintext is still applied.
+	t.Run("one opened as sealed is refused, the receiver never asked", func(t *testing.T) {
+		o := fx.peerURL + "/assets/" + uuid.NewString()
+		env, err := federation.Unmarshal(fx.shareEnvelope(federation.ActivityUpdate, "", o, assetMember(o)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u := &fakeFlagUpdater{}
+		update := inbox.UpdateHandler(dispatcher(u))
+		out, reason, _, err := update(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{WasEncrypted: true})
+		if out != inbox.OutcomeRejected || reason != federation.InboxStatusUnsupportedActivity || u.count() != 0 || err == nil ||
+			err.Error() != "an Update of an asset is applied only in plaintext: a sealed one has one recipient, a received asset the peer's grant audience" {
+			t.Fatalf("sealed: %v %s %v, receiver calls %d", out, reason, err, u.count())
+		}
+		if out, _, _, err := update(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{}); out != inbox.OutcomeProcessed || err != nil || u.count() != 1 {
+			t.Fatalf("the same Update in plaintext: %v %v, receiver calls %d", out, err, u.count())
 		}
 	})
 	t.Run("an unwired receiver fails, never processed", func(t *testing.T) {

@@ -339,14 +339,16 @@ func UndoHandler(d *Dispatcher) HandlerFn {
 //
 // A Delete carrying aa:tombstone is not a comment's: it is an origin's
 // withdrawal of an asset (#1575, spec v1 §17.3), handed to the asset
-// receiver (handler_asset.go). A Delete carrying aa:audience is a
+// receiver (handler_asset.go) only when it arrived in plaintext: a sealed
+// one has one recipient and the received asset is peer-wide, so it is
+// refused unsupported_activity. A Delete carrying aa:audience is a
 // conversation-1 retraction (#1608, spec v1 §16.8), handed to the
 // conversation receiver: of a comment with object_type "Note", of the
 // post with none.
 func DeleteHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 		if isAssetWithdrawal(env) {
-			return d.assetWithdrawal(ctx, env, peerID)
+			return d.assetWithdrawal(ctx, env, peerID, row)
 		}
 		// #1608, §16.8: the retraction of a conversation comment, applied
 		// to that comment's grant association only, never locally.
@@ -385,8 +387,11 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 // and a valid content, checked at receipt and again after decryption;
 // every other Update is unsupported_activity and never reaches this
 // handler, except an Update carrying aa:asset: an origin's Update of its
-// asset's flags (#1575, spec v1 §17.2.8), handed to the asset receiver
-// (handler_asset.go), and an Update carrying aa:post: a revision of a
+// asset's flags (#1575, spec v1 §17.2.8, with aa:metadata under
+// asset-metadata-1), handed to the asset receiver (handler_asset.go) only
+// when it arrived in plaintext (a sealed one is refused
+// unsupported_activity, as for an asset withdrawal), and an Update
+// carrying aa:post: a revision of a
 // post under conversation-1 (#1608, spec v1 §16.8), handed to the
 // conversation receiver.
 //
@@ -400,7 +405,7 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 func UpdateHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 		if isAssetFlagUpdate(env) {
-			return d.assetFlagUpdate(ctx, env, peerID)
+			return d.assetFlagUpdate(ctx, env, peerID, row)
 		}
 		// #1608, §16.8: the edit of a conversation comment, or a revision
 		// of a post, applied to its grant association only, never locally.
