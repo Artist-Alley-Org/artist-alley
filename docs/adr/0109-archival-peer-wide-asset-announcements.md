@@ -147,13 +147,16 @@ contract refuses such announcements.
 
 `peer.KnownCapabilities` holds neither `archival-1` nor
 `original-transfer-1`, and `asset-metadata-1` and `derived-transfer-1`
-are each gated separately and not advertised. The sender already emits
-only peer-wide, unsealed announcements in the second addressing form,
-and a sealed `Update` or `Delete` is already refused. Two code alignments
-remain, listed in v1 *Implementation status* S1: the reason given to a
-sealed `aa:AssetVersion`, and a receiver check of the addressing forms.
-Advertising the tokens needs that alignment and an ordinary pairing that
-negotiates them without test-only advertisement.
+are each gated separately and not advertised. The sender emits only
+peer-wide, unsealed announcements in the second addressing form. In the
+private review candidate, which no release contains, the receiver now
+enforces the rule (v1 *Implementation status* S1): a sealed
+`aa:AssetVersion` is refused `unsupported_activity` at receipt on its
+type without being opened, the addressing forms are checked by the shared
+member validation at receipt and again before dispatch, and a row opened
+as sealed is refused before the asset receiver is asked. Advertising the
+tokens still needs an ordinary pairing that negotiates them without
+test-only advertisement.
 
 ## Peer-facing expectation
 

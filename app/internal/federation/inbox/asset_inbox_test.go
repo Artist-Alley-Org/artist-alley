@@ -311,6 +311,46 @@ func TestDispatch_AssetVersion_SchedulesWithoutTransferring(t *testing.T) {
 		}
 		caps = assetProfiles
 	})
+	// §17.9.2 (#1574): a stored row is validated again at dispatch, so one
+	// whose stored envelope is addressed to an actor (a row kept before the
+	// rule; here its stored envelope rewritten) is rejected
+	// unsupported_activity before the receiver is asked.
+	t.Run("a stored row addressed to an actor is rejected before the receiver", func(t *testing.T) {
+		s := &fakeScheduler{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "pending"}}
+		row, id := stored(t)
+		if _, err := fx.pool.Exec(context.Background(),
+			`UPDATE federation_inbox SET envelope_json = jsonb_set(envelope_json, '{to}', $2::jsonb) WHERE activity_uri = $1`,
+			id, `["`+shareLocal+`/users/bob"]`); err != nil {
+			t.Fatal(err)
+		}
+		row = reload(t, id)
+		if out := dispatcher(s).DispatchRow(context.Background(), row); out != inbox.OutcomeRejected {
+			t.Fatalf("dispatch: %v", out)
+		}
+		if r := reload(t, id); r.Status != "rejected" || r.RejectReason == nil ||
+			*r.RejectReason != string(federation.InboxStatusUnsupportedActivity) || s.count() != 0 {
+			t.Fatalf("row %s %v, scheduler calls %d", r.Status, r.RejectReason, s.count())
+		}
+	})
+	// A row the dispatcher opened as sealed (one stored before the receipt
+	// rule, or otherwise resumed) is refused by the handler, as an asset
+	// Update and a withdrawal are: the receiver is never asked. The same
+	// envelope in plaintext is scheduled.
+	t.Run("one opened as sealed is refused, the receiver never asked", func(t *testing.T) {
+		env, err := federation.Unmarshal(fx.assetEnvelope("", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &fakeScheduler{res: inbox.AssetScheduled{RecordID: uuid.New(), State: "pending"}}
+		version := inbox.AssetVersionHandler(dispatcher(s))
+		out, reason, _, err := version(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{WasEncrypted: true})
+		if out != inbox.OutcomeRejected || reason != federation.InboxStatusUnsupportedActivity || err == nil || s.count() != 0 {
+			t.Fatalf("sealed: %v %s %v, scheduler calls %d", out, reason, err, s.count())
+		}
+		if out, _, _, err := version(context.Background(), env, fx.peerID, fx.peerURL, inbox.FederationInbox{}); out != inbox.OutcomeProcessed || err != nil || s.count() != 1 {
+			t.Fatalf("the same aa:AssetVersion in plaintext: %v %v, scheduler calls %d", out, err, s.count())
+		}
+	})
 }
 
 // #1574 (§17.1, §17.8): a plaintext Create of an asset, a Create carrying
@@ -885,4 +925,81 @@ func TestInbox_ArchivalOnlyTypes_RefusedWithoutArchival1(t *testing.T) {
 		t.Fatalf("Follow: %d (%s)", rr.Code, rr.Body.String())
 	}
 	fx.assertStoredUnsupported(activityIDOf(t, follow), follow)
+}
+
+// #1574 (§17.9, erratum E8) through the real inbox, on the single and the
+// batch path, for a representative asset-state announcement (the address
+// forms and the other classified shapes are covered by the federation
+// package's TestValidateMembers_AssetStateAddressing). Addressed to this
+// instance alone it is accepted; addressed to an actor it is refused at
+// receipt, 422 unsupported_activity, the envelope kept as a rejected row
+// that is never dispatched. A kept record is still answered as a replay, and
+// a sealed aa:AssetVersion is refused on its type without being opened.
+func TestInbox_AssetStateAnnouncements_PeerScopedAddressing(t *testing.T) {
+	fx := newFixture(t)
+	fx.withProfiles(assetProfiles...)
+	version := func(addressing map[string]any) []byte {
+		o := fx.peerURL + "/assets/" + uuid.NewString()
+		return fx.shareEnvelope(federation.ActivityAAAssetVersion, "", o, withAddressing(assetMember(o), addressing))
+	}
+	toInstance := map[string]any{"to": []string{shareLocal}}
+	toActor := map[string]any{"to": []string{shareLocal + "/users/bob"}}
+
+	t.Run("addressed to this instance: accepted, single and batch", func(t *testing.T) {
+		env := version(toInstance)
+		if rr := fx.postSingle(env); rr.Code != http.StatusAccepted {
+			t.Fatalf("status %d (%s), want 202", rr.Code, rr.Body.String())
+		}
+		if row, ok := fx.storedRow(activityIDOf(t, env)); !ok || row.Status != "pending" {
+			t.Fatalf("stored %+v ok=%v, want pending", row, ok)
+		}
+		if res := fx.postBatch(version(toInstance)); res[0].Status != "accepted" {
+			t.Fatalf("batch: %+v", res[0])
+		}
+	})
+	t.Run("addressed to an actor: refused, single and batch, the row kept rejected", func(t *testing.T) {
+		single := version(toActor)
+		rr := fx.postSingle(single)
+		if rr.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status %d (%s), want 422", rr.Code, rr.Body.String())
+		}
+		assertReasonInBody(t, rr.Body.Bytes(), federation.InboxStatusUnsupportedActivity)
+		fx.assertStoredUnsupported(activityIDOf(t, single), single)
+		batched := version(toActor)
+		if res := fx.postBatch(batched); res[0].Status != "rejected" || res[0].Reason != string(federation.InboxStatusUnsupportedActivity) {
+			t.Fatalf("batch: %+v, want rejected unsupported_activity", res[0])
+		}
+		fx.assertStoredUnsupported(activityIDOf(t, batched), batched)
+	})
+	t.Run("a kept record is answered as a replay", func(t *testing.T) {
+		env := version(toInstance)
+		if rr := fx.postSingle(env); rr.Code != http.StatusAccepted {
+			t.Fatalf("first: %d", rr.Code)
+		}
+		if rr := fx.postSingle(env); rr.Code != http.StatusOK || fx.countRows(activityIDOf(t, env)) != 1 {
+			t.Fatalf("redelivery: %d, rows %d", rr.Code, fx.countRows(activityIDOf(t, env)))
+		}
+	})
+	t.Run("a sealed aa:AssetVersion is refused on its type, not opened", func(t *testing.T) {
+		single := fx.sealedArchivalEnvelope(federation.ActivityAAAssetVersion)
+		rr := fx.postSingle(single)
+		if rr.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("status %d (%s), want 422", rr.Code, rr.Body.String())
+		}
+		assertReasonInBody(t, rr.Body.Bytes(), federation.InboxStatusUnsupportedActivity)
+		fx.assertStoredUnsupported(activityIDOf(t, single), single)
+		batched := fx.sealedArchivalEnvelope(federation.ActivityAAAssetVersion)
+		if res := fx.postBatch(batched); res[0].Status != "rejected" || res[0].Reason != string(federation.InboxStatusUnsupportedActivity) {
+			t.Fatalf("batch: %+v", res[0])
+		}
+		fx.assertStoredUnsupported(activityIDOf(t, batched), batched)
+	})
+}
+
+// withAddressing merges addressing (to, cc) into an envelope's members.
+func withAddressing(members, addressing map[string]any) map[string]any {
+	for k, v := range addressing {
+		members[k] = v
+	}
+	return members
 }

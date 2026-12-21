@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -174,6 +175,12 @@ type MemberContext struct {
 //     snapshot (ErrMetadataInvalid). Steps 2, 3 and 5 still apply after.
 //  5. Every member must be defined for the type (ErrUnknownField) and
 //     well formed (ErrInvalidMember).
+//  6. An asset-state announcement (isAssetStateAnnouncement, §17.9) is
+//     never sealed and is addressed peer-scoped: a sealed aa:AssetVersion is
+//     ErrUnsupportedActivity on what is in clear (its object a canonical
+//     §8.2 asset URI on the actor's origin), and a plaintext one in any
+//     addressing form checkPeerScopedAddressing refuses is
+//     ErrUnsupportedActivity after every check above.
 func ValidateMembers(env *Envelope, mc MemberContext) error {
 	negotiated := mc.Negotiated != nil && mc.Negotiated(ProfileArchival1)
 	applied := func(t ActivityType) bool { return mc.Applied != nil && mc.Applied(t) }
@@ -215,6 +222,27 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
 			}
 			return checkAnnotationObject(env, mc.LocalOrigin)
+		}
+		// §17.9.3 (#1574, erratum E8): an aa:AssetVersion is an asset-state
+		// announcement by its type alone, and an asset-state announcement is
+		// peer-scoped and never sealed. One sealed whole is decided on what is
+		// in clear (the structure and the profile above, the applied type and
+		// the outer identity: a canonical §8.2 asset URI on the actor's
+		// origin, or invalid_member) and then refused unsupported_activity at
+		// receipt. It is not opened, and its aa:asset is required neither in
+		// clear nor inside the ciphertext. The plaintext check of an asset
+		// object (checkOwnAssetObject) is unchanged.
+		if env.Type == ActivityAAAssetVersion && len(env.Extra) == 0 {
+			if !applied(env.Type) {
+				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+			}
+			if err := checkOwnAssetObject(env); err != nil {
+				return err
+			}
+			if !conversationURI(env.Object, originOf(env.Actor), assetPathRE) {
+				return fmt.Errorf("%w: a sealed aa:AssetVersion's object is not an asset URI (§8.2) on the actor's origin", ErrInvalidMember)
+			}
+			return fmt.Errorf("%w: a sealed aa:AssetVersion is not applied: an asset-state announcement is peer-scoped and never sealed (§17.9)", ErrUnsupportedActivity)
 		}
 		if err := ValidateArchivalMembers(env, negotiated); err != nil {
 			return err
@@ -456,7 +484,52 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 	}
+	// §17.9.2 (#1574, erratum E8): an asset-state announcement is addressed
+	// to this receiving peer as a whole. Checked last, after every member is
+	// validated, so a malformed or unnegotiated one keeps its own reason.
+	if isAssetStateAnnouncement(env) {
+		if err := checkPeerScopedAddressing(env, mc.LocalOrigin); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// assetPathRE is the path of a §8.2 asset object URI: /assets/ and a
+// canonical lower-case UUID, the grammar postPathRE gives a post.
+var assetPathRE = regexp.MustCompile(`^/assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// isAssetStateAnnouncement reports whether env is one of the asset-state
+// announcements of §17.9.1: an aa:AssetVersion, a Create or an Update
+// carrying aa:asset (an Update possibly with aa:metadata as well), or a
+// Delete carrying aa:tombstone.
+func isAssetStateAnnouncement(env *Envelope) bool {
+	switch env.Type {
+	case ActivityAAAssetVersion:
+		return true
+	case ActivityCreate, ActivityUpdate:
+		_, ok := env.Extra[MemberArchivalAsset]
+		return ok
+	case ActivityDelete:
+		_, ok := env.Extra[MemberArchivalTombstone]
+		return ok
+	}
+	return false
+}
+
+// checkPeerScopedAddressing accepts exactly the two peer-scoped addressing
+// forms of §17.9.2: to and cc both omitted or empty, or to holding exactly
+// one entry equal to localOrigin (this receiver's canonical origin) with cc
+// omitted or empty. The entry is compared as received: nothing is
+// normalised, so a path, a trailing slash or another case is not this
+// origin. With localOrigin unknown ("") only the first form is accepted.
+// Any other addressing (an actor, another instance, a second entry, an
+// entry in cc) is ErrUnsupportedActivity.
+func checkPeerScopedAddressing(env *Envelope, localOrigin string) error {
+	if len(env.CC) == 0 && (len(env.To) == 0 || (len(env.To) == 1 && localOrigin != "" && env.To[0] == localOrigin)) {
+		return nil
+	}
+	return fmt.Errorf("%w: an asset-state announcement is addressed to the receiving peer only: no to or cc, or this instance's URL alone in to (§17.9.2)", ErrUnsupportedActivity)
 }
 
 // validateCommentCreate: the only Create v1 applies is a comment,

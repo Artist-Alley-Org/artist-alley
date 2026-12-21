@@ -794,13 +794,6 @@ func TestValidateMembers_Provenance(t *testing.T) {
 	if got := memberReason(federation.ValidateMembers(opened, memberCtx(both, applied))); got != string(federation.InboxStatusUnknownField) {
 		t.Errorf("opened plaintext with an extra member: %q, want unknown_field", got)
 	}
-	// Unrelated verbs keep their sealed admission: a sealed aa:AssetVersion
-	// is still refused for its missing member (no change here).
-	av := &federation.Envelope{Type: federation.ActivityAAAssetVersion, Actor: "https://studio-a.example/users/alice",
-		Object: "https://studio-a.example/assets/x", Extra: map[string]json.RawMessage{}, Encryption: &federation.EncryptionBlock{}}
-	if got := memberReason(federation.ValidateMembers(av, memberCtx(both, []string{string(federation.ActivityAAAssetVersion)}))); got != string(federation.InboxStatusArchivalInvalid) {
-		t.Errorf("sealed aa:AssetVersion: %q, want archival_invalid (unchanged)", got)
-	}
 }
 
 // #1577: an aa:Provenance of an asset is federated, sent only with

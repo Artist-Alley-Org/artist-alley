@@ -4,10 +4,13 @@
 // aa:AssetVersion scheduled for the asset receiver (#1574, spec v1
 // §17.1, §8.5). A plaintext Create of an asset (a Create carrying
 // aa:asset) is the same version announcement and is scheduled the same way
-// (assetCreate), keeping its signed type. A Create of an asset, an asset
-// Update or an asset withdrawal that arrived sealed to one recipient is
-// refused unsupported_activity without calling the peer-wide receiver
-// (refuseSealedAsset).
+// (assetCreate), keeping its signed type. An aa:AssetVersion, a Create of
+// an asset, an asset Update or an asset withdrawal whose row the dispatcher
+// opened as sealed to one recipient is refused unsupported_activity
+// without calling the peer-wide receiver (refuseSealedAsset). Whether an
+// asset-state announcement is addressed peer-scoped (§17.9.2) is decided
+// by federation.ValidateMembers at receipt and again at dispatch, before
+// any handler runs.
 //
 // Reached only for a peer whose stored intersection holds archival-1
 // and original-transfer-1 (registry.go profileGated, checked at receipt
@@ -106,8 +109,9 @@ func isAssetFlagUpdate(env *federation.Envelope) bool {
 	return ok
 }
 
-// refuseSealedAsset answers an asset announcement or mutation (a Create of
-// an asset, an Update carrying aa:asset, a Delete carrying aa:tombstone)
+// refuseSealedAsset answers an asset announcement or mutation (an
+// aa:AssetVersion, a Create of an asset, an Update carrying aa:asset, a
+// Delete carrying aa:tombstone)
 // whose row arrived sealed, as the dispatcher marks a delivery it opened
 // (row.WasEncrypted). A sealed envelope has exactly one local recipient
 // (§6.6), while a received asset is held for the peer's grant audience,
@@ -179,8 +183,15 @@ func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelo
 }
 
 // AssetVersionHandler schedules one aa:AssetVersion; see the file header.
+// A sealed one is refused at receipt on its type (§17.9.3, #1574); a row
+// the dispatcher nevertheless opened as sealed (one stored before that
+// rule, or otherwise resumed) is refused here (refuseSealedAsset) and
+// nothing is scheduled.
 func AssetVersionHandler(d *Dispatcher) HandlerFn {
-	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, _ string, _ FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, _ string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		if row.WasEncrypted {
+			return refuseSealedAsset("an aa:AssetVersion")
+		}
 		return d.scheduleAsset(ctx, env, peerID)
 	}
 }
@@ -194,10 +205,10 @@ func AssetVersionHandler(d *Dispatcher) HandlerFn {
 //
 // Only a plaintext one is applied. A sealed envelope has exactly one local
 // recipient (§6.6), while a received asset is held for the peer's grant
-// audience, peer-wide; and the receiver takes aa:asset only in clear (a
-// sealed aa:AssetVersion is archival_invalid at receipt). A Create of an
-// asset that arrived sealed is therefore refused unsupported_activity, and
-// nothing is scheduled.
+// audience, peer-wide (a sealed aa:AssetVersion is refused
+// unsupported_activity at receipt, §17.9.3). A Create of an asset that
+// arrived sealed is therefore refused unsupported_activity, and nothing is
+// scheduled.
 func (d *Dispatcher) assetCreate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	if row.WasEncrypted {
 		return refuseSealedAsset("a Create of an asset")
