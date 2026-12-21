@@ -24,10 +24,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,7 +42,9 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 )
 
-func newDeliveryFixture(t *testing.T, inboxStatus int, captureBody *[]byte) (worker *outbox.Worker, peerID uuid.UUID, postID uuid.UUID, grantorRef int64, activityID uuid.UUID, srv *httptest.Server) {
+// respBody, when given, is the fake inbox's answer body (#73: a refusal's
+// JSON); with none the answer has no body.
+func newDeliveryFixture(t *testing.T, inboxStatus int, captureBody *[]byte, respBody ...string) (worker *outbox.Worker, peerID uuid.UUID, postID uuid.UUID, grantorRef int64, activityID uuid.UUID, srv *httptest.Server) {
 	t.Helper()
 	pool := openTestPool(t)
 	ctx := context.Background()
@@ -60,7 +64,13 @@ func newDeliveryFixture(t *testing.T, inboxStatus int, captureBody *[]byte) (wor
 			*captureBody = body
 		}
 		mu.Unlock()
+		if len(respBody) > 0 {
+			w.Header().Set("Content-Type", "application/json")
+		}
 		w.WriteHeader(inboxStatus)
+		for _, b := range respBody {
+			_, _ = io.WriteString(w, b)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
@@ -239,22 +249,60 @@ func TestDelivery_Transient5xx_StaysQueuedWithBackoff(t *testing.T) {
 	}
 }
 
+// A terminal 4xx fails the row at once. #73: its last_error keeps the HTTP
+// status and, when the receiver's JSON body names a recognized §12.1 reason
+// (or one of conversation-1's two), that exact code; never the receiver's
+// message. Any other body falls back to the status alone.
 func TestDelivery_Terminal4xx_TransitionsToFailed(t *testing.T) {
-	pool := openTestPool(t)
-	worker, _, _, _, activityID, _ := newDeliveryFixture(t, http.StatusUnauthorized, nil)
+	const private = "private detail from the peer"
+	for _, c := range []struct {
+		name   string
+		status int
+		body   []string
+		reason string // the code kept; "" for the status alone
+	}{
+		{"no body", http.StatusUnauthorized, nil, ""},
+		{"a recognized reason", http.StatusForbidden, []string{`{"error":"` + private + `","reason":"peer_disabled"}`}, "peer_disabled"},
+		{"a recognized member reason", http.StatusBadRequest, []string{`{"error":"` + private + `","reason":"unknown_field"}`}, "unknown_field"},
+		{"a conversation-1 reason", http.StatusUnprocessableEntity, []string{`{"error":"` + private + `","reason":"audience_refused"}`}, "audience_refused"},
+		{"an unknown reason", http.StatusBadRequest, []string{`{"error":"` + private + `","reason":"` + private + `"}`}, ""},
+		{"a status that is not a refusal", http.StatusBadRequest, []string{`{"reason":"processed"}`}, ""},
+		{"a reason of the wrong shape", http.StatusBadRequest, []string{`{"reason":["sig_invalid"]}`}, ""},
+		{"another spelling", http.StatusBadRequest, []string{`{"reason":"SIG_INVALID"}`}, ""},
+		{"not JSON", http.StatusBadRequest, []string{"reason: sig_invalid " + private}, ""},
+		{"an oversized body", http.StatusBadRequest, []string{`{"reason":"sig_invalid","error":"` + strings.Repeat("x", 5<<10) + `"}`}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pool := openTestPool(t)
+			worker, _, _, _, activityID, _ := newDeliveryFixture(t, c.status, nil, c.body...)
 
-	sent, failed, deferred := worker.RunOnce(context.Background())
-	if sent != 0 || failed != 1 || deferred != 0 {
-		t.Errorf("outcome: sent=%d failed=%d deferred=%d want 0/1/0", sent, failed, deferred)
-	}
+			sent, failed, deferred := worker.RunOnce(context.Background())
+			if sent != 0 || failed != 1 || deferred != 0 {
+				t.Errorf("outcome: sent=%d failed=%d deferred=%d want 0/1/0", sent, failed, deferred)
+			}
 
-	var status string
-	_ = pool.QueryRow(context.Background(),
-		`SELECT status FROM federation_outbox WHERE activity_id = $1`,
-		activityID,
-	).Scan(&status)
-	if status != "failed" {
-		t.Errorf("status: got %q want failed (terminal 4xx)", status)
+			var status, lastErr string
+			var attempts int16
+			_ = pool.QueryRow(context.Background(),
+				`SELECT status, last_error, attempts FROM federation_outbox WHERE activity_id = $1`,
+				activityID,
+			).Scan(&status, &lastErr, &attempts)
+			if status != "failed" {
+				t.Errorf("status: got %q want failed (terminal 4xx)", status)
+			}
+			if !strings.HasPrefix(lastErr, fmt.Sprintf("HTTP %d from ", c.status)) || !strings.Contains(lastErr, "non-retryable") {
+				t.Errorf("last_error %q does not keep the status", lastErr)
+			}
+			if want := " (reason " + c.reason + ")"; c.reason != "" && !strings.HasSuffix(lastErr, want) {
+				t.Errorf("last_error %q, want it to end %q", lastErr, want)
+			}
+			if c.reason == "" && strings.Contains(lastErr, "reason") {
+				t.Errorf("last_error %q names a reason for an unrecognized body", lastErr)
+			}
+			if strings.Contains(lastErr, private) || strings.Contains(lastErr, "sig_invalid") {
+				t.Errorf("last_error %q keeps the peer's own text", lastErr)
+			}
+		})
 	}
 }
 
@@ -579,6 +627,66 @@ func TestDelivery_Batch_503Retried_UnsupportedFinal(t *testing.T) {
 	}
 	if !contains(failedErr, "unsupported_activity") {
 		t.Errorf("failed row last_error %q should name unsupported_activity", failedErr)
+	}
+}
+
+// #73: a batch entry rejected with a recognized reason keeps that code (a
+// conversation-1 one included, which federation.KnownInboxStatuses does not
+// list); one rejected with anything else keeps a fixed fallback, never the
+// peer's text. Both rows are final, as before.
+func TestDelivery_Batch_RejectedReasonKeptOnlyWhenRecognized(t *testing.T) {
+	pool := openTestPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	const private = "private detail from the peer"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var batch struct {
+			Envelopes []struct {
+				ID string `json:"id"`
+			} `json:"envelopes"`
+		}
+		_ = json.Unmarshal(body, &batch)
+		type result struct {
+			ActivityURI string `json:"activity_uri"`
+			Status      string `json:"status"`
+			Reason      string `json:"reason"`
+		}
+		var out struct {
+			Results []result `json:"results"`
+		}
+		for i, env := range batch.Envelopes {
+			reason := "audience_refused"
+			if i > 0 {
+				reason = private
+			}
+			out.Results = append(out.Results, result{ActivityURI: env.ID, Status: "rejected", Reason: reason})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	t.Cleanup(srv.Close)
+	peerID := seedTwoQueuedForPeer(t, pool, srv.URL)
+	worker := newTestBatchWorker(t, pool, srv.URL, logger)
+
+	if sent, failed, deferred := worker.RunOnce(ctx); sent != 0 || failed != 2 || deferred != 0 {
+		t.Fatalf("outcome: sent=%d failed=%d deferred=%d want 0/2/0", sent, failed, deferred)
+	}
+	rows, err := pool.Query(ctx, `SELECT last_error FROM federation_outbox WHERE peer_id = $1 AND status = 'failed' ORDER BY last_error`, peerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, s)
+	}
+	if want := []string{"receiver rejected: audience_refused", "receiver rejected: unrecognized reason"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("failed rows' last_error %q, want %q", got, want)
 	}
 }
 

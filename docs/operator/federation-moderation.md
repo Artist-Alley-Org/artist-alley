@@ -106,6 +106,9 @@ look for:
   their timestamps.
 - **Outbox:** `GET /admin/federation/outbox?status=failed&peer_id=...`
   lists deliveries with `attempts`, `next_attempt_at` and `last_error`.
+  For a refused delivery, `last_error` holds the HTTP status and, when
+  the peer gave a recognized one, its reason code (see "Temporary
+  failure or final refusal" below).
 
 ### The `inbox.rejected` log line
 
@@ -158,12 +161,31 @@ the peer sent it:
 | Your deliveries to a peer | `429`, `5xx` or a timeout: retried after 30 seconds, 5 minutes, 1 hour and 6 hours, then `failed` | any other `4xx`, which is `failed` at once; the peer paused or not connected on your side, which is `failed` at once |
 | A peer's requests to you | `429 rate_limited` (with `Retry-After`) and `5xx` | every other refusal in the tables above |
 
-On your side, a delivery that a peer refused records only the HTTP
-status in `last_error` ("HTTP 403 from ... non-retryable"), not the
-peer's reason. Ask the peer's operator to share the stable reason and
-status for it (the `ops_reason`, `reason` and `status` values), not raw
-log lines, activity URIs or full audit records: older audit records can
-carry details taken from the request.
+On your side, a delivery that a peer refused is `failed` at once, and
+its `last_error` on the Outbox page (`GET /admin/federation/outbox`)
+says why:
+
+| The peer's answer | `last_error` |
+|---|---|
+| A single delivery refused with a `4xx` (not `429`) whose JSON body has a recognized `reason` | "HTTP 403 from ... non-retryable (reason peer_disabled)": the status and the exact reason code at the end |
+| The same refusal with no body, or a body that is not a small JSON object with a recognized `reason` (missing, not a string, misspelled, unknown, or a body over 4 KiB) | "HTTP 403 from ... non-retryable": the status alone |
+| One envelope of a batch rejected with a recognized `reason` | `receiver rejected: unsupported_activity` |
+| One envelope of a batch rejected with any other reason | `receiver rejected: unrecognized reason` |
+| A whole batch refused with a `4xx` (not `429`) | "HTTP 400 from ... (batch endpoint rejected; non-retryable)": the status alone, because the batch endpoint's refusal carries no reason code |
+
+A recognized reason is one of the §12.1 rejection codes of
+`docs/spec/federation/v1.md`, or `conversation_invalid` or
+`audience_refused` (§16.8). Only that code is kept. The peer's own
+`error` message and the rest of its answer are never stored, because
+they can carry details you should not keep. The code is the peer's
+claim: it is shown so you can investigate, and it changes nothing about
+the delivery. `429`, `5xx` and timeouts are retried exactly as before,
+and their `last_error` has no reason.
+
+For anything the code does not explain, ask the peer's operator to
+share the stable reason and status for it (the `ops_reason`, `reason`
+and `status` values), not raw log lines, activity URIs or full audit
+records: older audit records can carry details taken from the request.
 
 ## Retry one failed delivery
 
@@ -202,9 +224,7 @@ table above.)
 These parts of #73 are not covered by the controls above:
 
 - per-peer mute and block, and content filters;
-- abuse report intake and reporting;
-- a sender seeing the receiver's refusal reason (it sees only the HTTP
-  status).
+- abuse report intake and reporting.
 
 Cross-version release testing of these controls is tracked separately
 in #1582.
@@ -219,12 +239,17 @@ This runbook describes the code and tests at the time of writing:
 - `app/internal/federation/inbox/handler.go` and `batch_handler.go`:
   refusal stages and `logRefusal`; `observability_test.go`: the exact
   log fields (#1728).
-- `app/internal/federation/outbox/delivery.go`: delivery outcomes and
-  retry schedule.
+- `app/internal/federation/outbox/delivery.go`: delivery outcomes,
+  retry schedule and the refusal reason kept in `last_error`
+  (`refusalReason`, `recognizedRefusal`); `delivery_test.go`:
+  `TestDelivery_Terminal4xx_TransitionsToFailed` and
+  `TestDelivery_Batch_RejectedReasonKeptOnlyWhenRecognized`.
 - `app/internal/federation/inbox/registry.go`: the applied activity
   types.
 - `app/internal/federation/twostack/moderation_gate_test.go`:
   `TestTwoStack_ModerationPauseWithQueuedWorkAndRecovery`. Two
   instances pause each other while a share is queued, check the
-  failures and audit rows above, and recover with one requeue.
+  failures and audit rows above (the paused receiver's
+  `peer_disabled` in the sender's Outbox `last_error`), and recover
+  with one requeue.
 - `app/api/openapi.yaml`: the admin endpoints listed here.

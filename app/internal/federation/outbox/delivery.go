@@ -15,7 +15,9 @@
 //      → sign HTTP-Sig with instance Ed25519 key → POST to
 //      peer's /federation/inbox.
 //   4. 2xx → status='sent'; 4xx (non-retryable except 429) →
-//      status='failed'; 5xx / 429 / timeout → bump attempts +
+//      status='failed', last_error the status and, when the body
+//      names a recognized §12.1 reason, that code (#73, never the
+//      peer's message); 5xx / 429 / timeout → bump attempts +
 //      schedule next_attempt_at per §3.4 backoff schedule.
 //
 // # Backoff schedule (§3.4)
@@ -839,9 +841,15 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 				w.snapshotNotStored(ctx, row)
 			}
 			// Terminal — the receiver gave a typed §12.1 reason.
+			// #73: kept only when it is a recognized code; anything else
+			// the peer wrote there is never stored.
+			lastErr := "receiver rejected: unrecognized reason"
+			if code, ok := recognizedRefusal(reasons[uri]); ok {
+				lastErr = "receiver rejected: " + string(code)
+			}
 			_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 				ID:        row.ID,
-				LastError: "receiver rejected: " + reasons[uri],
+				LastError: lastErr,
 			})
 			failed++
 		default:
@@ -979,6 +987,12 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		return deliveryOutcomeFailedTransient
 	}
 	defer resp.Body.Close()
+	// #73: a terminal refusal's stable reason, read from a bounded prefix
+	// of its body before the drain ("" when it has none we recognize).
+	var refusal federation.InboxStatus
+	if terminalRefusal(resp.StatusCode) {
+		refusal = refusalReason(resp.Body)
+	}
 	// Drain so the connection can be reused (HTTP/2
 	// multiplexing benefits cap at server-side advertised
 	// concurrency; reading the body is mandatory regardless).
@@ -1030,6 +1044,11 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		// 4xx (non-429): the inbox rejected with a typed reason.
 		// Terminal — operator must investigate via admin UI.
 		errMsg := fmt.Sprintf("HTTP %d from %s — non-retryable", resp.StatusCode, endpoint)
+		// #73: with the receiver's stable reason when it gave a recognized
+		// one; the status alone otherwise. Never its message or body.
+		if refusal != "" {
+			errMsg += " (reason " + string(refusal) + ")"
+		}
 		if projected && resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			// #1608: refused, so a snapshot it carried was not stored.
 			w.snapshotNotStored(ctx, row)
@@ -1040,6 +1059,54 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		})
 		return deliveryOutcomeFailedTerminal
 	}
+}
+
+// maxRefusalBodyBytes bounds how much of a terminal refusal's body the
+// sender reads for its reason (#73). A receiver's refusal is a small JSON
+// object ({"error": ..., "reason": ...}); a longer body is not read for one.
+const maxRefusalBodyBytes = 4 << 10
+
+// terminalRefusal reports whether code ends a single delivery as a refusal:
+// a 4xx other than 429, which is retried.
+func terminalRefusal(code int) bool {
+	return code >= 400 && code < 500 && code != http.StatusTooManyRequests
+}
+
+// refusalReason returns a terminal refusal's stable reason (#73): the
+// body's JSON "reason", read from at most maxRefusalBodyBytes, when it is a
+// string recognizedRefusal accepts. Anything else (no body, not JSON, not an
+// object, no reason or one that is not a string, a longer body, an
+// unrecognized code) is "", and the row keeps the status alone. The "error"
+// message and the rest of the body are never kept: they are the peer's own
+// words and may carry private details.
+func refusalReason(body io.Reader) federation.InboxStatus {
+	b, err := io.ReadAll(io.LimitReader(body, maxRefusalBodyBytes+1))
+	if err != nil || len(b) > maxRefusalBodyBytes {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(b, &obj) != nil {
+		return ""
+	}
+	var reason string
+	if raw, ok := obj["reason"]; !ok || json.Unmarshal(raw, &reason) != nil {
+		return ""
+	}
+	code, _ := recognizedRefusal(reason)
+	return code
+}
+
+// recognizedRefusal reports whether reason is exactly a stable v1 refusal
+// code: a rejection in federation.KnownInboxStatuses (§12.1), or one of the
+// two conversation-1 reasons (§16.8), which that catalogue does not list. A
+// receiver's reason is a diagnosis for the operator only: it decides nothing
+// here and never makes a delivery applied.
+func recognizedRefusal(reason string) (federation.InboxStatus, bool) {
+	s := federation.InboxStatus(reason)
+	if s.IsReject() || s == federation.InboxStatusConversationInvalid || s == federation.InboxStatusAudienceRefused {
+		return s, true
+	}
+	return "", false
 }
 
 // markAttemptFailed bumps attempts + schedules next_attempt_at
