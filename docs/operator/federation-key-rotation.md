@@ -206,11 +206,19 @@ dispatch, using encrypted Likes. It covers:
 - refusal of a sender version the receiver has not learned, and of an
   in-flight activity sealed with the previous sender version, both
   without plaintext fallback;
-- receipt, replay and applied state.
+- receipt, replay and applied state, and a delivery retried after a
+  transient `503` across a rotation.
 
 Both instances run the same build, and the test makes the receiver
 learn a new key through a test fixture, not through an advertisement.
-It does not cover instances on different releases (#1582), and it does
-not complete #1581. Historical sender keys (O1), refresh (O2), the
-retention policy (O7) and binding of the remote key to its peer (O9)
-remain open in ADR 0105.
+It does not cover instances on different releases (#1582). The release
+checks are listed in
+[Federation release verification](federation-release-verification.md).
+
+The v0.12.0 policy is the one this guide describes: the exact recipient
+version while it is current or retained, the one current sender key at
+the exact declared version, no plaintext fallback, and a 7-day default
+retention (ADR 0105 O7, decided 2026-12-14). Decrypting with a sender's
+earlier keys (O1) and refreshing a sender's key (O2) are not part of
+v0.12.0; they, and binding of the remote key to its peer (O9), remain
+open in ADR 0105.

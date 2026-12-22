@@ -7,7 +7,9 @@ did not complete.
 
 It applies to v0.12.0, which is not released yet. Spec §11 in
 [the federation spec](../spec/federation/v1.md) records the decision
-and the rehearsals behind it; this guide changes no protocol rule.
+and the rehearsals behind it; this guide changes no protocol rule. The
+checks that verify a release candidate are in
+[Federation release verification](federation-release-verification.md).
 
 ## Which releases can pair
 
@@ -55,8 +57,12 @@ upgraded to v0.12.0 or later before they pair.
 
 A connected pairing keeps the capabilities the two instances agreed on
 when they paired. Upgrading does not change them, so a pairing made before
-both instances supported a newer capability (for example the archive
-profiles of a later build) does not gain it by itself.
+both instances supported a newer capability does not gain it by itself.
+v0.12.0 adds `share-lifecycle-1`, `conversation-1`, `archival-1`,
+`original-transfer-1` and `asset-metadata-1` to the capabilities it
+offers. A pairing made before both instances ran v0.12.0 holds none of
+them until it negotiates again, and so does not exchange grants, post
+conversations, archived assets or their descriptive claims.
 
 1. **Upgrade both instances.** A capability is used only when both
    instances support it.

@@ -9,6 +9,102 @@ where applicable, otherwise note "no-spec-impact."
 
 ### Added
 
+- **Paired instances can keep each other's shared work (#1574, #72, #1571, #1583).** v0.12.0
+  advertises `share-lifecycle-1`, `conversation-1`, `archival-1`, `original-transfer-1` and
+  `asset-metadata-1` in its normal handshake. A profile is used only where both instances' stored
+  lists hold it: a new pairing between two v0.12.0 instances negotiates them, and an existing pairing
+  picks them up with **Negotiate again** once both are upgraded (#1574). Grants and their ends now
+  reach the peer: a share is sent as an `aa:Share`, and a revocation or an expiry as an `aa:Unshare`.
+  The receiving instance keeps its own record of what it was granted and checks it before it fetches
+  or shows anything. A peer without `share-lifecycle-1` is sent neither, and the skipped delivery is
+  recorded (#1583). When a share of an asset to the peer as a whole grants the original file, the
+  origin announces the asset's current sealed version, and then each new one. The receiving instance
+  fetches every original file with a signed request, checks its size and SHA-256, and only then makes
+  the asset available. Its signed-in users whose grant allows it see it under **Received from other
+  studios** on their account. Its operators see every record, in any state, and the transfer ledger
+  on **Admin > Federation > Received assets**. **Scope:** only a share of an asset to a peer as a
+  whole announces anything; a share to one person on the other instance, and a collection share, do
+  not. Only public and team assets are announced (a team asset is kept but shown to nobody, because
+  the receiver has no matching team), and restricted and embargoed material is never sent this way.
+  Asset announcements are sent unsealed to the peer as a whole (spec v1 §17.9, erratum E8); sealed
+  announcements addressed to one recipient are not part of this release. Access copies
+  (`derived-transfer-1`, #1597) are implemented but not advertised, so only original files move.
+- **Four descriptive claims follow a shared asset (#1577).** Under `asset-metadata-1`, with
+  `archival-1` and `original-transfer-1`, the origin sends an asset's title, description, rights URI
+  and required statement with each announcement, and again whenever an authorized change alters
+  them, to every peer that holds a live original-file grant of the asset. The receiving instance
+  applies each complete snapshot at once, orders snapshots by their signed time, treats an explicit
+  `null` as "no longer supplied", and shows the current claims as the latest received metadata,
+  apart from the original record's declared details, which never change. Values are shown as
+  escaped text, and the rights URI is never fetched and grants nothing. A value that becomes private
+  or ineligible at the origin is never sent; a queued update carrying it is refused whole and a clear
+  is sent instead, and nothing is sent once the asset is restricted or embargoed or the grant ends.
+  The origin also sends the record of each completed transfer as an `aa:Provenance` event, which the
+  receiver keeps as the origin's claim beside its own ledger. **Scope:** custom field values,
+  identifiers and preservation events other than transfers are not sent, and the profile defines no
+  member for them. Revocation cannot remove copies a peer already received.
+- **People on a paired instance can annotate a shared image (#1578).** A holder with a grant at
+  `annotate` scope can annotate a received public or team image: the whole canvas, or an `xywh=` region inside the
+  image's measured size. Time selectors (`t=`) are refused. Each annotation names the exact version
+  and original file it was made on (`aa:annotationMedia`), and the origin applies it only while that
+  version is the asset's current sealed version with that original, so an annotation is never moved
+  onto media its author did not see. It is sent sealed to the asset's own studio only, which keeps it
+  apart from its comments and shows it to signed-in readers of the asset's IIIF manifest as one
+  commentary annotation page on the canonical canvas, with nothing about the peer, actor or share.
+  The author can revise and withdraw their annotation from **My annotations**. API: the
+  `Canvas.annotations` page of the authenticated IIIF asset manifest.
+- **Conversations on shared posts (#1608).** Under `conversation-1`, a public, published post shared
+  with a peer at `view` scope or above reaches it with its title and description, and its revisions
+  and retraction follow it. At `comment` scope its comments, replies, their edits and retractions,
+  and its likes follow too. People on the receiving instance read it under **Posts shared with
+  you**, and can like it, comment, reply to a comment they can see, and edit or withdraw their own
+  likes and comments from **My likes** and **My comments**; these go to the post's own studio only.
+  A post shared with one named person on the other instance reaches that person only, sealed to
+  them, and each named person reads only their own copy. A named person is told once in the app
+  about each new comment. On a received asset, people can like it and post a top-level comment, and
+  edit or withdraw their own; replies on an asset are refused. **Scope:** no conversation of a shared
+  asset is sent or received, and nothing is liked or commented on for other kinds of objects
+  (collections, annotations and whiteboards among them). A reply or comment that arrives before what
+  it depends on waits for at most 24 hours.
+- **Administrators can moderate each peer (#73).** On **Admin > Federation > Peers**, an
+  administrator can pause and resume a peer with an optional note, and block it: a block pauses the
+  peer until an administrator unblocks it, fails every delivery still queued for it, and marks every
+  activity it sent that was accepted but not yet applied as rejected, so none of it is applied after
+  an unblock. The **Incoming** settings mute a peer's new social activity, or filter incoming
+  content by type (shared posts, comments, likes, annotations, asset versions, or only mature asset
+  versions), refused as `peer_muted` or `content_filtered`. They are local: the peer is not told, and
+  clearing them replays nothing. People can report a received post or asset they can read, by
+  category with an optional note. A report stays on their own instance and is never sent to the
+  peer. Only administrators with `system.admin` see the queue, on **Admin > Community & moderation >
+  Reports**, where they resolve or dismiss each report once; an Auditor or another read-only role
+  cannot list or decide reports. The note is never written to an audit record or a log line. API:
+  `PATCH /admin/federation/peers/{id}` with `blocked`, `inbound_muted` and `inbound_filters`;
+  `GET /admin/federation/reports` and `POST /admin/federation/reports/{id}/decision`. The operator
+  steps are in `docs/operator/federation-moderation.md`.
+- **Encryption key rotation between peers (#1581).** Each user's actor document now gives paired peers
+  their current encryption key and recent retained versions, and a receiver checks the key ids and versions an encrypted
+  activity declares. It opens an activity only with the recipient's key at exactly the version
+  named, while that version is current or retained, and only with the one current key it holds for
+  the sender, at exactly the declared version. Anything else is refused as `decrypt_failed`, with no
+  fallback to plaintext. A rotated key is now retained for 7 days by default (it was 30), set by
+  `federation.user_keys.retained_until_days`; a key already retained keeps the window it was given.
+  **Scope:** an activity sealed with a sender's earlier key is refused once the receiver holds the
+  newer one, and the encrypted path does not teach a receiver a new sender key; decrypting with a
+  sender's earlier keys is not part of this release (ADR 0105). The operator guide is
+  `docs/operator/federation-key-rotation.md`.
+- **v0.12.0 is the minimum release for pairing (#1582).** Both instances of a pairing must run
+  v0.12.0 or later. v0.11.1 was tested in both directions and cannot pair with v0.12.0: its offers
+  are refused with `legacy_handshake_path`, and it refuses v0.12.0's offers, and the refusal reaches
+  the initiating operator's notes with guidance. Earlier releases were not tested. A pairing between
+  two different releases at or above v0.12.0 is supported only where there is evidence for that pair.
+  The steps are in `docs/operator/federation-upgrade.md`, and the release checks in
+  `docs/operator/federation-release-verification.md`.
+- **The directories page can suggest a directory (#1520).** An administrator can see a suggested
+  directory on **Admin > Federation > Directories** and choose to subscribe to it. Showing the
+  suggestion contacts nothing, listing this instance on a directory stays opt-in, and pairing with a
+  peer found there is the ordinary handshake, which the other instance must accept. Set
+  `AA_FEDERATION_DIRECTORY_SUGGESTED_URL` to suggest another directory, or to an empty value to
+  suggest none.
 - **A shared asset's mature and AI-provenance flags follow it to the paired instances that hold it
   (#1575).** When the owner changes whether an asset is mature, or what it declares about AI use,
   every paired instance that was sent the asset and still holds a live share of it is told, and shows
@@ -17,18 +113,19 @@ where applicable, otherwise note "no-spec-impact."
   a repeated one changes nothing, and none is applied once the owner has withdrawn the asset. Each
   announcement of a version also carries the flags it had when it was made, so a retry never sends
   different ones. **Not covered:** the asset's sensitivity tier is not synchronized (a peer that cannot
-  receive encrypted activities could not be told of a raised tier, so none is told), description,
-  rights and identifiers are not sent yet, and instances whose share has ended are not told.
-  **Not live yet:** this works only between instances that both have the `archival-1` and
-  `original-transfer-1` profiles, which no production instance advertises yet.
+  receive encrypted activities could not be told of a raised tier, so none is told), identifiers
+  are not sent, and instances whose share has ended are not told; the title, description, rights
+  URI and required statement follow under `asset-metadata-1` (#1577, above). This works between
+  instances that have both negotiated the `archival-1` and `original-transfer-1` profiles, which
+  v0.12.0 advertises.
 - **A new version of a shared asset reaches the paired instances that already have it (#1575).** When
   the owner uploads a new version of an asset shared with a paired instance, or a re-rendered copy
   makes a new version, that instance is now told about it at once, under the share it already has,
   with no need to share again. An instance that missed versions is brought up to date in order, so
   the versions it receives always follow on from the one it holds; a version is never announced
-  twice, and nothing is announced if saving the version fails. **Not live yet:** like receiving
-  assets, this works only between instances that both have the `archival-1` and
-  `original-transfer-1` profiles, which no production instance advertises yet. A version replaced
+  twice, and nothing is announced if saving the version fails. Like receiving assets, this works
+  between instances that have both negotiated the `archival-1` and `original-transfer-1` profiles,
+  which v0.12.0 advertises. A version replaced
   before it was finished is never sent, nor are its files: the next finished version follows on
   from the one before it, so the version numbers an instance receives skip it. A version can no
   longer be finished once a later one exists, so what each version follows never changes.
@@ -43,8 +140,8 @@ where applicable, otherwise note "no-spec-impact."
   that reuses a known version with different files, skips back to an older version, or contradicts
   the versions held here is refused. A version that arrives before the one it follows waits for it, for up to 24 hours. A
   withdrawal removes every version, and a failed or revoked transfer leaves the current version as
-  it was. **Not live yet:** this works only between instances that both have the `archival-1` and
-  `original-transfer-1` profiles, which no production instance advertises yet. API: the
+  it was. This works between instances that have both negotiated the `archival-1` and
+  `original-transfer-1` profiles, which v0.12.0 advertises. API: the
   `superseded` state in the admin received-asset list.
 - **A deleted asset is withdrawn from the instances it was sent to (#1575).** When an asset that
   was announced to a paired instance is deleted, through the delete button or a scheduled delete,
@@ -58,9 +155,9 @@ where applicable, otherwise note "no-spec-impact."
   withdrawal notice (`410`) on the asset and its original file instead of an unexplained `404`;
   everyone else gets the same `404` as for an asset that does not exist. A withdrawal that arrives
   before the announcement, or twice, is handled: the asset is never brought back. Restoring the
-  asset here does not undo the withdrawal there. **Not live yet:** like receiving assets, this works
-  only between instances that both have the `archival-1` and `original-transfer-1` profiles, which
-  no production instance advertises yet. API: the `410` answers of
+  asset here does not undo the withdrawal there. Like receiving assets, this works between
+  instances that have both negotiated the `archival-1` and `original-transfer-1` profiles, which
+  v0.12.0 advertises. API: the `410` answers of
   `GET /federation/received-assets/{id}` and `GET /federation/received-assets/{id}/original`
   (`ReceivedAssetWithdrawal`), and the `withdrawn` state and `deaccession` event in the admin
   received-asset and transfer-event lists.
@@ -78,13 +175,14 @@ where applicable, otherwise note "no-spec-impact."
   `/federation/assets/{asset_id}/files/original/{sha256}?size=N`. Each request is decided from this
   instance's own records: the signature, the peer, the negotiated profile and the original-file
   permission from #1573. Every refusal about the asset gets the same answer, so the endpoint never
-  reveals whether an asset exists. Access copies and previews are refused until #1597. The receiving
+  reveals whether an asset exists. Access copies and previews are refused here; their own transfer
+  (#1597) is not advertised in this release. The receiving
   side checks both its own record of grants and the origin, before fetching and before reusing bytes
   it already holds. It refuses redirects, enforces deadlines, verifies the bytes before storing them,
-  and re-checks both grants before committing. A crash mid-import is cleaned up safely. **Not live
-  yet:** receiving refuses every request until the record of grants an instance holds exists (#1571),
-  nothing becomes a visible asset until ingest (#1574), and the `original-transfer-1` profile stays
-  unadvertised until then. The test script now creates a second database, for a two-instance test
+  and re-checks both grants before committing. A crash mid-import is cleaned up safely. The
+  receiving instance's record of grants (#1571) and the import that makes a received asset
+  available (#1574) are in this release, and v0.12.0 advertises `original-transfer-1` with
+  `archival-1` (above). The test script now creates a second database, for a two-instance test
   that runs two real servers on separate databases and storage.
 - **Shares can say whether a peer may receive the original file, and the admin share page can
   grant shares (#1573).** A share's scope (view, comment, annotate, remix) says what a peer may do
@@ -96,10 +194,10 @@ where applicable, otherwise note "no-spec-impact."
   connected peer, what they can do, an optional recipient and expiry, and the original-file toggle,
   which stays disabled where it is not allowed. The list shows each share's choice. Copyright and
   credit text describes the work and grants nothing; revoking a
-  share stops new access and does not recall files a peer already has. **Not live yet:** no file
-  moves between instances. The origin's per-fetch decision exists, but the signed fetch that would
-  use it is #72, and the profile `original-transfer-1` is reserved and not advertised until #72,
-  #1571 and #1574 work end to end. The share sent to a peer carries the same members as before.
+  share stops new access and does not recall files a peer already has. A file moves under this
+  permission only through the signed fetch of #72, to an instance that negotiated
+  `original-transfer-1`, which v0.12.0 advertises (above); the share carries the permission as
+  `aa:originalTransfer` only toward such an instance.
   Spec v1 adds §7.5.7 and rewrites §8.5 (a fetch names the asset, never a bare hash); ADR 0043 is
   amended. The share API adds `allow_original` and `GET /admin/federation/shares/grant-context`.
 
@@ -158,8 +256,9 @@ where applicable, otherwise note "no-spec-impact."
   `unknown_key`, `unknown_actor`); a key it cannot fetch right now is a retryable `503`, never a
   reason to accept unverified. **Compatibility:** an instance on an earlier release stays paired
   (no re-pair needed) but everything it sends is refused with `sig_malformed` until it upgrades.
-  A kept key is never replaced automatically; key rotation is not available yet (#1581), so a
-  user whose key changes is refused until an operator clears the stored key.
+  A kept signing key is never replaced automatically and signing keys are not rotated, so a user
+  whose signing key changes is refused until an operator clears the stored key. Encryption key
+  rotation is a separate entry above (#1581).
 - **Restricted and embargoed material is no longer federated in plaintext (#1525).** The outbox
   never looked up what it was sending: every outbound activity was treated as `public`, so a post
   carrying a restricted or embargoed asset could reach a peer without encryption support as an
@@ -229,7 +328,8 @@ where applicable, otherwise note "no-spec-impact."
   same peer and recipient again answered `409 Conflict` for up to an hour, with an empty share in
   the response. The grant now closes the expired share first, exactly as the sweep would: it
   revokes it locally and records an `aa:Unshare` and a `federation.share.revoked` audit entry
-  with reason `expired`. Telling the peer about that revocation is not wired yet (#1571). The grant
+  with reason `expired`. The peer is sent that `aa:Unshare` when it negotiated `share-lifecycle-1`
+  (#1571). The grant
   then creates the new share with its own `aa:Share` and audit entry; the old share stays in the
   history, and a share whose expiry was extended in the meantime is left alone.
   A `409` now always returns the live share that conflicts, and never another user's share for the
@@ -245,8 +345,9 @@ where applicable, otherwise note "no-spec-impact."
   and the archival profile `archival-1` (§17): per-file SHA-256 fixity with checksum lists,
   immutable versions, PRONOM format identification, rights URIs, persistent identifiers, a Dublin
   Core description, deaccession tombstones, PREMIS preservation events and IIIF-aligned Web
-  Annotations. The profile is **specified, not implemented**: it is not advertised, nothing sends
-  it, and the inbox does not enforce it yet (#1580, #72, #1574, #1575, #1577, #1578). The ArchivePub
+  Annotations. The profile was specified ahead of the code; this release implements and advertises
+  it within the limits spec v1 §17.8 lists (#1580, #72, #1574, #1575, #1577, #1578; see the entries
+  above). The ArchivePub
   overview drops its draft, JSON-LD and wrong-path text and points to `v1.md`. ADRs 0043, 0053,
   0074 and 0083 are amended, ADR 0101 records preservation history as PREMIS events, and the
   pure validators and 34 conformance vectors under `testdata/conformance/archival-1/` make the
