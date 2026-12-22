@@ -197,6 +197,12 @@ func (s *serverConfig) handleGetListing(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	entries := s.store.ListListings(limit)
+	// A zero listing is the empty entries array, never null (directory
+	// spec §3, GET /v1/listing). Normalised here, before both the signing
+	// and the encoding, so the signed bytes and the response carry [].
+	if entries == nil {
+		entries = []store.Listing{}
+	}
 	// Sign the canonical encoding of `entries` per the spec.
 	rawEntries, err := json.Marshal(entries)
 	if err != nil {
