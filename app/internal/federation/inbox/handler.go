@@ -119,6 +119,14 @@ type PeerInfo struct {
 	InstancePublicKey ed25519.PublicKey
 	Enabled           bool
 	Connected         bool
+	// Blocked is an administrator's block (#73). A blocked peer is never
+	// Enabled, so it is refused as peer_disabled on the wire; Blocked
+	// only gives the refusal its own local reason.
+	Blocked bool
+	// InboundMuted and InboundFilters are this instance's inbound policy
+	// for the peer (#73, peer_moderation.go), read from its committed row.
+	InboundMuted   bool
+	InboundFilters []string
 	// Capabilities is the stored, negotiated capability intersection
 	// with the peer (§11, §16): which profiles are in effect.
 	Capabilities []string
@@ -163,6 +171,15 @@ type Handler struct {
 	// SetKeyListApplier; nil keeps stage 10b signing-only.
 	keyLists        KeyListApplier
 	keyListConflict KeyListConflictAudit
+	// sealed opens a sealed conversation-1 post record at receipt
+	// (#1608, sealed_post_receipt.go). Set with SetSealedPostOpener; nil
+	// stores every sealed envelope as before, for dispatch to open.
+	// sealedSenderKeyTemporary classifies its sender key lookup errors.
+	sealed                   *sealedOpener
+	sealedSenderKeyTemporary func(error) bool
+	// pendingBound is the pending bound on dependent conversation work per
+	// peer (conversation_pending.go); 0 is DefaultConversationPendingBound.
+	pendingBound int
 }
 
 // HandlerDeps bundles the constructor inputs. Required for the
@@ -219,6 +236,10 @@ type rejection struct {
 	message    string
 	ops        string
 	logAttrs   []slog.Attr
+	// repeat is the internal class of a repeated-id comparison's refusal
+	// (compareRepeat, #1608), read by the intake of a second grant's claim;
+	// the zero value for every other refusal.
+	repeat repeatDecision
 }
 
 // Operational refusal reasons (#73). Stable labels for the inbox.rejected
@@ -229,6 +250,7 @@ const (
 	opsPayloadTooLarge = "payload_too_large"
 	opsUnreadableBody  = "unreadable_body"
 	opsRateLimited     = "rate_limited"
+	opsPendingBound    = "pending_bound"
 	opsMissingBody     = "missing_body"
 	opsMalformedBatch  = "malformed_batch"
 	opsBatchTooLarge   = "batch_too_large"
@@ -326,9 +348,16 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 
 	// Stage 4: peer enabled + connected.
 	if !peer.Enabled {
-		h.auditReject(ctx, peer.ID, federation.InboxStatusPeerDisabled, "", "peer disabled")
-		writeRejection(w, r, h.logger, reject(federation.InboxStatusPeerDisabled, http.StatusForbidden,
-			"peer disabled"))
+		// #73: a blocked peer gets the paused answer on the wire; only the
+		// local audit message and log line say it is blocked.
+		local := "peer disabled"
+		rej := rejection{status: federation.InboxStatusPeerDisabled, httpStatus: http.StatusForbidden, message: "peer disabled"}
+		if peer.Blocked {
+			local = "peer blocked"
+			rej.logAttrs = []slog.Attr{slog.String("local_reason", local)}
+		}
+		h.auditReject(ctx, peer.ID, federation.InboxStatusPeerDisabled, "", local)
+		writeRejection(w, r, h.logger, rej)
 		return
 	}
 	if !peer.Connected {
@@ -522,7 +551,7 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 	// A share activity's object is the SENDER's object, never a local
 	// row (validated in stage 10a to be on the sender's origin), so it
 	// is not classified as a local reference (#1571).
-	objectKindPtr, objectIDPtr, err := h.objectRefFor(ctx, env)
+	objectKindPtr, objectIDPtr, err := h.objectRefFor(ctx, env, peer.Capabilities)
 	if err != nil {
 		if errors.Is(err, ErrUnknownObject) {
 			h.auditReject(ctx, peer.ID, federation.InboxStatusUnknownObject, activityURI,
@@ -535,16 +564,39 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if federation.IsConversationCreate(env) || federation.IsConversationCommentFollowUp(env) ||
-		federation.IsConversationPostRevision(env) || federation.IsConversationPostRetraction(env) ||
-		federation.IsConversationLike(env) || federation.IsConversationLikeUndo(env) {
-		if rej := h.admitConversation(ctx, peer.ID, env); rej != nil {
-			h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
-			writeRejection(w, r, h.logger, *rej)
-			return
-		}
+	// #1608: the conversation-1 admission at receipt, shared with the
+	// batch path (receiptAdmission): a sealed post record is opened and
+	// admitted on its logical members, a plaintext conversation activity
+	// as before. A transient open failure stores nothing: 503, retried.
+	sealed, rej, err := h.receiptAdmission(ctx, peer, env, h.openSealedPost(ctx, peer, env))
+	if err != nil {
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "sealed delivery temporarily unavailable", http.StatusServiceUnavailable)
+		return
 	}
-	row, err := h.pool.InsertInbox(ctx, InsertInboxParams{
+	if rej != nil {
+		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+		writeRejection(w, r, h.logger, *rej)
+		return
+	}
+	if sealed != nil && sealed.repeat {
+		// An identical repeat of an admitted sealed post record: the
+		// usual replay receipt, nothing stored.
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	// #73: the inbound policy for the peer, once the material is known
+	// (peer_moderation.go). A refusal stores nothing and is terminal.
+	if rej := receiptPolicyRejection(peer, env, sealed); rej != nil {
+		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+		writeRejection(w, r, h.logger, *rej)
+		return
+	}
+	// #1608: a new dependent conversation delivery reserves a slot of the
+	// peer's pending bound in its own write transaction
+	// (conversation_pending.go); a replay or a refusal never does.
+	store := withPendingReservation(ctx, h.conversationPendingBound())
+	row, err := h.storeReceipt(store, InsertInboxParams{
 		ActivityUri:  activityURI,
 		PeerID:       pgtype.UUID{Bytes: peer.ID, Valid: true},
 		ActorUri:     env.Actor,
@@ -556,10 +608,26 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		// #1581: the key stage 10b verified under, with its lifetime.
 		VerifiedKeyLifetime: &verified.Lifetime,
 		VerifiedSigningKey:  verified.PublicKey,
-	})
+	}, sealed, conversationReceiptFor(env, sealed))
 	if err != nil {
-		if isUniqueViolation(err) && federation.IsConversationActivity(env) {
-			if rej := h.conversationReplay(ctx, peer.ID, env); rej != nil {
+		if errors.Is(err, ErrPendingBound) {
+			h.pendingBoundReached(w, r, peer.ID, activityURI)
+			return
+		}
+		if repeat, _ := repeatFor(env, sealed); isUniqueViolation(err) && federation.IsConversationActivity(repeat) {
+			// #1608: the repeated-id comparison, and a second grant's claim
+			// stored for its own grant (conversation_claim_intake.go),
+			// reserving its slot of the pending bound like a first receipt.
+			rej, cerr := h.repeatedDelivery(store, peer.ID, sigParams.KeyID, body, env, sealed, verified)
+			if errors.Is(cerr, ErrPendingBound) {
+				h.pendingBoundReached(w, r, peer.ID, activityURI)
+				return
+			}
+			if cerr != nil {
+				h.claimUnavailable(ctx, w, cerr)
+				return
+			}
+			if rej != nil {
 				h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
 				writeRejection(w, r, h.logger, *rej)
 				return
@@ -678,12 +746,12 @@ var errNoStoredRow = errors.New("inbox: activity id is taken but no stored row w
 // storedType is the type the answer is about: env.Type for a new row,
 // the stored row's type for a duplicate.
 func (h *Handler) recordUnsupported(ctx context.Context, peerID uuid.UUID, keyID, activityURI string, env *federation.Envelope, raw []byte) (outcome storedRowOutcome, storedType string, err error) {
-	objectKind, objectID, err := h.objectRefFor(ctx, env)
+	objectKind, objectID, err := h.objectRefFor(ctx, env, nil)
 	if err != nil {
 		objectKind, objectID = nil, pgtype.UUID{}
 	}
 	msg := UnsupportedActivityMessage(string(env.Type))
-	_, err = h.pool.InsertInboxRejected(ctx, InsertInboxRejectedParams{
+	params := InsertInboxRejectedParams{
 		ActivityUri:  activityURI,
 		PeerID:       pgtype.UUID{Bytes: peerID, Valid: true},
 		ActorUri:     env.Actor,
@@ -694,7 +762,17 @@ func (h *Handler) recordUnsupported(ctx context.Context, peerID uuid.UUID, keyID
 		HttpSigKey:   keyID,
 		RejectReason: ptrTo(string(federation.InboxStatusUnsupportedActivity)),
 		LastError:    msg,
-	})
+	}
+	if h.boundTx() {
+		// Inside a bounded batch: a savepoint, so a duplicate id never
+		// aborts the batch's transaction (batch_pending.go).
+		err = h.inWriteTx(ctx, func(tx pgx.Tx) error {
+			_, err := h.pool.WithTx(tx).InsertInboxRejected(ctx, params)
+			return err
+		})
+	} else {
+		_, err = h.pool.InsertInboxRejected(ctx, params)
+	}
 	if err != nil {
 		if isUniqueViolation(err) {
 			outcome, storedType, lerr := h.storedOutcome(ctx, activityURI)
@@ -993,15 +1071,25 @@ func isShareVerb(t federation.ActivityType) bool {
 }
 
 // objectRefFor is extractObjectRef for an activity about a local
-// object. A share activity and an aa:AssetVersion (#1574) name the
+// object. A share activity, an aa:AssetVersion or a Create of an asset
+// (#1574, federation.IsAssetCreate: a plaintext Create carrying aa:asset)
+// and an aa:Provenance (#1577, the origin's event about its own asset) name the
 // sender's object, an Undo, a Delete or an Update the sender's own
 // earlier activity (#1572), and a conversation-1 Create or Like (#1608)
 // the post the sender shared; ValidateMembers has checked that each is on
-// the sender's origin, and all are stored without a local reference.
-func (h *Handler) objectRefFor(ctx context.Context, env *federation.Envelope) (*string, pgtype.UUID, error) {
+// the sender's origin, and all are stored without a local reference. A
+// sealed comment Create or Like (00131) of a post on the actor's origin from
+// a peer with conversation-1 in effect (isSealedPostCandidate, caps the
+// peer's) keeps its aa:audience in the ciphertext and names that post too:
+// the receipt opens and admits it (sealed_post_receipt.go), never as a
+// local object. Every other Create and Like, an owner-directed one among
+// them, keeps the local-object lookup.
+func (h *Handler) objectRefFor(ctx context.Context, env *federation.Envelope, caps []string) (*string, pgtype.UUID, error) {
 	if isShareVerb(env.Type) || env.Type == federation.ActivityUndo || env.Type == federation.ActivityDelete ||
 		env.Type == federation.ActivityUpdate || env.Type == federation.ActivityAAAssetVersion ||
-		federation.IsConversationCreate(env) || federation.IsConversationLike(env) {
+		env.Type == federation.ActivityAAProvenance || federation.IsAssetCreate(env) ||
+		federation.IsConversationCreate(env) || federation.IsConversationLike(env) ||
+		((env.Type == federation.ActivityCreate || env.Type == federation.ActivityLike) && isSealedPostCandidate(env, caps)) {
 		return nil, pgtype.UUID{}, nil
 	}
 	return h.extractObjectRef(ctx, env)

@@ -45,6 +45,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/richtext"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // cacheDomainCollectionFieldValues — NOTIFY channel for
@@ -89,6 +90,21 @@ func (h *Handler) GetCollectionFields(
 	if id == nil {
 		return openapi.GetCollectionFields401JSONResponse{
 			UnauthorizedJSONResponse: openapi.UnauthorizedJSONResponse{Error: "authentication required"},
+		}, nil
+	}
+	// THE COLLECTION FIRST (#1577). Before any value is listed, the
+	// caller must be able to read this collection by the rule
+	// GET /collections/{id} applies (visibility.CanReadCollection: the
+	// EntityCollection row plane, or system.admin). Without it, any
+	// signed-in caller read the field values of anyone's private
+	// collection by id. A missing, hidden or soft-deleted collection, and
+	// a failed check (fails closed, as GET /collections/{id} does),
+	// answer one uniform 404.
+	readable, rerr := visibility.CanReadCollection(ctx, h.Pool, visibility.NewCaller(&id.UserRef),
+		func(code string) bool { return id.Can(code) }, uuid.UUID(req.Id))
+	if rerr != nil || !readable {
+		return openapi.GetCollectionFields404JSONResponse{
+			NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "collection not found"},
 		}, nil
 	}
 	pgID := pgtype.UUID{Bytes: uuid.UUID(req.Id), Valid: true}

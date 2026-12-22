@@ -8,11 +8,8 @@
 // dispatcher and worker import the original from A's real CAS route.
 // Nothing in the path is built by the test.
 //
-// Test-only, labelled where installed:
-//
-//   - TEST-ONLY ADVERTISEMENT of archival-1 (here) and
-//     original-transfer-1 (newCASGate), before the real handshake. Neither
-//     is advertised in production.
+// No test-only stand-in: archival-1 and original-transfer-1 are in the
+// normal capability set (#1574), and the real handshake negotiates them.
 //
 // View (the received-asset read model): a non-admin user of B reads
 // the record through B's real /api/v1/federation/received-assets routes,
@@ -35,7 +32,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 // sealedOnA waits for A's production version reconciliation to seal o's
@@ -74,6 +70,41 @@ func (g *casGate) announcementsOnA(o original) []string {
 	return out
 }
 
+// announcementOfVersionOnA is A's local aa:AssetVersion activity URI for
+// o naming exactly version under share, selected by that identity rather
+// than by its position in time (rev812): two announcements' created_at
+// need not order as they were recorded, since each is its transaction's
+// now() and the wall clock can step back between them. n is how many
+// match; more than one is a failure, and none yet is ("", 0).
+func (g *casGate) announcementOfVersionOnA(o original, version uuid.UUID, share string) (uri string, n int) {
+	g.t.Helper()
+	rows, err := g.a.pool.Query(context.Background(), `SELECT activity_uri FROM activities
+		WHERE activity_type = 'aa:AssetVersion' AND source = 'local' AND object_local_id = $1
+		  AND payload->>'version_id' = $2 AND payload->>'share_id' = $3`, o.asset.String(), version.String(), share)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			g.t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		g.t.Fatal(err)
+	}
+	if len(out) > 1 {
+		g.t.Fatalf("A recorded %d announcements of version %s under share %s, want at most 1: %v", len(out), version, share, out)
+	}
+	if len(out) == 0 {
+		return "", 0
+	}
+	return out[0], 1
+}
+
 // recordStateOnB waits for B's record of activityURI to reach want.
 func (g *casGate) recordStateOnB(activityURI, want string) {
 	g.t.Helper()
@@ -98,11 +129,8 @@ func (g *casGate) recordStateOnB(activityURI, want string) {
 }
 
 func TestTwoStack_AssetSender(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of archival-1, before newCASGate adds
-	// original-transfer-1 and pairs the instances.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.CapArchival1)
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// archival-1 and original-transfer-1 are negotiated from the normal
+	// capability set (#1574); newCASGate pairs the instances.
 	g := newCASGate(t)
 	g.runWorkers(g.a)
 	g.runWorkers(g.b)

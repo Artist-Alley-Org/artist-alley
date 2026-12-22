@@ -192,7 +192,7 @@ const getOutboxByID = `-- name: GetOutboxByID :one
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE id = $1
 `
@@ -217,27 +217,29 @@ func (q *Queries) GetOutboxByID(ctx context.Context, id pgtype.UUID) (Federation
 		&i.WasEncrypted,
 		&i.Sensitivity,
 		&i.RefusedReason,
+		&i.ConversationShareID,
 	)
 	return i, err
 }
 
 const insertOutboxRow = `-- name: InsertOutboxRow :one
 INSERT INTO federation_outbox (
-    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity
+    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity, conversation_share_id
 )
-VALUES ($1, $2, $3, 'queued', NOW(), $4)
+VALUES ($1, $2, $3, 'queued', NOW(), $4, $5)
 ON CONFLICT DO NOTHING
 RETURNING id, activity_id, peer_id, target_user_url, status,
           attempts, next_attempt_at, last_attempt_at, last_error,
           sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-          sensitivity, refused_reason
+          sensitivity, refused_reason, conversation_share_id
 `
 
 type InsertOutboxRowParams struct {
-	ActivityID    pgtype.UUID
-	PeerID        pgtype.UUID
-	TargetUserUrl *string
-	Sensitivity   *string
+	ActivityID          pgtype.UUID
+	PeerID              pgtype.UUID
+	TargetUserUrl       *string
+	Sensitivity         *string
+	ConversationShareID pgtype.UUID
 }
 
 // Idempotent via the partial UNIQUE indexes. ON CONFLICT DO
@@ -250,12 +252,17 @@ type InsertOutboxRowParams struct {
 // always supplies a tier (unresolved when it cannot learn one);
 // a NULL (pre-I-g rows or test fixtures) is treated by the Worker
 // as unresolved, which requires encryption (#1525).
+//
+// #1608 (00124): a conversation row names the exact share it is queued
+// under (conversation_share_id), and is unique per (activity, peer,
+// share); every other row passes NULL and keeps the one-row dedup.
 func (q *Queries) InsertOutboxRow(ctx context.Context, arg InsertOutboxRowParams) (FederationOutbox, error) {
 	row := q.db.QueryRow(ctx, insertOutboxRow,
 		arg.ActivityID,
 		arg.PeerID,
 		arg.TargetUserUrl,
 		arg.Sensitivity,
+		arg.ConversationShareID,
 	)
 	var i FederationOutbox
 	err := row.Scan(
@@ -275,6 +282,7 @@ func (q *Queries) InsertOutboxRow(ctx context.Context, arg InsertOutboxRowParams
 		&i.WasEncrypted,
 		&i.Sensitivity,
 		&i.RefusedReason,
+		&i.ConversationShareID,
 	)
 	return i, err
 }
@@ -283,7 +291,7 @@ const listDueOutbox = `-- name: ListDueOutbox :many
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -322,6 +330,7 @@ func (q *Queries) ListDueOutbox(ctx context.Context, limit int32) ([]FederationO
 			&i.WasEncrypted,
 			&i.Sensitivity,
 			&i.RefusedReason,
+			&i.ConversationShareID,
 		); err != nil {
 			return nil, err
 		}
@@ -337,7 +346,7 @@ const listDueOutboxByPeer = `-- name: ListDueOutboxByPeer :many
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -380,6 +389,7 @@ func (q *Queries) ListDueOutboxByPeer(ctx context.Context, arg ListDueOutboxByPe
 			&i.WasEncrypted,
 			&i.Sensitivity,
 			&i.RefusedReason,
+			&i.ConversationShareID,
 		); err != nil {
 			return nil, err
 		}
@@ -395,7 +405,7 @@ const listOutboxByPeer = `-- name: ListOutboxByPeer :many
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE peer_id = $1
 ORDER BY created_at DESC
@@ -434,6 +444,7 @@ func (q *Queries) ListOutboxByPeer(ctx context.Context, arg ListOutboxByPeerPara
 			&i.WasEncrypted,
 			&i.Sensitivity,
 			&i.RefusedReason,
+			&i.ConversationShareID,
 		); err != nil {
 			return nil, err
 		}
@@ -543,6 +554,41 @@ func (q *Queries) ListOutboxForAdmin(ctx context.Context, arg ListOutboxForAdmin
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockOutboxTargetPeer = `-- name: LockOutboxTargetPeer :one
+SELECT p.blocked
+FROM federation_outbox o
+JOIN federation_peers p ON p.id = o.peer_id
+WHERE o.id = $1
+FOR SHARE OF p
+`
+
+// #73: the requeue's recheck of the row's own peer, in the requeue's
+// transaction: that peer's row is share-locked before the outbox row is
+// changed (the peer-before-outbox order a block also takes), so a block
+// committed first is seen and a block that comes later waits, then
+// retires the requeued row with the others.
+func (q *Queries) LockOutboxTargetPeer(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockOutboxTargetPeer, id)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
+}
+
+const lockPeerForEnqueue = `-- name: LockPeerForEnqueue :one
+SELECT blocked FROM federation_peers WHERE id = $1 FOR SHARE
+`
+
+// #73: the dispatcher's recheck of a recipient peer before it queues a
+// row for it, in the dispatcher's transaction. A peer blocked after the
+// recipients were resolved gets no new row; a block that comes later
+// waits for this transaction and then retires the row it added.
+func (q *Queries) LockPeerForEnqueue(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockPeerForEnqueue, id)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
 }
 
 const markOutboxAttemptFailed = `-- name: MarkOutboxAttemptFailed :execrows

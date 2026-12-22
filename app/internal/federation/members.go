@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -160,7 +161,8 @@ type MemberContext struct {
 //  2. archival-1 members and gated types need the negotiated profile
 //     (ErrProfileNotNegotiated) and must match it (ErrArchivalInvalid).
 //  3. A type the receiver does not apply is ErrUnsupportedActivity;
-//     so is a Create that is not a comment, an Undo that is not of a
+//     so is a Create that is not a comment or (with its archival-1
+//     member, wherever aa:AssetVersion is applied) of an asset, an Undo that is not of a
 //     Like, and a Delete or an Update that is not of a comment or (with
 //     its archival-1 member) of an asset, or (conversation-1: an Update
 //     with aa:post, or a Delete with aa:audience and no object_type) of a
@@ -173,6 +175,12 @@ type MemberContext struct {
 //     snapshot (ErrMetadataInvalid). Steps 2, 3 and 5 still apply after.
 //  5. Every member must be defined for the type (ErrUnknownField) and
 //     well formed (ErrInvalidMember).
+//  6. An asset-state announcement (isAssetStateAnnouncement, §17.9) is
+//     never sealed and is addressed peer-scoped: a sealed aa:AssetVersion is
+//     ErrUnsupportedActivity on what is in clear (its object a canonical
+//     §8.2 asset URI on the actor's origin), and a plaintext one in any
+//     addressing form checkPeerScopedAddressing refuses is
+//     ErrUnsupportedActivity after every check above.
 func ValidateMembers(env *Envelope, mc MemberContext) error {
 	negotiated := mc.Negotiated != nil && mc.Negotiated(ProfileArchival1)
 	applied := func(t ActivityType) bool { return mc.Applied != nil && mc.Applied(t) }
@@ -180,6 +188,61 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 	if env.Encryption != nil {
 		if names := sortedNames(env.Extra); len(names) > 0 {
 			return fmt.Errorf("%w: %s in clear beside an encryption block", ErrInvalidMember, quoteMember(names[0]))
+		}
+	}
+
+	// §16.3: an archival-only type from a peer without archival-1
+	// (ArchivalGated) is refused on its type alone, sealed whole or plain,
+	// with or without a member in clear, after the structural check above
+	// and before any applied check.
+	if ArchivalGated(env.Type) && !negotiated {
+		return fmt.Errorf("%w: %s is an archival-1 activity", ErrProfileNotNegotiated, env.Type)
+	}
+
+	if env.Encryption != nil {
+		// #1577, §17.4: an aa:Provenance sealed whole carries its required
+		// aa:event inside the ciphertext, so no clear member can satisfy
+		// ValidateArchivalMembers. Here only what is in clear is decided:
+		// the profile (above), the applied type and the outer identity (the
+		// asset is on the actor's origin). The dispatcher validates aa:event,
+		// like every member, on the verified plaintext before any handler
+		// writes.
+		if env.Type == ActivityAAProvenance && len(env.Extra) == 0 {
+			if !applied(env.Type) {
+				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+			}
+			return checkProvenanceObject(env)
+		}
+		// #1578, §17.5: an aa:Annotation sealed whole, likewise: its
+		// required aa:annotation is inside the ciphertext, and only the
+		// profile, the applied type and the outer identity are decided
+		// here; the member is validated on the verified plaintext.
+		if env.Type == ActivityAAAnnotation && len(env.Extra) == 0 {
+			if !applied(env.Type) {
+				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+			}
+			return checkAnnotationObject(env, mc.LocalOrigin)
+		}
+		// §17.9.3 (#1574, erratum E8): an aa:AssetVersion is an asset-state
+		// announcement by its type alone, and an asset-state announcement is
+		// peer-scoped and never sealed. One sealed whole is decided on what is
+		// in clear (the structure and the profile above, the applied type and
+		// the outer identity: a canonical §8.2 asset URI on the actor's
+		// origin, or invalid_member) and then refused unsupported_activity at
+		// receipt. It is not opened, and its aa:asset is required neither in
+		// clear nor inside the ciphertext. The plaintext check of an asset
+		// object (checkOwnAssetObject) is unchanged.
+		if env.Type == ActivityAAAssetVersion && len(env.Extra) == 0 {
+			if !applied(env.Type) {
+				return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+			}
+			if err := checkOwnAssetObject(env); err != nil {
+				return err
+			}
+			if !conversationURI(env.Object, originOf(env.Actor), assetPathRE) {
+				return fmt.Errorf("%w: a sealed aa:AssetVersion's object is not an asset URI (§8.2) on the actor's origin", ErrInvalidMember)
+			}
+			return fmt.Errorf("%w: a sealed aa:AssetVersion is not applied: an asset-state announcement is peer-scoped and never sealed (§17.9)", ErrUnsupportedActivity)
 		}
 		if err := ValidateArchivalMembers(env, negotiated); err != nil {
 			return err
@@ -234,6 +297,23 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			allowed[MemberAudience] = true
 		}
 	case ActivityCreate:
+		if IsAssetCreate(env) {
+			// #1574, §17.1: an origin's Create of its own asset carries
+			// aa:asset, which ValidateArchivalMembers above has required
+			// archival-1 for and checked names the envelope object. It
+			// announces a version exactly as an aa:AssetVersion does, so it
+			// is applied exactly where that type is (archival-1 and
+			// original-transfer-1, the receiver's registry gate) and
+			// unsupported elsewhere. It carries none of a comment's members.
+			if !applied(ActivityAAAssetVersion) {
+				return fmt.Errorf("%w: a Create of an asset is applied only where aa:AssetVersion is", ErrUnsupportedActivity)
+			}
+			if err := checkOwnAssetObject(env); err != nil {
+				return err
+			}
+			allowed[MemberArchivalAsset] = true
+			break
+		}
 		if err := validateCommentCreate(env); err != nil {
 			return err
 		}
@@ -359,13 +439,36 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 		// ValidateArchivalMembers above has required aa:asset and checked
 		// that it names the envelope object. A peer announces only its
 		// own assets: the object is on the actor's origin.
-		if env.Object == "" {
-			return fmt.Errorf("%w: aa:AssetVersion requires object", ErrInvalidMember)
-		}
-		if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
-			return fmt.Errorf("%w: aa:AssetVersion object is not on the actor's origin", ErrInvalidMember)
+		if err := checkOwnAssetObject(env); err != nil {
+			return err
 		}
 		allowed[MemberArchivalAsset] = true
+	case ActivityAAAnnotation:
+		// #1578, §17.5: applied only under archival-1 (the receiver's
+		// registry gate), so ValidateArchivalMembers above has required
+		// aa:annotation and checked that its canvas is on the object's
+		// origin. A peer annotates the receiver's asset: the object is
+		// not on the actor's origin (and is on this instance's, when known).
+		if err := checkAnnotationObject(env, mc.LocalOrigin); err != nil {
+			return err
+		}
+		// #1578: with its required media sibling, which
+		// ValidateArchivalMembers above has checked against the object.
+		allowed[MemberArchivalAnnotation] = true
+		allowed[MemberArchivalAnnotationMedia] = true
+		// #1578: the lifecycle extension (a revision or a withdrawal),
+		// checked by ValidateArchivalMembers above.
+		allowed[MemberArchivalAnnotationChange] = true
+	case ActivityAAProvenance:
+		// #1577, §17.4: applied only under archival-1 with
+		// original-transfer-1 (the receiver's registry gate), so
+		// ValidateArchivalMembers above has required aa:event and checked
+		// that its object.asset names the envelope object. A peer speaks
+		// only about its own assets: the object is on the actor's origin.
+		if err := checkProvenanceObject(env); err != nil {
+			return err
+		}
+		allowed[MemberArchivalEvent] = true
 	default:
 		// An applied type with no activity members defined carries
 		// none: only the base set is allowed. A handler that needs
@@ -381,7 +484,52 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 	}
+	// §17.9.2 (#1574, erratum E8): an asset-state announcement is addressed
+	// to this receiving peer as a whole. Checked last, after every member is
+	// validated, so a malformed or unnegotiated one keeps its own reason.
+	if isAssetStateAnnouncement(env) {
+		if err := checkPeerScopedAddressing(env, mc.LocalOrigin); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// assetPathRE is the path of a §8.2 asset object URI: /assets/ and a
+// canonical lower-case UUID, the grammar postPathRE gives a post.
+var assetPathRE = regexp.MustCompile(`^/assets/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// isAssetStateAnnouncement reports whether env is one of the asset-state
+// announcements of §17.9.1: an aa:AssetVersion, a Create or an Update
+// carrying aa:asset (an Update possibly with aa:metadata as well), or a
+// Delete carrying aa:tombstone.
+func isAssetStateAnnouncement(env *Envelope) bool {
+	switch env.Type {
+	case ActivityAAAssetVersion:
+		return true
+	case ActivityCreate, ActivityUpdate:
+		_, ok := env.Extra[MemberArchivalAsset]
+		return ok
+	case ActivityDelete:
+		_, ok := env.Extra[MemberArchivalTombstone]
+		return ok
+	}
+	return false
+}
+
+// checkPeerScopedAddressing accepts exactly the two peer-scoped addressing
+// forms of §17.9.2: to and cc both omitted or empty, or to holding exactly
+// one entry equal to localOrigin (this receiver's canonical origin) with cc
+// omitted or empty. The entry is compared as received: nothing is
+// normalised, so a path, a trailing slash or another case is not this
+// origin. With localOrigin unknown ("") only the first form is accepted.
+// Any other addressing (an actor, another instance, a second entry, an
+// entry in cc) is ErrUnsupportedActivity.
+func checkPeerScopedAddressing(env *Envelope, localOrigin string) error {
+	if len(env.CC) == 0 && (len(env.To) == 0 || (len(env.To) == 1 && localOrigin != "" && env.To[0] == localOrigin)) {
+		return nil
+	}
+	return fmt.Errorf("%w: an asset-state announcement is addressed to the receiving peer only: no to or cc, or this instance's URL alone in to (§17.9.2)", ErrUnsupportedActivity)
 }
 
 // validateCommentCreate: the only Create v1 applies is a comment,
@@ -442,6 +590,61 @@ func checkPriorActivityObject(env *Envelope) error {
 	if sender == "" || err != nil || env.Object == "" || originOf(env.Object) != sender ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || env.Object == env.ID {
 		return fmt.Errorf("%w: the %s object must be another activity URI on the actor's origin", ErrInvalidMember, env.Type)
+	}
+	return nil
+}
+
+// IsAssetCreate reports whether env is a Create of an asset (#1574,
+// §17.1): a Create carrying aa:asset. ValidateMembers admits it only
+// where aa:AssetVersion is applied, and the receiver hands it to the asset
+// receiver, never to the comment path. Any other Create is read as a
+// comment.
+func IsAssetCreate(env *Envelope) bool {
+	if env == nil || env.Type != ActivityCreate {
+		return false
+	}
+	_, ok := env.Extra[MemberArchivalAsset]
+	return ok
+}
+
+// checkOwnAssetObject: an asset announcement (aa:AssetVersion, or a Create
+// of an asset) names an asset of the actor's own origin as its object: a
+// peer announces only its own assets.
+func checkOwnAssetObject(env *Envelope) error {
+	if env.Object == "" {
+		return fmt.Errorf("%w: %s of an asset requires object", ErrInvalidMember, env.Type)
+	}
+	if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
+		return fmt.Errorf("%w: %s object is not on the actor's origin", ErrInvalidMember, env.Type)
+	}
+	return nil
+}
+
+// checkProvenanceObject: an aa:Provenance names an asset of the actor's own
+// origin as its object (§17.4: the event's object.asset equals it).
+func checkProvenanceObject(env *Envelope) error {
+	if env.Object == "" {
+		return fmt.Errorf("%w: aa:Provenance requires object", ErrInvalidMember)
+	}
+	if origin := OriginOf(env.Actor); origin == "" || OriginOf(env.Object) != origin {
+		return fmt.Errorf("%w: aa:Provenance object is not on the actor's origin", ErrInvalidMember)
+	}
+	return nil
+}
+
+// checkAnnotationObject: an aa:Annotation names, as its object, an asset
+// of another origin than the actor's (the annotated asset is the
+// receiver's), at localOrigin when it is known (§17.5).
+func checkAnnotationObject(env *Envelope, localOrigin string) error {
+	origin := OriginOf(env.Object)
+	if env.Object == "" || origin == "" {
+		return fmt.Errorf("%w: aa:Annotation requires an https object", ErrInvalidMember)
+	}
+	if origin == OriginOf(env.Actor) {
+		return fmt.Errorf("%w: aa:Annotation object is on the actor's own origin", ErrInvalidMember)
+	}
+	if local := OriginOf(localOrigin); local != "" && origin != local {
+		return fmt.Errorf("%w: aa:Annotation object is not on this instance", ErrInvalidMember)
 	}
 	return nil
 }
@@ -964,15 +1167,24 @@ func walkJSONValue(dec *json.Decoder) error {
 // aa:AssetVersion of an asset (#1574, federation/assetsend), and a Delete
 // (its withdrawal) or an Update (its flags) of an asset (#1575), and an
 // Update of a post whose local record holds a valid public revision
-// capture (#1608, PostRevisionCapture; any other post Update stays local).
-// Everything else stays local until a receiver applies it (spec v1 §7.6,
-// §12.3 activity_not_federated).
+// capture (#1608, PostRevisionCapture; any other post Update stays local),
+// and an aa:Provenance of an asset (#1577, federation/assetsend: the origin's
+// transfer event about it). Everything else stays local until a receiver
+// applies it (spec v1 §7.6, §12.3 activity_not_federated).
 func Federated(t ActivityType, objectKind string, payload []byte) bool {
 	switch t {
 	case ActivityLike, ActivityAAShare, ActivityAAUnshare:
 		return true
-	case ActivityAAAssetVersion:
+	case ActivityAAAssetVersion, ActivityAAProvenance:
 		return objectKind == "asset"
+	case ActivityAAAnnotation:
+		// #1578: only a holder's canvas annotation of a received asset,
+		// recorded with both of its members (CanvasAnnotationMemberKey,
+		// CanvasAnnotationMediaKey), a revision of one (the same, with its
+		// CanvasAnnotationChangeKey), or a withdrawal of one (its media and
+		// change only, no body). A whiteboard annotation of a local post
+		// (object kind comment, emit.CreateAnnotation) stays local.
+		return objectKind == "asset" && carriesCanvasAnnotation(payload)
 	case ActivityCreate:
 		return objectKind == "comment"
 	case ActivityUndo:
@@ -1092,7 +1304,10 @@ func WireObject(t ActivityType, objectKind, objectURI string, payload []byte) (s
 // AssetVersionMemberKey, sent only to a peer with archival-1 and
 // original-transfer-1); aa:post and aa:audience for a revision of a post
 // (#1608: the aa:post the delivery worker copied from the record's
-// capture, only under conversation-1, never the capture key itself).
+// capture, only under conversation-1, never the capture key itself);
+// aa:event for an aa:Provenance (#1577: the member the delivery worker
+// built from the origin's transfer event, ProvenanceEventMemberKey, sent
+// only to a peer with archival-1 and original-transfer-1).
 // Every other payload member (operator notes, local ids, titles kept for
 // notifications) stays local. A type
 // Federated refuses, a payload missing a required member, or a member
@@ -1110,12 +1325,17 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		// queued; a row queued earlier is closed here.
 		return nil, fmt.Errorf("%w: %w: %s is sent only with %s", ErrNotFederated, ErrProfileNotNegotiated, t, ProfileShareLifecycle1)
 	}
-	if (t == ActivityAAAssetVersion || ((t == ActivityDelete || t == ActivityUpdate) && objectKind == "asset")) &&
+	if (t == ActivityAAAssetVersion || t == ActivityAAProvenance || ((t == ActivityDelete || t == ActivityUpdate) && objectKind == "asset")) &&
 		(!has(ProfileArchival1) || !has(ProfileOriginalTransfer1)) {
 		// §16.3, as for the share types: never sent to a peer without
 		// both profiles, never stripped to fit one.
 		return nil, fmt.Errorf("%w: %w: %s is sent only with %s and %s", ErrNotFederated, ErrProfileNotNegotiated, t,
 			ProfileArchival1, ProfileOriginalTransfer1)
+	}
+	if t == ActivityAAAnnotation && !has(ProfileArchival1) {
+		// #1578, §16.3: a canvas annotation is sent only to a peer with
+		// archival-1, never stripped to fit one.
+		return nil, fmt.Errorf("%w: %w: %s is sent only with %s", ErrNotFederated, ErrProfileNotNegotiated, t, ProfileArchival1)
 	}
 	local := map[string]json.RawMessage{}
 	if len(bytes.TrimSpace(payload)) > 0 && string(bytes.TrimSpace(payload)) != "null" {
@@ -1172,6 +1392,35 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 	switch t {
 	case ActivityAAAssetVersion:
 		if err := copyAs(AssetVersionMemberKey, MemberArchivalAsset, true); err != nil {
+			return nil, err
+		}
+	case ActivityAAProvenance:
+		// #1577: the aa:event the delivery worker built from the origin's
+		// transfer event (ProvenanceEventMemberKey); the local record's own
+		// keys (the event, share and announcement ids, the tier, the bytes)
+		// are never projected.
+		if err := copyAs(ProvenanceEventMemberKey, MemberArchivalEvent, true); err != nil {
+			return nil, err
+		}
+	case ActivityAAAnnotation:
+		// #1578, §17.5: exactly the annotation and its media binding as
+		// recorded, the same bytes on every attempt of this id; the local
+		// record's own keys (the received record, the peer, the target) are
+		// never projected. A revision or a withdrawal also carries its
+		// aa:annotationChange as recorded; a withdrawal carries no body, and
+		// a local record of one that holds a body is not sent.
+		withdrawal := canvasAnnotationOperation(local[CanvasAnnotationChangeKey]) == AnnotationChangeWithdraw
+		if withdrawal {
+			if _, ok := local[CanvasAnnotationMemberKey]; ok {
+				return nil, fmt.Errorf("%w: %s: a withdrawal's local record holds a body", ErrNotFederated, t)
+			}
+		} else if err := copyAs(CanvasAnnotationMemberKey, MemberArchivalAnnotation, true); err != nil {
+			return nil, err
+		}
+		if err := copyAs(CanvasAnnotationMediaKey, MemberArchivalAnnotationMedia, true); err != nil {
+			return nil, err
+		}
+		if err := copyAs(CanvasAnnotationChangeKey, MemberArchivalAnnotationChange, false); err != nil {
 			return nil, err
 		}
 	case ActivityLike:
@@ -1400,6 +1649,8 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 		}
 	case ActivityAAAssetVersion:
 		_, err = ParseArchivalAsset(out[MemberArchivalAsset])
+	case ActivityAAProvenance:
+		_, err = ParseArchivalEvent(out[MemberArchivalEvent])
 	case ActivityDelete:
 		if objectKind == "asset" {
 			_, err = ParseArchivalTombstone(out[MemberArchivalTombstone])
@@ -1422,6 +1673,92 @@ const AssetVersionMemberKey = "asset"
 // asset Delete's built aa:tombstone member under before WireMembers
 // projects it (#1575). The stored local record never holds it.
 const AssetTombstoneMemberKey = "tombstone"
+
+// ProvenanceEventMemberKey is the payload key the delivery worker puts an
+// aa:Provenance's built aa:event member under before WireMembers projects
+// it (#1577). The stored local record never holds it.
+const ProvenanceEventMemberKey = "event"
+
+// The local record keys of a holder's canvas annotation of a received asset
+// (#1578, receivedassets annotation.go): the aa:annotation and the
+// aa:annotationMedia exactly as authorised and recorded, and for a revision
+// or a withdrawal of an earlier one its aa:annotationChange
+// (receivedassets annotation_lifecycle.go), projected by WireMembers under
+// their wire names, unchanged on every attempt.
+const (
+	CanvasAnnotationMemberKey = "canvas_annotation"
+	CanvasAnnotationMediaKey  = "canvas_annotation_media"
+	CanvasAnnotationChangeKey = "canvas_annotation_change"
+)
+
+// carriesCanvasAnnotation reports whether a local payload is an object
+// holding the canvas annotation members as JSON objects: the annotation and
+// its media (a create), the same with an aa:annotationChange of operation
+// revise (a revision), or the media and an aa:annotationChange of operation
+// withdraw and no annotation (a withdrawal). Nothing else is a canvas
+// annotation: a change of any other operation, a withdrawal with a body, or
+// a revision without one.
+func carriesCanvasAnnotation(payload []byte) bool {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return false
+	}
+	object := func(k string) bool {
+		raw := bytes.TrimSpace(local[k])
+		return len(raw) > 0 && raw[0] == '{'
+	}
+	if !object(CanvasAnnotationMediaKey) {
+		return false
+	}
+	if _, has := local[CanvasAnnotationChangeKey]; !has {
+		return object(CanvasAnnotationMemberKey)
+	}
+	if !object(CanvasAnnotationChangeKey) {
+		return false
+	}
+	switch canvasAnnotationOperation(local[CanvasAnnotationChangeKey]) {
+	case AnnotationChangeRevise:
+		return object(CanvasAnnotationMemberKey)
+	case AnnotationChangeWithdraw:
+		_, body := local[CanvasAnnotationMemberKey]
+		return !body
+	}
+	return false
+}
+
+// canvasAnnotationOperation is the operation a recorded aa:annotationChange
+// names, "" when raw is not an object with a string operation. The whole
+// change is checked against §17.5 on the built envelope
+// (ValidateArchivalMembers) before anything is sent.
+func canvasAnnotationOperation(raw json.RawMessage) string {
+	var c struct {
+		Operation string `json:"operation"`
+	}
+	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &c) != nil {
+		return ""
+	}
+	return c.Operation
+}
+
+// LocalAnnotationChange is the aa:annotationChange a local canvas
+// annotation record holds (CanvasAnnotationChangeKey), checked as §17.5 has
+// a receiver check it for the activity actorURI recorded with id
+// activityID. present false (and no error) for a create, which has none.
+func LocalAnnotationChange(payload []byte, actorURI, activityID string) (c ArchivalAnnotationChange, present bool, err error) {
+	var local map[string]json.RawMessage
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &local) != nil {
+		return ArchivalAnnotationChange{}, false, fmt.Errorf("%w: the local record is not an object", ErrNotFederated)
+	}
+	raw, ok := local[CanvasAnnotationChangeKey]
+	if !ok {
+		return ArchivalAnnotationChange{}, false, nil
+	}
+	c, err = ParseArchivalAnnotationChange(raw, actorURI, activityID)
+	if err != nil {
+		return ArchivalAnnotationChange{}, true, fmt.Errorf("%w: %w", ErrNotFederated, err)
+	}
+	return c, true, nil
+}
 
 // MetadataCaptureKey is the local record key of a metadata Update's
 // captured snapshot (#1577, assetsend.RecordMetadataUpdate): the capture's

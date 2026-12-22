@@ -193,6 +193,19 @@ func (w *Worker) WithdrawAsset(ctx context.Context, peerID uuid.UUID, env *feder
 	return res, err
 }
 
+// ApplyAssetProvenance is the inbox's receiver of an aa:Provenance (#1577):
+// it keeps the origin's preservation event as that peer's claim about the
+// exact received record (Service.ApplyProvenance). Nothing is fetched,
+// observed or granted.
+func (w *Worker) ApplyAssetProvenance(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) (inbox.AssetScheduled, error) {
+	signer := w.signer()
+	if signer.KeyID == "" {
+		return inbox.AssetScheduled{Retryable: true}, errors.New("assetingest: this instance has no signing identity yet")
+	}
+	out, err := w.svc.ApplyProvenance(ctx, Announcement{PeerID: peerID, Envelope: env, Signer: signer})
+	return inbox.AssetScheduled{RecordID: out.RecordID, Reason: ReasonOf(err), Retryable: Retryable(err)}, err
+}
+
 // Run claims and runs due records until ctx ends, then waits for the
 // imports it started. Safe to call once per process. When the Fetcher can
 // recheck access requests (production: *casfetch.Client), Run also runs

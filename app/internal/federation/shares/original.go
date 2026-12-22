@@ -128,11 +128,14 @@ type OriginalFetchRequest struct {
 }
 
 // OriginalFetchDecision is the typed result. Share is the share that
-// authorised the fetch (set only when Allowed), for the per-fetch audit.
+// authorised the fetch, and OwnerUserRef the asset's owner the share was
+// checked against (both set only when Allowed), for the per-fetch audit and
+// the origin's transfer record (#1577).
 type OriginalFetchDecision struct {
-	Allowed bool
-	Reason  RejectReason
-	Share   *Share
+	Allowed      bool
+	Reason       RejectReason
+	Share        *Share
+	OwnerUserRef int64
 }
 
 func deny(r RejectReason) OriginalFetchDecision {
@@ -241,7 +244,7 @@ func (r *Registry) CanPeerFetchOriginal(ctx context.Context, req OriginalFetchRe
 	if share == nil {
 		return deny(reason), nil
 	}
-	return OriginalFetchDecision{Allowed: true, Share: share}, nil
+	return OriginalFetchDecision{Allowed: true, Share: share, OwnerUserRef: *asset.OwnerUserRef}, nil
 }
 
 // byteGrant names the explicit byte-class grant a share must carry

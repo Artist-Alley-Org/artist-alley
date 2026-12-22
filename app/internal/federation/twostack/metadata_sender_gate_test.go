@@ -47,17 +47,37 @@ func (s *senderGate) latestPublished(uris []string) time.Time {
 	return t0
 }
 
+// overLimitTitle is a title the asset API accepts (500 characters, its
+// documented limit) that the aa:asset title member cannot carry: 500
+// three-byte characters are 1,500 bytes, over the 1,024-byte title bound,
+// so the real sender omits it as over_limit (never truncates it), exactly
+// as it omits an empty description, rights or statement.
+func overLimitTitle(t *testing.T, r rune) string {
+	t.Helper()
+	v := strings.Repeat(string(r), 500)
+	if len(v) <= federation.ArchivalMaxTitleBytes {
+		t.Fatalf("over-limit title is only %d bytes", len(v))
+	}
+	return v
+}
+
 // senderRenegotiation is one scenario: a queued metadata Update is
 // refused after a real renegotiation drops token, an edit made while it
 // is missing sends nothing, and restoring it sends the latest metadata
 // with no further edit. allNull runs it with a four-null capture.
+//
+// The four-null capture comes from real asset edits through the API:
+// each title is over the wire bound (overLimitTitle), and description,
+// rights and statement are empty. It used to come from a read capability
+// on the mirrored title definition, which #1577 refuses (PATCH answers 400
+// and the server refuses to boot on a legacy one; see
+// http/mirrored_field_gate_test.go), so that configuration is no longer
+// reachable.
 func senderRenegotiation(t *testing.T, g *flowGate, token string, allNull bool) {
 	var s *senderGate
 	if allNull {
 		s = newSenderGate(t, g, "Null title", "", "", "")
-		mirror := g.mirrorOnSrc("title")
-		s.restoreDefLater(mirror)
-		g.srcAPI(http.MethodPatch, "/fields/"+mirror.String(), map[string]any{"read_capability": "system.admin"}, http.StatusOK)
+		g.patch(s.o, map[string]any{"title": overLimitTitle(t, 'あ')})
 		g.waitCurrent(s.recordID, want(nil, nil, nil, nil), nil)
 		g.settle(s.o)
 	} else {
@@ -78,7 +98,7 @@ func senderRenegotiation(t *testing.T, g *flowGate, token string, allNull bool) 
 	g.dst.setInboxFront(front.serve)
 	t.Cleanup(func() { g.dst.setInboxFront(nil) })
 	if allNull {
-		g.patch(s.o, map[string]any{"title": "Null title, edited"})
+		g.patch(s.o, map[string]any{"title": overLimitTitle(t, 'い')})
 	} else {
 		g.putField(s.o, seedStatementDef, marker)
 	}
@@ -122,7 +142,7 @@ func senderRenegotiation(t *testing.T, g *flowGate, token string, allNull bool) 
 	missing := "While missing " + uuid.NewString()
 	latest := want(sp("Sender title"), sp("Sender description"), sp(senderRights), sp(missing))
 	if allNull {
-		g.patch(s.o, map[string]any{"title": "Null title, while missing"})
+		g.patch(s.o, map[string]any{"title": overLimitTitle(t, 'う')})
 		latest = want(nil, nil, nil, nil)
 	} else {
 		g.putField(s.o, seedStatementDef, missing)

@@ -9,15 +9,19 @@
 -- always supplies a tier (unresolved when it cannot learn one);
 -- a NULL (pre-I-g rows or test fixtures) is treated by the Worker
 -- as unresolved, which requires encryption (#1525).
+--
+-- #1608 (00124): a conversation row names the exact share it is queued
+-- under (conversation_share_id), and is unique per (activity, peer,
+-- share); every other row passes NULL and keeps the one-row dedup.
 INSERT INTO federation_outbox (
-    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity
+    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity, conversation_share_id
 )
-VALUES ($1, $2, $3, 'queued', NOW(), $4)
+VALUES ($1, $2, $3, 'queued', NOW(), $4, $5)
 ON CONFLICT DO NOTHING
 RETURNING id, activity_id, peer_id, target_user_url, status,
           attempts, next_attempt_at, last_attempt_at, last_error,
           sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-          sensitivity, refused_reason;
+          sensitivity, refused_reason, conversation_share_id;
 
 -- name: ListDueOutbox :many
 -- Hot-path read for the delivery worker. Uses
@@ -28,7 +32,7 @@ RETURNING id, activity_id, peer_id, target_user_url, status,
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -42,7 +46,7 @@ LIMIT $1;
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -121,11 +125,30 @@ UPDATE federation_outbox
        updated_at      = NOW()
  WHERE id = $1 AND status = 'failed';
 
+-- name: LockOutboxTargetPeer :one
+-- #73: the requeue's recheck of the row's own peer, in the requeue's
+-- transaction: that peer's row is share-locked before the outbox row is
+-- changed (the peer-before-outbox order a block also takes), so a block
+-- committed first is seen and a block that comes later waits, then
+-- retires the requeued row with the others.
+SELECT p.blocked
+FROM federation_outbox o
+JOIN federation_peers p ON p.id = o.peer_id
+WHERE o.id = $1
+FOR SHARE OF p;
+
+-- name: LockPeerForEnqueue :one
+-- #73: the dispatcher's recheck of a recipient peer before it queues a
+-- row for it, in the dispatcher's transaction. A peer blocked after the
+-- recipients were resolved gets no new row; a block that comes later
+-- waits for this transaction and then retires the row it added.
+SELECT blocked FROM federation_peers WHERE id = $1 FOR SHARE;
+
 -- name: GetOutboxByID :one
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE id = $1;
 
@@ -134,7 +157,7 @@ WHERE id = $1;
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE peer_id = $1
 ORDER BY created_at DESC

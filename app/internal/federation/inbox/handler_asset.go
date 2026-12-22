@@ -2,7 +2,15 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // aa:AssetVersion scheduled for the asset receiver (#1574, spec v1
-// §17.1, §8.5).
+// §17.1, §8.5). A plaintext Create of an asset (a Create carrying
+// aa:asset) is the same version announcement and is scheduled the same way
+// (assetCreate), keeping its signed type. An aa:AssetVersion, a Create of
+// an asset, an asset Update or an asset withdrawal whose row the dispatcher
+// opened as sealed to one recipient is refused unsupported_activity
+// without calling the peer-wide receiver (refuseSealedAsset). Whether an
+// asset-state announcement is addressed peer-scoped (§17.9.2) is decided
+// by federation.ValidateMembers at receipt and again at dispatch, before
+// any handler runs.
 //
 // Reached only for a peer whose stored intersection holds archival-1
 // and original-transfer-1 (registry.go profileGated, checked at receipt
@@ -101,11 +109,28 @@ func isAssetFlagUpdate(env *federation.Envelope) bool {
 	return ok
 }
 
+// refuseSealedAsset answers an asset announcement or mutation (an
+// aa:AssetVersion, a Create of an asset, an Update carrying aa:asset, a
+// Delete carrying aa:tombstone)
+// whose row arrived sealed, as the dispatcher marks a delivery it opened
+// (row.WasEncrypted). A sealed envelope has exactly one local recipient
+// (§6.6), while a received asset is held for the peer's grant audience,
+// peer-wide, so the peer-wide receiver is never called for it: the row is
+// rejected unsupported_activity. The message names only the activity.
+func refuseSealedAsset(what string) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	return OutcomeRejected, federation.InboxStatusUnsupportedActivity, uuid.Nil,
+		fmt.Errorf("%s is applied only in plaintext: a sealed one has one recipient, a received asset the peer's grant audience", what)
+}
+
 // assetFlagUpdate applies one asset Update, as assetWithdrawal does a
 // withdrawal: a revision kept (or already kept) marks the row processed, a
 // refusal rejects it with its §12.1 reason, a transient failure leaves it
-// for the dispatcher's retry.
-func (d *Dispatcher) assetFlagUpdate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+// for the dispatcher's retry. One that arrived sealed is refused
+// (refuseSealedAsset) before the receiver is asked.
+func (d *Dispatcher) assetFlagUpdate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if row.WasEncrypted {
+		return refuseSealedAsset("an Update of an asset")
+	}
 	if d.assetFlagUpdater == nil {
 		return OutcomeFailed, "", uuid.Nil, errors.New("inbox: no asset receiver wired for an asset Update")
 	}
@@ -135,8 +160,12 @@ func isAssetWithdrawal(env *federation.Envelope) bool {
 // assetWithdrawal applies one asset Delete. A tombstone kept (with or
 // without a record to withdraw, or already kept) marks the row processed;
 // a refusal with nothing kept rejects it with its §12.1 reason; a
-// transient failure leaves it for the dispatcher's retry.
-func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+// transient failure leaves it for the dispatcher's retry. One that arrived
+// sealed is refused (refuseSealedAsset) before the receiver is asked.
+func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if row.WasEncrypted {
+		return refuseSealedAsset("a withdrawal of an asset")
+	}
 	if d.assetWithdrawer == nil {
 		return OutcomeFailed, "", uuid.Nil, errors.New("inbox: no asset receiver wired for an asset Delete")
 	}
@@ -154,26 +183,61 @@ func (d *Dispatcher) assetWithdrawal(ctx context.Context, env *federation.Envelo
 }
 
 // AssetVersionHandler schedules one aa:AssetVersion; see the file header.
+// A sealed one is refused at receipt on its type (§17.9.3, #1574); a row
+// the dispatcher nevertheless opened as sealed (one stored before that
+// rule, or otherwise resumed) is refused here (refuseSealedAsset) and
+// nothing is scheduled.
 func AssetVersionHandler(d *Dispatcher) HandlerFn {
-	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, _ string, _ FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
-		if d.assetScheduler == nil {
-			return OutcomeFailed, "", uuid.Nil, errors.New("inbox: no asset receiver wired for aa:AssetVersion")
+	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, _ string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		if row.WasEncrypted {
+			return refuseSealedAsset("an aa:AssetVersion")
 		}
-		res, err := d.assetScheduler.ScheduleAsset(ctx, peerID, env)
-		switch {
-		case res.Retryable:
-			if err == nil {
-				err = errors.New("asset receiver: retry")
-			}
-			return OutcomeFailed, "", uuid.Nil, err
-		case res.RecordID != uuid.Nil:
-			return OutcomeProcessed, "", uuid.Nil, nil
-		}
-		if err == nil {
-			err = errors.New("asset receiver: refused without a reason")
-		}
-		return OutcomeRejected, AssetRejectStatus(res.Reason), uuid.Nil, fmt.Errorf("asset receiver %s: %w", res.Reason, err)
+		return d.scheduleAsset(ctx, env, peerID)
 	}
+}
+
+// assetCreate schedules one Create of an asset (#1574, spec v1 §17.1):
+// CommentHandler's route for a Create carrying aa:asset, which
+// ValidateMembers admitted only where aa:AssetVersion is applied (archival-1
+// and original-transfer-1), with the asset on the actor's origin. It is the
+// same version announcement as an aa:AssetVersion, scheduled the same way;
+// the envelope keeps its signed type Create, which the receiver records.
+//
+// Only a plaintext one is applied. A sealed envelope has exactly one local
+// recipient (§6.6), while a received asset is held for the peer's grant
+// audience, peer-wide (a sealed aa:AssetVersion is refused
+// unsupported_activity at receipt, §17.9.3). A Create of an asset that
+// arrived sealed is therefore refused unsupported_activity, and nothing is
+// scheduled.
+func (d *Dispatcher) assetCreate(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if row.WasEncrypted {
+		return refuseSealedAsset("a Create of an asset")
+	}
+	return d.scheduleAsset(ctx, env, peerID)
+}
+
+// scheduleAsset hands one version announcement (an aa:AssetVersion or a
+// Create of an asset) to the asset receiver: a record bound marks the row
+// processed, a refusal with no record rejects it with its §12.1 reason, a
+// transient failure leaves it for the dispatcher's retry.
+func (d *Dispatcher) scheduleAsset(ctx context.Context, env *federation.Envelope, peerID uuid.UUID) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+	if d.assetScheduler == nil {
+		return OutcomeFailed, "", uuid.Nil, fmt.Errorf("inbox: no asset receiver wired for %s", env.Type)
+	}
+	res, err := d.assetScheduler.ScheduleAsset(ctx, peerID, env)
+	switch {
+	case res.Retryable:
+		if err == nil {
+			err = errors.New("asset receiver: retry")
+		}
+		return OutcomeFailed, "", uuid.Nil, err
+	case res.RecordID != uuid.Nil:
+		return OutcomeProcessed, "", uuid.Nil, nil
+	}
+	if err == nil {
+		err = errors.New("asset receiver: refused without a reason")
+	}
+	return OutcomeRejected, AssetRejectStatus(res.Reason), uuid.Nil, fmt.Errorf("asset receiver %s: %w", res.Reason, err)
 }
 
 // AssetRejectStatus is the §12.1 reason for an asset receiver refusal
@@ -196,6 +260,10 @@ func AssetRejectStatus(reason string) federation.InboxStatus {
 	case "activity_conflict":
 		// The id was recorded with another payload.
 		return federation.InboxStatusReplay
+	case "provenance_refused":
+		// #1577: a claim that matches no received record held under a live
+		// grant, for whatever reason, is one opaque refusal.
+		return federation.InboxStatusUnsharedObject
 	}
 	return federation.InboxStatusError
 }

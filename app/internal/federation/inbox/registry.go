@@ -29,6 +29,8 @@
 // aa:AssetVersion is applied only under archival-1 AND
 // original-transfer-1 (#1574): the record it announces is received by
 // fetching its original files, which only original-transfer-1 permits.
+// aa:Provenance (#1577) has the same gate: the claim it carries is kept
+// only with a record received that way.
 //
 // When aa:Add lands (#882), it MUST apply the same asset gate the HTTP
 // path applies (collections.Handler.mayCollectAsset): the ROW plane
@@ -53,8 +55,13 @@ import (
 // a type added to federation.KnownActivityTypes later, is unsupported
 // by default.
 //
-// Create is applied only as a comment: CommentHandler rejects any other
-// Create with invalid_type at dispatch time.
+// Create is applied as a comment, and (#1574) as an origin's Create of
+// its own asset: a plaintext Create carrying aa:asset, which
+// federation.ValidateMembers admits only where aa:AssetVersion is applied
+// (that type's profileGated entry below: archival-1 and
+// original-transfer-1) and CommentHandler hands to the asset receiver
+// (handler_asset.go) with its type kept. Any other Create is refused
+// before a handler runs.
 //
 // Undo is applied only as an Undo of a Like (#1572): the verb is keyed
 // here, and federation.ValidateMembers answers any other Undo (of a
@@ -83,15 +90,30 @@ var appliedHandlers = map[federation.ActivityType]func(*Dispatcher) HandlerFn{
 	// #1574: scheduled for the asset receiver (handler_asset.go); the
 	// dispatcher never fetches a file itself.
 	federation.ActivityAAAssetVersion: AssetVersionHandler,
+	// #1577: an origin's preservation event about an asset received from
+	// it, kept as that peer's claim (handler_provenance.go).
+	federation.ActivityAAProvenance: ProvenanceHandler,
+	// #1578: a peer grantee's W3C Web Annotation on a local asset's canvas
+	// (handler_annotation.go): a create, on an image's whole canvas or an
+	// xywh= region (no time selector), and its author's revision or
+	// withdrawal of it (aa:annotationChange, annotations lifecycle.go).
+	federation.ActivityAAAnnotation: AnnotationHandler,
 }
 
 // profileGated maps an applied type to the profiles its sender must
 // have negotiated with this receiver, all of them. The verb is the
-// normalized one.
+// normalized one. The types that need archival-1 are exactly
+// federation.ArchivalGated: without archival-1 they are refused with
+// profile_not_negotiated (§16.3, at receipt and at dispatch); with
+// archival-1 but without another profile listed here, unsupported.
 var profileGated = map[federation.ActivityType][]string{
 	federation.ActivityAAShare:        {federation.ProfileShareLifecycle1},
 	federation.ActivityAAUnshare:      {federation.ProfileShareLifecycle1},
 	federation.ActivityAAAssetVersion: {federation.ProfileArchival1, federation.ProfileOriginalTransfer1},
+	// #1577: a claim is kept only with a record received under both.
+	federation.ActivityAAProvenance: {federation.ProfileArchival1, federation.ProfileOriginalTransfer1},
+	// #1578: §17.5 annotations are archival-1.
+	federation.ActivityAAAnnotation: {federation.ProfileArchival1},
 }
 
 // profileAllows reports whether a peer with these negotiated

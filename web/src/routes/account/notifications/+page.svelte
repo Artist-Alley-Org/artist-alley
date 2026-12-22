@@ -120,6 +120,12 @@
       // clicked was a notification asking for an action it did not
       // offer a route to.
       void goto('/account/requests');
+    } else if (n.target_kind === 'received_post' && n.target_id) {
+      // #1608: a comment on a post another studio shared with you. The
+      // notice holds only the local received post's id; its page decides
+      // again what this account may read (a share that ended answers "not
+      // available" there).
+      void goto(`/account/received-posts/${n.target_id}`);
     }
     // Comment + license target_kinds stay on this page until those
     // domains get dedicated routes; the inbox card still shows the

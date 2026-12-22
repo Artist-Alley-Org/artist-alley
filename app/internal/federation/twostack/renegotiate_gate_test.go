@@ -387,3 +387,102 @@ func TestTwoStack_RenegotiatePeer(t *testing.T) {
 		}
 	}
 }
+
+// TestTwoStack_RenegotiatePeer_ArchivalProfiles (#1574, #1577, spec v1
+// §16.2, ADR 0109): the normal set of this private candidate adds
+// archival-1, original-transfer-1 and asset-metadata-1. A pairing made
+// while both instances advertised the set before them holds none of the
+// three. That earlier set is the harness's controlled old negotiated set
+// (this process's KnownCapabilities without the three tokens), not the
+// published v0.11.1 binary, whose image rehearsal is #1582. Both instances
+// then advertise the three, and the pairing still gains none by itself,
+// even while a new grant flows. An operator negotiates again (Admin,
+// Federation, Peers, "Negotiate again": B's POST
+// /admin/federation/peers/{id}/renegotiate), and both sides then hold each
+// of the three exactly once and never derived-transfer-1, on the same
+// rows (id, key, status, enablement), with every grant and dependent row
+// kept.
+func TestTwoStack_RenegotiatePeer_ArchivalProfiles(t *testing.T) {
+	prod := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
+	var older peer.CapabilitySet
+	opted := []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1, peer.CapAssetMetadata1}
+	for _, c := range prod {
+		if !slices.Contains(opted, c) {
+			older = append(older, c)
+		}
+	}
+	if len(older) != len(prod)-len(opted) {
+		t.Fatalf("archival-1, original-transfer-1 and asset-metadata-1 are not each in the normal set once: %v", prod)
+	}
+	peer.KnownCapabilities = older
+	t.Cleanup(func() { peer.KnownCapabilities = prod })
+	c := newCluster(t)
+	c.runWorkers(c.a)
+	c.runWorkers(c.b)
+	g := &casGate{cluster: c, peerAonB: c.peerID(c.b, c.a), peerBonA: c.peerID(c.a, c.b)}
+	old, full := strs(peer.Intersect(older, older)), strs(peer.Intersect(prod, prod))
+	sides := func(b, a peerRow) []struct {
+		in       *instance
+		otherURL string
+		before   peerRow
+	} {
+		return []struct {
+			in       *instance
+			otherURL string
+			before   peerRow
+		}{{c.b, c.a.url, b}, {c.a, c.b.url, a}}
+	}
+
+	rowB, rowA := readPeerRow(t, c.b, c.a.url), readPeerRow(t, c.a, c.b.url)
+	if !slices.Equal(rowB.caps, old) || !slices.Equal(rowA.caps, old) {
+		t.Fatalf("fixture: B holds %v, A holds %v, want %v", rowB.caps, rowA.caps, old)
+	}
+	// A grant made under the old set reaches B: share-lifecycle-1 is in it.
+	first := g.newOriginal("public")
+	g.grantWith(first, nil)
+	g.waitOnB(g.a.url+"/assets/"+first.asset.String(), "live")
+
+	// Both instances now advertise the normal set. A pairing does not
+	// negotiate by itself: another grant flows, and neither row changes.
+	peer.KnownCapabilities = prod
+	second := g.newOriginal("public")
+	g.grantWith(second, nil)
+	g.waitOnB(g.a.url+"/assets/"+second.asset.String(), "live")
+	for _, s := range sides(rowB, rowA) {
+		now := readPeerRow(t, s.in, s.otherURL)
+		if !slices.Equal(now.caps, old) || !now.negotiatedAt.Equal(s.before.negotiatedAt) {
+			t.Fatalf("%s's row changed with no new offer: %v at %v, was %v at %v", s.in.name, now.caps, now.negotiatedAt, s.before.caps, s.before.negotiatedAt)
+		}
+	}
+	depB, depA := dependents(t, c.b, rowB.id, c.a.url), dependents(t, c.a, rowA.id, c.b.url)
+
+	var out renegotiation
+	if st := c.api(c.b, http.MethodPost, "/admin/federation/peers/"+rowB.id+"/renegotiate", nil, &out); st != 200 ||
+		!slices.Equal(out.Previous, old) || !slices.Equal(out.Current, full) || out.Error != nil || out.Peer.ID != rowB.id {
+		t.Fatalf("renegotiate: %d %+v, want 200 %v -> %v", st, out, old, full)
+	}
+	deps := map[string]map[string]int{c.b.name: depB, c.a.name: depA}
+	for _, s := range sides(rowB, rowA) {
+		now := readPeerRow(t, s.in, s.otherURL)
+		if now.id != s.before.id || now.key != s.before.key || now.status != "connected" || !now.enabled || !now.created.Equal(s.before.created) {
+			t.Errorf("%s's row is not the same row: %+v, was %+v", s.in.name, now, s.before)
+		}
+		if !slices.Equal(now.caps, full) || !now.negotiatedAt.After(s.before.negotiatedAt) {
+			t.Errorf("%s stored %v at %v, want %v", s.in.name, now.caps, now.negotiatedAt, full)
+		}
+		for _, tok := range opted {
+			if n := countOf(now.caps, string(tok)); n != 1 {
+				t.Errorf("%s holds %s %d times: %v", s.in.name, tok, n, now.caps)
+			}
+		}
+		if countOf(now.caps, string(peer.CapDerivedTransfer1)) != 0 {
+			t.Errorf("%s holds the optional %s: %v", s.in.name, peer.CapDerivedTransfer1, now.caps)
+		}
+		if d := dependents(t, s.in, s.before.id, s.otherURL); !maps.Equal(d, deps[s.in.name]) {
+			t.Errorf("%s's dependent rows changed:\n before %v\n after  %v", s.in.name, deps[s.in.name], d)
+		}
+	}
+	// Both grants made before are still B's live grants.
+	g.waitOnB(g.a.url+"/assets/"+first.asset.String(), "live")
+	g.waitOnB(g.a.url+"/assets/"+second.asset.String(), "live")
+}

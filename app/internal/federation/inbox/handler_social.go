@@ -46,6 +46,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
@@ -338,14 +339,16 @@ func UndoHandler(d *Dispatcher) HandlerFn {
 //
 // A Delete carrying aa:tombstone is not a comment's: it is an origin's
 // withdrawal of an asset (#1575, spec v1 §17.3), handed to the asset
-// receiver (handler_asset.go). A Delete carrying aa:audience is a
+// receiver (handler_asset.go) only when it arrived in plaintext: a sealed
+// one has one recipient and the received asset is peer-wide, so it is
+// refused unsupported_activity. A Delete carrying aa:audience is a
 // conversation-1 retraction (#1608, spec v1 §16.8), handed to the
 // conversation receiver: of a comment with object_type "Note", of the
 // post with none.
 func DeleteHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 		if isAssetWithdrawal(env) {
-			return d.assetWithdrawal(ctx, env, peerID)
+			return d.assetWithdrawal(ctx, env, peerID, row)
 		}
 		// #1608, §16.8: the retraction of a conversation comment, applied
 		// to that comment's grant association only, never locally.
@@ -384,8 +387,11 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 // and a valid content, checked at receipt and again after decryption;
 // every other Update is unsupported_activity and never reaches this
 // handler, except an Update carrying aa:asset: an origin's Update of its
-// asset's flags (#1575, spec v1 §17.2.8), handed to the asset receiver
-// (handler_asset.go), and an Update carrying aa:post: a revision of a
+// asset's flags (#1575, spec v1 §17.2.8, with aa:metadata under
+// asset-metadata-1), handed to the asset receiver (handler_asset.go) only
+// when it arrived in plaintext (a sealed one is refused
+// unsupported_activity, as for an asset withdrawal), and an Update
+// carrying aa:post: a revision of a
 // post under conversation-1 (#1608, spec v1 §16.8), handed to the
 // conversation receiver.
 //
@@ -399,7 +405,7 @@ func DeleteHandler(d *Dispatcher) HandlerFn {
 func UpdateHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 		if isAssetFlagUpdate(env) {
-			return d.assetFlagUpdate(ctx, env, peerID)
+			return d.assetFlagUpdate(ctx, env, peerID, row)
 		}
 		// #1608, §16.8: the edit of a conversation comment, or a revision
 		// of a post, applied to its grant association only, never locally.
@@ -442,8 +448,15 @@ func UpdateHandler(d *Dispatcher) HandlerFn {
 // activity_uri) DO NOTHING — a retried delivery returns the
 // existing row's ID + alreadyExisted=true so we don't fire the
 // notification twice.
+//
+// A Create carrying aa:asset is not a comment: it is an origin's Create of
+// its own asset (#1574, spec v1 §17.1), handed to the asset receiver
+// (handler_asset.go) as a version announcement that keeps its type.
 func CommentHandler(d *Dispatcher) HandlerFn {
 	return func(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, peerURL string, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
+		if federation.IsAssetCreate(env) {
+			return d.assetCreate(ctx, env, peerID, row)
+		}
 		// #1608, §16.8: a comment on a post of the sender's origin, under
 		// conversation-1, is applied to a received post, never locally.
 		if federation.IsConversationCreate(env) {
@@ -465,8 +478,10 @@ func CommentHandler(d *Dispatcher) HandlerFn {
 		}
 
 		// inReplyTo names the parent comment (spec v1 §7.5.5, #1604):
-		// a comment of THIS instance (<origin>/comments/<uuid>), or the
-		// Create activity id of a comment that was federated to it.
+		// a comment of THIS instance (<origin>/comments/<uuid>), the
+		// Create id of a comment of this instance that its conversation
+		// delivered to this peer (<origin>/activities/<uuid>, #1608), or
+		// the Create activity id of a comment that was federated to it.
 		// Either way the write checks it is a live comment on the same
 		// target. Absent, or equal to the target (what senders before
 		// #1604 sent for a top-level comment), is a top-level comment.
@@ -476,7 +491,7 @@ func CommentHandler(d *Dispatcher) HandlerFn {
 		var parentActivity string
 		if parentURI != "" && parentURI != env.Object {
 			if federation.OriginOf(parentURI) == d.localOrigin(ctx) && d.localOrigin(ctx) != "" {
-				id, status, err := d.localCommentID(ctx, parentURI)
+				id, status, err := d.localCommentID(ctx, parentURI, *row.ObjectKind, uuid.UUID(row.ObjectID.Bytes), peerID, env.Actor)
 				if err != nil {
 					if status == "" {
 						return OutcomeFailed, "", uuid.UUID{}, err
@@ -625,10 +640,14 @@ func extractCommentPayload(env *federation.Envelope) (body, parentURI string, er
 }
 
 // localCommentID resolves an inReplyTo URI to a comment id on this
-// instance: <local origin>/comments/<uuid>. Another origin or shape is
+// instance: <local origin>/comments/<uuid>, or <local origin>/activities/
+// <uuid>, the Create id of a comment of this instance delivered to this
+// peer (deliveredCommentCreate). Another origin or shape is
 // invalid_member; an unknown local origin is a retryable failure (fail
-// closed, never guessed).
-func (d *Dispatcher) localCommentID(ctx context.Context, uri string) (uuid.UUID, federation.InboxStatus, error) {
+// closed, never guessed). targetKind and targetID are the reply's
+// classified target, peerID its authenticated sender and actor its
+// authenticated actor.
+func (d *Dispatcher) localCommentID(ctx context.Context, uri, targetKind string, targetID, peerID uuid.UUID, actor string) (uuid.UUID, federation.InboxStatus, error) {
 	local := d.localOrigin(ctx)
 	if local == "" {
 		return uuid.UUID{}, "", errors.New("inbox: the local base URL is not wired; cannot resolve inReplyTo")
@@ -638,14 +657,80 @@ func (d *Dispatcher) localCommentID(ctx context.Context, uri string) (uuid.UUID,
 		return uuid.UUID{}, federation.InboxStatusInvalidMember, fmt.Errorf("%w: inReplyTo is not a comment on this instance", federation.ErrInvalidMember)
 	}
 	segs := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(segs) != 2 || segs[0] != "comments" {
+	if len(segs) != 2 || (segs[0] != "comments" && segs[0] != "activities") {
 		return uuid.UUID{}, federation.InboxStatusInvalidMember, fmt.Errorf("%w: inReplyTo is not a comment on this instance", federation.ErrInvalidMember)
 	}
 	id, err := uuid.Parse(segs[1])
 	if err != nil {
 		return uuid.UUID{}, federation.InboxStatusInvalidMember, fmt.Errorf("%w: inReplyTo is not a comment id", federation.ErrInvalidMember)
 	}
+	if segs[0] == "activities" {
+		return d.deliveredCommentCreate(ctx, uri, targetKind, targetID, peerID, actor)
+	}
 	return id, "", nil
+}
+
+// deliveredCommentCreate resolves createURI, a Create id of this instance
+// named as a reply's parent, to the comment it created (#1608). A receiving
+// studio shows a conversation comment by the Create id this instance
+// delivered it under, so a reply from there names that id. It is resolved
+// only when all of this holds, read in one statement:
+//
+//   - createURI is exactly the id of a local Create of a comment, and that
+//     comment is a live comment of this instance (its author is the
+//     Create's local actor) on exactly the reply's target;
+//   - this instance stored a conversation delivery of that Create to the
+//     authenticated peer, linked to its own outbox row under that same
+//     share, of the reply's target, whose recipient is the share's own:
+//     the peer as a whole for a peer-wide share, or, for a share naming a
+//     user, exactly the reply's authenticated actor.
+//
+// Anything else is refused (unknown_object) and nothing is guessed: no
+// similar URI, another peer or actor, a delivery under a share of another
+// object, a route 00124 could not link, or a local non-comment Create. Of
+// several matching deliveries a sent one decides. One still queued is a
+// retryable failure (no status): the peer can hold the comment before this
+// instance records the delivery as sent. Any other state (failed,
+// cancelled, refused) is refused. The write then checks again, atomically
+// with the share's authorisation, that the comment is live on the target.
+func (d *Dispatcher) deliveredCommentCreate(ctx context.Context, createURI, targetKind string, targetID, peerID uuid.UUID, actor string) (uuid.UUID, federation.InboxStatus, error) {
+	var commentID uuid.UUID
+	var status *string
+	err := d.pool.db.QueryRow(ctx, `SELECT c.id,
+		       (SELECT o.status FROM federation_conversation_deliveries dl
+		          JOIN federation_outbox o ON o.id = dl.outbox_id
+		          JOIN federation_shares s ON s.id = dl.share_id
+		         WHERE dl.activity_id = a.id AND dl.peer_id = $4
+		           AND o.activity_id = a.id AND o.peer_id = $4 AND o.conversation_share_id = dl.share_id
+		           AND s.object_kind = $2 AND s.object_id = $3
+		           AND o.target_user_url IS NOT DISTINCT FROM s.target_user_url
+		           AND (o.target_user_url IS NULL OR o.target_user_url = $5)
+		         ORDER BY (o.status = 'sent') DESC, (o.status = 'queued') DESC
+		         LIMIT 1)
+		  FROM activities a
+		  JOIN comments c ON c.id::text = a.object_local_id
+		 WHERE a.activity_uri = $1 AND a.source = 'local' AND a.activity_type = 'Create' AND a.object_kind = 'comment'
+		   AND c.target_kind = $2 AND c.target_id = $3 AND c.deleted_at IS NULL
+		   AND c.author_user_ref IS NOT NULL AND c.author_user_ref = a.actor_user_ref`,
+		createURI, targetKind, targetID, peerID, actor).Scan(&commentID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.UUID{}, federation.InboxStatusUnknownObject,
+			fmt.Errorf("%w: inReplyTo is not the Create of a live comment of this instance on the target", ErrUnknownObject)
+	}
+	if err != nil {
+		return uuid.UUID{}, "", fmt.Errorf("inbox: resolve inReplyTo: %w", err)
+	}
+	switch {
+	case status == nil:
+		return uuid.UUID{}, federation.InboxStatusUnknownObject,
+			fmt.Errorf("%w: inReplyTo was never delivered to this peer for this recipient", ErrUnknownObject)
+	case *status == "sent":
+		return commentID, "", nil
+	case *status == "queued":
+		return uuid.UUID{}, "", errors.New("inbox: inReplyTo is queued to this peer and not yet recorded as sent")
+	}
+	return uuid.UUID{}, federation.InboxStatusUnknownObject,
+		fmt.Errorf("%w: inReplyTo was not delivered to this peer (%s)", ErrUnknownObject, *status)
 }
 
 // writeRefusal maps a SocialPoster error to the dispatch outcome: nil is

@@ -38,8 +38,9 @@
 //     none, a later notes-only edit leaves the recorded reasons as they
 //     were, and two concurrent PATCHes making the same change write one.
 //
-// Not asserted, reported by the #73 acceptance map instead: the sender's
-// last_error carries the status code, not the receiver's reason.
+// #73: the sender's failed row, read through A's admin outbox list, carries
+// the status code and the receiver's stable reason (peer_disabled), and not
+// the receiver's own message.
 
 package twostack_test
 
@@ -429,6 +430,11 @@ func TestTwoStack_ModerationPauseWithQueuedWorkAndRecovery(t *testing.T) {
 		failed := g.waitOutbox(id, "failed by B's refusal", func(r modOutboxRow) bool { return r.Status == "failed" })
 		if !strings.Contains(failed.LastError, "HTTP 403") || !strings.Contains(failed.LastError, "non-retryable") {
 			t.Fatalf("failed row last_error %q, want a non-retryable HTTP 403", failed.LastError)
+		}
+		// #73: B's stable reason reaches A's admin-visible row; B's message
+		// ("peer disabled") does not.
+		if !strings.HasSuffix(failed.LastError, " (reason peer_disabled)") || strings.Contains(failed.LastError, "peer disabled") {
+			t.Fatalf("failed row last_error %q, want B's reason peer_disabled and none of its message", failed.LastError)
 		}
 		if n := g.audits(g.b, "federation.activity.rejected", start, "reason", "peer_disabled"); n < 1 {
 			t.Errorf("B wrote no federation.activity.rejected audit with reason peer_disabled")

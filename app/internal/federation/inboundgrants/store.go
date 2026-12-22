@@ -163,6 +163,12 @@ type Query struct {
 	Class string
 	// MinScope is the least scope the use needs; "" means view.
 	MinScope federation.ShareScope
+	// DirectKind, when set, admits only a grant of exactly that object kind
+	// naming ObjectURI itself (#1608: a received asset's Like is covered
+	// only by a direct asset grant, as the received-asset read rule is): no
+	// collection membership and no grant of another kind with the same URI.
+	// "" keeps every existing rule unchanged.
+	DirectKind federation.ShareObjectKind
 }
 
 // ErrNoGrant is every refusal of Allows: no live grant covers the use.
@@ -548,7 +554,8 @@ func (s *Store) allows(ctx context.Context, db queryer, q Query, lock bool) (uui
 	if minScope == "" {
 		minScope = federation.ShareScopeView
 	}
-	if !minScope.Valid() || q.ObjectURI == "" || q.PeerID == (uuid.UUID{}) || (q.Class != "" && q.Class != ClassOriginal && q.Class != ClassAccess) {
+	if !minScope.Valid() || q.ObjectURI == "" || q.PeerID == (uuid.UUID{}) || (q.Class != "" && q.Class != ClassOriginal && q.Class != ClassAccess) ||
+		(q.DirectKind != "" && !q.DirectKind.Valid()) {
 		return uuid.UUID{}, fmt.Errorf("%w: incomplete query", ErrNoGrant)
 	}
 	// The asking recipient: the local user an actor URI names, or none
@@ -588,15 +595,17 @@ func (s *Store) allows(ctx context.Context, db queryer, q Query, lock bool) (uui
 	// An access copy (#1597) follows the same object rule and needs only
 	// allow_access_copies (never allow_original), and only from a peer whose
 	// stored capabilities hold every derived-transfer-1 profile ($7). The
-	// empty class is unchanged.
+	// empty class is unchanged. A DirectKind ($8) keeps only the direct
+	// branch, for a grant of exactly that kind; "" leaves both branches.
 	sql := `SELECT g.id, g.expires_at FROM federation_inbound_grants g
 		JOIN federation_peers p ON p.id = g.peer_id
 		WHERE g.peer_id = $1 AND g.state = 'live'
 		  AND p.enabled AND p.status = 'connected'
 		  AND (g.recipient_user_ref IS NULL AND g.target_user_uri IS NULL
 		       OR g.recipient_user_ref = $2)
-		  AND ((g.object_uri = $3 AND (NOT ($4::boolean OR $6::boolean) OR g.object_kind = 'asset'))
-		       OR (g.object_kind = 'collection' AND EXISTS (
+		  AND ((g.object_uri = $3 AND (NOT ($4::boolean OR $6::boolean) OR g.object_kind = 'asset')
+		        AND ($8::text = '' OR g.object_kind = $8::text))
+		       OR ($8::text = '' AND g.object_kind = 'collection' AND EXISTS (
 		             SELECT 1 FROM federation_inbound_memberships m
 		              WHERE m.peer_id = g.peer_id AND m.container_uri = g.object_uri AND m.member_uri = $3)))
 		  AND (NOT $4::boolean OR g.allow_original)
@@ -609,7 +618,7 @@ func (s *Store) allows(ctx context.Context, db queryer, q Query, lock bool) (uui
 		sql += ` FOR SHARE OF g`
 	}
 	rows, err := db.Query(ctx, sql, q.PeerID, userRef, q.ObjectURI, q.Class == ClassOriginal, string(minScope),
-		q.Class == ClassAccess, derivedTransferProfilesJSON)
+		q.Class == ClassAccess, derivedTransferProfilesJSON, string(q.DirectKind))
 	if err != nil {
 		return uuid.UUID{}, fmt.Errorf("inboundgrants: allows: %w", err)
 	}

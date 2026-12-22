@@ -17,7 +17,15 @@
 //     gets the revision under one of them only: the receiver revises the
 //     received post of exactly that grant. Revising every grant's record
 //     needs one route per grant and stays gated. A named (user-bound)
-//     grant is never addressed.
+//     grant is never addressed by that revision.
+//   - Named associations (namedPostRevisionRecipient): the same edit
+//     records one more Update per live named share whose snapshot was
+//     delivered, or may have been, under it (NamedPostRevisionRoutes),
+//     each with its route and share_id in the local record. Such an
+//     Update resolves to exactly that share's peer and named recipient
+//     (target_user_url), so the existing per-(activity, peer) route and
+//     ledgers keep their keys, and its row is encrypted to that recipient
+//     as the existing per-recipient policy decides.
 //   - Send (ConversationSource.postRevision): every condition is checked
 //     again, with the exact routed share, and the share's aa:Share must
 //     have reached the peer. The aa:post sent is the capture, byte for
@@ -92,6 +100,9 @@ func (r *Resolver) postRevisionRecipients(ctx context.Context, in Input) (Result
 	if !eligible {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
+	if in.ShareID != (uuid.UUID{}) {
+		return r.namedPostRevisionRecipient(ctx, tx, in)
+	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (s.peer_id) s.id, s.peer_id, a.activity_uri, s.scope,
 		       p.encryption_policy, ARRAY(SELECT jsonb_array_elements_text(p.capabilities))
 		  FROM federation_shares s
@@ -147,6 +158,51 @@ func (r *Resolver) postRevisionRecipients(ctx context.Context, in Input) (Result
 	return Result{Recipients: out}, nil
 }
 
+// namedPostRevisionRecipient addresses the revision of one named
+// association (its record names the share): the share must be a live
+// named share of this post at view scope or above on an enabled,
+// connected peer with both profiles, with the evidence that the
+// association's snapshot was delivered or may have been. The recipient is
+// that peer and the share's named user, routed under that share.
+func (r *Resolver) namedPostRevisionRecipient(ctx context.Context, tx rowQuerier, in Input) (Result, error) {
+	var peerID uuid.UUID
+	var audience, target, scope, enc string
+	var caps []string
+	err := tx.QueryRow(ctx, `SELECT s.peer_id, a.activity_uri, s.target_user_url, s.scope, p.encryption_policy,
+		       ARRAY(SELECT jsonb_array_elements_text(p.capabilities))
+		  FROM federation_shares s
+		  JOIN federation_peers p ON p.id = s.peer_id
+		  JOIN activities a ON a.id = s.granted_activity_id
+		 WHERE s.id = $1 AND s.object_kind = 'post' AND s.object_id = $2 AND s.target_user_url IS NOT NULL
+		   AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+		   AND s.scope IN ('view', 'comment', 'annotate', 'remix')
+		   AND p.enabled = TRUE AND p.status = 'connected'`, in.ShareID, in.TargetID).
+		Scan(&peerID, &audience, &target, &scope, &enc, &caps)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if err != nil {
+		return Result{}, fmt.Errorf("post revision: named share: %w", err)
+	}
+	if !federation.ConversationInEffect(func(t string) bool { return containsString(caps, t) }) {
+		if r.emissionSkippedForPeer != nil {
+			r.emissionSkippedForPeer(ctx, peerID, SkippedProfileNotNegotiated, in.Verb)
+		}
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	ev, err := snapshotEvidence(ctx, tx, peerID, audience, in.TargetID, in.AuthorRef)
+	if err != nil {
+		return Result{}, fmt.Errorf("post revision: named evidence: %w", err)
+	}
+	if ev == evidenceNone {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	return Result{Recipients: []Recipient{{
+		PeerID: peerID, TargetUserURL: target, Scope: scope, EncryptionTier: enc, Sensitivity: SensitivityPublic,
+		Conversation: &ConversationRoute{ShareID: in.ShareID, AudienceURI: audience},
+	}}}, nil
+}
+
 // postRevision adds aa:post (the capture, as recorded) and aa:audience
 // (its route's aa:Share id) to a revision for one recipient, after
 // checking again at send: the record is a local revision whose capture
@@ -157,7 +213,7 @@ func (r *Resolver) postRevisionRecipients(ctx context.Context, in Input) (Result
 // the peer (otherwise the revision waits, without counting an attempt).
 // Anything else refuses the delivery for good (federation.ErrNotFederated):
 // nothing is redirected to another grant or rebuilt from the post.
-func (s ConversationSource) postRevision(ctx context.Context, activityID, peerID uuid.UUID, objectURI string, payload []byte) ([]byte, error) {
+func (s ConversationSource) postRevision(ctx context.Context, activityID, peerID, outboxID uuid.UUID, recipientActor, objectURI string, payload []byte) ([]byte, error) {
 	local := map[string]json.RawMessage{}
 	if err := json.Unmarshal(payload, &local); err != nil {
 		return nil, fmt.Errorf("%w: post revision payload: %v", federation.ErrNotFederated, err)
@@ -171,16 +227,22 @@ func (s ConversationSource) postRevision(ctx context.Context, activityID, peerID
 	if !ok {
 		return nil, fmt.Errorf("%w: post revision: no valid capture", federation.ErrNotFederated)
 	}
-	var shareID uuid.UUID
-	var audience string
-	err := s.Pool.QueryRow(ctx, `SELECT share_id, audience_activity_uri
-		  FROM federation_conversation_deliveries WHERE activity_id = $1 AND peer_id = $2`,
-		activityID, peerID).Scan(&shareID, &audience)
+	shareID, audience, _, err := s.deliveryRoute(ctx, activityID, peerID, outboxID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: a post revision is sent only under its route", federation.ErrNotFederated)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// A named association's revision is sent only under the route its
+	// record names, to that share's named recipient; a peer-wide one only
+	// under a peer-wide share.
+	named, isNamed := federation.ParsePostRevisionRoute(payload)
+	if _, hasRoute := local[federation.PostRevisionRouteKey]; hasRoute && !isNamed {
+		return nil, fmt.Errorf("%w: post revision: an unreadable named route", federation.ErrNotFederated)
+	}
+	if isNamed && (named.PeerID != peerID.String() || named.ShareID != shareID.String() || named.Audience != audience) {
+		return nil, fmt.Errorf("%w: the route of a named revision is not the association it names", federation.ErrNotFederated)
 	}
 	var authorRef *int64
 	var actorURI string
@@ -211,18 +273,34 @@ func (s ConversationSource) postRevision(ctx context.Context, activityID, peerID
 	}
 	var sharePost, shareActivity uuid.UUID
 	var live bool
+	var target *string
 	err = s.Pool.QueryRow(ctx, `SELECT s.object_id, s.granted_activity_id,
 		       s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
-		       AND s.target_user_url IS NULL AND s.scope IN ('view', 'comment', 'annotate', 'remix')
-		       AND a.activity_uri = $3
+		       AND (s.target_user_url IS NOT NULL) = $4 AND s.scope IN ('view', 'comment', 'annotate', 'remix')
+		       AND a.activity_uri = $3, s.target_user_url
 		  FROM federation_shares s JOIN activities a ON a.id = s.granted_activity_id
 		 WHERE s.id = $1 AND s.peer_id = $2 AND s.object_kind = 'post'`,
-		shareID, peerID, audience).Scan(&sharePost, &shareActivity, &live)
+		shareID, peerID, audience, isNamed).Scan(&sharePost, &shareActivity, &live, &target)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (!live || sharePost != postID)) {
-		return nil, fmt.Errorf("%w: the share this revision was routed under is no longer a live peer-wide grant of the post", federation.ErrNotFederated)
+		return nil, fmt.Errorf("%w: the share this revision was routed under is no longer a live grant of the post of its kind", federation.ErrNotFederated)
 	}
 	if err != nil {
 		return nil, err
+	}
+	// The delivery row's own recipient is the routed share's: its named
+	// user for a named revision, the peer as a whole for a peer-wide one.
+	if recipientActor != derefString(target) || (isNamed && recipientActor == "") {
+		return nil, fmt.Errorf("%w: a post revision is sent only to its routed share's own recipient", federation.ErrNotFederated)
+	}
+	if isNamed {
+		// The association's snapshot was delivered, or may have been.
+		ev, err := snapshotEvidence(ctx, s.Pool, peerID, audience, postID, *authorRef)
+		if err != nil {
+			return nil, err
+		}
+		if ev == evidenceNone {
+			return nil, fmt.Errorf("%w: no snapshot of the named association was delivered", federation.ErrNotFederated)
+		}
 	}
 	eligible, err := revisionPostEligible(ctx, s.Pool, s.Sensitivity, postID, *authorRef)
 	if err != nil {

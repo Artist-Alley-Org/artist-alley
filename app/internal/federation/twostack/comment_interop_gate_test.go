@@ -239,7 +239,7 @@ func TestTwoStack_CommentInterop(t *testing.T) {
 		}
 		var rows, notes int
 		_ = g.a.pool.QueryRow(ctx, `SELECT count(*) FROM comments WHERE activity_uri = $1`, top).Scan(&rows)
-		_ = g.a.pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE recipient_user_ref = $1 AND verb = 'post.comment'
+		_ = g.a.pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE recipient_user_ref = $1 AND verb = 'comment_on_my_post'
 			AND target_id = $2`, g.a.admin, post.String()).Scan(&notes)
 		if rows != 1 || notes != 2 {
 			t.Fatalf("after a redelivery: %d rows for the top-level comment, %d notifications (want 1 and 2: one per comment)", rows, notes)

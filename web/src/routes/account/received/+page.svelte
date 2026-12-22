@@ -150,8 +150,36 @@
 <svelte:head><title>{t('account.received.title')} — {site.name}</title></svelte:head>
 
 <header class="mb-6">
-  <h2 class="text-2xl font-semibold">{t('account.received.title')}</h2>
+  <div class="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
+    <h2 class="text-2xl font-semibold">{t('account.received.title')}</h2>
+    <!-- The caller's own likes, comments and annotations on received assets, each withdrawable even after an asset is gone from this list. -->
+    <div class="flex flex-wrap gap-2">
+      <a
+        href="/account/received/my-likes"
+        class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+        data-testid="received-my-likes-link"
+      >
+        {t('account.received_posts.my_likes_link')}
+      </a>
+      <a
+        href="/account/received/my-comments"
+        class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+        data-testid="received-my-comments-link"
+      >
+        {t('account.received_posts.my_comments_link')}
+      </a>
+      <a
+        href="/account/received/my-annotations"
+        class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+        data-testid="received-my-annotations-link"
+      >
+        {t('account.received.my_annotations_link')}
+      </a>
+    </div>
+  </div>
   <p class="mt-1 text-sm text-fg-muted">{t('account.received.intro')}</p>
+  <!-- What can be done with shared items here (#1608): likes, comments and withdrawals; replies on posts only; other kinds unsupported. -->
+  <p class="mt-1 text-sm text-fg-muted" data-testid="received-support-note">{t('account.received.support_note')}</p>
 </header>
 
 <form role="search" class="mb-4 flex flex-wrap items-center gap-2" onsubmit={onSubmit} data-testid="received-search">

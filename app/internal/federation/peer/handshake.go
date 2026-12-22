@@ -198,6 +198,12 @@ var (
 	// JSON, malformed, missing or unexpected fields, a redirect).
 	ErrHandshakeAnswer = errors.New("handshake: peer's answer is not an acceptance")
 
+	// ErrHandshakeRefused: the sender is a peer this instance's
+	// administrator has blocked (#73). Its offer or confirm changes
+	// nothing and gets no confirm back. The text is the whole answer:
+	// it names no URL, key or local state.
+	ErrHandshakeRefused = errors.New("handshake: this instance does not accept a handshake from the sender")
+
 	// ErrRenegotiateState: Renegotiate was asked for a peer row that
 	// is not connected, or is disabled. Nothing is sent.
 	ErrRenegotiateState = errors.New("handshake: the peer cannot be renegotiated in its current state")
@@ -326,9 +332,14 @@ func (e *Engine) HandleInbound(ctx context.Context, body []byte) (*InboundResult
 // (ErrHandshakeKeyConflict) and nothing is changed: re-keying a
 // peer is a defederate and re-pair, never a silent replacement.
 func (e *Engine) handleOffer(ctx context.Context, env Envelope) (*InboundResult, error) {
-	existing, err := e.registry.ByInstanceURL(ctx, env.From)
+	// #73: the committed row, not a cached copy: a block committed by
+	// another process is honoured before anything is sent or changed.
+	existing, err := e.registry.CommittedByInstanceURL(ctx, env.From)
 	if err != nil && !errors.Is(err, ErrPeerNotFound) {
 		return nil, err
+	}
+	if existing != nil && existing.Blocked {
+		return nil, ErrHandshakeRefused
 	}
 	if existing == nil {
 		// New offer: create a pending_inbound row for admin review.
@@ -397,12 +408,15 @@ func (e *Engine) handleOffer(ctx context.Context, env Envelope) (*InboundResult,
 // A confirm for a pending_inbound row (a confirm of an offer we do
 // not remember sending) stays ignored_duplicate.
 func (e *Engine) handleConfirm(ctx context.Context, env Envelope) (*InboundResult, error) {
-	existing, err := e.registry.ByInstanceURL(ctx, env.From)
+	existing, err := e.registry.CommittedByInstanceURL(ctx, env.From) // #73: committed, not cached
 	if err != nil {
 		if errors.Is(err, ErrPeerNotFound) {
 			return nil, fmt.Errorf("%w: %s", ErrHandshakePeerNotFound, env.From)
 		}
 		return nil, err
+	}
+	if existing.Blocked {
+		return nil, ErrHandshakeRefused
 	}
 	switch existing.Status {
 	case federation.PeerStatusPendingOutbound:
@@ -491,8 +505,12 @@ func (e *Engine) InitiateOffer(
 		peerDisplayName = strings.TrimPrefix(url, "https://")
 	}
 
-	row, err := e.registry.ByInstanceURL(ctx, url)
+	row, err := e.registry.CommittedByInstanceURL(ctx, url) // #73: committed, not cached
 	switch {
+	case err == nil && row.Blocked:
+		// #73: a blocked peer is never offered to again, whatever its
+		// state; nothing is sent.
+		return row, ErrPeerBlocked
 	case err == nil && row.Status != federation.PeerStatusPendingOutbound:
 		return row, nil
 	case err == nil:
@@ -565,6 +583,9 @@ func (e *Engine) AcceptInbound(ctx context.Context, p Peer) error {
 	if _, err := e.identity.Get(); err != nil {
 		return err
 	}
+	if p.Blocked {
+		return ErrPeerBlocked
+	}
 	if p.Status != federation.PeerStatusPendingInbound {
 		return fmt.Errorf("handshake: peer not in pending_inbound (current=%s)", p.Status)
 	}
@@ -630,7 +651,7 @@ type RenegotiationResult struct {
 // side does not advertise.
 //
 // Policy:
-//   - Only a connected, enabled row: anything else is
+//   - Only a connected, enabled row that is not blocked (#73): anything else is
 //     ErrRenegotiateState and nothing is sent. A pending row is paired
 //     with InitiateOffer or AcceptInbound; a disabled row is enabled
 //     first.
@@ -663,6 +684,8 @@ func (e *Engine) Renegotiate(ctx context.Context, peerID uuid.UUID) (*Renegotiat
 	}
 	res := &RenegotiationResult{Peer: row, Previous: row.Capabilities, Current: row.Capabilities}
 	switch {
+	case row.Blocked:
+		return res, fmt.Errorf("%w: the peer is blocked; unblock and resume it first", ErrRenegotiateState)
 	case row.Status != federation.PeerStatusConnected || row.InstancePublicKey == pendingKeyPlaceholder:
 		return res, fmt.Errorf("%w: the peer is %s; only a connected peer is renegotiated (pair or accept it instead)",
 			ErrRenegotiateState, row.Status)

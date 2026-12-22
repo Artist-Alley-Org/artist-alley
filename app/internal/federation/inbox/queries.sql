@@ -5,6 +5,12 @@
 -- stored row's capture. verified_key_lifetime and verified_signing_key
 -- are the actor key stage 10b verified the envelope against, from one
 -- actor row read (#1581, ADR 0105, proposed); nothing reads them yet.
+--
+-- #73: the row is stored only while its peer is not blocked, read on the
+-- peer's committed row under a share lock: an insert racing a block
+-- either commits first (the block then retires it) or waits for the
+-- block and stores nothing (no row: the caller's transient error, and the
+-- sender's retry meets the admission refusal).
 INSERT INTO federation_inbox (
     activity_uri,
     peer_id,
@@ -17,7 +23,10 @@ INSERT INTO federation_inbox (
     verified_key_lifetime,
     verified_signing_key
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+  FROM federation_peers p
+ WHERE p.id = $2 AND NOT p.blocked
+   FOR SHARE OF p
 RETURNING id, activity_uri, peer_id, actor_uri, activity_type,
           object_kind, object_id, envelope_json, http_sig_key,
           received_at, status, reject_reason, dispatch_attempts,
@@ -47,6 +56,23 @@ INSERT INTO federation_inbox (
 )
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'rejected', $9, $10)
 RETURNING id, status, reject_reason;
+
+-- name: LockInboxDispatch :one
+-- #73: the dispatcher's claim of one stored row, a transaction-scoped
+-- advisory lock held for the whole dispatch (the row's apply and its
+-- outcome write); false when another dispatcher, or a block retiring the
+-- row, holds it. The block skips a row whose lock is held: its dispatch
+-- already began.
+SELECT pg_try_advisory_xact_lock(hashtextextended('federation inbox dispatch ' || sqlc.arg('id')::uuid::text, 73)) AS held;
+
+-- name: GetInboxDispatchState :one
+-- #73: read under the dispatcher's lock (LockInboxDispatch), after it: the
+-- row's committed status and reason, and its peer's block. A row that is no
+-- longer pending (a block retired it) is not dispatched again.
+SELECT i.status, i.reject_reason, p.blocked
+  FROM federation_inbox i
+  JOIN federation_peers p ON p.id = i.peer_id
+ WHERE i.id = $1;
 
 -- name: GetInboxByID :one
 SELECT id, activity_uri, peer_id, actor_uri, activity_type,

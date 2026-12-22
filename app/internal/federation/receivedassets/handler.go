@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
@@ -32,8 +33,24 @@ type Handler struct {
 	Storage *storage.Service
 	// SiteBaseURL is this instance's configured site base URL (sysconfig
 	// site.base_url), read per request; the manifest's ids are built on
-	// it, never on the request (manifest.go).
+	// it, never on the request (manifest.go). A caller's Like and its Undo
+	// (#1608, like.go) and a caller's comment (comment.go) are minted under
+	// it too.
 	SiteBaseURL func(context.Context) string
+	// Activities records a caller's Like of a received asset, or its Undo,
+	// or a caller's comment on one, in the transaction that authorises it
+	// (the writer every social handler uses). A Like or a comment is refused
+	// (500) while it is unset.
+	Activities *activities.Writer
+	// SealedTransport answers whether this instance can seal a delivery
+	// now (the at-rest master key that unwraps user keys is loaded), and
+	// PeerSealable whether a peer advertises end-to-end encryption, from
+	// its stored capabilities. Both feed only the detail's can_annotate
+	// (#1578, annotation_http.go canAnnotate): an annotation is sealed or
+	// not sent, so the composer is offered only while both hold. Unset
+	// means false. Neither fetches a remote key.
+	SealedTransport func() bool
+	PeerSealable    func(context.Context, uuid.UUID) bool
 }
 
 // callerRef is the signed-in caller's user ref, or 0 for an anonymous or
@@ -258,6 +275,20 @@ func (h *Handler) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedA
 		return openapi.GetReceivedAsset404JSONResponse{NotFoundJSONResponse: notFound()}, nil
 	}
 	d.CurrentMetadata = current
+	// The comment composer's affordance (#1608), decided last in its own
+	// snapshot: a record lost by then answers false (comment.go canComment).
+	can, err := h.canComment(ctx, uuid.UUID(req.Id))
+	if err != nil {
+		return nil, err
+	}
+	d.CanComment = &can
+	// The annotation composer's affordance (#1578), likewise decided last in
+	// its own read-only snapshot (annotation_http.go canAnnotate).
+	canAnn, err := h.canAnnotate(ctx, uuid.UUID(req.Id))
+	if err != nil {
+		return nil, err
+	}
+	d.CanAnnotate = &canAnn
 	return openapi.GetReceivedAsset200JSONResponse{Body: d,
 		Headers: openapi.GetReceivedAsset200ResponseHeaders{CacheControl: noStore()}}, nil
 }
@@ -354,18 +385,29 @@ func noStore() *string {
 // PathPrefix is where the received-asset routes are served.
 const PathPrefix = "/api/v1/federation/received-assets"
 
+// ContributionsPathPrefix is where the caller's own contributions on
+// received assets are served (own_comment.go and own_like.go, #1608).
+const ContributionsPathPrefix = "/api/v1/federation/received-asset-contributions"
+
 // NoStore sets Cache-Control: no-store on EVERY answer under
-// [PathPrefix], before any handler runs: the 200s, this package's 400,
-// 401 and 404, and the generated parameter binder's 400 for a malformed
-// id. Each answer is decided on its request. A cached refusal would hide
-// a later regrant, and a cached positive answer would show a record
-// after its grant ended. no-store keeps HTTP caches from keeping a copy;
-// it cannot recall bytes a client already received.
+// [PathPrefix] or [ContributionsPathPrefix], before any handler runs: the
+// 200s and 204s, this package's 400, 401 and 404, and the generated
+// parameter binder's 400 for a malformed id. Each answer is decided on its
+// request. A cached refusal would hide a later regrant, and a cached
+// positive answer would show a record after its grant ended. no-store keeps
+// HTTP caches from keeping a copy; it cannot recall bytes a client already
+// received.
 func NoStore(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := r.URL.Path; p == PathPrefix || strings.HasPrefix(p, PathPrefix+"/") {
+		if p := r.URL.Path; underPrefix(p, PathPrefix) || underPrefix(p, ContributionsPathPrefix) {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// underPrefix is whether path is prefix itself or below it (never a longer
+// name that merely starts with it).
+func underPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }

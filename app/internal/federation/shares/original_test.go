@@ -173,7 +173,12 @@ func assetShare(id uuid.UUID, scope federation.ShareScope, allow bool) shares.In
 func TestCanPeerFetchOriginal_DirectGrantAllowsPublicAndTeam(t *testing.T) {
 	fx, asset, hash := newOriginalFixture(t)
 	s := fx.insertShare(t, assetShare(asset, federation.ShareScopeView, true))
-	wantAllow(t, fx.fetchOriginal(t, shares.OriginalFetchRequest{AssetID: asset, SHA256: hash}), s)
+	dec := fx.fetchOriginal(t, shares.OriginalFetchRequest{AssetID: asset, SHA256: hash})
+	wantAllow(t, dec, s)
+	// #1577: the allow names the asset's owner the share was checked against.
+	if dec.OwnerUserRef != fx.grantorRef {
+		t.Fatalf("owner = %d, want %d", dec.OwnerUserRef, fx.grantorRef)
+	}
 	// Hash comparison is case-insensitive hex.
 	wantAllow(t, fx.fetchOriginal(t, shares.OriginalFetchRequest{AssetID: asset, SHA256: strings.ToUpper(hash)}), s)
 
@@ -436,7 +441,16 @@ func TestCanPeerFetchOriginal_AdminGrantorReachesForeignMember(t *testing.T) {
 		ObjectKind:     federation.ShareObjectKindCollection, ObjectID: coll,
 		Scope: federation.ShareScopeView, AllowOriginal: true,
 	})
-	wantAllow(t, fx.fetchOriginal(t, shares.OriginalFetchRequest{AssetID: asset, SHA256: hash}), cs)
+	dec := fx.fetchOriginal(t, shares.OriginalFetchRequest{AssetID: asset, SHA256: hash})
+	wantAllow(t, dec, cs)
+	// #1577: the owner is the asset's, not the admin grantor's; a denial
+	// names none.
+	if dec.OwnerUserRef != fx.grantorRef || dec.OwnerUserRef == admin {
+		t.Fatalf("owner = %d, want the asset's owner %d (admin %d)", dec.OwnerUserRef, fx.grantorRef, admin)
+	}
+	if denied := fx.fetchOriginal(t, shares.OriginalFetchRequest{AssetID: asset, SHA256: origHash(t)}); denied.Allowed || denied.OwnerUserRef != 0 {
+		t.Fatalf("a denial: %+v", denied)
+	}
 }
 
 // The grantor-owner rule applies to direct shares too: a grant made

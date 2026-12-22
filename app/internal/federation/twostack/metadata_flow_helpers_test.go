@@ -24,7 +24,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 // flowGate is one direction of the gate: a is the SOURCE and b the
@@ -46,15 +45,13 @@ func flowDirections(t *testing.T, body func(t *testing.T, g *flowGate)) {
 	}
 }
 
-// newFlowGate pairs a new cluster through the real handshake with
-// asset-metadata-1, archival-1 and original-transfer-1 advertised
-// (TEST-ONLY ADVERTISEMENT, before the handshake; restored after the
-// workers stop, as cleanups run in reverse order) and orients it.
+// newFlowGate pairs a new cluster through the real handshake from the
+// normal capability set alone, which holds asset-metadata-1 (#1577) beside
+// archival-1 and original-transfer-1 (#1574), with nothing appended for
+// the test; it requires both stored intersections to hold all three, and
+// orients the cluster.
 func newFlowGate(t *testing.T, dir string) *flowGate {
 	t.Helper()
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileAssetMetadata1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
 	base := archivalGate(t)
 	c := base.cluster
 	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {

@@ -563,6 +563,19 @@ func TestTwoStack_FailureTrailsAreReadable(t *testing.T) {
 	}
 }
 
+// wakeOutbox signals in's delivery worker after a fixture's own UPDATE
+// made a queued federation_outbox row due. The notification trigger runs
+// only on inserts, so without this the worker would find the row only on
+// its backstop tick. It is the signal the metadata sender, Undo Like and
+// key rotation fixtures send; production notification is unchanged. Call
+// it after the write has committed (a pool Exec commits on return).
+func (in *instance) wakeOutbox(t *testing.T) {
+	t.Helper()
+	if _, err := in.pool.Exec(context.Background(), `SELECT pg_notify('federation_outbox_pending', '')`); err != nil {
+		t.Fatalf("%s: wake the delivery worker: %v", in.name, err)
+	}
+}
+
 // countRows runs a count query on in's database.
 func (c *cluster) countRows(in *instance, q string, args ...any) int {
 	c.t.Helper()

@@ -23,15 +23,21 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 )
@@ -825,12 +831,13 @@ func TestDispatcher_WarmState_GrantThenRevoke_NoRestart(t *testing.T) {
 const dispatcherTestBase = "https://outbox-test.example"
 
 // withReceivedGrants wires r with the production received-grant check
-// (#1611): inboundgrants.Store.Allows over pool, this instance at
-// dispatcherTestBase (the adapter boot installs in internal/http).
+// (#1611, #1608): inboundgrants.Store.Allows over pool at the scope the
+// resolver asks, this instance at dispatcherTestBase (the adapter boot
+// installs in internal/http).
 func withReceivedGrants(r *outbox.Resolver, pool *pgxpool.Pool) {
 	store := inboundgrants.New(pool, func(context.Context) string { return dispatcherTestBase }, nil, nil)
-	r.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string) (bool, error) {
-		_, err := store.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI})
+	r.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope, directKind federation.ShareObjectKind) (bool, error) {
+		_, err := store.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope, DirectKind: directKind})
 		if errors.Is(err, inboundgrants.ErrNoGrant) {
 			return false, nil
 		}
@@ -882,6 +889,201 @@ func seedRemoteLike(t *testing.T, pool *pgxpool.Pool, ref int64, actorURI, targe
 	return id
 }
 
+// TestDispatcher_ReceivedPostComment_GrantRecheckedAtResolution pins the
+// window between a received-post comment's acceptance and its resolution
+// (#1608). CreateReceivedPostComment authorises the comment and records its
+// Create bound to the post's peer (target_peer_id) in one transaction; the
+// dispatcher resolves it later. The bound comment is queued only while a
+// live grant received from that peer still covers the commenting user on
+// the post at comment scope, the same inboundgrants.Store.Allows a Like
+// asks at view scope. Each comment below is recorded first and resolved
+// after the grant change, with one long-lived dispatcher:
+//
+//	C1  a view grant only                           -> skipped
+//	C2  a peer-wide comment grant                   -> one row, to the bound peer, for the post's author
+//	C3  recorded under it, the grant revoked before resolution -> skipped, no row
+//	C4  a comment grant bound to the commenter      -> one row
+//	C5  a comment grant bound to another local user -> skipped
+//	C6  an expired comment grant                    -> skipped
+//
+// and a Like recorded under a comment grant still resolves at view scope.
+// Every skip is audited as no_received_grant.
+func TestDispatcher_ReceivedPostComment_GrantRecheckedAtResolution(t *testing.T) {
+	f := newShareFixture(t)
+	ctx := context.Background()
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var marker uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+		 VALUES ($1, 'Update', 'https://outbox-test.example/users/alice', $2, '{}'::jsonb) RETURNING id`,
+		"https://outbox-test.example/activities/marker-"+randHex(8), f.ref,
+	).Scan(&marker); err != nil {
+		t.Fatalf("seed marker: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_dispatch_state SET last_dispatched_activity_id = $1 WHERE id = 1`, marker); err != nil {
+		t.Fatalf("park cursor: %v", err)
+	}
+	reg := cache.NewRegistry(f.pool, lg)
+	t.Cleanup(reg.Stop)
+	r := outbox.NewResolver(f.pool, reg, func(context.Context) bool { return true })
+	withReceivedGrants(r, f.pool)
+	spy := &auditSpy{}
+	d := outbox.NewDispatcher(outbox.DispatcherConfig{TickInterval: time.Hour, BatchSize: 100}, f.pool, r, lg)
+	d.SetSensitivityLookup(fixedSensitivity(outbox.SensitivityPublic))
+	d.SetSkippedAudit(spy.record)
+
+	var peerURL string
+	if err := f.pool.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1`, f.peer).Scan(&peerURL); err != nil {
+		t.Fatal(err)
+	}
+	target := peerURL + "/posts/" + uuid.NewString()
+	author := peerURL + "/users/owner-" + randHex(4)
+	actor := localActorURI(t, f.pool, f.ref)
+	var other int64
+	if err := f.pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'Other Reader', 1) RETURNING ref`,
+		"other_reader_"+randHex(6)).Scan(&other); err != nil {
+		t.Fatalf("seed other user: %v", err)
+	}
+	t.Cleanup(func() { _, _ = f.pool.Exec(context.Background(), `DELETE FROM "user" WHERE ref = $1`, other) })
+	otherURI := localActorURI(t, f.pool, other)
+
+	// comment records the commenting user's Create as
+	// CreateReceivedPostComment records it: object kind comment, the wire
+	// target, the post's peer and the post's author as its `to`.
+	comment := func() uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+			 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+			         jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'target_uri', $7::text, 'target_peer_id', $8::text))
+			 RETURNING id`,
+			dispatcherTestBase+"/activities/"+randHex(8), actor, f.ref, dispatcherTestBase+"/comments/"+randHex(8),
+			uuid.NewString(), author, target, f.peer.String(),
+		).Scan(&id); err != nil {
+			t.Fatalf("seed bound comment: %v", err)
+		}
+		return id
+	}
+	// grant records a grant received from the peer for the post, as an
+	// applied aa:Share would: peer-wide (recipient 0) or bound to recipient.
+	grant := func(scope string, recipient int64, recipientURI string, expired bool) uuid.UUID {
+		t.Helper()
+		var ref *int64
+		var uri *string
+		if recipient != 0 {
+			ref, uri = &recipient, &recipientURI
+		}
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state,
+			     target_user_uri, recipient_user_ref, expires_at)
+			 VALUES ($1, $2, $3, 'post', $4, $5, 'live', $6, $7, CASE WHEN $8 THEN now() - INTERVAL '1 minute' END) RETURNING id`,
+			f.peer, target+"#grant-"+randHex(6), target+"#owner-"+randHex(6), target, scope, uri, ref, expired,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", scope, err)
+		}
+		t.Cleanup(func() {
+			_, _ = f.pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatalf("end grant: %v", err)
+		}
+	}
+	type row struct {
+		peer   uuid.UUID
+		target string
+	}
+	rowsTo := func(activity uuid.UUID) []row {
+		t.Helper()
+		rows, err := f.pool.Query(ctx, `SELECT peer_id, COALESCE(target_user_url, '') FROM federation_outbox WHERE activity_id = $1`, activity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []row
+		for rows.Next() {
+			var x row
+			if err := rows.Scan(&x.peer, &x.target); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, x)
+		}
+		return out
+	}
+	drain := func(label string) {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			if p, _, _ := d.RunOnce(ctx); p == 0 {
+				return
+			}
+		}
+		t.Fatalf("%s: dispatcher did not drain", label)
+	}
+	skipped := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 0 {
+			t.Fatalf("%s: outbox rows %v, want none", label, got)
+		}
+		e := spy.findByActivityID(activity.String())
+		if e == nil || e.reason != string(outbox.SkippedNoReceivedGrant) {
+			t.Fatalf("%s: skip audit %+v, want reason %s", label, e, outbox.SkippedNoReceivedGrant)
+		}
+	}
+	queued := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 1 || got[0].peer != f.peer || got[0].target != author {
+			t.Fatalf("%s: outbox rows %v, want exactly one to %v for %s", label, got, f.peer, author)
+		}
+	}
+
+	view := grant("view", 0, "", false)
+	c1 := comment()
+	drain("C1")
+	skipped("C1 (a view grant only)", c1)
+
+	peerWide := grant("comment", 0, "", false)
+	c2 := comment()
+	drain("C2")
+	queued("C2 (a peer-wide comment grant)", c2)
+
+	// Accepted under the comment grant, then the grant ends before the
+	// dispatcher resolves it: nothing is queued.
+	c3 := comment()
+	end(peerWide)
+	drain("C3")
+	skipped("C3 (revoked between acceptance and resolution)", c3)
+
+	named := grant("comment", f.ref, actor, false)
+	c4 := comment()
+	drain("C4")
+	queued("C4 (a comment grant bound to the commenter)", c4)
+	end(named)
+
+	toOther := grant("comment", other, otherURI, false)
+	c5 := comment()
+	drain("C5")
+	skipped("C5 (a comment grant bound to another user)", c5)
+	end(toOther)
+
+	grant("comment", 0, "", true)
+	c6 := comment()
+	drain("C6")
+	skipped("C6 (an expired comment grant)", c6)
+
+	// A Like keeps its view scope: the view grant above still covers it.
+	l := seedRemoteLike(t, f.pool, f.ref, actor, target, f.peer)
+	drain("Like")
+	if got := rowsTo(l); len(got) != 1 || got[0].peer != f.peer {
+		t.Fatalf("Like under the view grant: outbox rows %v, want exactly one to %v", got, f.peer)
+	}
+	end(view)
+}
+
 // fixedSensitivity is a SensitivityLookup that reports one tier
 // for every object. Tests that are not about sensitivity use it to
 // state the tier their fixture means, since an unwired lookup is
@@ -890,4 +1092,628 @@ func fixedSensitivity(tier outbox.Sensitivity) outbox.SensitivityLookup {
 	return func(context.Context, string, uuid.UUID) (outbox.Sensitivity, error) {
 		return tier, nil
 	}
+}
+
+// assocFixture is a peer, two grantors, a post and the shares of the
+// association tests (#1608, 00124), with cleanup.
+type assocFixture struct {
+	t      *testing.T
+	pool   *pgxpool.Pool
+	g1, g2 int64
+	peer   uuid.UUID
+	post   uuid.UUID
+}
+
+func newAssocFixture(t *testing.T) *assocFixture {
+	t.Helper()
+	pool := openTestPool(t)
+	ctx := context.Background()
+	f := &assocFixture{t: t, pool: pool, post: uuid.New()}
+	for _, ref := range []*int64{&f.g1, &f.g2} {
+		if err := pool.QueryRow(ctx, `INSERT INTO "user" (username, fullname, approved) VALUES ($1, 'Assoc', 1) RETURNING ref`,
+			"assoc-"+randHex(4)).Scan(ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO federation_peers (instance_url, display_name, instance_public_key,
+		    trust_tier, encryption_policy, enabled, status, handshake_by_user_ref)
+		 VALUES ($1, 'Assoc Peer', '', 'connected', 'plaintext', TRUE, 'connected', $2) RETURNING id`,
+		"https://assoc-"+randHex(4)+".example", f.g1).Scan(&f.peer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO posts (id, author_user_ref, title, visibility) VALUES ($1, $2, 'Assoc', 'public')`, f.post, f.g1); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = pool.Exec(c, `DELETE FROM federation_conversation_deliveries WHERE peer_id = $1`, f.peer)
+		_, _ = pool.Exec(c, `DELETE FROM federation_outbox WHERE peer_id = $1`, f.peer)
+		_, _ = pool.Exec(c, `DELETE FROM federation_shares WHERE peer_id = $1`, f.peer)
+		_, _ = pool.Exec(c, `DELETE FROM activities WHERE actor_user_ref IN ($1, $2)`, f.g1, f.g2)
+		_, _ = pool.Exec(c, `DELETE FROM posts WHERE id = $1`, f.post)
+		_, _ = pool.Exec(c, `DELETE FROM federation_peers WHERE id = $1`, f.peer)
+		_, _ = pool.Exec(c, `DELETE FROM "user" WHERE ref IN ($1, $2)`, f.g1, f.g2)
+	})
+	return f
+}
+
+// activity records a local activity of grantor and returns its id and URI.
+func (f *assocFixture) activity(grantor int64, typ string) (uuid.UUID, string) {
+	f.t.Helper()
+	uri := "https://assoc.example/activities/" + uuid.NewString()
+	var id uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+		 VALUES ($1, $2, 'https://assoc.example/users/a', $3, '{}'::jsonb) RETURNING id`, uri, typ, grantor).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	return id, uri
+}
+
+// share records a live view share of the post by grantor, named to
+// target ("" peer-wide), with its aa:Share activity.
+func (f *assocFixture) share(grantor int64, target string) (uuid.UUID, string) {
+	f.t.Helper()
+	act, uri := f.activity(grantor, "aa:Share")
+	var tgt *string
+	if target != "" {
+		tgt = &target
+	}
+	var id uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO federation_shares (grantor_user_ref, object_kind, object_id, peer_id,
+		    target_user_url, scope, granted_activity_id) VALUES ($1, 'post', $2, $3, $4, 'comment', $5) RETURNING id`,
+		grantor, f.post, f.peer, tgt, act).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	return id, uri
+}
+
+// enqueue writes recipients of activity in one transaction, as the
+// dispatcher does.
+func (f *assocFixture) enqueue(activity uuid.UUID, recs ...outbox.Recipient) {
+	f.t.Helper()
+	ctx := context.Background()
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	sen := "public"
+	for _, rec := range recs {
+		if err := outbox.EnqueueRecipient(ctx, outbox.New(tx), tx, pgtype.UUID{Bytes: activity, Valid: true}, rec, &sen); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+type assocRow struct {
+	row, share uuid.UUID
+	target     string
+	linked     bool
+}
+
+// rows is every outbox row of activity to the peer with its share, its
+// recipient and whether exactly one route names that share and that row.
+func (f *assocFixture) rows(activity uuid.UUID) []assocRow {
+	f.t.Helper()
+	r, err := f.pool.Query(context.Background(), `SELECT o.id, COALESCE(o.conversation_share_id, '00000000-0000-0000-0000-000000000000'::uuid),
+		       COALESCE(o.target_user_url, ''),
+		       (SELECT count(*) = 1 FROM federation_conversation_deliveries d WHERE d.outbox_id = o.id AND d.share_id = o.conversation_share_id)
+		  FROM federation_outbox o WHERE o.activity_id = $1 AND o.peer_id = $2 ORDER BY o.created_at, o.id`, activity, f.peer)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer r.Close()
+	var out []assocRow
+	for r.Next() {
+		var a assocRow
+		if err := r.Scan(&a.row, &a.share, &a.target, &a.linked); err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// One conversation activity keeps one id and is queued to one peer under
+// each of its shares (#1608, 00124): two named shares naming the same user
+// from two grantors, and a peer-wide share, are three rows, each with its
+// own route linked to it; queuing the same recipients again adds nothing
+// and rebinds nothing. Rows without a conversation route keep the one-row
+// dedup per (activity, peer) and per (activity, peer, target).
+func TestEnqueueRecipient_OneRowAndRoutePerAssociation(t *testing.T) {
+	f := newAssocFixture(t)
+	ctx := context.Background()
+	target := "https://assoc-peer.example/users/viewer"
+	s1, a1 := f.share(f.g1, target)
+	s2, a2 := f.share(f.g2, target)
+	s3, a3 := f.share(f.g1, "")
+	act, _ := f.activity(f.g1, "Create")
+	recs := []outbox.Recipient{
+		{PeerID: f.peer, TargetUserURL: target, Scope: "comment", Conversation: &outbox.ConversationRoute{ShareID: s1, AudienceURI: a1}},
+		{PeerID: f.peer, TargetUserURL: target, Scope: "comment", Conversation: &outbox.ConversationRoute{ShareID: s2, AudienceURI: a2}},
+		{PeerID: f.peer, Scope: "comment", Conversation: &outbox.ConversationRoute{ShareID: s3, AudienceURI: a3}},
+	}
+	f.enqueue(act, recs...)
+	first := f.rows(act)
+	want := map[uuid.UUID]string{s1: target, s2: target, s3: ""}
+	if len(first) != 3 {
+		t.Fatalf("%d rows for three associations: %+v", len(first), first)
+	}
+	for _, r := range first {
+		if tgt, ok := want[r.share]; !ok || tgt != r.target || !r.linked {
+			t.Fatalf("row %+v: want a row per share with its own recipient and linked route", r)
+		}
+		delete(want, r.share)
+	}
+	var audiences []string
+	rows, err := f.pool.Query(ctx, `SELECT audience_activity_uri FROM federation_conversation_deliveries WHERE activity_id = $1 AND peer_id = $2 ORDER BY audience_activity_uri`, act, f.peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var a string
+		_ = rows.Scan(&a)
+		audiences = append(audiences, a)
+	}
+	rows.Close()
+	if len(audiences) != 3 {
+		t.Fatalf("routes %v; want one per share", audiences)
+	}
+
+	// The same batch again (a retried dispatch): nothing added or rebound.
+	f.enqueue(act, recs...)
+	again := f.rows(act)
+	if len(again) != 3 {
+		t.Fatalf("a repeated enqueue left %d rows", len(again))
+	}
+	for i := range again {
+		if again[i] != first[i] {
+			t.Fatalf("a repeated enqueue changed row %+v to %+v", first[i], again[i])
+		}
+	}
+
+	// Rows without a conversation route: one per (activity, peer) and one
+	// per (activity, peer, target), whatever is queued again.
+	base, _ := f.activity(f.g1, "Like")
+	f.enqueue(base, outbox.Recipient{PeerID: f.peer}, outbox.Recipient{PeerID: f.peer},
+		outbox.Recipient{PeerID: f.peer, TargetUserURL: target}, outbox.Recipient{PeerID: f.peer, TargetUserURL: target})
+	b := f.rows(base)
+	if len(b) != 2 || b[0].share != (uuid.UUID{}) || b[1].share != (uuid.UUID{}) {
+		t.Fatalf("base rows %+v; want one broadcast and one targeted row, no share", b)
+	}
+	var n int
+	if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM federation_conversation_deliveries WHERE activity_id = $1`, base).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("a base activity has %d routes (%v)", n, err)
+	}
+}
+
+// The 00124 backfill, run as written in the migration on rows shaped as
+// before it (no share on the row, no row on the route), links a route to
+// the one row of its activity and peer whose recipient is its share's
+// (peer-wide or named), leaves a route with no such row and a row with no
+// route as they were, and changes nothing when run again.
+func TestMigration00124_BackfillLinksProvenRoutesOnly(t *testing.T) {
+	f := newAssocFixture(t)
+	ctx := context.Background()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "db", "migrations", "00124_federation_conversation_outbox_association.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(raw)
+	i, j := strings.Index(src, "-- backfill:begin"), strings.Index(src, "-- backfill:end")
+	if i < 0 || j < i {
+		t.Fatal("no backfill block in 00124")
+	}
+	backfill := src[i:j]
+	target := "https://assoc-peer.example/users/viewer"
+	wide, wideAud := f.share(f.g1, "")
+	named, namedAud := f.share(f.g2, target)
+	orphan, orphanAud := f.share(f.g1, target+"-orphan")
+
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	legacy := func(activity uuid.UUID, target *string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := tx.QueryRow(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, sensitivity) VALUES ($1, $2, $3, 'public') RETURNING id`,
+			activity, f.peer, target).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	route := func(activity, share uuid.UUID, audience string) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, `INSERT INTO federation_conversation_deliveries (activity_id, peer_id, share_id, audience_activity_uri) VALUES ($1, $2, $3, $4)`,
+			activity, f.peer, share, audience); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aWide, _ := f.activity(f.g1, "Create")
+	aNamed, _ := f.activity(f.g2, "Create")
+	aOrphan, _ := f.activity(f.g1, "Create")
+	aBase, _ := f.activity(f.g1, "Like")
+	rWide := legacy(aWide, nil)
+	route(aWide, wide, wideAud)
+	tgt := target
+	rNamed := legacy(aNamed, &tgt)
+	route(aNamed, named, namedAud)
+	route(aOrphan, orphan, orphanAud) // no row of its own
+	rBase := legacy(aBase, nil)       // no route
+
+	type state struct {
+		share  pgtype.UUID
+		linked pgtype.UUID
+	}
+	read := func(row uuid.UUID) state {
+		t.Helper()
+		var s state
+		if err := tx.QueryRow(ctx, `SELECT o.conversation_share_id, d.outbox_id FROM federation_outbox o
+			 LEFT JOIN federation_conversation_deliveries d ON d.outbox_id = o.id WHERE o.id = $1`, row).Scan(&s.share, &s.linked); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	for pass := 1; pass <= 2; pass++ {
+		if _, err := tx.Exec(ctx, backfill); err != nil {
+			t.Fatalf("backfill pass %d: %v", pass, err)
+		}
+		if s := read(rWide); !s.share.Valid || s.share.Bytes != wide || s.linked.Bytes != rWide {
+			t.Fatalf("pass %d: the peer-wide route is not linked to its row: %+v", pass, s)
+		}
+		if s := read(rNamed); !s.share.Valid || s.share.Bytes != named || s.linked.Bytes != rNamed {
+			t.Fatalf("pass %d: the named route is not linked to its row: %+v", pass, s)
+		}
+		if s := read(rBase); s.share.Valid || s.linked.Valid {
+			t.Fatalf("pass %d: a row with no route was given one: %+v", pass, s)
+		}
+		var orphanLinked bool
+		if err := tx.QueryRow(ctx, `SELECT outbox_id IS NOT NULL FROM federation_conversation_deliveries WHERE activity_id = $1 AND share_id = $2`,
+			aOrphan, orphan).Scan(&orphanLinked); err != nil || orphanLinked {
+			t.Fatalf("pass %d: a route with no row was linked (%v)", pass, err)
+		}
+	}
+	if errors.Is(tx.Rollback(ctx), pgx.ErrTxClosed) {
+		t.Fatal("the backfill transaction closed early")
+	}
+}
+
+// TestDispatcher_ReceivedAssetComment_KindReadAndRecheckedAtResolution pins
+// a received-asset comment's path through the dispatcher (#1608).
+// CreateReceivedAssetComment records the comment Create of the asset's URI
+// with its bound peer (target_peer_id) and the asset kind
+// (target_object_kind, emit.TargetObjectKindKey), local keys the
+// dispatcher reads into the resolver's input. The comment is queued only
+// while a live direct asset grant from that peer covers the commenter at
+// comment scope, and only to the record's canonical announcing actor. Each
+// comment below is recorded first and resolved after the grant change:
+//
+//	A1  a collection grant at comment scope whose membership lists it -> skipped (no_received_grant)
+//	A2  the same Create without the kind (a post comment's rule)      -> one row (the kind is what refuses A1)
+//	A3  a direct asset grant at comment scope                         -> one row, to the bound peer, for the actor
+//	A4  recorded under it, the grant revoked before resolution        -> skipped (no_received_grant)
+//	A5  the asset kind without a bound peer                           -> no row (never the origin match)
+func TestDispatcher_ReceivedAssetComment_KindReadAndRecheckedAtResolution(t *testing.T) {
+	f := newShareFixture(t)
+	ctx := context.Background()
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var marker uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+		 VALUES ($1, 'Update', 'https://outbox-test.example/users/alice', $2, '{}'::jsonb) RETURNING id`,
+		"https://outbox-test.example/activities/marker-"+randHex(8), f.ref,
+	).Scan(&marker); err != nil {
+		t.Fatalf("seed marker: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_dispatch_state SET last_dispatched_activity_id = $1 WHERE id = 1`, marker); err != nil {
+		t.Fatalf("park cursor: %v", err)
+	}
+	reg := cache.NewRegistry(f.pool, lg)
+	t.Cleanup(reg.Stop)
+	r := outbox.NewResolver(f.pool, reg, func(context.Context) bool { return true })
+	withReceivedGrants(r, f.pool)
+	spy := &auditSpy{}
+	d := outbox.NewDispatcher(outbox.DispatcherConfig{TickInterval: time.Hour, BatchSize: 100}, f.pool, r, lg)
+	d.SetSensitivityLookup(fixedSensitivity(outbox.SensitivityPublic))
+	d.SetSkippedAudit(spy.record)
+
+	var peerURL string
+	if err := f.pool.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1`, f.peer).Scan(&peerURL); err != nil {
+		t.Fatal(err)
+	}
+	asset := peerURL + "/assets/" + uuid.NewString()
+	collection := peerURL + "/collections/" + uuid.NewString()
+	author := peerURL + "/users/owner" + randHex(4)
+	actor := localActorURI(t, f.pool, f.ref)
+
+	// comment records the Create as CreateReceivedAssetComment records it;
+	// kind and bound are the asset kind and the bound peer, or "" / zero.
+	comment := func(kind string, bound uuid.UUID) uuid.UUID {
+		t.Helper()
+		peer := ""
+		if bound != (uuid.UUID{}) {
+			peer = bound.String()
+		}
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+			 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+			         jsonb_strip_nulls(jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'comment_depth', 1, 'target_uri', $7::text,
+			             'target_received_asset_id', $9::text, 'target_object_kind', NULLIF($10::text, ''), 'target_peer_id', NULLIF($8::text, ''))))
+			 RETURNING id`,
+			dispatcherTestBase+"/activities/"+randHex(8), actor, f.ref, dispatcherTestBase+"/comments/"+randHex(8),
+			uuid.NewString(), author, asset, peer, uuid.NewString(), kind,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed asset comment: %v", err)
+		}
+		return id
+	}
+	grant := func(kind, object string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, $4, $5, 'comment', 'live') RETURNING id`,
+			f.peer, object+"#grant-"+randHex(6), author, kind, object,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", kind, err)
+		}
+		t.Cleanup(func() {
+			_, _ = f.pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatalf("end grant: %v", err)
+		}
+	}
+	type row struct {
+		peer   uuid.UUID
+		target string
+	}
+	rowsTo := func(activity uuid.UUID) []row {
+		t.Helper()
+		rows, err := f.pool.Query(ctx, `SELECT peer_id, COALESCE(target_user_url, '') FROM federation_outbox WHERE activity_id = $1`, activity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []row
+		for rows.Next() {
+			var x row
+			if err := rows.Scan(&x.peer, &x.target); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, x)
+		}
+		return out
+	}
+	drain := func(label string) {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			if p, _, _ := d.RunOnce(ctx); p == 0 {
+				return
+			}
+		}
+		t.Fatalf("%s: dispatcher did not drain", label)
+	}
+	skipped := func(label string, activity uuid.UUID, reason outbox.SkippedReason) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 0 {
+			t.Fatalf("%s: outbox rows %v, want none", label, got)
+		}
+		e := spy.findByActivityID(activity.String())
+		if e == nil || e.reason != string(reason) {
+			t.Fatalf("%s: skip audit %+v, want reason %s", label, e, reason)
+		}
+	}
+	queued := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 1 || got[0].peer != f.peer || got[0].target != author {
+			t.Fatalf("%s: outbox rows %v, want exactly one to %v for %s", label, got, f.peer, author)
+		}
+	}
+
+	coll := grant("collection", collection)
+	if _, err := f.pool.Exec(ctx, `INSERT INTO federation_inbound_memberships (peer_id, container_uri, member_uri) VALUES ($1, $2, $3)`,
+		f.peer, collection, asset); err != nil {
+		t.Fatal(err)
+	}
+	a1 := comment("asset", f.peer)
+	a2 := comment("", f.peer)
+	drain("A1, A2")
+	skipped("A1 (the asset kind, a collection grant only)", a1, outbox.SkippedNoReceivedGrant)
+	queued("A2 (no kind: the post rule admits the membership)", a2)
+	end(coll)
+
+	direct := grant("asset", asset)
+	a3 := comment("asset", f.peer)
+	drain("A3")
+	queued("A3 (a direct asset grant at comment scope)", a3)
+
+	a4 := comment("asset", f.peer)
+	end(direct)
+	drain("A4")
+	skipped("A4 (revoked between acceptance and resolution)", a4, outbox.SkippedNoReceivedGrant)
+
+	grant("asset", asset)
+	a5 := comment("asset", uuid.UUID{})
+	drain("A5")
+	skipped("A5 (the asset kind without a bound peer)", a5, outbox.SkippedRecipientSetEmpty)
+}
+
+// TestDispatcher_ReceivedAssetCommentEdit_KindReadAndRecheckedAtResolution
+// pins a received-asset comment edit's path through the dispatcher (#1608).
+// EditOwnReceivedAssetComment records the Update naming its Create with the
+// Create's bound peer, target and asset kind (local keys the dispatcher reads
+// for a comment Update too). It is queued only while a live direct asset
+// grant from that peer covers the editor at comment scope, and only to where
+// its Create went:
+//
+//	E1  the asset kind under a collection grant only     -> skipped (no_received_grant)
+//	E2  the same Update without the kind (the post rule) -> one row (the kind is what refuses E1)
+//	E3  a direct asset grant at comment scope            -> one row, the Create's peer and recipient
+//	E4  recorded under it, the grant revoked first       -> skipped (no_received_grant)
+func TestDispatcher_ReceivedAssetCommentEdit_KindReadAndRecheckedAtResolution(t *testing.T) {
+	f := newShareFixture(t)
+	ctx := context.Background()
+	lg := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var marker uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, payload)
+		 VALUES ($1, 'Update', 'https://outbox-test.example/users/alice', $2, '{}'::jsonb) RETURNING id`,
+		"https://outbox-test.example/activities/marker-"+randHex(8), f.ref,
+	).Scan(&marker); err != nil {
+		t.Fatalf("seed marker: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE federation_dispatch_state SET last_dispatched_activity_id = $1 WHERE id = 1`, marker); err != nil {
+		t.Fatalf("park cursor: %v", err)
+	}
+	reg := cache.NewRegistry(f.pool, lg)
+	t.Cleanup(reg.Stop)
+	r := outbox.NewResolver(f.pool, reg, func(context.Context) bool { return true })
+	withReceivedGrants(r, f.pool)
+	spy := &auditSpy{}
+	d := outbox.NewDispatcher(outbox.DispatcherConfig{TickInterval: time.Hour, BatchSize: 100}, f.pool, r, lg)
+	d.SetSensitivityLookup(fixedSensitivity(outbox.SensitivityPublic))
+	d.SetSkippedAudit(spy.record)
+
+	var peerURL string
+	if err := f.pool.QueryRow(ctx, `SELECT instance_url FROM federation_peers WHERE id = $1`, f.peer).Scan(&peerURL); err != nil {
+		t.Fatal(err)
+	}
+	asset := peerURL + "/assets/" + uuid.NewString()
+	collection := peerURL + "/collections/" + uuid.NewString()
+	author := peerURL + "/users/owner" + randHex(4)
+	actor := localActorURI(t, f.pool, f.ref)
+	record := uuid.NewString()
+	local := uuid.NewString()
+	// The Create, with its delivery row to the peer, sealed to the owner.
+	create := dispatcherTestBase + "/activities/" + randHex(8)
+	var createID uuid.UUID
+	if err := f.pool.QueryRow(ctx,
+		`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload)
+		 VALUES ($1, 'Create', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+		         jsonb_build_object('object_type', 'Note', 'content', 'A comment.', 'comment_depth', 1, 'target_uri', $7::text,
+		             'target_peer_id', $8::text, 'target_object_kind', 'asset', 'target_received_asset_id', $9::text))
+		 RETURNING id`, create, actor, f.ref, dispatcherTestBase+"/comments/"+local, local, author, asset, f.peer.String(), record,
+	).Scan(&createID); err != nil {
+		t.Fatalf("seed the Create: %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO federation_outbox (activity_id, peer_id, target_user_url, sensitivity, status)
+		 VALUES ($1, $2, $3, 'restricted', 'sent')`, createID, f.peer, author); err != nil {
+		t.Fatalf("seed the Create's delivery row: %v", err)
+	}
+	// edit records the Update as EditOwnReceivedAssetComment records it;
+	// kind is the asset kind or "".
+	n := 0
+	edit := func(kind string) uuid.UUID {
+		t.Helper()
+		n++
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO activities (activity_uri, activity_type, actor_uri, actor_user_ref, object_uri, object_kind, object_local_id, to_uris, payload, published_at)
+			 VALUES ($1, 'Update', $2, $3, $4, 'comment', $5, jsonb_build_array($6::text),
+			         jsonb_strip_nulls(jsonb_build_object('object_type', 'Note', 'content', 'Edited.', 'create_activity_uri', $7::text,
+			             'target_received_asset_id', $8::text, 'target_peer_id', $9::text, 'target_uri', $10::text,
+			             'target_object_kind', NULLIF($11::text, ''))), now() + make_interval(secs => $12))
+			 RETURNING id`,
+			dispatcherTestBase+"/activities/"+randHex(8), actor, f.ref, dispatcherTestBase+"/comments/"+local, local, author, create,
+			record, f.peer.String(), asset, kind, n,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed the edit: %v", err)
+		}
+		return id
+	}
+	grant := func(kind, object string) uuid.UUID {
+		t.Helper()
+		var id uuid.UUID
+		if err := f.pool.QueryRow(ctx,
+			`INSERT INTO federation_inbound_grants (peer_id, grant_activity_uri, grantor_actor_uri, object_kind, object_uri, scope, state)
+			 VALUES ($1, $2, $3, $4, $5, 'comment', 'live') RETURNING id`,
+			f.peer, object+"#grant-"+randHex(6), author, kind, object,
+		).Scan(&id); err != nil {
+			t.Fatalf("seed %s grant: %v", kind, err)
+		}
+		t.Cleanup(func() {
+			_, _ = f.pool.Exec(context.Background(), `DELETE FROM federation_inbound_grants WHERE id = $1`, id)
+		})
+		return id
+	}
+	end := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE federation_inbound_grants SET state = 'ended', end_reason = 'revoked', ended_at = now() WHERE id = $1`, id); err != nil {
+			t.Fatalf("end grant: %v", err)
+		}
+	}
+	rowsTo := func(activity uuid.UUID) [][2]string {
+		t.Helper()
+		rows, err := f.pool.Query(ctx, `SELECT peer_id::text, COALESCE(target_user_url, '') FROM federation_outbox WHERE activity_id = $1`, activity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out [][2]string
+		for rows.Next() {
+			var x [2]string
+			if err := rows.Scan(&x[0], &x[1]); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, x)
+		}
+		return out
+	}
+	drain := func(label string) {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			if p, _, _ := d.RunOnce(ctx); p == 0 {
+				return
+			}
+		}
+		t.Fatalf("%s: dispatcher did not drain", label)
+	}
+	skipped := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 0 {
+			t.Fatalf("%s: outbox rows %v, want none", label, got)
+		}
+		if e := spy.findByActivityID(activity.String()); e == nil || e.reason != string(outbox.SkippedNoReceivedGrant) {
+			t.Fatalf("%s: skip audit %+v, want reason %s", label, e, outbox.SkippedNoReceivedGrant)
+		}
+	}
+	queued := func(label string, activity uuid.UUID) {
+		t.Helper()
+		if got := rowsTo(activity); len(got) != 1 || got[0][0] != f.peer.String() || got[0][1] != author {
+			t.Fatalf("%s: outbox rows %v, want exactly one to %v for %s", label, got, f.peer, author)
+		}
+	}
+
+	coll := grant("collection", collection)
+	if _, err := f.pool.Exec(ctx, `INSERT INTO federation_inbound_memberships (peer_id, container_uri, member_uri) VALUES ($1, $2, $3)`,
+		f.peer, collection, asset); err != nil {
+		t.Fatal(err)
+	}
+	e1 := edit("asset")
+	e2 := edit("")
+	drain("E1, E2")
+	skipped("E1 (the asset kind, a collection grant only)", e1)
+	queued("E2 (no kind: the post rule admits the membership)", e2)
+	end(coll)
+
+	direct := grant("asset", asset)
+	e3 := edit("asset")
+	drain("E3")
+	queued("E3 (a direct asset grant at comment scope)", e3)
+
+	e4 := edit("asset")
+	end(direct)
+	drain("E4")
+	skipped("E4 (revoked between acceptance and resolution)", e4)
 }

@@ -11,10 +11,16 @@
 // from A's real CAS route. Nothing is written into B's grant tables by
 // the test.
 //
-// Test-only, labelled where installed: the original-transfer-1
-// advertisement (newCASGate, reserved until #1574) and the httptest
-// trust root (main_test.go). share-lifecycle-1 is negotiated by the
-// production handshake from the production KnownCapabilities.
+// Test-only, labelled where installed: the httptest trust root
+// (main_test.go), and, in TestTwoStack_InboundGrants, an advertised set
+// without archival-1 and asset-metadata-1. This gate predates automatic
+// archival intake (#1574, #1577): with archival-1 negotiated, A also
+// announces a shared asset's version and B's archival importer fetches
+// the original by itself, so the gate's own first fetch could find the
+// bytes already held. asset-metadata-1 is in effect only with archival-1,
+// so it goes too. share-lifecycle-1 and original-transfer-1 stay in the
+// production KnownCapabilities and are negotiated by the production
+// handshake; the archive path itself is the UploadToView gate's.
 
 package twostack_test
 
@@ -144,10 +150,32 @@ func (g *casGate) recordClient(grants *inboundgrants.Store) *casfetch.Client {
 }
 
 func TestTwoStack_InboundGrants(t *testing.T) {
+	// TEST-ONLY: advertise the production set without archival-1 and
+	// asset-metadata-1 before the handshake (see the file comment), on a
+	// copied backing slice. Registered before the cluster, so it is
+	// restored after the workers have stopped.
+	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
+	var without peer.CapabilitySet
+	for _, c := range prev {
+		if c != peer.CapArchival1 && c != peer.CapAssetMetadata1 {
+			without = append(without, c)
+		}
+	}
+	peer.KnownCapabilities = without
+	t.Cleanup(func() { peer.KnownCapabilities = prev })
+
 	g := newCASGate(t)
 	for _, side := range []struct{ in, other *instance }{{g.a, g.b}, {g.b, g.a}} {
-		if !contains(g.capabilities(side.in, side.other), federation.ProfileShareLifecycle1) {
-			t.Fatalf("%s did not negotiate %s with %s through the handshake", side.in.name, federation.ProfileShareLifecycle1, side.other.name)
+		caps := g.capabilities(side.in, side.other)
+		for _, want := range []string{federation.ProfileShareLifecycle1, federation.ProfileOriginalTransfer1} {
+			if !contains(caps, want) {
+				t.Fatalf("%s did not negotiate %s with %s through the handshake: %v", side.in.name, want, side.other.name, caps)
+			}
+		}
+		for _, absent := range []string{federation.ProfileArchival1, federation.ProfileAssetMetadata1} {
+			if contains(caps, absent) {
+				t.Fatalf("%s negotiated %s with %s: %v", side.in.name, absent, side.other.name, caps)
+			}
 		}
 	}
 	g.runWorkers(g.a)

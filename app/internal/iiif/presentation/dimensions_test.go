@@ -273,18 +273,19 @@ func TestManifest_HiddenAssetWithRecordedSize_Stays404(t *testing.T) {
 
 func f(v float64) *float64 { return &v }
 
-// --- manifest cache coherence (#196 correction) -----------------------
+// --- manifest cache coherence (#196 correction, #1577) ----------------
 //
-// The manifest route caches per process (`iiif.presentation`, keys
-// asset::<id>::anon / ::auth). The preview pipeline records the size
-// AFTER upload and again on every re-render, so a manifest cached before
-// that would keep the placeholder (or an old size) unless the write
-// drops both cached variants in EVERY process. Migration 00073 makes the
-// asset_field_value trigger publish those two keyed invalidations on
-// commit. Two registries, each with its own LISTEN connection, stand in
-// for two app processes; the size is written only through
-// pixeldims.Record, never by calling the cache. Without the trigger's
-// notifications the warmed entries never drop and the deadline fails.
+// The preview pipeline records the size AFTER upload and again on every
+// re-render, so a manifest cached before that would keep the placeholder
+// (or an old size). Since #1577 an asset manifest is never cached, by
+// any caller, so every process serves the size recorded at that moment.
+// Migration 00073's asset_field_value trigger still publishes keyed
+// invalidations for the `iiif.presentation` domain on commit; the tests
+// below plant entries under the asset keys (asset::<id>::anon / ::auth)
+// to show those notifications still reach every process and still drop
+// only the written asset's keys. Two registries, each with its own
+// LISTEN connection, stand in for two app processes; the size is written
+// only through pixeldims.Record, never by calling the cache.
 
 type cachedProcess struct {
 	name  string
@@ -339,7 +340,9 @@ func (p cachedProcess) cached(id uuid.UUID) (anon, authed bool) {
 }
 
 // warm requests both variants through the route, asserts the size each
-// serves, and asserts each is now cached.
+// serves, and asserts neither is cached: an asset manifest is built per
+// request for every caller (#1577), so no process can serve an older
+// size than the one recorded now.
 func (p cachedProcess) warm(t *testing.T, id uuid.UUID, want [2]int) {
 	t.Helper()
 	for variant, r := range map[string]chi.Router{"anon": p.anon, "auth": p.auth} {
@@ -348,8 +351,19 @@ func (p cachedProcess) warm(t *testing.T, id uuid.UUID, want [2]int) {
 			t.Fatalf("%s/%s: %d canvas %v body %v, want %v\n%s", p.name, variant, code, canvas, body, want, raw)
 		}
 	}
+	if a, b := p.cached(id); a || b {
+		t.Fatalf("%s: after serving, cached anon=%v auth=%v; an asset manifest must not be cached", p.name, a, b)
+	}
+}
+
+// plant puts a marker entry under both of the asset's keys, so a keyed
+// invalidation from the trigger is observable.
+func (p cachedProcess) plant(t *testing.T, id uuid.UUID) {
+	t.Helper()
+	p.cache.Put(p.cache.Key(presentation.EntityAsset, id, true), "planted")
+	p.cache.Put(p.cache.Key(presentation.EntityAsset, id, false), "planted")
 	if a, b := p.cached(id); !a || !b {
-		t.Fatalf("%s: after warming, cached anon=%v auth=%v; want both", p.name, a, b)
+		t.Fatalf("%s: planted entries not cached (anon=%v auth=%v)", p.name, a, b)
 	}
 }
 
@@ -382,26 +396,31 @@ func TestManifestCache_DimensionWritesInvalidateEveryProcess(t *testing.T) {
 	a := newCachedProcess(t, pool, "process-A")
 	b := newCachedProcess(t, pool, "process-B")
 
-	// Before the preview has run: both processes cache the placeholder.
+	// Before the preview has run: both processes serve the placeholder.
 	a.warm(t, id, [2]int{1200, 900})
 	b.warm(t, id, [2]int{1200, 900})
+	a.plant(t, id)
+	b.plant(t, id)
 
-	// The preview pipeline records the size (its only writer).
+	// The preview pipeline records the size (its only writer). The next
+	// manifest in each process carries it at once; the trigger's keyed
+	// notification still drops the asset's entries in every process.
 	if err := pixeldims.Record(ctx, pool, id, dimsHash(t, pool, id), 1080, 1920); err != nil {
 		t.Fatalf("pixeldims.Record: %v", err)
 	}
-	waitDropped(t, id, "first measurement", a, b)
 	a.warm(t, id, [2]int{1080, 1920})
 	b.warm(t, id, [2]int{1080, 1920})
+	waitDropped(t, id, "first measurement", a, b)
 
-	// A re-render records a new size: the already-measured manifests
-	// must drop again, not keep the first size.
+	// A re-render records a new size: no process keeps the first one.
+	a.plant(t, id)
+	b.plant(t, id)
 	if err := pixeldims.Record(ctx, pool, id, dimsHash(t, pool, id), 1440, 2560); err != nil {
 		t.Fatalf("pixeldims.Record (re-render): %v", err)
 	}
-	waitDropped(t, id, "re-render", a, b)
 	a.warm(t, id, [2]int{1440, 2560})
 	b.warm(t, id, [2]int{1440, 2560})
+	waitDropped(t, id, "re-render", a, b)
 }
 
 func TestManifestCache_InvalidationIsKeyedNotDomainWide(t *testing.T) {
@@ -410,8 +429,8 @@ func TestManifestCache_InvalidationIsKeyedNotDomainWide(t *testing.T) {
 	target := seedDimsAsset(t, pool, "active")
 	other := seedDimsAsset(t, pool, "active")
 	p := newCachedProcess(t, pool, "process-A")
-	p.warm(t, target, [2]int{1200, 900})
-	p.warm(t, other, [2]int{1200, 900})
+	p.plant(t, target)
+	p.plant(t, other)
 
 	if err := pixeldims.Record(ctx, pool, target, dimsHash(t, pool, target), 1080, 1920); err != nil {
 		t.Fatalf("pixeldims.Record: %v", err)
@@ -420,6 +439,6 @@ func TestManifestCache_InvalidationIsKeyedNotDomainWide(t *testing.T) {
 	// The target's notification has been processed by now (same LISTEN
 	// connection, in order); the other asset's entries must survive.
 	if a, b := p.cached(other); !a || !b {
-		t.Fatalf("another asset's manifests were dropped (anon=%v auth=%v): the invalidation must be keyed, not a domain purge", a, b)
+		t.Fatalf("another asset's entries were dropped (anon=%v auth=%v): the invalidation must be keyed, not a domain purge", a, b)
 	}
 }

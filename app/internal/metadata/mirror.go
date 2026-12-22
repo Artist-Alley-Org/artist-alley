@@ -6,6 +6,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -129,6 +130,57 @@ func MirrorColumnForField(ctx context.Context, db DBTX, fieldID uuid.UUID) (stri
 	}
 	c, ok := mirrorColumn(col)
 	return c, ok, nil
+}
+
+// mirrorGateRefusal is the sentence refusing a read capability on a mirrored
+// definition (#1577). The column it declares leaves through surfaces that
+// consult no per-field gate: GET /assets/{id}, the IIIF manifest, browse,
+// search, collections and every other reader of assets.title or
+// assets.description. A gate here would be honoured by GET
+// /assets/{id}/fields alone, so it is refused instead of stored as a
+// protection nothing else keeps.
+func mirrorGateRefusal(code, col string) string {
+	return fmt.Sprintf(
+		"%s is a view onto assets.%s, so it cannot carry a read capability: the asset's own surfaces (the asset record, IIIF, browse, search, collections) hand that column out without consulting a per-field gate. Restrict the asset instead",
+		code, col)
+}
+
+// CheckMirroredFieldGates is the boot-time half of the rule above, for a gate
+// that predates it (a release that accepted the PATCH, or a direct write).
+// It returns an error naming every mirrored definition that carries a read
+// capability, and the server refuses to start on it: the operator believed
+// the column was protected and it was not, so neither keeping it quietly nor
+// clearing it quietly is right. It changes nothing; the operator clears the
+// gate (the statement is in the error) or restricts the assets instead.
+func CheckMirroredFieldGates(ctx context.Context, db DBTX) error {
+	rows, err := db.Query(ctx, `SELECT id, code, mirrors_column, read_capability
+		FROM public.field_definition
+		WHERE mirrors_column IS NOT NULL AND COALESCE(read_capability, '') <> ''
+		ORDER BY code`)
+	if err != nil {
+		return fmt.Errorf("metadata: mirrored field gates: %w", err)
+	}
+	defer rows.Close()
+	var bad []string
+	for rows.Next() {
+		var (
+			id              uuid.UUID
+			code, col, gate string
+		)
+		if err := rows.Scan(&id, &code, &col, &gate); err != nil {
+			return fmt.Errorf("metadata: mirrored field gates: %w", err)
+		}
+		bad = append(bad, fmt.Sprintf("%s (%s, read_capability %q): %s; to clear it: UPDATE field_definition SET read_capability = NULL WHERE id = '%s'",
+			code, id, gate, mirrorGateRefusal(code, col), id))
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("metadata: mirrored field gates: %w", err)
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("metadata: %d mirrored field definition(s) carry a read capability that the asset's own surfaces do not honour: %s",
+			len(bad), strings.Join(bad, "; "))
+	}
+	return nil
 }
 
 // ReadMirroredValue projects a mirrored field's current value. Empty means

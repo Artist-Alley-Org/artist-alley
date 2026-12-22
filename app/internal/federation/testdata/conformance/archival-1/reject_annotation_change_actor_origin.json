@@ -1,0 +1,31 @@
+{
+  "description": "aa:annotationChange.create must be an activity on the actor's own origin: a create on another origin names someone else's annotation and is archival_invalid.",
+  "spec": "v1.md \u00a717.5",
+  "stage": "schema",
+  "negotiated": true,
+  "envelope": {
+    "@context": "https://artist-alley.org/protocol/v1",
+    "type": "aa:Annotation",
+    "id": "https://studio-a.example/activities/aa-annotation-1-w2",
+    "actor": "https://studio-a.example/users/alice",
+    "published": "2026-11-17T11:00:00Z",
+    "object": "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c",
+    "aa:annotationMedia": {
+      "version": "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/versions/3",
+      "contentUri": "cas://9f2b7c1e4d5a6b8c0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f"
+    },
+    "aa:annotationChange": {
+      "create": "https://studio-c.example/activities/aa-annotation-1",
+      "revision": 2,
+      "operation": "withdraw"
+    }
+  },
+  "expected": {
+    "outcome": "reject",
+    "reason": "archival_invalid"
+  },
+  "enforcement": {
+    "now": "federation.ValidateArchivalMembers (pure schema and placement check, ParseArchivalAnnotationChange)",
+    "pending": "#1580: inbox and parser enforcement (application: #1578)"
+  }
+}

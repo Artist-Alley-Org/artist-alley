@@ -80,6 +80,8 @@ func (s *logSink) only(t *testing.T) map[string]any {
 var refusalFields = map[string]bool{
 	"endpoint": true, "ops_reason": true, "status": true, "reason": true,
 	"limit_bytes": true, "retry_after_seconds": true, "peer_id": true, "max_envelopes": true,
+	// #73: the refusal of a blocked peer says why locally.
+	"local_reason": true,
 }
 
 // wantRefusal checks one record: exactly these fields, with these values.

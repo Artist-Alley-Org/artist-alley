@@ -222,7 +222,13 @@ func (s Service) applyPostRevision(ctx context.Context, tx pgx.Tx, peerID uuid.U
 	if !g.live {
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not live"), nil
 	}
-	if g.target != nil || !g.scope.Covers(federation.ShareScopeView) {
+	// A grant bound to one user is revised only by a revision sealed to
+	// that user (#1608 named view, namedBound).
+	bound, err := namedBound(ctx, tx, peerID, env.ID, evidenceKindRevision, g)
+	if err != nil {
+		return inbox.ConversationDecision{}, err
+	}
+	if !bound || !g.scope.Covers(federation.ShareScopeView) {
 		return refused(federation.InboxStatusAudienceRefused, "the grant aa:audience names is not peer-wide at view scope"), nil
 	}
 	// 3. The post is the grant's post.

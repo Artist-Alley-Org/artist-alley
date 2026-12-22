@@ -225,3 +225,197 @@ func TestArchivalIdentification_OnlyTheDefinedMembers(t *testing.T) {
 		}
 	}
 }
+
+// TestArchivalContentHash (#1577): the hash of a cas:// content URI, the
+// same rule the members apply (§17.2); anything else is archival_invalid.
+func TestArchivalContentHash(t *testing.T) {
+	h := strings.Repeat("ab", 32)
+	if got, err := federation.ArchivalContentHash("cas://" + h); err != nil || got != h {
+		t.Fatalf("cas URI: %q %v", got, err)
+	}
+	for _, bad := range []string{"", "cas://" + strings.ToUpper(h), "cas://" + h[:62], "https://example.org/" + h, "cas://" + h + "/x"} {
+		if _, err := federation.ArchivalContentHash(bad); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%q: %v, want ErrArchivalInvalid", bad, err)
+		}
+	}
+}
+
+// #1578: aa:annotationMedia, the exact media an annotation was made on:
+// strict, required beside aa:annotation on aa:Annotation, and legal nowhere
+// else.
+func TestArchivalAnnotationMedia(t *testing.T) {
+	object := "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c"
+	hash := strings.Repeat("0f", 32)
+	media := func(version, content string) json.RawMessage {
+		return json.RawMessage(`{"version":"` + version + `","contentUri":"` + content + `"}`)
+	}
+	n, h, err := federation.ParseArchivalAnnotationMedia(media(object+"/versions/12", "cas://"+hash), object)
+	if err != nil || n != 12 || h != hash {
+		t.Fatalf("conforming: %d %s %v", n, h, err)
+	}
+	if n, _, err := federation.ParseArchivalAnnotationMedia(media(object+"/versions/9223372036854775807", "cas://"+hash), object); err != nil || n != math.MaxInt64 {
+		t.Fatalf("the largest version: %d %v", n, err)
+	}
+	// The exact names in either order, with whitespace, decode to their
+	// fields.
+	reordered := json.RawMessage("{ \"contentUri\" : \"cas://" + strings.Repeat("ab", 32) + "\",\n \"version\" : \"" + object + "/versions/3\" }")
+	if n, h, err := federation.ParseArchivalAnnotationMedia(reordered, object); err != nil || n != 3 || h != strings.Repeat("ab", 32) {
+		t.Fatalf("the exact names reordered: %d %s %v", n, h, err)
+	}
+	for name, raw := range map[string]json.RawMessage{
+		"another asset's version":   media("https://studio-a.example/assets/0b8f3e2a-1c4d-4e5f-8a9b-0c1d2e3f4a5b/versions/12", "cas://"+hash),
+		"another origin":            media("https://studio-b.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/versions/12", "cas://"+hash),
+		"a query":                   media(object+"/versions/12?x=1", "cas://"+hash),
+		"a fragment":                media(object+"/versions/12#v", "cas://"+hash),
+		"a trailing slash":          media(object+"/versions/12/", "cas://"+hash),
+		"an alias path":             media(object+"/version/12", "cas://"+hash),
+		"a leading zero":            media(object+"/versions/012", "cas://"+hash),
+		"version zero":              media(object+"/versions/0", "cas://"+hash),
+		"a signed number":           media(object+"/versions/+12", "cas://"+hash),
+		"beyond signed 64-bit":      media(object+"/versions/9223372036854775808", "cas://"+hash),
+		"no number":                 media(object+"/versions/", "cas://"+hash),
+		"an uppercase hash":         media(object+"/versions/12", "cas://"+strings.ToUpper(hash)),
+		"a short hash":              media(object+"/versions/12", "cas://"+hash[:62]),
+		"a cas qualifier":           media(object+"/versions/12", "cas://"+hash+"?role=original"),
+		"not cas":                   media(object+"/versions/12", "https://studio-a.example/blob/"+hash),
+		"no version":                json.RawMessage(`{"contentUri":"cas://` + hash + `"}`),
+		"no content":                json.RawMessage(`{"version":"` + object + `/versions/12"}`),
+		"an extra key":              json.RawMessage(`{"version":"` + object + `/versions/12","contentUri":"cas://` + hash + `","size":1}`),
+		"not an object":             json.RawMessage(`"` + object + `/versions/12"`),
+		"trailing data":             json.RawMessage(`{"version":"` + object + `/versions/12","contentUri":"cas://` + hash + `"} {}`),
+		"a version, not a number":   media(object+"/versions/latest", "cas://"+hash),
+		"a number with a space":     media(object+"/versions/1 2", "cas://"+hash),
+		"the object itself":         media(object, "cas://"+hash),
+		"an object with a trailing": media(object+"x/versions/12", "cas://"+hash),
+		// The names are literal and case-sensitive (Go's struct decoder
+		// would fold these), each exactly once.
+		"Version":                json.RawMessage(`{"Version":"` + object + `/versions/12","contentUri":"cas://` + hash + `"}`),
+		"contentURI":             json.RawMessage(`{"version":"` + object + `/versions/12","contentURI":"cas://` + hash + `"}`),
+		"ContentUri":             json.RawMessage(`{"version":"` + object + `/versions/12","ContentUri":"cas://` + hash + `"}`),
+		"VERSION and CONTENTURI": json.RawMessage(`{"VERSION":"` + object + `/versions/12","CONTENTURI":"cas://` + hash + `"}`),
+		"a folded duplicate":     json.RawMessage(`{"version":"` + object + `/versions/12","Version":"` + object + `/versions/12","contentUri":"cas://` + hash + `"}`),
+		"a repeated version":     json.RawMessage(`{"version":"` + object + `/versions/12","version":"` + object + `/versions/12","contentUri":"cas://` + hash + `"}`),
+		"a repeated contentUri":  json.RawMessage(`{"version":"` + object + `/versions/12","contentUri":"cas://` + strings.Repeat("ab", 32) + `","contentUri":"cas://` + hash + `"}`),
+		"a null version":         json.RawMessage(`{"version":null,"contentUri":"cas://` + hash + `"}`),
+		"a numeric version":      json.RawMessage(`{"version":12,"contentUri":"cas://` + hash + `"}`),
+		"an object contentUri":   json.RawMessage(`{"version":"` + object + `/versions/12","contentUri":{"cas":"` + hash + `"}}`),
+	} {
+		if _, _, err := federation.ParseArchivalAnnotationMedia(raw, object); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%s: %v, want archival_invalid", name, err)
+		}
+	}
+	annotation := json.RawMessage(`{"type":"Annotation","motivation":"commenting","body":{"type":"TextualBody","value":"x","format":"text/plain"},` +
+		`"target":{"source":"https://studio-a.example/iiif/3/asset/x/manifest.json/canvas/1"}}`)
+	good := media(object+"/versions/12", "cas://"+hash)
+	env := func(typ federation.ActivityType, members map[string]json.RawMessage) *federation.Envelope {
+		return &federation.Envelope{Type: typ, Object: object, Extra: members}
+	}
+	if err := federation.ValidateArchivalMembers(env(federation.ActivityAAAnnotation,
+		map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation, federation.MemberArchivalAnnotationMedia: good}), true); err != nil {
+		t.Fatalf("the pair on aa:Annotation: %v", err)
+	}
+	for name, e := range map[string]*federation.Envelope{
+		"the annotation alone": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation}),
+		"the media alone":      env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: good}),
+		"the pair on Create": env(federation.ActivityCreate,
+			map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation, federation.MemberArchivalAnnotationMedia: good}),
+		"media on Update":          env(federation.ActivityUpdate, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: good}),
+		"media on aa:Provenance":   env(federation.ActivityAAProvenance, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: good}),
+		"media on aa:AssetVersion": env(federation.ActivityAAAssetVersion, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: good}),
+		"media on Like":            env(federation.ActivityLike, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: good}),
+		"case-folded media names": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationMedia: json.RawMessage(`{"Version":"` + object + `/versions/12","ContentURI":"cas://` + hash + `"}`)}),
+	} {
+		if err := federation.ValidateArchivalMembers(e, true); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%s: %v, want archival_invalid", name, err)
+		}
+	}
+	// Without archival-1 the sibling is a profile member like the others.
+	if err := federation.ValidateArchivalMembers(env(federation.ActivityLike, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: good}), false); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+		t.Errorf("media without the profile: %v", err)
+	}
+}
+
+// #1578: aa:annotationChange is a closed object of exactly create (an
+// https activity on the actor's origin, not this one), revision (a
+// canonical JSON integer from 2 to 2^53-1) and operation (revise or
+// withdraw); a revision carries the whole new aa:annotation and a
+// withdrawal none, both with aa:annotationMedia, on aa:Annotation only.
+func TestArchivalAnnotationChange(t *testing.T) {
+	actor := "https://studio-b.example/users/bea"
+	id := "https://studio-b.example/activities/change-1"
+	create := "https://studio-b.example/activities/create-1"
+	c, err := federation.ParseArchivalAnnotationChange(json.RawMessage(`{"create":"`+create+`","revision":2,"operation":"revise"}`), actor, id)
+	if err != nil || c.Create != create || c.Revision != 2 || c.Operation != "revise" {
+		t.Fatalf("conforming: %+v %v", c, err)
+	}
+	if c, err := federation.ParseArchivalAnnotationChange(json.RawMessage(` { "operation" : "withdraw", "revision" : 9007199254740991, "create" : "`+create+`" } `), actor, id); err != nil ||
+		c.Revision != federation.AnnotationChangeMaxRevision || c.Operation != "withdraw" {
+		t.Fatalf("the largest revision, reordered: %+v %v", c, err)
+	}
+	for name, raw := range map[string]string{
+		"revision 1":           `{"create":"` + create + `","revision":1,"operation":"revise"}`,
+		"revision 0":           `{"create":"` + create + `","revision":0,"operation":"revise"}`,
+		"beyond 2^53-1":        `{"create":"` + create + `","revision":9007199254740992,"operation":"revise"}`,
+		"a leading zero":       `{"create":"` + create + `","revision":02,"operation":"revise"}`,
+		"a negative revision":  `{"create":"` + create + `","revision":-2,"operation":"revise"}`,
+		"a fraction":           `{"create":"` + create + `","revision":2.0,"operation":"revise"}`,
+		"an exponent":          `{"create":"` + create + `","revision":2e0,"operation":"revise"}`,
+		"a string revision":    `{"create":"` + create + `","revision":"2","operation":"revise"}`,
+		"operation edit":       `{"create":"` + create + `","revision":2,"operation":"edit"}`,
+		"operation Withdraw":   `{"create":"` + create + `","revision":2,"operation":"Withdraw"}`,
+		"a capitalised member": `{"Create":"` + create + `","revision":2,"operation":"revise"}`,
+		"a repeated member":    `{"create":"` + create + `","revision":2,"revision":3,"operation":"revise"}`,
+		"an extra member":      `{"create":"` + create + `","revision":2,"operation":"revise","body":"x"}`,
+		"a missing member":     `{"create":"` + create + `","revision":2}`,
+		"another origin":       `{"create":"https://studio-c.example/activities/create-1","revision":2,"operation":"revise"}`,
+		"http":                 `{"create":"http://studio-b.example/activities/create-1","revision":2,"operation":"revise"}`,
+		"a fragment":           `{"create":"` + create + `#x","revision":2,"operation":"revise"}`,
+		"this activity":        `{"create":"` + id + `","revision":2,"operation":"revise"}`,
+		"not an object":        `"` + create + `"`,
+		"trailing data":        `{"create":"` + create + `","revision":2,"operation":"revise"} {}`,
+	} {
+		if _, err := federation.ParseArchivalAnnotationChange(json.RawMessage(raw), actor, id); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%s: %v, want archival_invalid", name, err)
+		}
+	}
+	object := "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c"
+	annotation := json.RawMessage(`{"type":"Annotation","motivation":"commenting","body":{"type":"TextualBody","value":"x","format":"text/plain"},` +
+		`"target":{"source":"https://studio-a.example/iiif/3/asset/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/manifest.json/canvas/1"}}`)
+	media := json.RawMessage(`{"version":"` + object + `/versions/1","contentUri":"cas://` + strings.Repeat("0f", 32) + `"}`)
+	revise := json.RawMessage(`{"create":"` + create + `","revision":2,"operation":"revise"}`)
+	withdraw := json.RawMessage(`{"create":"` + create + `","revision":3,"operation":"withdraw"}`)
+	env := func(typ federation.ActivityType, members map[string]json.RawMessage) *federation.Envelope {
+		return &federation.Envelope{Type: typ, ID: id, Actor: actor, Object: object, Extra: members}
+	}
+	for name, e := range map[string]*federation.Envelope{
+		"a revision": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: revise}),
+		"a withdrawal": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: media,
+			federation.MemberArchivalAnnotationChange: withdraw}),
+	} {
+		if err := federation.ValidateArchivalMembers(e, true); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	for name, e := range map[string]*federation.Envelope{
+		"a withdrawal with a body": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationMedia: media, federation.MemberArchivalAnnotationChange: withdraw}),
+		"a revision without a body": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: media,
+			federation.MemberArchivalAnnotationChange: revise}),
+		"a withdrawal without media": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: withdraw}),
+		"a revision without media": env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotation: annotation,
+			federation.MemberArchivalAnnotationChange: revise}),
+		"on Update":   env(federation.ActivityUpdate, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: withdraw}),
+		"on Delete":   env(federation.ActivityDelete, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: withdraw}),
+		"on a Create": env(federation.ActivityCreate, map[string]json.RawMessage{federation.MemberArchivalAnnotationChange: revise}),
+	} {
+		if err := federation.ValidateArchivalMembers(e, true); !errors.Is(err, federation.ErrArchivalInvalid) {
+			t.Errorf("%s: %v, want archival_invalid", name, err)
+		}
+	}
+	if err := federation.ValidateArchivalMembers(env(federation.ActivityAAAnnotation, map[string]json.RawMessage{federation.MemberArchivalAnnotationMedia: media,
+		federation.MemberArchivalAnnotationChange: withdraw}), false); !errors.Is(err, federation.ErrProfileNotNegotiated) {
+		t.Errorf("without the profile: %v", err)
+	}
+}

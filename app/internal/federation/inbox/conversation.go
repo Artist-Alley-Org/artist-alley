@@ -29,7 +29,10 @@
 // answered from its stored row: the delivery is verified in full, and its
 // logical digest and its audience must equal the stored ones
 // (conversation_invalid or audience_refused otherwise). A match is
-// answered as a replay and changes nothing.
+// answered as a replay and changes nothing. A plaintext comment Create or
+// conversation Like that matches but names another admitted grant is that
+// grant's claim, stored for it alone and answered as a replay
+// (conversation_claim_intake.go).
 //
 // At dispatch, the bootstrap aa:Share's aa:post is stored against the
 // grant it established once that grant is applied and live, and a
@@ -129,13 +132,52 @@ func (d *Dispatcher) SetConversationReceiver(r ConversationReceiver) { d.convers
 // wakeWaiting brings forward every wait of this peer that waits for
 // dependency, or that was delivered under it as a grant, and asks the
 // dispatch loop for another pass. Each pass decides again from current
-// state; a woken wait that still cannot apply waits on.
+// state; a woken wait that still cannot apply waits on. A stored secondary
+// claim (#1608) is woken here only under exactly this peer and the grant
+// dependency names (its grant applied, its snapshot written, or its end);
+// a claim waiting for an activity is woken by that activity's apply under
+// its own grant (WakeConversationClaims).
 func (d *Dispatcher) wakeWaiting(ctx context.Context, peerID uuid.UUID, dependency string) {
 	tag, err := d.pool.db.Exec(ctx, `UPDATE federation_conversation_waits SET not_before = now()
 		 WHERE peer_id = $1 AND (waiting_for = $2 OR grant_activity_uri = $2) AND not_before > now()`, peerID, dependency)
+	woken := err == nil && tag.RowsAffected() > 0
+	if n, err := d.wakeConversationClaimsUnderGrant(ctx, peerID, dependency); err == nil && n > 0 {
+		woken = true
+	}
+	if !woken {
+		return
+	}
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+// wakeWaitingUnderGrant brings forward only the waits of this peer
+// delivered under exactly grant that wait for exactly dependency, and asks
+// the dispatch loop for another pass. A secondary claim's apply (#1608)
+// wakes the stored activities that depend on it with this, never with the
+// broader wakeWaiting, so a wait under another grant keeps its time.
+func (d *Dispatcher) wakeWaitingUnderGrant(ctx context.Context, peerID uuid.UUID, grant, dependency string) {
+	tag, err := d.pool.db.Exec(ctx, `UPDATE federation_conversation_waits SET not_before = now()
+		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND waiting_for = $3 AND not_before > now()`, peerID, grant, dependency)
 	if err != nil || tag.RowsAffected() == 0 {
 		return
 	}
+	d.signalWake()
+}
+
+// wakeClaimsWaitingFor brings forward the stored claims of this peer under
+// exactly grant that wait for dependency, and asks the dispatch loop for
+// another pass when any was.
+func (d *Dispatcher) wakeClaimsWaitingFor(ctx context.Context, peerID uuid.UUID, grant, dependency string) {
+	if n, err := d.WakeConversationClaims(ctx, peerID, grant, dependency); err == nil && n > 0 {
+		d.signalWake()
+	}
+}
+
+// signalWake asks the dispatch loop for another pass, never blocking.
+func (d *Dispatcher) signalWake() {
 	select {
 	case d.wake <- struct{}{}:
 	default:
@@ -152,9 +194,16 @@ func convReject(s federation.InboxStatus, code int, msg string) *rejection {
 // failure the caller answers as unavailable.
 func (h *Handler) storedConversation(ctx context.Context, activityURI string) (bool, error) {
 	var conv bool
-	err := h.pool.db.QueryRow(ctx, `SELECT (activity_type IN ('Create', 'Update', 'Delete', 'Like', 'Undo') AND envelope_json ? 'aa:audience')
-		    OR (activity_type = 'aa:Share' AND envelope_json ? 'aa:post')
-		 FROM federation_inbox WHERE activity_uri = $1`, activityURI).Scan(&conv)
+	// A sealed row is an activity of this profile when its receipt
+	// evidence says so (sealed_post_receipt.go): a revision, a retraction,
+	// a comment, or a share that carried aa:post; a sealed comment also by
+	// its logical identity (00129), which outlives that evidence.
+	err := h.pool.db.QueryRow(ctx, `SELECT (i.activity_type IN ('Create', 'Update', 'Delete', 'Like', 'Undo') AND i.envelope_json ? 'aa:audience')
+		    OR (i.activity_type = 'aa:Share' AND i.envelope_json ? 'aa:post')
+		    OR EXISTS (SELECT 1 FROM federation_inbox_sealed_post_evidence e
+		                WHERE e.inbox_id = i.id AND (e.kind <> 'share' OR e.share_has_snapshot))
+		    OR EXISTS (SELECT 1 FROM federation_inbox_conversation_identities d WHERE d.inbox_id = i.id)
+		 FROM federation_inbox i WHERE i.activity_uri = $1`, activityURI).Scan(&conv)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -183,14 +232,27 @@ func (h *Handler) storedConversation(ctx context.Context, activityURI string) (b
 // admitPostRetraction. A Like names its post like a Create and needs the
 // same live, peer-wide grant at comment scope; an Undo of a Like names the
 // Like's id and is decided by admitLikeUndo.
-func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) *rejection {
+//
+// sealed is true for a sealed post record or comment opened at receipt
+// (#1608, sealed_post_receipt.go): a grant bound to one user is then
+// admitted for a revision or a retraction of the post, for a comment
+// Create at comment scope, and for an edit or a retraction of a comment
+// (00130: an edit under a live grant at comment scope, a retraction as any
+// retraction), and for a Like of the post under a live grant at comment
+// scope or an Undo of it (00131, admitLikeUndo), its recipient checked
+// against the account the envelope was opened for right after this
+// (sealedRecipientRefusal). A comment Create, edit or retraction, a Like or
+// an Undo in clear is never admitted under a grant bound to one user,
+// applied or still pending.
+func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, sealed bool) *rejection {
 	refuse := func(msg string) *rejection {
 		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity, msg)
 	}
 	likeUndo := federation.IsConversationLikeUndo(env)
 	// followUp: the object is an activity (a comment's Create, or a Like),
 	// not the post.
-	followUp := federation.IsConversationCommentFollowUp(env) || likeUndo
+	commentFollowUp := federation.IsConversationCommentFollowUp(env)
+	followUp := commentFollowUp || likeUndo
 	retraction := followUp && env.Type != federation.ActivityUpdate
 	revision := federation.IsConversationPostRevision(env)
 	postRetraction := federation.IsConversationPostRetraction(env)
@@ -204,9 +266,16 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	audience := federation.ConversationAudience(env)
 	var shareObject string
 	var shareEnvelope []byte
-	err := h.pool.db.QueryRow(ctx, `SELECT COALESCE(envelope_json->>'object', ''), envelope_json FROM federation_inbox
-		 WHERE peer_id = $1 AND activity_uri = $2 AND activity_type = 'aa:Share' AND status <> 'rejected'`,
-		peerID, audience).Scan(&shareObject, &shareEnvelope)
+	var shareSealed bool
+	var sealedAuthor *string
+	// A sealed aa:Share keeps its object in clear; its snapshot author is
+	// read from its receipt evidence (sealed_post_receipt.go).
+	err := h.pool.db.QueryRow(ctx, `SELECT COALESCE(i.envelope_json->>'object', ''), i.envelope_json, i.envelope_json ? 'encryption',
+		        e.snapshot_author_uri
+		 FROM federation_inbox i
+		 LEFT JOIN federation_inbox_sealed_post_evidence e ON e.inbox_id = i.id AND e.kind = 'share'
+		 WHERE i.peer_id = $1 AND i.activity_uri = $2 AND i.activity_type = 'aa:Share' AND i.status <> 'rejected'`,
+		peerID, audience).Scan(&shareObject, &shareEnvelope, &shareSealed, &sealedAuthor)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !followUp && shareObject != env.Object) {
 		return refuse("aa:audience names no admitted aa:Share of this peer for this post")
 	}
@@ -214,7 +283,7 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 	}
 	if likeUndo {
-		return h.admitLikeUndo(ctx, peerID, env, audience)
+		return h.admitLikeUndo(ctx, peerID, env, audience, sealed)
 	}
 	// A revision's own snapshot must be public whether or not its grant is
 	// applied yet: a pending grant's revision is stored and waits, so this
@@ -227,7 +296,7 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	// A revision or a retraction of the post is signed by the post's known
 	// author, whether or not its grant is applied yet (knownAuthorRefusal).
 	if revision || postRetraction {
-		if rej := h.knownAuthorRefusal(ctx, peerID, env, audience, shareEnvelope); rej != nil {
+		if rej := h.knownAuthorRefusal(ctx, peerID, env, audience, shareEnvelope, shareSealed, sealedAuthor); rej != nil {
 			return rej
 		}
 	}
@@ -237,36 +306,75 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 	err = h.pool.db.QueryRow(ctx, `SELECT state, scope, target_user_uri, expires_at, object_uri
 		 FROM federation_inbound_grants WHERE peer_id = $1 AND grant_activity_uri = $2`,
 		peerID, audience).Scan(&state, &scope, &target, &expires, &objectURI)
+	comment := env.Type == federation.ActivityCreate
+	like := federation.IsConversationLike(env)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil // admitted, not yet applied: dispatch waits for it
+		// Not applied yet: dispatch waits for it. A comment or a Like in
+		// clear is not admitted under a pending aa:Share bound to one user
+		// (#1608 00129, 00131): that grant takes only deliveries sealed to
+		// its user.
+		if (comment || commentFollowUp || like) && !sealed {
+			target, known, terr := admittedShareTarget(ctx, h.pool.db, peerID, audience)
+			if terr != nil {
+				return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
+			}
+			if known && target != "" {
+				return refuse("a grant bound to one user takes only deliveries sealed to that user")
+			}
+		}
+		return nil
 	}
 	if err != nil {
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 	}
 	live := state == "live" && (expires == nil || expires.After(time.Now()))
+	// #1608: a grant bound to one user is admitted only for a sealed
+	// revision or retraction of the post, or a sealed comment Create (at
+	// comment scope, checked below), whose authenticated recipient must be
+	// that user (sealedRecipientRefusal, after this); in clear, and for
+	// every other activity, it stays outside this slice.
+	named := target != nil && sealed && (revision || postRetraction || comment || commentFollowUp || like)
+	// #1608 (00130): an edit or a retraction of a comment in clear is never
+	// taken under a grant bound to one user, live or ended: that grant takes
+	// only deliveries sealed to its user.
+	if commentFollowUp && target != nil && !sealed {
+		return refuse("a grant bound to one user takes only a comment sealed to that user")
+	}
 	if postRetraction {
-		return h.admitPostRetraction(ctx, peerID, env, audience, live, target != nil || objectURI != env.Object,
+		return h.admitPostRetraction(ctx, peerID, env, audience, live, (target != nil && !named) || objectURI != env.Object,
 			federation.ShareScope(scope).Covers(federation.ShareScopeView))
 	}
 	if retraction {
-		if live {
+		// Still open to new comments (live and, when peer-wide, at comment
+		// scope or above): admitted as before; dispatch takes an early
+		// retraction only under a live peer-wide comment grant.
+		if live && (target != nil || federation.ShareScope(scope).Covers(federation.ShareScopeComment)) {
 			return nil
 		}
+		// No longer open to new comments (ended, expired, superseded, or a
+		// peer-wide grant downgraded below comment scope): only a comment
+		// this receiver accepted from the same actor under exactly this
+		// grant, by its association with this grant's own received post of
+		// this peer, whatever grant the comment was first stored under. The
+		// comment row's own first grant is never read as that association.
 		var accepted bool
-		if err := h.pool.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_received_post_comments
-			 WHERE peer_id = $1 AND activity_uri = $2 AND actor_uri = $3 AND grant_activity_uri = $4)`,
-			peerID, env.Object, env.Actor, audience).Scan(&accepted); err != nil {
+		if err := h.pool.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_received_post_comments c
+			 JOIN federation_received_comment_associations a ON a.comment_id = c.id AND a.grant_activity_uri = $4
+			 JOIN federation_received_posts rp ON rp.id = a.received_post_id AND rp.peer_id = c.peer_id
+			      AND rp.grant_activity_uri = a.grant_activity_uri AND rp.object_uri = $5
+			 WHERE c.peer_id = $1 AND c.activity_uri = $2 AND c.actor_uri = $3)`,
+			peerID, env.Object, env.Actor, audience, objectURI).Scan(&accepted); err != nil {
 			return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 		}
 		if !accepted {
-			return refuse("a retraction under a grant that is no longer live must name a comment this receiver accepted from the same actor under that grant")
+			return refuse("a retraction under a grant no longer open to comments must name a comment this receiver accepted from the same actor under that grant")
 		}
 		return nil
 	}
 	if !live {
 		return refuse("the grant aa:audience names is not live")
 	}
-	if target != nil || (!followUp && objectURI != env.Object) || !federation.ShareScope(scope).Covers(need) {
+	if (target != nil && !named) || (!followUp && objectURI != env.Object) || !federation.ShareScope(scope).Covers(need) {
 		return refuse("the grant aa:audience names does not cover " + activity + " of this post")
 	}
 	if revision {
@@ -285,12 +393,23 @@ func (h *Handler) admitConversation(ctx context.Context, peerID uuid.UUID, env *
 // retract the authentic author's snapshot. With no known author (a grant
 // made before the profile, with no snapshot yet), the signer is not
 // checked here; dispatch keys an early retraction to its signer.
-func (h *Handler) knownAuthorRefusal(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string, shareEnvelope []byte) *rejection {
+//
+// A sealed aa:Share's snapshot author is the one its receipt evidence
+// recorded from the authenticated snapshot (sealedAuthor; nil when it
+// carried none, or has no evidence: no known author, as for a share sent
+// before the profile).
+func (h *Handler) knownAuthorRefusal(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string, shareEnvelope []byte,
+	shareSealed bool, sealedAuthor *string) *rejection {
 	var known string
 	err := h.pool.db.QueryRow(ctx, `SELECT author_actor_uri FROM federation_received_posts
 		 WHERE peer_id = $1 AND grant_activity_uri = $2 AND object_uri = $3`, peerID, audience, env.Object).Scan(&known)
 	if errors.Is(err, pgx.ErrNoRows) {
-		known = federation.BootstrapSnapshotAuthor(shareEnvelope, audience, env.Object)
+		switch {
+		case shareSealed && sealedAuthor != nil:
+			known = *sealedAuthor
+		case !shareSealed:
+			known = federation.BootstrapSnapshotAuthor(shareEnvelope, audience, env.Object)
+		}
 	} else if err != nil {
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 	}
@@ -344,53 +463,98 @@ func (h *Handler) admitPostRetraction(ctx context.Context, peerID uuid.UUID, env
 // Everything it decides from is read in one statement, so in one snapshot:
 // whether this Undo is a repeat, the exact admitted aa:Share (its status and
 // stored envelope), the inbound grant that aa:Share established if it is
-// applied, and the Like the Undo names if this receiver stored it. A grant
-// being applied concurrently is therefore seen either not yet applied (its
-// aa:Share pending) or applied, never as neither; both states decide the
-// same eligible Undo the same way.
+// applied, the Like the Undo names if this receiver stored it, that Like's
+// association under exactly this grant (with this grant's own received
+// post of its post), and whether that Like is proven to be of this grant's
+// post (provenance, as dispatch reads it). A grant being applied
+// concurrently is therefore seen either not yet applied (its aa:Share
+// pending) or applied, never as neither.
 //
-//   - A repeat of an Undo this peer already delivered is left to the
-//     repeated-id comparison (conversationReplay), whatever happened since.
-//   - An applied grant must be a peer-wide grant of a post (a grant of
-//     another kind, or bound to one user, is audience_refused). A grant not
-//     applied needs its aa:Share still pending, with a stored envelope that
-//     is a share of a post, peer-wide, at comment scope or above
+//   - A repeat of an Undo this peer already delivered under exactly this
+//     grant (its first delivery named it, or this grant's claim of it is
+//     stored with its receipt) is left to the repeated-id comparison
+//     (conversationReplay), whatever happened since. The same Undo under
+//     another grant is decided below like a first delivery, so a second
+//     grant is admitted only on its own eligibility (#1608).
+//   - An applied grant must be a grant of a post: peer-wide for an Undo in
+//     clear, bound to one user for an Undo sealed to that user (sealed,
+//     00131; its recipient is checked by sealedRecipientRefusal), and
+//     audience_refused otherwise. A grant not applied needs its aa:Share
+//     still pending, with a stored envelope that is a share of a post,
+//     peer-wide, at comment scope or above, and an Undo in clear
 //     (audience_refused otherwise).
 //   - When the Like it names was received, the Undo must be signed by that
-//     Like's actor and name that Like's grant (conversation_invalid
-//     otherwise, also when the aa:Share it names is still pending). It is
-//     then admitted whatever the grant's state or scope now, so the
-//     original actor's Undo of the Like accepted under a grant downgraded
-//     below comment, or ended, is admitted.
-//   - With the Like not received, an early Undo is admitted under the
-//     eligible pending aa:Share, or under an applied grant that is live and
+//     Like's actor, and its grant applied (conversation_invalid otherwise,
+//     also when the aa:Share it names is still pending). With the Like's
+//     association under exactly this grant, it is then admitted whatever
+//     the grant's state or scope now, so the original actor's Undo of the
+//     Like accepted under a grant downgraded below comment, or ended, is
+//     admitted, also when the Like was first stored under another grant.
+//     Without it, it is this grant's early Undo only for a Like proven to be
+//     of this grant's post (conversation_invalid otherwise), under the rule
+//     below. The Like's own first grant is never read as an association.
+//   - An early Undo (the Like not received, or not associated under this
+//     grant yet) is admitted under the eligible pending aa:Share (only when
+//     the Like is not received), or under an applied grant that is live and
 //     at comment scope or above; anything else names nothing this receiver
 //     accepted or could still accept: audience_refused.
-func (h *Handler) admitLikeUndo(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string) *rejection {
+func (h *Handler) admitLikeUndo(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, audience string, sealed bool) *rejection {
 	refuse := func(msg string) *rejection {
 		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity, msg)
 	}
+	invalid := convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest,
+		"the Undo names a Like of another actor or grant")
 	unavailable := convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "admission lookup failed")
 	var (
-		repeat, applied      bool
-		status               string
-		shareEnvelope        []byte
-		state, scope, kind   *string
-		target               *string
-		expires              *time.Time
-		likeActor, likeGrant *string
+		repeat, applied                  bool
+		status                           string
+		shareEnvelope                    []byte
+		state, scope, kind               *string
+		target                           *string
+		expires                          *time.Time
+		likeActor                        *string
+		exact, mismatch, provenOfThePost bool
 	)
 	err := h.pool.db.QueryRow(ctx, `SELECT
-		    EXISTS (SELECT 1 FROM federation_inbox r WHERE r.peer_id = s.peer_id AND r.activity_uri = $3),
+		    -- a repeat of this Undo under exactly this grant: its first delivery named this grant
+		    -- (its receipt under its own aa:audience, or for a row stored before 00125 that stored,
+		    -- authenticated aa:audience), or this grant's claim of it is stored with its receipt
+		    EXISTS (SELECT 1 FROM federation_inbox r
+		             LEFT JOIN federation_inbox_conversation_receipts fr ON fr.inbox_id = r.id
+		                  AND fr.grant_activity_uri = r.envelope_json->>'aa:audience'
+		             WHERE r.peer_id = s.peer_id AND r.activity_uri = $3
+		               AND (COALESCE(fr.grant_activity_uri, r.envelope_json->>'aa:audience') = s.activity_uri
+		                    OR (EXISTS (SELECT 1 FROM federation_inbox_conversation_claims rc
+		                                 WHERE rc.inbox_id = r.id AND rc.grant_activity_uri = s.activity_uri)
+		                        AND EXISTS (SELECT 1 FROM federation_inbox_conversation_receipts rr
+		                                 WHERE rr.inbox_id = r.id AND rr.grant_activity_uri = s.activity_uri)))),
 		    s.status, s.envelope_json,
 		    g.grant_activity_uri IS NOT NULL, g.state, g.scope, g.object_kind, g.target_user_uri, g.expires_at,
-		    l.actor_uri, l.grant_activity_uri
+		    l.actor_uri,
+		    -- the Like's association under exactly this grant, with this grant's own received post of its post
+		    EXISTS (SELECT 1 FROM federation_received_conversation_like_associations a
+		             JOIN federation_received_posts rp ON rp.id = a.received_post_id AND rp.peer_id = s.peer_id
+		                  AND rp.grant_activity_uri = a.grant_activity_uri AND rp.object_uri = g.object_uri
+		             WHERE a.like_id = l.id AND a.grant_activity_uri = s.activity_uri),
+		    -- an association with that received post under another grant (dispatch refuses it)
+		    EXISTS (SELECT 1 FROM federation_received_conversation_like_associations a
+		             JOIN federation_received_posts rp ON rp.id = a.received_post_id
+		             WHERE a.like_id = l.id AND rp.peer_id = s.peer_id AND rp.grant_activity_uri = s.activity_uri
+		               AND rp.object_uri = g.object_uri AND a.grant_activity_uri <> s.activity_uri),
+		    -- proven of this grant's post: the Like's first grant is this peer's grant of that post,
+		    -- or one of its associations is with a received post of that post under that post's own grant
+		    EXISTS (SELECT 1 FROM federation_inbound_grants og
+		             WHERE og.peer_id = s.peer_id AND og.grant_activity_uri = l.grant_activity_uri
+		               AND og.object_kind = 'post' AND og.object_uri = g.object_uri)
+		      OR EXISTS (SELECT 1 FROM federation_received_conversation_like_associations a
+		             JOIN federation_received_posts rp ON rp.id = a.received_post_id AND rp.grant_activity_uri = a.grant_activity_uri
+		             WHERE a.like_id = l.id AND rp.peer_id = s.peer_id AND rp.object_uri = g.object_uri)
 		 FROM federation_inbox s
 		 LEFT JOIN federation_inbound_grants g ON g.peer_id = s.peer_id AND g.grant_activity_uri = s.activity_uri
 		 LEFT JOIN federation_received_conversation_likes l ON l.peer_id = s.peer_id AND l.activity_uri = $4
 		 WHERE s.peer_id = $1 AND s.activity_uri = $2 AND s.activity_type = 'aa:Share' AND s.status <> 'rejected'`,
 		peerID, audience, env.ID, env.Object).Scan(&repeat, &status, &shareEnvelope,
-		&applied, &state, &scope, &kind, &target, &expires, &likeActor, &likeGrant)
+		&applied, &state, &scope, &kind, &target, &expires, &likeActor, &exact, &mismatch, &provenOfThePost)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return refuse("aa:audience names no admitted aa:Share of this peer")
 	}
@@ -400,20 +564,38 @@ func (h *Handler) admitLikeUndo(ctx context.Context, peerID uuid.UUID, env *fede
 	if repeat {
 		return nil
 	}
-	early := "an Undo of a Like not received needs a live or pending peer-wide grant of a post at comment scope"
+	early := "an Undo of a Like not received needs a live grant of a post at comment scope (or a pending peer-wide one)"
 	if applied {
-		if kind == nil || *kind != string(federation.ShareObjectKindPost) || target != nil {
-			return refuse("the grant aa:audience names is not a peer-wide grant of a post")
+		if kind == nil || *kind != string(federation.ShareObjectKindPost) {
+			return refuse("the grant aa:audience names is not a grant of a post")
 		}
+		// #1608 (00131): a grant bound to one user takes only an Undo
+		// sealed to that user (its recipient checked right after this,
+		// sealedRecipientRefusal), and a peer-wide grant only one in clear.
+		if target != nil && !sealed {
+			return refuse("a grant bound to one user takes only an Undo sealed to that user")
+		}
+		if target == nil && sealed {
+			return refuse("a sealed Undo needs a grant bound to the account it is sealed to")
+		}
+	} else if sealed {
+		// An Undo sealed to one user waits for nothing: its grant must be
+		// applied (the Like it undoes was accepted under it, or the early
+		// Undo is recorded under it while it is live).
+		return refuse("an Undo sealed to one user needs that user's grant applied")
 	} else if status != "pending" || !pendingLikeGrant(shareEnvelope) {
 		return refuse(early)
 	}
 	if likeActor != nil {
-		if *likeActor != env.Actor || likeGrant == nil || *likeGrant != audience {
-			return convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest,
-				"the Undo names a Like of another actor or grant")
+		if *likeActor != env.Actor || !applied || mismatch {
+			return invalid
 		}
-		return nil
+		if exact {
+			return nil
+		}
+		if !provenOfThePost {
+			return invalid
+		}
 	}
 	if !applied {
 		return nil
@@ -487,36 +669,82 @@ func (h *Handler) revisedRecordRefusal(ctx context.Context, peerID uuid.UUID, au
 // It returns nil when the logical digests and the audiences match
 // (answered as a replay, nothing changes), or the rejection: terminal for
 // a conflict, unavailable for a read failure.
-func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env *federation.Envelope) *rejection {
-	var stored []byte
-	var storedPeer uuid.UUID
-	if err := h.pool.db.QueryRow(ctx, `SELECT envelope_json, peer_id FROM federation_inbox WHERE activity_uri = $1`,
-		env.ID).Scan(&stored, &storedPeer); err != nil {
+func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, recipient *int64) *rejection {
+	found, rej := h.priorRepeat(ctx, peerID, env, recipient)
+	if !found && rej == nil {
+		// The insert conflicted, so the row exists: a lookup that finds
+		// nothing is unavailable, retried.
 		return convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "stored delivery lookup failed")
 	}
+	return rej
+}
+
+// priorRepeat compares env with a stored delivery of the same id, if any
+// (§16.8 Repeated id): found reports that one is stored, and rej is nil
+// for an identical repeat, the terminal rejection for a conflict, or the
+// unavailable one for a read failure. Shared by the replay after an
+// insert conflict (conversationReplay) and by a sealed post record's
+// receipt, which decides a repeat before first-receipt conditions.
+func (h *Handler) priorRepeat(ctx context.Context, peerID uuid.UUID, env *federation.Envelope, recipient *int64) (found bool, rej *rejection) {
+	stored, err := h.readStoredLogical(ctx, env.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if errors.Is(err, errStoredUnreadable) {
+			return true, convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest, err.Error())
+		}
+		return true, convReject(federation.InboxStatusError, http.StatusServiceUnavailable, "stored delivery lookup failed")
+	}
+	return true, compareRepeat(stored, peerID, env, recipient)
+}
+
+// repeatDecision is the internal class of a repeated-id comparison's
+// refusal (compareRepeat), so a caller decides on it, never on the
+// refusal's text.
+type repeatDecision int
+
+const (
+	// repeatRefused: any refusal but the one below (the zero value).
+	repeatRefused repeatDecision = iota
+	// repeatSecondGrant: the repeat matches the stored delivery in every
+	// respect (peer, profile, logical digest, recipient) but names another
+	// grant (§16.8 Repeated id): a second grant's claim, which intake stores
+	// instead when this slice applies it (conversation_claim_intake.go).
+	repeatSecondGrant
+)
+
+// compareRepeat is the repeated-id comparison of env with the stored
+// delivery: nil when the same peer sent the same logical content, with the
+// same audience, to the same recipient.
+func compareRepeat(stored storedLogical, peerID uuid.UUID, env *federation.Envelope, recipient *int64) *rejection {
 	invalid := func(msg string) *rejection {
 		return convReject(federation.InboxStatusConversationInvalid, http.StatusBadRequest, msg)
 	}
-	if storedPeer != peerID {
+	if stored.peerID != peerID {
 		return invalid("the activity id was delivered by another peer")
 	}
-	senv, err := federation.Unmarshal(stored)
-	if err != nil {
-		return invalid("the stored delivery cannot be read")
-	}
-	if federation.IsConversationActivity(senv) != federation.IsConversationActivity(env) {
+	if stored.conversation != federation.IsConversationActivity(env) {
 		return invalid("a repeated activity id changes whether it belongs to the profile")
 	}
-	want, err1 := federation.ConversationLogicalDigest(senv)
-	got, err2 := federation.ConversationLogicalDigest(env)
-	if err1 != nil || err2 != nil || want != got {
+	got, err := federation.ConversationLogicalDigest(env)
+	if err != nil || stored.digest != got {
 		return invalid("a repeated activity id carries different logical content")
 	}
-	if federation.ConversationAudience(senv) != federation.ConversationAudience(env) {
-		// A second audience for one activity is a named-grant case,
-		// outside this slice.
-		return convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity,
+	if stored.audience != federation.ConversationAudience(env) {
+		// A second grant's claim: stored at intake for a plaintext comment
+		// Create, its edit or retraction, a conversation Like or its Undo,
+		// and for a named sealed comment Create (repeatedDelivery,
+		// claimableAtIntake), refused with this otherwise.
+		rej := convReject(federation.InboxStatusAudienceRefused, http.StatusUnprocessableEntity,
 			"a second aa:audience for one activity is not supported yet")
+		rej.repeat = repeatSecondGrant
+		return rej
+	}
+	if (stored.recipient == nil) != (recipient == nil) || (recipient != nil && *stored.recipient != *recipient) {
+		// A sealed repeat is the same delivery only to the same account;
+		// it never adds another association.
+		return invalid("a repeated activity id is sealed to another recipient")
 	}
 	return nil
 }
@@ -524,8 +752,10 @@ func (h *Handler) conversationReplay(ctx context.Context, peerID uuid.UUID, env 
 // conversationComment dispatches a conversation Create, an edit or a
 // retraction of a conversation comment, a revision or a retraction of
 // the post, or a conversation Like or its Undo, to the receiver and
-// records its wait, if any (a retraction and an Undo never wait). Only a
-// plaintext delivery is in this slice.
+// records its wait, if any (a retraction and an Undo never wait). A
+// sealed delivery is in this slice only as a revision or retraction of a
+// post, or a named comment Create, edit or retraction, Like or Undo, that
+// matched its receipt evidence (#1608, 00129, 00130, 00131).
 func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.Envelope, peerID uuid.UUID, row FederationInbox) (DispatchOutcome, federation.InboxStatus, uuid.UUID, error) {
 	clearWait := func() {
 		_, _ = d.pool.db.Exec(ctx, `DELETE FROM federation_conversation_waits WHERE inbox_id = $1`, row.ID)
@@ -534,7 +764,13 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 		return OutcomeRejected, federation.InboxStatusUnsupportedActivity, uuid.UUID{},
 			errors.New("conversation-1 receiver not wired")
 	}
-	if row.WasEncrypted {
+	// row.WasEncrypted is set by dispatchOne once this delivery was opened.
+	// A sealed revision or retraction of a post, or a named sealed comment
+	// Create, edit or retraction, Like or Undo, reaching here matched its
+	// receipt evidence or identity (sealedPostAtDispatch); any other sealed
+	// conversation activity is outside this slice.
+	if row.WasEncrypted && !federation.IsConversationPostRevision(env) && !federation.IsConversationPostRetraction(env) &&
+		!namedSealedActivity(env) {
 		clearWait()
 		return OutcomeRejected, federation.InboxStatusConversationInvalid, uuid.UUID{},
 			fmt.Errorf("%w: an encrypted conversation delivery is not supported yet", federation.ErrConversationInvalid)
@@ -570,11 +806,14 @@ func (d *Dispatcher) conversationComment(ctx context.Context, env *federation.En
 				d.wakeWaiting(ctx, peerID, federation.ConversationAudience(env))
 			}
 		case env.Type == federation.ActivityCreate:
-			// A reply or an edit may be waiting for this comment.
+			// A reply or an edit may be waiting for this comment; a stored
+			// claim only under exactly this comment's grant.
 			d.wakeWaiting(ctx, peerID, env.ID)
+			d.wakeClaimsWaitingFor(ctx, peerID, federation.ConversationAudience(env), env.ID)
 		case env.Type == federation.ActivityDelete:
 			// An edit waiting for the deleted comment is dropped now.
 			d.wakeWaiting(ctx, peerID, env.Object)
+			d.wakeClaimsWaitingFor(ctx, peerID, federation.ConversationAudience(env), env.Object)
 		}
 		return OutcomeProcessed, "", uuid.UUID{}, nil
 	case dec.Refused != "":

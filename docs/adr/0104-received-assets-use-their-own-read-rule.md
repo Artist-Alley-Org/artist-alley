@@ -280,6 +280,52 @@ caller already gets. It is receiver-only: nothing is asked of a peer.
 - **Answers.** The same `no-store` answers as the unfiltered list, and
   `cursor` pages through the results of the same `q`.
 
+### The by-hash storage routes
+
+A content hash is not a permission: identical bytes are never a grant
+(spec v1 §16.6). The by-hash storage routes therefore never serve bytes
+this instance received from a peer, except the local subtitle use below.
+Received bytes are read only through the received-asset routes, under the
+rule above.
+
+- **The variant route is unavailable.**
+  `GET /storage/objects/{hash}/variants/{variant}` has never served a
+  variant. It answers an anonymous caller 401 and every signed-in caller
+  404, for any hash, variant key and Range, before any lookup or backend
+  read. Variants are read through their asset
+  (`/assets/{id}/variants/{variant}`), which decides per asset.
+- **The original route** (`GET /storage/objects/{hash}`) asks the decision
+  below before any byte is read, for full and range reads alike.
+
+- **Received provenance.** An object has it when any of these holds, each
+  kept through the record's life:
+  - `storage_objects.origin_server_id` is set. Only the fetch's import
+    sets it, and it is kept as first recorded.
+  - The fetch's pin (`federation_ingest`) or a record's pin
+    (`federation_received_asset`) is on the object.
+  - A received file row names the object and this instance verified it
+    (`verified_at` is set, and it stays set when the record is withdrawn).
+- **Decision.** One read-only, repeatable-read transaction per request:
+  - no `storage_objects` row: refused (an import before its commit, or
+    bytes the reconciler has not removed yet);
+  - received provenance: refused, except the local subtitle use below;
+  - otherwise: the local behaviour of ADR 0008, unchanged.
+- **The local subtitle use.** The web player reads an uploaded subtitle
+  track by its hash. An object with received provenance is still served
+  on the original route when a live local asset's subtitle track has
+  these bytes, the track's own pin is on this object, and the caller may
+  reach that asset's row and bytes, mature content included
+  (`visibility.CanSeeAssetContent`). Every such track is considered. Admin
+  capability, an upload pin and a received grant give no permission of
+  their own on these routes.
+- **Answers.** A refusal, a failed lookup and an unknown hash are the same
+  404. An anonymous caller still gets 401. Every answer of both routes is
+  `no-store`.
+
+A fetch that reused an object which was local first, and then failed,
+leaves no received provenance: the bytes were never accepted, and the
+object is the local object it was.
+
 ### Not decided here
 
 - Painting, display validation and display compatibility of any format
@@ -361,3 +407,9 @@ caller already gets. It is receiver-only: nothing is asked of a peer.
   the public-version check (`boundPublicSQL`) with the detail; `q` on
   `listReceivedAssets` in `app/api/openapi.yaml`, and the search form on
   the account's "Received" page.
+- `app/internal/http/storage_read_gate.go`: the by-hash original route's
+  read gate and both routes' no-store answers, wired in
+  `app/internal/http/api.go` and `server.go`.
+  `app/internal/storage/handler.go` asks the gate before every original
+  full and range read, refuses every read without one, and answers the
+  variant route's 404 without it.

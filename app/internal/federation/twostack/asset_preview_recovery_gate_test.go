@@ -16,9 +16,10 @@
 //
 // Test-only: the cancellation is a database trigger installed for this
 // asset's preview rows on A and dropped before the retry, standing in for
-// preview work that was cancelled or lost; archival-1 and
-// original-transfer-1 are advertised for the gate only, as in the other
-// version gates. Neither is in production's peer.KnownCapabilities.
+// preview work that was cancelled or lost. archival-1 and
+// original-transfer-1 are negotiated from the normal set in
+// peer.KnownCapabilities, with no test-only advertisement, as in
+// TestTwoStack_UploadToView.
 
 package twostack_test
 

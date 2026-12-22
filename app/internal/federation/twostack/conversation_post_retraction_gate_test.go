@@ -16,9 +16,9 @@
 // the received post, and B's signed-in user can no longer read it, by id
 // or in the list. The second post stays readable on B.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1, before the real handshake. Production does not
-// advertise it.
+// Both instances advertise the reference capability set as it is, so the
+// normal handshake negotiates conversation-1 and share-lifecycle-1; no
+// test-only advertisement is installed.
 package twostack_test
 
 import (
@@ -31,22 +31,14 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 )
 
 func TestTwoStack_ConversationPostRetraction(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
-	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {
-		caps := c.capabilities(side.in, side.other)
-		if !slices.Contains(caps, federation.ProfileConversation1) || !slices.Contains(caps, federation.ProfileShareLifecycle1) {
-			t.Fatalf("%s did not negotiate conversation-1 and share-lifecycle-1 with %s: %v", side.in.name, side.other.name, caps)
-		}
-	}
 	peerBonA := c.peerID(c.a, c.b)
 	c.runWorkers(c.a)
 	c.runWorkers(c.b)

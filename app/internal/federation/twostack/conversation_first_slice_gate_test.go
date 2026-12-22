@@ -33,13 +33,16 @@
 // arrives is refused once its wait has passed 24 hours from receipt, and a
 // reply waiting when its grant is revoked is refused at once.
 //
-// TestTwoStack_ConversationQuietWithoutProfile: with the production
-// capability set (no conversation-1), the same share carries no aa:post,
-// the same comment is queued to nobody, and B holds no received post.
+// TestTwoStack_ConversationQuietWithoutProfile: a pairing that did not
+// negotiate conversation-1 (a peer that does not advertise it, standing
+// for builds before #1608's review candidate) sends the same share with
+// no aa:post, queues the same comment to nobody, and B holds no received
+// post. Test-only, labelled where installed: the CONTROLLED FIXTURE that
+// suppresses the token for that handshake.
 //
-// Test-only, labelled where installed: TEST-ONLY ADVERTISEMENT of
-// conversation-1, before the real handshake. Production does not
-// advertise it.
+// Both instances advertise the reference capability set as it is, so the
+// normal handshake negotiates conversation-1 and share-lifecycle-1; no
+// test-only advertisement is installed.
 package twostack_test
 
 import (
@@ -276,19 +279,39 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("never: %s", what)
 }
 
-func TestTwoStack_ConversationFirstSlice(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
-	c := newCluster(t)
-	ctx := context.Background()
+// conversationNegotiated asserts what the normal handshake stored on both
+// instances from the reference capability set, with no test-only
+// advertisement installed: conversation-1 and share-lifecycle-1, each
+// exactly once, so the profile is in effect between them.
+func conversationNegotiated(t *testing.T, c *cluster) {
+	t.Helper()
+	once := func(caps []string, tok string) bool {
+		n := 0
+		for _, c := range caps {
+			if c == tok {
+				n++
+			}
+		}
+		return n == 1
+	}
+	if known := strs(peer.KnownCapabilities); !once(known, federation.ProfileConversation1) || !once(known, federation.ProfileShareLifecycle1) {
+		t.Fatalf("the reference capability set %v does not hold conversation-1 and share-lifecycle-1 once each", known)
+	}
 	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {
 		caps := c.capabilities(side.in, side.other)
-		if !slices.Contains(caps, federation.ProfileConversation1) || !slices.Contains(caps, federation.ProfileShareLifecycle1) {
+		if !once(caps, federation.ProfileConversation1) || !once(caps, federation.ProfileShareLifecycle1) ||
+			!federation.ConversationInEffect(func(tok string) bool { return slices.Contains(caps, tok) }) {
 			t.Fatalf("%s did not negotiate conversation-1 and share-lifecycle-1 with %s: %v", side.in.name, side.other.name, caps)
 		}
 	}
+}
+
+func TestTwoStack_ConversationFirstSlice(t *testing.T) {
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
+	c := newCluster(t)
+	conversationNegotiated(t, c)
+	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	// Only A's workers run at first: B stores what arrives and applies
 	// nothing, so its dispatch order can be reversed below.
@@ -638,11 +661,10 @@ func inboxRowOnB(t *testing.T, c *cluster, activity string) (status, reason stri
 }
 
 func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of conversation-1, before the handshake.
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// The reference capability set as it is: the normal handshake
+	// negotiates conversation-1 and share-lifecycle-1 on both sides.
 	c := newCluster(t)
+	conversationNegotiated(t, c)
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	front := &parentFront{held: map[string]heldDelivery{}}
@@ -861,10 +883,31 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 }
 
 func TestTwoStack_ConversationQuietWithoutProfile(t *testing.T) {
-	if slices.Contains(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileConversation1)) {
-		t.Fatal("conversation-1 is in the production capability set")
+	// CONTROLLED FIXTURE (TEST-ONLY): the reference set advertises
+	// conversation-1, so it is suppressed on both instances for the real
+	// handshake only, and restored once the intersection is stored. From
+	// then on only the stored intersection decides.
+	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
+	var without peer.CapabilitySet
+	for _, k := range prev {
+		if k != peer.CapConversation1 {
+			without = append(without, k)
+		}
 	}
+	if len(without) != len(prev)-1 {
+		t.Fatalf("conversation-1 is not in the reference capability set exactly once: %v", prev)
+	}
+	peer.KnownCapabilities = without
+	t.Cleanup(func() { peer.KnownCapabilities = prev })
 	c := newCluster(t)
+	peer.KnownCapabilities = prev
+	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {
+		caps := c.capabilities(side.in, side.other)
+		if slices.Contains(caps, federation.ProfileConversation1) || !slices.Contains(caps, federation.ProfileShareLifecycle1) ||
+			federation.ConversationInEffect(func(tok string) bool { return slices.Contains(caps, tok) }) {
+			t.Fatalf("%s stored %v with %s: want share-lifecycle-1 without conversation-1", side.in.name, caps, side.other.name)
+		}
+	}
 	ctx := context.Background()
 	peerBonA, peerAonB := c.peerID(c.a, c.b), c.peerID(c.b, c.a)
 	c.runWorkers(c.a)

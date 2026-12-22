@@ -400,6 +400,24 @@ var polymorphicRefs = []polymorphicRef{
 		Sweep:   false,
 		Reason:  "outbound grant history held by peers; federation state is out of scope for a content reset",
 	},
+	{
+		// KEEP (#73): a local abuse report names the received post or
+		// asset it is about by id, with no foreign key on purpose
+		// (migration 00142): the report is moderation history for this
+		// instance's administrators and outlives its target, so it must
+		// not be swept when the target is gone. Its other references are
+		// real foreign keys and stay in charge: a report is removed with
+		// its reporter's account (ON DELETE CASCADE), and a decision
+		// keeps no reference to a removed administrator (ON DELETE SET
+		// NULL).
+		Table: "federation_abuse_reports", KindColumn: "target_kind", IDColumn: "target_id",
+		Targets: map[string]polyTarget{
+			"received_post":  {"federation_received_posts", "id"},
+			"received_asset": {"federation_received_assets", "id"},
+		},
+		Sweep:  false,
+		Reason: "#73: moderation reports deliberately outlive their received target (00142); removed only with the reporter's account",
+	},
 }
 
 // nonReferenceKindColumns are the text `…kind` / `…type` columns that
@@ -447,6 +465,21 @@ var nonReferenceKindColumns = map[string]string{
 	// with (aa:AssetVersion or Update), not a reference; the row cascades
 	// with its peer.
 	"federation_received_asset_revisions.activity_type": "type of the received activity (aa:AssetVersion / Update); cascades with its peer",
+	// #1577: a peer's preservation event claim (spec §17.4): a PREMIS event
+	// token, not a reference; the row cascades with its received record and
+	// its peer.
+	"federation_received_asset_provenance.event_type": "PREMIS event type token (sender claim); cascades with its received record and peer",
+	// #1577: this instance's own record of a completed original transfer to
+	// a peer: a PREMIS event token ('transfer'), not a reference; its asset,
+	// owner, peer and share are cascading FKs.
+	"federation_origin_transfer_events.event_type": "PREMIS event type token ('transfer'); asset, owner, peer and share are cascading FKs",
+	// #1608 (00123, 00129): what a sealed inbox row's receipt evidence is
+	// about (share / revision / retraction / comment) and the kind of a
+	// sealed comment's identity ('comment'): constrained discriminators,
+	// not references. Each row's inbox_id is a real FK to federation_inbox
+	// with ON DELETE CASCADE, and neither names a local polymorphic row.
+	"federation_inbox_sealed_post_evidence.kind":    "sealed receipt evidence type (share / revision / retraction / comment); inbox_id is a cascading FK",
+	"federation_inbox_conversation_identities.kind": "sealed comment identity kind ('comment'); inbox_id is a cascading FK",
 	// #1574 slice 2: the transfer and fixity event ledger. Snapshots with
 	// no foreign key by design (migration 00089): kept across content
 	// resets, removed only by the retention sweep.

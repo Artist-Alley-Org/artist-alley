@@ -225,6 +225,31 @@ const (
 	// PATCH that left the flag as it was.
 	EventFederationPeerEnabledChanged = "federation.peer.enabled_changed"
 
+	// #73: an admin blocked or unblocked a peer. Written in the
+	// transaction that made the change, with the peer's control state
+	// (enabled and blocked) before and after; never for a PATCH that
+	// left the block as it was. A block that also paused the peer is
+	// this one event, not an enabled_changed as well.
+	EventFederationPeerBlockedChanged = "federation.peer.blocked_changed"
+
+	// #73: an admin changed this instance's inbound policy for a peer:
+	// its social mute or its content filters. Written in the transaction
+	// that made the change; never for a PATCH that left both as they were.
+	// Distinct from the block, the pause and any presentation preference.
+	EventFederationPeerInboundPolicyChanged = "federation.peer.inbound_policy_changed"
+
+	// #73: a local user reported a received post or asset to this
+	// instance's administrators. Written in the transaction that recorded
+	// the report, only when a new report was recorded (a repeat while it is
+	// open writes none). Metadata: the report id, the peer, the target kind
+	// and the category; never the note, the content or a remote URI.
+	EventFederationReportSubmitted = "federation.report.submitted"
+
+	// #73: an administrator resolved or dismissed an open report. Written
+	// in the transaction of the decision, only for a real one. Metadata:
+	// the report id, the peer and the previous and current state.
+	EventFederationReportDecided = "federation.report.decided"
+
 	// #1639: an operator's preview retry for one asset version's draft
 	// (aa reconcile-asset-versions -preview-retry -apply). Requested: the
 	// jobs it queued, in the transaction that queued them. Refused: a
@@ -1241,6 +1266,117 @@ func (r *Recorder) PeerEnabledChangedInTx(ctx context.Context, q *Queries, actor
 		actor = &actorUserRef
 	}
 	r.WriteInTx(ctx, q, EventFederationPeerEnabledChanged, nil, actor, meta)
+}
+
+// PeerControlState is a peer's control state as an audit record keeps
+// it (#73): paused or resumed, and blocked or not.
+type PeerControlState struct {
+	Enabled, Blocked bool
+}
+
+// PeerBlockedChangedInTx records federation.peer.blocked_changed (#73):
+// the acting admin, the peer's id and normalized instance URL, its
+// control state before and after, how many queued deliveries a block
+// retired, and the note the same PATCH supplied, if any, cut to
+// peerEnabledNoteLimit characters. q must be bound to the transaction
+// that changed the block.
+func (r *Recorder) PeerBlockedChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID, instanceURL string,
+	previous, current PeerControlState, retiredOutbox int64, note *string) {
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"instance_url":     instanceURL,
+		"previous_blocked": previous.Blocked,
+		"current_blocked":  current.Blocked,
+		"previous_enabled": previous.Enabled,
+		"current_enabled":  current.Enabled,
+	}
+	if current.Blocked && !previous.Blocked {
+		meta["retired_outbox"] = retiredOutbox
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerBlockedChanged, nil, actor, meta)
+}
+
+// PeerInboundPolicyChangedInTx records federation.peer.inbound_policy_changed
+// (#73): the acting admin, the peer's id and normalized instance URL, its
+// inbound mute and filters before and after (filters in catalogue order),
+// and the note the same PATCH supplied, cut to peerEnabledNoteLimit
+// characters. q must be bound to the transaction that changed the policy.
+func (r *Recorder) PeerInboundPolicyChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID, instanceURL string,
+	previousMuted, currentMuted bool, previousFilters, currentFilters []string, note *string) {
+	nonNil := func(fs []string) []string {
+		if fs == nil {
+			return []string{}
+		}
+		return fs
+	}
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"instance_url":     instanceURL,
+		"previous_muted":   previousMuted,
+		"current_muted":    currentMuted,
+		"previous_filters": nonNil(previousFilters),
+		"current_filters":  nonNil(currentFilters),
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerInboundPolicyChanged, nil, actor, meta)
+}
+
+// FederationReportSubmittedInTx records federation.report.submitted (#73):
+// the reporter as the actor, the report id, the peer the reported record
+// came from, its kind (received_post or received_asset) and the category.
+// q must be bound to the transaction that recorded the report. The note,
+// the record's content and any remote URI are never recorded.
+func (r *Recorder) FederationReportSubmittedInTx(ctx context.Context, q *Queries, reporterUserRef int64, reportID, peerID, targetKind, category string) {
+	var actor *int64
+	if reporterUserRef > 0 {
+		actor = &reporterUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationReportSubmitted, nil, actor, map[string]any{
+		"report_id":   reportID,
+		"peer_id":     peerID,
+		"target_kind": targetKind,
+		"category":    category,
+	})
+}
+
+// FederationReportDecidedInTx records federation.report.decided (#73): the
+// acting administrator, the report id, the peer and the state before and
+// after (open, then resolved or dismissed). q must be bound to the
+// transaction that made the decision.
+func (r *Recorder) FederationReportDecidedInTx(ctx context.Context, q *Queries, actorUserRef int64, reportID, peerID, previousState, currentState string) {
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationReportDecided, nil, actor, map[string]any{
+		"report_id":      reportID,
+		"peer_id":        peerID,
+		"previous_state": previousState,
+		"current_state":  currentState,
+	})
 }
 
 // WriteInTx is the tx-aware public funnel. Callers needing the

@@ -207,7 +207,16 @@ func (h *AdminHandler) UpdateFederationPeer(
 		Enabled:            req.Body.Enabled,
 		Notes:              req.Body.Notes,
 		ShareInVisibleList: req.Body.ShareInVisibleList,
+		Blocked:            req.Body.Blocked,
+		InboundMuted:       req.Body.InboundMuted,
 		ActorUserRef:       id.UserRef,
+	}
+	if req.Body.InboundFilters != nil {
+		fs := make([]string, 0, len(*req.Body.InboundFilters))
+		for _, f := range *req.Body.InboundFilters {
+			fs = append(fs, string(f))
+		}
+		in.InboundFilters = &fs
 	}
 	if req.Body.TrustTier != nil {
 		v := federation.TrustTier(*req.Body.TrustTier)
@@ -225,10 +234,14 @@ func (h *AdminHandler) UpdateFederationPeer(
 				NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "peer not found"},
 			}, nil
 		case errors.Is(err, ErrTrustTierInvalid),
-			errors.Is(err, ErrEncryptionPolicyInvalid):
+			errors.Is(err, ErrEncryptionPolicyInvalid),
+			errors.Is(err, ErrPeerBlockConflict),
+			errors.Is(err, federation.ErrInboundFilterInvalid):
 			return openapi.UpdateFederationPeer400JSONResponse{
 				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: err.Error()},
 			}, nil
+		case errors.Is(err, ErrPeerBlocked):
+			return openapi.UpdateFederationPeer409JSONResponse{Error: "peer is blocked: unblock it before resuming it"}, nil
 		}
 		return nil, err
 	}
@@ -258,6 +271,9 @@ func (h *AdminHandler) DeleteFederationPeer(
 				NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "peer not found"},
 			}, nil
 		}
+		if errors.Is(err, ErrPeerBlocked) {
+			return openapi.DeleteFederationPeer409JSONResponse{Error: "peer is blocked: removing it would forget the block; unblock it first"}, nil
+		}
 		return nil, err
 	}
 	return openapi.DeleteFederationPeer204Response{}, nil
@@ -276,6 +292,9 @@ func peerToAPI(p Peer) openapi.FederationPeer {
 		TrustTier:          openapi.FederationPeerTrustTier(p.TrustTier),
 		EncryptionPolicy:   openapi.FederationPeerEncryptionPolicy(p.EncryptionPolicy),
 		Enabled:            p.Enabled,
+		Blocked:            p.Blocked,
+		InboundMuted:       p.InboundMuted,
+		InboundFilters:     inboundFiltersToAPI(p.InboundFilters),
 		HandshakeByUserRef: p.HandshakeByUserRef,
 		Notes:              p.Notes,
 		ShareInVisibleList: &share,
@@ -286,6 +305,16 @@ func peerToAPI(p Peer) openapi.FederationPeer {
 	if p.LastSeenAt.Valid {
 		t := p.LastSeenAt.Time
 		out.LastSeenAt = &t
+	}
+	return out
+}
+
+// inboundFiltersToAPI is the peer's filters as the API's enum values,
+// never null.
+func inboundFiltersToAPI(fs []string) []openapi.FederationInboundFilter {
+	out := make([]openapi.FederationInboundFilter, 0, len(fs))
+	for _, f := range fs {
+		out = append(out, openapi.FederationInboundFilter(f))
 	}
 	return out
 }
@@ -372,6 +401,9 @@ func (h *AdminHandshakeHandler) InitiateFederationHandshake(
 				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: err.Error()},
 			}, nil
 		}
+		if errors.Is(err, ErrPeerBlocked) {
+			return openapi.InitiateFederationHandshake409JSONResponse{Error: "peer is blocked: nothing was sent; unblock it first"}, nil
+		}
 		if p != nil {
 			return openapi.InitiateFederationHandshake201JSONResponse(peerToAPI(*p)), nil
 		}
@@ -433,6 +465,9 @@ func (h *AdminHandshakeHandler) AcceptFederationPeer(
 		return nil, err
 	}
 	if err := h.engine.AcceptInbound(ctx, *p); err != nil {
+		if errors.Is(err, ErrPeerBlocked) {
+			return openapi.AcceptFederationPeer409JSONResponse{Error: "peer is blocked: nothing was sent; unblock it first"}, nil
+		}
 		// The row goes connected only after the peer accepts the
 		// confirm (#1592), so a failure leaves it pending_inbound,
 		// with the reason in its notes, and the admin can accept

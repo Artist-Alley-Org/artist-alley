@@ -437,6 +437,30 @@ func TestReset_LeavesNoPolymorphicOrphans(t *testing.T) {
 		t.Fatalf("keeper action: %v", err)
 	}
 
+	// Local abuse reports (#73) are kept by the reset with their dangling
+	// targets: each names a received record id that does not exist, as
+	// after its target is lost. The surviving admin's open report stays as
+	// it is, the admin's resolved report decided by the victim stays with
+	// its decision and no decider, and the victim's own report goes with
+	// the victim's account.
+	reportKept, reportDecided, reportGone := uuid.New(), uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO federation_abuse_reports
+		       (id, reporter_user_ref, target_kind, target_id, peer_id, category, state, decided_at, decided_by_user_ref)
+		VALUES ($1, $4, 'received_post', $7, $6, 'spam', 'open', NULL, NULL),
+		       ($2, $4, 'received_asset', $8, $6, 'other', 'resolved', now(), $5),
+		       ($3, $5, 'received_post', $9, $6, 'harassment', 'open', NULL, NULL)`,
+		reportKept, reportDecided, reportGone, f.adminRef, f.userRef, f.peerID,
+		uuid.New(), uuid.New(), uuid.New()); err != nil {
+		t.Fatalf("abuse reports: %v", err)
+	}
+	t.Cleanup(func() {
+		ctxT, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(ctxT, `DELETE FROM federation_abuse_reports WHERE id = ANY($1::uuid[])`,
+			[]string{reportKept.String(), reportDecided.String(), reportGone.String()})
+	})
+
 	// Every sweepable table must have something to lose, or the
 	// invariant below would pass without proving anything.
 	before := map[string]int{}
@@ -494,6 +518,52 @@ func TestReset_LeavesNoPolymorphicOrphans(t *testing.T) {
 	if bound != 0 || tombstones != 1 {
 		t.Errorf("after Reset the peer holds %d target-bound remote-like record(s) and %d tombstone(s); want 0 and 1",
 			bound, tombstones)
+	}
+
+	// The abuse reports: kept with their dangling targets (the registry's
+	// keep, not a sweep), except the one removed with its reporter.
+	type reportState struct {
+		state   string
+		decider *int64
+	}
+	reports := map[uuid.UUID]reportState{}
+	rows, err := pool.Query(ctx,
+		`SELECT id, state, decided_by_user_ref FROM federation_abuse_reports WHERE id = ANY($1::uuid[])`,
+		[]string{reportKept.String(), reportDecided.String(), reportGone.String()})
+	if err != nil {
+		t.Fatalf("abuse reports: %v", err)
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		var r reportState
+		if err := rows.Scan(&id, &r.state, &r.decider); err != nil {
+			t.Fatalf("abuse report row: %v", err)
+		}
+		reports[id] = r
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("abuse reports: %v", err)
+	}
+	if r, ok := reports[reportKept]; !ok || r.state != "open" || r.decider != nil {
+		t.Errorf("the admin's open report after Reset: %+v (present %v); want kept, open, no decider", r, ok)
+	}
+	if r, ok := reports[reportDecided]; !ok || r.state != "resolved" || r.decider != nil {
+		t.Errorf("the admin's resolved report after Reset: %+v (present %v); want kept, resolved, decider cleared with the victim's account", r, ok)
+	}
+	if _, ok := reports[reportGone]; ok {
+		t.Errorf("the victim's report survived Reset; it must go with the reporter's account")
+	}
+	var dangling int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM federation_abuse_reports r
+		 WHERE r.id = ANY($1::uuid[])
+		   AND NOT EXISTS (SELECT 1 FROM federation_received_posts p WHERE r.target_kind = 'received_post' AND p.id = r.target_id)
+		   AND NOT EXISTS (SELECT 1 FROM federation_received_assets a WHERE r.target_kind = 'received_asset' AND a.id = r.target_id)`,
+		[]string{reportKept.String(), reportDecided.String()}).Scan(&dangling); err != nil {
+		t.Fatalf("dangling reports: %v", err)
+	}
+	if dangling != 2 {
+		t.Errorf("%d of the 2 kept reports still name a missing target; want 2 (a report outlives its target)", dangling)
 	}
 
 	// user_follows is the same no-FK class without being polymorphic:

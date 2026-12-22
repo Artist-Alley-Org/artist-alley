@@ -209,6 +209,12 @@ func (h *PublicHandler) handshake(ctx context.Context, body []byte) (openapi.Pos
 			errors.Is(err, ErrHandshakeConfirmBack) {
 			return openapi.PostFederationHandshake400JSONResponse{Error: err.Error()}, nil
 		}
+		// #73: a blocked sender, also when the block commits while its
+		// handshake is applied (the state writes refuse a blocked row),
+		// gets one fixed answer.
+		if errors.Is(err, ErrHandshakeRefused) || errors.Is(err, ErrPeerBlocked) {
+			return openapi.PostFederationHandshake400JSONResponse{Error: ErrHandshakeRefused.Error()}, nil
+		}
 		return nil, err
 	}
 	return openapi.PostFederationHandshake200JSONResponse(openapi.HandshakeAccepted{

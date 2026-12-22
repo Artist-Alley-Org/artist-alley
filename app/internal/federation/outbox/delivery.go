@@ -15,7 +15,9 @@
 //      → sign HTTP-Sig with instance Ed25519 key → POST to
 //      peer's /federation/inbox.
 //   4. 2xx → status='sent'; 4xx (non-retryable except 429) →
-//      status='failed'; 5xx / 429 / timeout → bump attempts +
+//      status='failed', last_error the status and, when the body
+//      names a recognized §12.1 reason, that code (#73, never the
+//      peer's message); 5xx / 429 / timeout → bump attempts +
 //      schedule next_attempt_at per §3.4 backoff schedule.
 //
 // # Backoff schedule (§3.4)
@@ -121,6 +123,20 @@ type PeerInfo struct {
 	InstanceURL string
 	Enabled     bool
 	Connected   bool
+	// Blocked is an administrator's block (#73). A blocked peer is never
+	// Enabled, so the delivery gate already stops it; Blocked only gives
+	// the stop its own local reason.
+	Blocked bool
+}
+
+// undeliverableReason is the local last_error of a row whose peer may
+// not receive it at delivery time: blocked (#73), or disabled or not
+// connected.
+func undeliverableReason(p PeerInfo) string {
+	if p.Blocked {
+		return "peer blocked at delivery time"
+	}
+	return "peer disabled or not connected at delivery time"
 }
 
 // PeerLookup resolves PeerInfo by id at delivery time.
@@ -181,9 +197,17 @@ type Worker struct {
 	// assetsend.Source.MetadataUpdateMembers). Unwired, no metadata
 	// Update is sent.
 	assetMetadataUpdateMembers AssetMetadataUpdateMembersFunc
+	// assetProvenanceMember builds an aa:Provenance's aa:event at send time
+	// from the origin's transfer event (#1577, assetsend.Source.
+	// ProvenanceMember). Unwired, no aa:Provenance is sent.
+	assetProvenanceMember AssetVersionMemberFunc
 	// conversationMembers builds the conversation-1 members of one
 	// delivery (#1608, §16.8). nil sends every activity as before.
 	conversationMembers ConversationMembersFunc
+	// canvasAnnotationCheck rechecks a canvas annotation before each
+	// attempt (#1578, receivedassets.AnnotationSendCheck). Unwired, no
+	// canvas annotation is sent.
+	canvasAnnotationCheck CanvasAnnotationCheckFunc
 
 	// wake is signalled by the LISTEN goroutine on every
 	// federation_outbox_pending notification. Buffered=1 so the
@@ -260,6 +284,9 @@ func (w *Worker) SetAssetFlagUpdateMember(f AssetVersionMemberFunc) { w.assetFla
 // assetsend.Source.MetadataUpdateMembers.
 type AssetMetadataUpdateMembersFunc func(ctx context.Context, activityID, peerID uuid.UUID, objectURI string, payload []byte) (asset, metadata json.RawMessage, err error)
 
+// SetAssetProvenanceMember wires the aa:Provenance aa:event source (#1577).
+func (w *Worker) SetAssetProvenanceMember(f AssetVersionMemberFunc) { w.assetProvenanceMember = f }
+
 // SetAssetMetadataUpdateMembers wires the source of a metadata Update's
 // members (#1577).
 func (w *Worker) SetAssetMetadataUpdateMembers(f AssetMetadataUpdateMembersFunc) {
@@ -269,7 +296,16 @@ func (w *Worker) SetAssetMetadataUpdateMembers(f AssetMetadataUpdateMembersFunc)
 // ConversationMembersFunc returns a delivery's payload with its
 // conversation-1 members (#1608), or unchanged. Boot wires
 // ConversationSource.Members.
-type ConversationMembersFunc func(ctx context.Context, activityID, peerID uuid.UUID, t federation.ActivityType, objectKind, objectURI string, payload []byte) ([]byte, error)
+//
+// recipientActor is the outbox row's own recipient (its target_user_url,
+// "" for the peer as a whole), passed by buildEnvelope for single and
+// batch delivery alike: a named (user-bound) post record is built only for
+// the exact recipient of the association it is sent under (#1608).
+//
+// outboxID is that row's id, so a conversation-1 route is read for exactly
+// the row it is linked to (#1608, 00124): one activity may be queued to
+// one peer under several shares.
+type ConversationMembersFunc func(ctx context.Context, activityID, peerID, outboxID uuid.UUID, recipientActor string, t federation.ActivityType, objectKind, objectURI string, payload []byte) ([]byte, error)
 
 // SetConversationMembers wires the conversation-1 member source (#1608).
 func (w *Worker) SetConversationMembers(f ConversationMembersFunc) { w.conversationMembers = f }
@@ -553,19 +589,42 @@ func (w *Worker) releaseAnnouncements(ctx context.Context, sentRows []pgtype.UUI
 //
 // Caps at 50 envelopes per batch per spec §10.4; if peerRows
 // has more than 50 we split into multiple batched POSTs.
+//
+// #1608 (00124): one activity may have several rows to one peer (one per
+// conversation share). The receiver answers a batch per activity id, so
+// two rows of one activity never share a request: each is acknowledged by
+// its own result (batchChunks).
 func (w *Worker) deliverBatched(ctx context.Context, peerRows []FederationOutbox, sentRows *[]pgtype.UUID) (sent, failed, deferred int) {
 	const batchCap = 50
-	for start := 0; start < len(peerRows); start += batchCap {
-		end := start + batchCap
-		if end > len(peerRows) {
-			end = len(peerRows)
-		}
-		s, f, d := w.deliverOneBatch(ctx, peerRows[start:end], sentRows)
+	for _, chunk := range batchChunks(peerRows, batchCap) {
+		s, f, d := w.deliverOneBatch(ctx, chunk, sentRows)
 		sent += s
 		failed += f
 		deferred += d
 	}
 	return sent, failed, deferred
+}
+
+// batchChunks splits one peer's rows, in their queue order, into batches
+// of at most limit rows in which no activity id repeats: a row whose
+// activity is already in the current batch, or a full batch, starts the
+// next one.
+func batchChunks(rows []FederationOutbox, limit int) [][]FederationOutbox {
+	var out [][]FederationOutbox
+	var cur []FederationOutbox
+	seen := map[[16]byte]bool{}
+	for _, row := range rows {
+		if len(cur) == limit || seen[row.ActivityID.Bytes] {
+			out = append(out, cur)
+			cur, seen = nil, map[[16]byte]bool{}
+		}
+		cur = append(cur, row)
+		seen[row.ActivityID.Bytes] = true
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
 }
 
 // deliverOneBatch POSTs a single batch of up to 50 outbox rows
@@ -587,7 +646,7 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 		for _, row := range rows {
 			_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 				ID:        row.ID,
-				LastError: "peer disabled or not connected at delivery time",
+				LastError: undeliverableReason(peer),
 			})
 			failed++
 		}
@@ -796,9 +855,15 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 				w.snapshotNotStored(ctx, row)
 			}
 			// Terminal — the receiver gave a typed §12.1 reason.
+			// #73: kept only when it is a recognized code; anything else
+			// the peer wrote there is never stored.
+			lastErr := "receiver rejected: unrecognized reason"
+			if code, ok := recognizedRefusal(reasons[uri]); ok {
+				lastErr = "receiver rejected: " + string(code)
+			}
 			_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 				ID:        row.ID,
-				LastError: "receiver rejected: " + reasons[uri],
+				LastError: lastErr,
 			})
 			failed++
 		default:
@@ -894,7 +959,7 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		unsent()
 		_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 			ID:        row.ID,
-			LastError: "peer disabled or not connected at delivery time",
+			LastError: undeliverableReason(peer),
 		})
 		return deliveryOutcomeFailedTerminal
 	}
@@ -936,6 +1001,12 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		return deliveryOutcomeFailedTransient
 	}
 	defer resp.Body.Close()
+	// #73: a terminal refusal's stable reason, read from a bounded prefix
+	// of its body before the drain ("" when it has none we recognize).
+	var refusal federation.InboxStatus
+	if terminalRefusal(resp.StatusCode) {
+		refusal = refusalReason(resp.Body)
+	}
 	// Drain so the connection can be reused (HTTP/2
 	// multiplexing benefits cap at server-side advertised
 	// concurrency; reading the body is mandatory regardless).
@@ -987,6 +1058,11 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		// 4xx (non-429): the inbox rejected with a typed reason.
 		// Terminal — operator must investigate via admin UI.
 		errMsg := fmt.Sprintf("HTTP %d from %s — non-retryable", resp.StatusCode, endpoint)
+		// #73: with the receiver's stable reason when it gave a recognized
+		// one; the status alone otherwise. Never its message or body.
+		if refusal != "" {
+			errMsg += " (reason " + string(refusal) + ")"
+		}
 		if projected && resp.StatusCode >= 400 && resp.StatusCode < 500 {
 			// #1608: refused, so a snapshot it carried was not stored.
 			w.snapshotNotStored(ctx, row)
@@ -997,6 +1073,54 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		})
 		return deliveryOutcomeFailedTerminal
 	}
+}
+
+// maxRefusalBodyBytes bounds how much of a terminal refusal's body the
+// sender reads for its reason (#73). A receiver's refusal is a small JSON
+// object ({"error": ..., "reason": ...}); a longer body is not read for one.
+const maxRefusalBodyBytes = 4 << 10
+
+// terminalRefusal reports whether code ends a single delivery as a refusal:
+// a 4xx other than 429, which is retried.
+func terminalRefusal(code int) bool {
+	return code >= 400 && code < 500 && code != http.StatusTooManyRequests
+}
+
+// refusalReason returns a terminal refusal's stable reason (#73): the
+// body's JSON "reason", read from at most maxRefusalBodyBytes, when it is a
+// string recognizedRefusal accepts. Anything else (no body, not JSON, not an
+// object, no reason or one that is not a string, a longer body, an
+// unrecognized code) is "", and the row keeps the status alone. The "error"
+// message and the rest of the body are never kept: they are the peer's own
+// words and may carry private details.
+func refusalReason(body io.Reader) federation.InboxStatus {
+	b, err := io.ReadAll(io.LimitReader(body, maxRefusalBodyBytes+1))
+	if err != nil || len(b) > maxRefusalBodyBytes {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(b, &obj) != nil {
+		return ""
+	}
+	var reason string
+	if raw, ok := obj["reason"]; !ok || json.Unmarshal(raw, &reason) != nil {
+		return ""
+	}
+	code, _ := recognizedRefusal(reason)
+	return code
+}
+
+// recognizedRefusal reports whether reason is exactly a stable v1 refusal
+// code: a rejection in federation.KnownInboxStatuses (§12.1), or one of the
+// two conversation-1 reasons (§16.8), which that catalogue does not list. A
+// receiver's reason is a diagnosis for the operator only: it decides nothing
+// here and never makes a delivery applied.
+func recognizedRefusal(reason string) (federation.InboxStatus, bool) {
+	s := federation.InboxStatus(reason)
+	if s.IsReject() || s == federation.InboxStatusConversationInvalid || s == federation.InboxStatusAudienceRefused {
+		return s, true
+	}
+	return "", false
 }
 
 // markAttemptFailed bumps attempts + schedules next_attempt_at
@@ -1180,6 +1304,18 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	isAssetVersion := federation.ActivityType(activityType) == federation.ActivityAAAssetVersion
 	isAssetWithdrawal := federation.ActivityType(activityType) == federation.ActivityDelete && kind == "asset"
 	isAssetFlagUpdate := federation.ActivityType(activityType) == federation.ActivityUpdate && kind == "asset"
+	isAssetProvenance := federation.ActivityType(activityType) == federation.ActivityAAProvenance
+	// #1578: a holder's canvas annotation is checked again now, before this
+	// attempt and before any key lookup or wire payload (this row's recipient
+	// the envelope's one recipient; then the record, its grant and its media
+	// as authorised), and sent as recorded or refused for good; nothing is
+	// rebuilt from the record. Both delivery paths build every envelope here.
+	isCanvasAnnotation := federation.ActivityType(activityType) == federation.ActivityAAAnnotation
+	if isCanvasAnnotation {
+		if err := w.checkCanvasAnnotation(ctx, peerID, recipientActorURI, actorUserRef, env, payload); err != nil {
+			return nil, false, err
+		}
+	}
 	// #1577: a local record holding a metadata capture (any value, even
 	// null or malformed) is a metadata Update. It is built by its own
 	// source or refused; it never falls back to a flags-only Update.
@@ -1212,6 +1348,31 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 				return nil, false, err
 			}
 			isAssetFlagUpdate = false
+		}
+	}
+	if isAssetProvenance {
+		// #1577: the aa:event is built now from the origin's transfer
+		// event, after every live check (assetsend.Source.ProvenanceMember),
+		// for this one peer; the local record never holds it.
+		if w.assetProvenanceMember == nil {
+			return nil, false, fmt.Errorf("%w: aa:Provenance: no member source wired", federation.ErrNotFederated)
+		}
+		member, err := w.assetProvenanceMember(ctx, activityID, peerID, env.Object, payload)
+		if err != nil {
+			return nil, false, err
+		}
+		local := map[string]json.RawMessage{}
+		if len(payload) > 0 {
+			if err := json.Unmarshal(payload, &local); err != nil {
+				return nil, false, fmt.Errorf("%w: aa:Provenance payload: %v", federation.ErrNotFederated, err)
+			}
+		}
+		if _, ok := local[federation.ProvenanceEventMemberKey]; ok {
+			return nil, false, fmt.Errorf("%w: aa:Provenance: the local record holds a built member", federation.ErrNotFederated)
+		}
+		local[federation.ProvenanceEventMemberKey] = member
+		if payload, err = json.Marshal(local); err != nil {
+			return nil, false, err
 		}
 	}
 	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate {
@@ -1259,8 +1420,34 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	// with no check of the post (§16.8): when the post no longer resolves
 	// it keeps the tier recorded on its row, like an asset withdrawal.
 	routedRetraction := false
+	// #1608: a comment Create, or its edit (Update) or retraction (Delete),
+	// or a conversation Like of the post or its Undo, queued under a named
+	// share (its row's share, or the route linked to the row, names a user)
+	// is sealed to that user or not sent: tryEncryptFor never takes its
+	// plaintext path for it, whatever the post's tier. Read for this row
+	// only; every other delivery keeps the tier policy unchanged.
+	sealRequired := false
+	conversationVerb := false
+	switch federation.ActivityType(activityType) {
+	case federation.ActivityCreate, federation.ActivityUpdate, federation.ActivityDelete:
+		conversationVerb = kind == "comment"
+	case federation.ActivityLike:
+		conversationVerb = kind == "post"
+	case federation.ActivityUndo:
+		conversationVerb = kind == "activity"
+	}
+	if conversationVerb {
+		named, err := w.namedConversationRoute(ctx, outboxID)
+		if err != nil {
+			return nil, false, err
+		}
+		if named && (w.conversationMembers == nil || recipientActorURI == "") {
+			return nil, false, fmt.Errorf("%w: a named conversation delivery needs its conversation members and its own recipient", federation.ErrNotFederated)
+		}
+		sealRequired = named
+	}
 	if w.conversationMembers != nil {
-		p, err := w.conversationMembers(ctx, activityID, peerID, federation.ActivityType(activityType), kind, env.Object, payload)
+		p, err := w.conversationMembers(ctx, activityID, peerID, outboxID, recipientActorURI, federation.ActivityType(activityType), kind, env.Object, payload)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1317,9 +1504,9 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
-	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate {
+	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate || isAssetProvenance || isCanvasAnnotation {
 		// The member names the envelope object and matches §17.2 (or
-		// §17.3), as the receiver will check (§17.1).
+		// §17.3, or §17.4, or §17.5), as the receiver will check (§17.1).
 		if err := federation.ValidateArchivalMembers(env, true); err != nil {
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
@@ -1374,7 +1561,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	projected := carriesSnapshot(env)
 	tier := w.effectiveSensitivity(ctx, sensitivityFromRow, isAssetWithdrawal || routedRetraction, tierKind, tierID)
 	if err := w.tryEncryptFor(ctx, env, outboxID, peerID, recipientActorURI,
-		tier, encKeyVersion, encKeyPrivateEnc); err != nil {
+		tier, sealRequired, encKeyVersion, encKeyPrivateEnc); err != nil {
 		return nil, false, err
 	}
 	// #1526: sign the FINAL envelope for this recipient, after any
@@ -1399,6 +1586,26 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 		}
 	}
 	return env, projected, nil
+}
+
+// namedConversationRoute reports whether the delivery row outboxID (a
+// comment's Create, Update or Delete, or a Like of a post or its Undo) was
+// queued under a named share (#1608): the share the row names
+// (conversation_share_id) or the share of the route linked to it names a
+// user. A row of no share, or a zero id, is not.
+func (w *Worker) namedConversationRoute(ctx context.Context, outboxID uuid.UUID) (bool, error) {
+	if outboxID == (uuid.UUID{}) {
+		return false, nil
+	}
+	var named bool
+	err := w.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM federation_outbox o
+		  JOIN federation_shares s ON s.id = o.conversation_share_id
+		     OR s.id IN (SELECT d.share_id FROM federation_conversation_deliveries d WHERE d.outbox_id = o.id)
+		 WHERE o.id = $1 AND s.target_user_url IS NOT NULL)`, outboxID).Scan(&named)
+	if err != nil {
+		return false, fmt.Errorf("named comment route: %w", err)
+	}
+	return named, nil
 }
 
 // signEnvelope signs env with the emitting actor's Ed25519 key under
@@ -1546,6 +1753,15 @@ func (w *Worker) effectiveSensitivity(ctx context.Context, stamped *string, with
 //     the stricter of the tier
 //     stamped at dispatch and the
 //     object's current tier (#1525).
+//   - sealRequired:             a named comment Create, its
+//     Update or Delete, or a named
+//     Like or Undo (#1608,
+//     namedConversationRoute): sealed to
+//     its user or refused, as a tier
+//     that requires encryption is,
+//     whatever tier; the tier itself,
+//     recorded and audited, is not
+//     changed.
 //   - senderKeyVersion +
 //     senderPrivateEnc          — buildEnvelope's JOIN against
 //     federation_user_keys; wrapped
@@ -1577,9 +1793,12 @@ func (w *Worker) tryEncryptFor(
 	outboxID, peerID uuid.UUID,
 	recipientActorURI string,
 	tier Sensitivity,
+	sealRequired bool,
 	senderKeyVersion pgtype.Int4,
 	senderPrivateEnc []byte,
 ) error {
+	// required: this delivery is never sent in plaintext.
+	required := RequiresEncryption(tier) || sealRequired
 	// Probe the encryption inputs without paying for the unwrap
 	// + seal yet. Both probes are cheap (one in-memory bool
 	// lookup + one cache hit / miss).
@@ -1611,7 +1830,7 @@ func (w *Worker) tryEncryptFor(
 			// rows the upcoming MarkOutboxRefused + emission.refused
 			// audit will carry the full diagnosis. Skipping the
 			// extra row keeps the audit feed signal-clean.
-			if !RequiresEncryption(tier) && w.audit != nil {
+			if !required && w.audit != nil {
 				w.audit.FederationEmissionSkippedForPeer(ctx,
 					peerID.String(),
 					"recipient_key_unfetchable",
@@ -1621,8 +1840,12 @@ func (w *Worker) tryEncryptFor(
 		}
 	}
 
-	// Path decision is now a pure function over the probed state.
+	// Path decision is now a pure function over the probed state. A
+	// delivery that must be sealed has no plaintext path.
 	path := ChoosePathFor(tier, peerCan, keyAvailable)
+	if sealRequired && path == EmissionPlaintext {
+		path = EmissionRefused
+	}
 
 	// refuse marks + audits + signals the caller. Terminal: no
 	// POST, no retry. The status='refused' transition routes the
@@ -1654,7 +1877,7 @@ func (w *Worker) tryEncryptFor(
 	// plaintext to a peer we only chose because it could decrypt
 	// (#1525).
 	sealFailed := func() error {
-		if RequiresEncryption(tier) {
+		if required {
 			return refuse()
 		}
 		return nil

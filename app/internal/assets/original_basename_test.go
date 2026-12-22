@@ -61,7 +61,7 @@ func newBasenameRig(t *testing.T) *basenameRig {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	return &basenameRig{
 		pool:    pool,
-		storage: storage.NewHandler(svc, logger),
+		storage: storage.NewHandler(svc, logger, nil), // no by-hash reads here
 		assets:  assets.NewHandler(pool, svc, logger, nil, nil, nil),
 	}
 }

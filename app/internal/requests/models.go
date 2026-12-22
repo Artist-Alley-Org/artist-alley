@@ -514,6 +514,74 @@ type FeaturedItem struct {
 	BandID pgtype.UUID
 }
 
+// #73: local abuse reports by this instance's users about received posts and assets, for this instance's administrators only. Never sent to the peer. The target is the local received record by id (no content copied, no foreign key so the report outlives the record); the peer is derived from the record when reported. At most one open report per reporter and record. Removed with the reporter's account.
+type FederationAbuseReport struct {
+	ID               pgtype.UUID
+	ReporterUserRef  int64
+	TargetKind       string
+	TargetID         pgtype.UUID
+	PeerID           pgtype.UUID
+	Category         string
+	Note             *string
+	State            string
+	CreatedAt        pgtype.Timestamptz
+	DecidedAt        pgtype.Timestamptz
+	DecidedByUserRef *int64
+}
+
+// archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee's W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.
+type FederationAssetAnnotation struct {
+	ID               pgtype.UUID
+	PeerID           pgtype.UUID
+	ActorUri         string
+	ActivityUri      string
+	AssetID          pgtype.UUID
+	CanvasUri        string
+	AssetFileHash    string
+	AssetVersionID   pgtype.UUID
+	Published        pgtype.Timestamptz
+	PublishedSeconds int64
+	PublishedNanos   int32
+	Motivation       string
+	BodyValue        string
+	BodyLanguage     *string
+	SelectorValue    *string
+	RegionX          *int32
+	RegionY          *int32
+	RegionW          *int32
+	RegionH          *int32
+	Annotation       []byte
+	ReceivedAt       pgtype.Timestamptz
+}
+
+// archival-1 (#1578, spec v1 §17.5 aa:annotationChange): the append-only lifecycle ledger of received canvas annotations. One row per accepted revision or withdrawal (or a withdrawal received before its create), named by the bound peer, the verified original author and the create activity id, with the asset, canvas and media binding of that create, the signed published time and, for a revision, the whole new annotation as checked. The create stays immutable; a view shows the latest accepted revision, or nothing once withdrawn.
+type FederationAssetAnnotationChange struct {
+	ID                pgtype.UUID
+	PeerID            pgtype.UUID
+	ActorUri          string
+	CreateActivityUri string
+	ActivityUri       string
+	Revision          int64
+	Operation         string
+	AssetID           pgtype.UUID
+	CanvasUri         string
+	AssetFileHash     string
+	AssetVersionID    pgtype.UUID
+	Published         pgtype.Timestamptz
+	PublishedSeconds  int64
+	PublishedNanos    int32
+	Motivation        *string
+	BodyValue         *string
+	BodyLanguage      *string
+	SelectorValue     *string
+	RegionX           *int32
+	RegionY           *int32
+	RegionW           *int32
+	RegionH           *int32
+	Annotation        []byte
+	ReceivedAt        pgtype.Timestamptz
+}
+
 // What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset's withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.
 type FederationAssetAnnouncementClaim struct {
 	ActivityID    pgtype.UUID
@@ -544,6 +612,8 @@ type FederationConversationDelivery struct {
 	AudienceActivityUri string
 	ParentActivityUri   *string
 	CreatedAt           pgtype.Timestamptz
+	// conversation-1 sender (#1608): the one outbox row this route belongs to. NULL only for a route 00124 could not link to a row; the delivery worker then reads it by activity and peer, as before.
+	OutboxID pgtype.UUID
 }
 
 // conversation-1 sender (#1608, spec v1 §16.8): one outbox delivery (activity, peer) of a bootstrap aa:Share of a post or a revision of it, with its association (share, aa:Share id), post and author. carried_snapshot: the first attempt carried aa:post (fixed for the delivery). delivered_at: an acknowledged attempt carried it; unconfirmed_attempts: attempts that carried it whose storage is unknown. Deleting or unpublishing the post retracts it under exactly the associations that carried one.
@@ -706,6 +776,60 @@ type FederationInbox struct {
 	VerifiedSigningKey []byte
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8 Repeated id): a second authenticated claim of a stored conversation activity under one more exact grant, stored at receipt and applied by the dispatcher, owned by that delivery's receipt (00125), with its own verified envelope as received (plaintext, or sealed to the account its receipt names), dispatch outcome and bounded wait. The first claim stays the inbox row.
+type FederationInboxConversationClaim struct {
+	InboxID             pgtype.UUID
+	GrantActivityUri    string
+	EnvelopeJson        []byte
+	HttpSigKey          string
+	VerifiedKeyLifetime int64
+	VerifiedSigningKey  []byte
+	ReceivedAt          pgtype.Timestamptz
+	Status              string
+	RejectReason        *string
+	DispatchAttempts    int32
+	LastAttemptAt       pgtype.Timestamptz
+	LastError           string
+	ProcessedAt         pgtype.Timestamptz
+	WaitReason          *string
+	WaitingFor          *string
+	WaitNotBefore       pgtype.Timestamptz
+	WaitExpiresAt       pgtype.Timestamptz
+	UpdatedAt           pgtype.Timestamptz
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the authenticated logical identity of a stored sealed conversation comment (its logical digest and the grant of its first delivery), written once with the inbox row. It keeps no recipient and no content and outlives the account the first delivery was sealed to, so a claim of another named grant is compared with it.
+type FederationInboxConversationIdentity struct {
+	InboxID               pgtype.UUID
+	Kind                  string
+	LogicalDigest         string
+	FirstGrantActivityUri string
+	CreatedAt             pgtype.Timestamptz
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the authenticated receipt of a stored conversation activity under one exact grant (its aa:audience), with its logical digest and, for a sealed delivery, the local account it was opened for (NULL: plaintext), written once with the inbox row or with a secondary claim and read by the repeated-id comparison. No content is kept here.
+type FederationInboxConversationReceipt struct {
+	InboxID          pgtype.UUID
+	GrantActivityUri string
+	LogicalDigest    string
+	CreatedAt        pgtype.Timestamptz
+	RecipientUserRef *int64
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the derived facts of a sealed aa:Share of a post, revision or retraction of a post, opened and admitted at receipt: its logical digest, audience, the local account it was opened for and, for a share, its snapshot author and route. The inbox row keeps the sealed envelope as received; no content is kept here.
+type FederationInboxSealedPostEvidence struct {
+	InboxID             pgtype.UUID
+	Kind                string
+	LogicalDigest       string
+	AudienceActivityUri *string
+	RecipientUserRef    int64
+	ShareHasSnapshot    *bool
+	SnapshotAuthorUri   *string
+	ShareScope          *string
+	ShareTargetUserUri  *string
+	CreatedAt           pgtype.Timestamptz
+}
+
 // Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): 'asset' rows (send asset_id's current metadata to its peers, from peer_cursor on) and 'all' rows (add an 'asset' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.
 type FederationMetadataWork struct {
 	ID          pgtype.UUID
@@ -714,6 +838,38 @@ type FederationMetadataWork struct {
 	AssetCursor pgtype.UUID
 	PeerCursor  pgtype.UUID
 	CreatedAt   pgtype.Timestamptz
+}
+
+// archival-1 origin (#1577, spec v1 §17.4, ADR 0101): the obligation to send one aa:Provenance for one origin transfer event, inserted with the event; pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send: the live peer, share, asset and announcement are checked again.
+type FederationOriginProvenanceWork struct {
+	TransferEventID pgtype.UUID
+	State           string
+	Attempts        int32
+	NextAttemptAt   pgtype.Timestamptz
+	LastReason      *string
+	ActivityID      pgtype.UUID
+	Reason          *string
+	CreatedAt       pgtype.Timestamptz
+	DecidedAt       pgtype.Timestamptz
+}
+
+// archival-1 origin (#1577, spec v1 §17.4, ADR 0101): one immutable row per completed signed GET of the original file route, written after the whole body was copied: the asset (the row goes with it), snapshots of its owner, the peer and the share the CAS decision allowed (no foreign key: history, not a live permission), the signer, the validated hash and size, and the bytes written. This instance's own transfer record, not proof of receipt or fixity; nothing sends it yet.
+type FederationOriginTransferEvent struct {
+	ID                pgtype.UUID
+	EventType         string
+	AssetID           pgtype.UUID
+	OwnerUserRef      int64
+	PeerID            pgtype.UUID
+	ShareID           pgtype.UUID
+	SignerKeyID       string
+	RequesterActorUri *string
+	ByteClass         string
+	ObjectHash        string
+	SizeBytes         int64
+	BytesSent         int64
+	StartedAt         pgtype.Timestamptz
+	CompletedAt       pgtype.Timestamptz
+	RecordedAt        pgtype.Timestamptz
 }
 
 // Per-recipient outbound queue. Derived from activities ledger via the dispatcher (Phase 1.22.D-b). Idempotent on (activity_id, peer_id, target_user_url) so the dispatcher is re-runnable. Sender-side emission refusal for restricted/embargo content (until 1.22.I ships X25519) is enforced at the dispatcher; refused activities never get an outbox row, they emit federation.emission.skipped audit instead.
@@ -735,6 +891,8 @@ type FederationOutbox struct {
 	WasEncrypted  bool
 	Sensitivity   *string
 	RefusedReason *string
+	// conversation-1 sender (#1608, spec v1 §16.8): the exact share a conversation row is queued under, with its route (federation_conversation_deliveries.outbox_id). NULL for every other row, which keeps the one-row dedup per (activity, peer[, target_user_url]).
+	ConversationShareID pgtype.UUID
 }
 
 type FederationPeer struct {
@@ -757,6 +915,12 @@ type FederationPeer struct {
 	Capabilities []byte
 	// When the handshake completed with capability exchange. NULL means "never negotiated" (pre-1.22.I-d peer); peers in that state are surfaced via ListPeersMissingCapabilities for operator re-pairing. Distinct from `capabilities = '[]'` which means "we negotiated and got an empty intersection" — also legal.
 	CapabilitiesNegotiatedAt pgtype.Timestamptz
+	// An administrator's persistent block of this peer (#73), distinct from pause. A blocked peer is always disabled (federation_peers_blocked_disabled_check); while blocked it cannot be resumed, defederated, re-offered, accepted or renegotiated, and its inbound handshake is refused. Unblocking leaves the peer disabled until it is resumed.
+	Blocked bool
+	// An administrator's inbound social mute of this peer (#73): new or edited incoming post snapshots and revisions, comments and revisions, Likes and new or revised annotations are refused (peer_muted). Withdrawals, transport, handshakes, stored content and outward traffic are unaffected. Distinct from blocked and enabled.
+	InboundMuted bool
+	// An administrator's inbound content filters for this peer (#73), from a closed catalogue: post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions. Incoming material of a named kind is refused (content_filtered); withdrawals and stored content are unaffected.
+	InboundFilters []string
 }
 
 type FederationPeerSuggestion struct {
@@ -846,6 +1010,19 @@ type FederationReceivedAssetFile struct {
 	DisplayValidatedBy *string
 }
 
+// #1608: a local user's Like of a received asset, by the peer and the asset's URI on its origin (never a received record id), with the Like's activity id and recipient kept for its Undo. At most one not withdrawn per user, peer and asset. The user's own state only: never a count or the owner's ledger.
+type FederationReceivedAssetLike struct {
+	ID              pgtype.UUID
+	ActorUserRef    int64
+	PeerID          pgtype.UUID
+	OriginAssetUri  string
+	RecipientUri    string
+	LikeActivityUri string
+	LikedAt         pgtype.Timestamptz
+	WithdrawnAt     pgtype.Timestamptz
+	UndoActivityUri *string
+}
+
 // The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance's recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.
 type FederationReceivedAssetMetadatum struct {
 	RevisionID               pgtype.UUID
@@ -861,7 +1038,30 @@ type FederationReceivedAssetMetadatum struct {
 	ReceivedAt               pgtype.Timestamptz
 }
 
-// An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion or flag Update, ordered by the activity's signed published, then its URI. The flags shown are the greatest row's. Read by nothing that decides access.
+// archival-1 receiver (#1577, spec v1 §17.4, ADR 0101): a preservation event a peer sent about an asset received from it, kept as that peer's claim, associated with the exact received record and actor (and its bytes, with the file when unique), never copied into this instance's own fixity results, ledger or history, and granting no read. Immutable; one per (peer, activity) and per (peer, event id).
+type FederationReceivedAssetProvenance struct {
+	ID               pgtype.UUID
+	PeerID           pgtype.UUID
+	ActivityUri      string
+	ActorUri         string
+	Published        pgtype.Timestamptz
+	PublishedSeconds int64
+	PublishedNanos   int32
+	OriginAssetUri   string
+	ReceivedAssetID  pgtype.UUID
+	VersionUri       *string
+	ContentHash      *string
+	FilePosition     *int32
+	EventID          string
+	EventType        string
+	EventDateTime    pgtype.Timestamptz
+	Outcome          string
+	Event            []byte
+	GrantID          pgtype.UUID
+	ReceivedAt       pgtype.Timestamptz
+}
+
+// An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion, Create of an asset (#1574, §17.1) or flag Update, ordered by the activity's signed published, then its URI. activity_type is the type the activity was signed as. The flags shown are the greatest row's. Read by nothing that decides access.
 type FederationReceivedAssetRevision struct {
 	ID             pgtype.UUID
 	PeerID         pgtype.UUID
@@ -878,6 +1078,20 @@ type FederationReceivedAssetRevision struct {
 	ReceivedAt     pgtype.Timestamptz
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8): a received comment associated with the received post (one grant's record) it was applied under, with what that grant shows: the latest edit admitted under it and its retraction.
+type FederationReceivedCommentAssociation struct {
+	CommentID                pgtype.UUID
+	ReceivedPostID           pgtype.UUID
+	GrantActivityUri         string
+	Content                  string
+	RevisionPublishedSeconds *int64
+	RevisionPublishedNanos   *int32
+	RevisionActivityUri      *string
+	DeletedAt                pgtype.Timestamptz
+	DeletedActivityUri       *string
+	CreatedAt                pgtype.Timestamptz
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users' Likes of a received post (federation_received_post_likes) and from Likes of local objects.
 type FederationReceivedConversationLike struct {
 	ID               pgtype.UUID
@@ -892,6 +1106,16 @@ type FederationReceivedConversationLike struct {
 	UndoActivityUri  *string
 }
 
+// conversation-1 receiver (#1608, spec v1 §16.8): a received conversation Like associated with the received post (one grant's record) it was applied under, and that grant's Undo.
+type FederationReceivedConversationLikeAssociation struct {
+	LikeID           pgtype.UUID
+	ReceivedPostID   pgtype.UUID
+	GrantActivityUri string
+	UndoneAt         pgtype.Timestamptz
+	UndoActivityUri  *string
+	CreatedAt        pgtype.Timestamptz
+}
+
 // conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.
 type FederationReceivedConversationLikeTombstone struct {
 	PeerID              pgtype.UUID
@@ -900,6 +1124,13 @@ type FederationReceivedConversationLikeTombstone struct {
 	GrantActivityUri    string
 	UndoActivityUri     string
 	RecordedAt          pgtype.Timestamptz
+}
+
+// conversation-1 receiver (#1608, ADR 0108): a local user was considered for the in-app notice of one received conversation comment, recorded with the association that applied it (also when muted), so the notice is written at most once per logical comment and user. Identities only: no text, title, actor, origin or grant.
+type FederationReceivedConversationNotification struct {
+	CommentID pgtype.UUID
+	UserRef   int64
+	CreatedAt pgtype.Timestamptz
 }
 
 // conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.

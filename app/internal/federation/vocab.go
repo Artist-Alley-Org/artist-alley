@@ -16,6 +16,8 @@
 
 package federation
 
+import "errors"
+
 // ContextV1 is the exact string the envelope's `@context` field
 // MUST equal. Parser does string equality, not JSON-LD context
 // resolution.
@@ -620,6 +622,12 @@ const (
 	InboxStatusStaleRequest           InboxStatus = "stale_request"            // HTTP-Sig date out of window
 	InboxStatusReplay                 InboxStatus = "replay"                   // activity id already seen
 	InboxStatusError                  InboxStatus = "error"                    // internal error during processing
+
+	// #73: refusals of this receiver's own inbound policy for the sending
+	// peer, set by its administrator. Neither names the rule, the
+	// material or any value from it.
+	InboxStatusPeerMuted       InboxStatus = "peer_muted"       // the peer's incoming social material is muted here
+	InboxStatusContentFiltered InboxStatus = "content_filtered" // this kind of incoming material is filtered for the peer here
 )
 
 // KnownInboxStatuses is the closed catalogue (used by the
@@ -658,6 +666,8 @@ var KnownInboxStatuses = map[InboxStatus]struct{}{
 	InboxStatusArchivalInvalid:        {},
 	InboxStatusMetadataInvalid:        {},
 	InboxStatusFixityMismatch:         {},
+	InboxStatusPeerMuted:              {},
+	InboxStatusContentFiltered:        {},
 }
 
 // IsReject reports whether s is one of the rejection statuses (vs
@@ -671,6 +681,69 @@ func (s InboxStatus) IsReject() bool {
 	_, known := KnownInboxStatuses[s]
 	return known
 }
+
+// InboundFilter is one kind of incoming material an administrator can
+// filter for a peer (#73, federation_peers.inbound_filters). The catalogue
+// is closed; the database check (00141) holds the same values.
+type InboundFilter string
+
+const (
+	// InboundFilterPostSnapshots: a post's snapshot, on a bootstrap
+	// aa:Share or an Update of the post (a revision).
+	InboundFilterPostSnapshots InboundFilter = "post_snapshots"
+	// InboundFilterComments: a comment Create and a comment's edit.
+	InboundFilterComments InboundFilter = "comments"
+	// InboundFilterReactions: a Like.
+	InboundFilterReactions InboundFilter = "reactions"
+	// InboundFilterAnnotations: a new or revised aa:Annotation.
+	InboundFilterAnnotations InboundFilter = "annotations"
+	// InboundFilterAssetVersions: an archival asset version, an
+	// aa:AssetVersion or an origin's Create of its own asset.
+	InboundFilterAssetVersions InboundFilter = "asset_versions"
+	// InboundFilterMatureAssetVersions: only those asset versions whose
+	// verified aa:asset member declares mature true.
+	InboundFilterMatureAssetVersions InboundFilter = "mature_asset_versions"
+)
+
+// KnownInboundFilters is the closed catalogue, in its canonical order.
+var KnownInboundFilters = []InboundFilter{
+	InboundFilterPostSnapshots, InboundFilterComments, InboundFilterReactions,
+	InboundFilterAnnotations, InboundFilterAssetVersions, InboundFilterMatureAssetVersions,
+}
+
+// Valid reports whether f is in the closed catalogue.
+func (f InboundFilter) Valid() bool {
+	for _, k := range KnownInboundFilters {
+		if f == k {
+			return true
+		}
+	}
+	return false
+}
+
+// CanonicalInboundFilters validates in and returns its values once each,
+// in catalogue order. An unknown value is an error naming none of the
+// input.
+func CanonicalInboundFilters(in []string) ([]string, error) {
+	seen := make(map[InboundFilter]bool, len(in))
+	for _, v := range in {
+		f := InboundFilter(v)
+		if !f.Valid() {
+			return nil, ErrInboundFilterInvalid
+		}
+		seen[f] = true
+	}
+	out := make([]string, 0, len(seen))
+	for _, k := range KnownInboundFilters {
+		if seen[k] {
+			out = append(out, string(k))
+		}
+	}
+	return out, nil
+}
+
+// ErrInboundFilterInvalid: an inbound filter value outside the catalogue.
+var ErrInboundFilterInvalid = errors.New("federation: inbound filter not in the closed catalogue")
 
 // OutboxStatus is the typed result of an outbox-side dispatch
 // attempt. Maps to federation_outbox.status (Phase 1.22.D).

@@ -249,7 +249,7 @@ func (g *authzGate) commentsAndNotes(activityURI string) (rows, notes int) {
 	g.t.Helper()
 	rows = g.countOnA(`SELECT count(*) FROM comments WHERE activity_uri = $1`, activityURI)
 	notes = g.countOnA(`SELECT count(*) FROM notifications n JOIN comments c ON n.payload->>'comment_id' = c.id::text
-		WHERE n.verb = 'post.comment' AND c.activity_uri = $1`, activityURI)
+		WHERE n.verb = 'comment_on_my_post' AND c.activity_uri = $1`, activityURI)
 	return rows, notes
 }
 
@@ -540,7 +540,7 @@ func TestTwoStack_InboundAuthorization(t *testing.T) {
 		if n := g.countOnA(`SELECT count(*) FROM comments WHERE target_id = $1`, post); n != 1 {
 			t.Fatalf("%d comments on the post", n)
 		}
-		if n := g.countOnA(`SELECT count(*) FROM notifications WHERE verb = 'post.comment' AND target_id = $1`, post.String()); n != 1 {
+		if n := g.countOnA(`SELECT count(*) FROM notifications WHERE verb = 'comment_on_my_post' AND target_id = $1`, post.String()); n != 1 {
 			t.Fatalf("%d comment notifications on the post", n)
 		}
 	})

@@ -75,12 +75,14 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/featured"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/annotations"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/cas"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/moderationreports"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/p2p"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
@@ -210,7 +212,8 @@ type apiServer struct {
 	inboxDispatcher   *inbox.Dispatcher
 	outboxDispatcher  *outbox.Dispatcher
 	outboxDelivery    *outbox.Worker
-	metadataWork      *assetsend.MetadataWorkRunner // #1577: processes queued metadata work under Server.Run
+	metadataWork      *assetsend.MetadataWorkRunner   // #1577: processes queued metadata work under Server.Run
+	provenanceWork    *assetsend.ProvenanceWorkRunner // #1577: decides origin transfer provenance obligations under Server.Run
 	outboxAdmin       *outbox.AdminHandler
 	userKeysSweeper   *userkeys.Sweeper
 	keyHistorySweeper *remote.KeyHistorySweeper // #1581 stale-lifetime sweep (ADR 0105 proposed); inert unless the history switch is JSON true
@@ -316,6 +319,9 @@ type apiServer struct {
 	iiifPresHandler          *presentation.Handler
 	iiifContentSearchHandler *contentsearch.Handler
 	iiifRedirectHandler      *iiifredirect.Handler
+
+	// #73: local abuse reports of received material and the admin queue.
+	reports *moderationreports.Handler
 }
 
 func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, storageSvc *storage.Service, sessions *auth.SessionManager, limiter *auth.LoginLimiter, auditRec *audit.Recorder, sysCfg *sysconfig.Store, cacheReg *cache.Registry, jobSvc *jobs.Service, licState *licensing.State, storageBackend string) *apiServer {
@@ -324,7 +330,7 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		cacheReg:         cacheReg,
 		auth:             authHandlerWithPolicy(pool, logger, cfg, sessions, limiter, auditRec, cacheReg, sysCfg),
 		resourceType:     assettype.NewHandler(pool, logger),
-		storage:          storage.NewHandler(storageSvc, logger),
+		storage:          storage.NewHandler(storageSvc, logger, newStorageReadGate(pool)),
 		assets:           assets.NewHandler(pool, storageSvc, logger, jobSvc, cacheReg, sysCfg),
 		subtitles:        subtitles.NewHandler(pool, cacheReg, logger),
 		metadata:         metadataHandlerWithAudit(pool, logger, cacheReg, auditRec),
@@ -706,6 +712,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		Cache:      s.iiifManifestCache,
 		Counter:    s.iiifCounter,
 		Logger:     logger,
+		// #1578: the configured origin the annotation receiver names
+		// canvases on, so only the canonical canvas carries annotations.
+		CanonicalBase: sysconfigBaseURLFn(sysCfg),
 	}
 	s.iiifContentSearchHandler = &contentsearch.Handler{
 		Pool: pool,
@@ -1105,6 +1114,10 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	notifWriter := notifications.NewWriter(pool, logger, nil, nil, nil, cacheReg)
 	notifWriter.SetBlockChecker(socialBlockAdapter{h: s.social})
 	notifWriter.SetPrefsResolver(userprefsPrefsAdapter{h: s.userprefs})
+	// #1608: the received conversation notice is written inside the
+	// receiver's apply transaction, its preference read on that
+	// transaction's connection.
+	notifWriter.SetTxPrefsResolver(userprefs.ChannelsInTx)
 	s.notifications = notifications.NewHandler(pool, logger, notifWriter)
 	// Plumb the writer back into the social handler so its
 	// comment/like/follow paths can fire notifications. The adapter
@@ -1236,8 +1249,24 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// with the shared cache.Registry so federated replicas
 	// invalidate in lockstep on every peer mutation.
 	s.peers = peer.NewRegistry(pool, logger, cacheReg)
-	s.peers.SetEnabledChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.EnabledChange) {
-		auditRec.PeerEnabledChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.Previous, c.Current, c.Note)
+	// #73: one audit event per real control change, in its transaction:
+	// a block or unblock is federation.peer.blocked_changed, a pause or
+	// resume federation.peer.enabled_changed.
+	s.peers.SetControlChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.ControlChange) {
+		if c.BlockChanged() {
+			auditRec.PeerBlockedChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.InstanceURL,
+				audit.PeerControlState{Enabled: c.Previous.Enabled, Blocked: c.Previous.Blocked},
+				audit.PeerControlState{Enabled: c.Current.Enabled, Blocked: c.Current.Blocked},
+				c.RetiredOutbox, c.Note)
+			return
+		}
+		auditRec.PeerEnabledChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.Previous.Enabled, c.Current.Enabled, c.Note)
+	})
+	// #73: one audit event per real inbound policy change (mute or
+	// content filters), in its transaction.
+	s.peers.SetPolicyChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.PolicyChange) {
+		auditRec.PeerInboundPolicyChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.InstanceURL,
+			c.Previous.Muted, c.Current.Muted, c.Previous.Filters, c.Current.Filters, c.Note)
 	})
 	s.peersAdmin = peer.NewAdminHandler(s.peers)
 
@@ -1404,14 +1433,23 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// is unaffected. The remoteHandler reuses the same instance
 	// the upserter cached above so a key-write the inbox just
 	// stored is immediately visible to the decrypt walk.
-	s.inboxDispatcher.SetSenderEncKey(func(ctx context.Context, actorURI string) ([]byte, int32, error) {
+	senderEncKey := func(ctx context.Context, actorURI string) ([]byte, int32, error) {
 		k, err := remoteHandler.GetEncryptionKey(ctx, actorURI)
 		if err != nil {
 			return nil, 0, err
 		}
 		return k.Key[:], k.Version, nil
-	})
+	}
+	s.inboxDispatcher.SetSenderEncKey(senderEncKey)
 	s.inboxDispatcher.SetRecipientUserRef(recipientUserRefFor(pool))
+	// #1608: receipt opens a sealed conversation-1 post record with the
+	// same authenticated open and the same resolvers as dispatch. A sender
+	// key lookup error is temporary (the sender retries) unless the actor
+	// or its key is definitely missing or malformed.
+	s.inboxHandler.SetSealedPostOpener(recipientUserRefFor(pool), senderEncKey, func(err error) bool {
+		return !errors.Is(err, remote.ErrNoActor) && !errors.Is(err, remote.ErrNoEncryptionKey) &&
+			!errors.Is(err, remote.ErrEncryptionKeyMalformed)
+	}, pool, sysconfigBaseURLFn(sysCfg))
 	s.inboxDispatcher.SetAudit(auditRec)
 	// Phase 1.22.I-i — activates the I-h receiver-side
 	// encryption policy gate. The lookup resolves "asset" and
@@ -1600,8 +1638,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// with archival-1 and original-transfer-1, which no production peer
 	// has yet.
 	s.outboxDelivery.SetAssetVersionMember(assetsend.Source{Pool: pool}.Member)
-	// #1608 (proposed conversation-1, not advertised): aa:post on a post's
-	// aa:Share and aa:audience on a routed comment, built at send.
+	// #1608 (proposed conversation-1, advertised in this private review
+	// candidate only, not frozen): aa:post on a post's aa:Share and
+	// aa:audience on a routed comment, built at send.
 	s.outboxDelivery.SetConversationMembers(outbox.ConversationSource{Pool: pool, Sensitivity: outboxSensitivityLookup(pool)}.Members)
 	// #1575: an asset Delete's aa:tombstone, likewise, from its last sealed
 	// version, after the peer's announcement was delivered.
@@ -1621,6 +1660,23 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		Origin: baseURLFn,
 		Logger: logger,
 	}
+	// #1577: an aa:Provenance's aa:event, built at send from the origin's
+	// transfer event after every live check, for its one peer; and the
+	// local processor of the obligations the CAS route writes with each
+	// completed transfer. Both act only toward a peer with archival-1 and
+	// original-transfer-1, which no production peer has: the profiles are
+	// not advertised.
+	s.outboxDelivery.SetAssetProvenanceMember(assetsend.Source{Pool: pool}.ProvenanceMember)
+	// #1578: a holder's canvas annotation of a received asset is checked
+	// again before every delivery attempt (the record, its direct grant at
+	// annotate scope and its media as authorised); unwired, none is sent.
+	// It goes only to a peer with archival-1, which no production peer has.
+	s.outboxDelivery.SetCanvasAnnotationCheck(receivedassets.AnnotationSendCheck{Pool: pool}.Check)
+	s.provenanceWork = &assetsend.ProvenanceWorkRunner{
+		Work:   assetsend.ProvenanceWork{Pool: pool, Writer: s.activities},
+		Origin: baseURLFn,
+		Logger: logger,
+	}
 	actorKeys := remote.NewSigningKeyResolver(pool, signer, logger)
 	s.inboxHandler.SetActorKeyResolver(actorKeys)
 	// #1581 (ADR 0105 milestone 4, S4): a first-contact key list the
@@ -1637,6 +1693,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		Bytes:     storageSvc,
 		Audit:     auditRec,
 		Logger:    logger,
+		// #1577: a completed original GET is kept as this instance's
+		// transfer event (federation_origin_transfer_events).
+		Transfers: cas.OriginTransferEvents{DB: pool},
 	})
 	// #72 receiver, called by the #1574 asset worker below. Every fetch
 	// and reuse is authorised against the inbound grant record (#1571),
@@ -1657,9 +1716,9 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// received asset record (no transfer on the dispatcher), and the
 	// worker (started in Server.Run) imports pending records in the
 	// background, fetching as this instance. Reached only from a peer
-	// whose stored intersection holds archival-1 and original-transfer-1,
-	// neither of which is in peer.KnownCapabilities, so no production
-	// peer has them yet; a complete record is held, not shown.
+	// whose stored intersection holds archival-1 and original-transfer-1
+	// (both in peer.KnownCapabilities, so both instances must advertise
+	// them); a complete record is shown only through s.receivedAssets.
 	s.assetIngest = assetingest.NewWorker(assetingest.New(assetingest.Deps{
 		Pool:    pool,
 		Storage: storageSvc,
@@ -1676,6 +1735,13 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.inboxDispatcher.SetAssetWithdrawer(s.assetIngest)
 	// #1575: an origin's Update of its asset's mature and aiProvenance.
 	s.inboxDispatcher.SetAssetFlagUpdater(s.assetIngest)
+	// #1577: an origin's aa:Provenance, kept as that peer's claim about the
+	// exact received record (assetingest.Service.ApplyProvenance).
+	s.inboxDispatcher.SetAssetProvenanceReceiver(s.assetIngest)
+	// #1578: a peer grantee's annotation on a local asset's canvas, kept
+	// after the share, peer and asset checks. Applied only for a peer with
+	// archival-1, which is not advertised.
+	s.inboxDispatcher.SetAnnotationReceiver(annotations.Service{Pool: pool, Shares: s.sharesRegistry, Origin: baseURLFn})
 	// #1574 slice 3: a grant row recorded for a peer and asset wakes,
 	// exactly, the records of that peer and asset waiting for their grant
 	// (assetingest.WakeAwaiting in the grant's transaction), then the
@@ -1685,15 +1751,47 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// audience at /federation/received-assets (and the "Received" account
 	// page), never as a local asset; the original only under a grant that
 	// carries the original-file permission (receivedassets rule.go).
-	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg)}
-	// #1608 (proposed conversation-1, not advertised): received post
-	// snapshots and their conversation, each bound to its exact grant,
-	// read only under that live grant. A signed-in user's comment on one,
-	// and a Like of one or its withdrawal, is recorded by the activities
-	// writer and sent to the post's own peer.
+	// #1608: a signed-in user's Like of a received asset, and its
+	// withdrawal, is recorded by the activities writer and sent to the
+	// record's own peer.
+	s.receivedAssets = &receivedassets.Handler{Pool: pool, Storage: storageSvc, SiteBaseURL: sysconfigBaseURLFn(sysCfg),
+		Activities: s.activities,
+		// #1578: the annotation composer is offered only while this
+		// instance can seal (the master key is loaded) and the record's
+		// peer advertises end-to-end encryption (its stored capabilities,
+		// as the delivery forecast reads them). No remote key is fetched.
+		SealedTransport: atrest.Initialised,
+		PeerSealable: func(ctx context.Context, id uuid.UUID) bool {
+			if s.peers == nil {
+				return false
+			}
+			p, err := s.peers.ByID(ctx, id)
+			return err == nil && p.Enabled && p.Status == federation.PeerStatusConnected && p.Capabilities.SupportsE2E()
+		}}
+	// #1608 (proposed conversation-1, advertised in this private review
+	// candidate only, not frozen): received post snapshots and their
+	// conversation, each bound to its exact grant, read only under that
+	// live grant. A signed-in user's comment on one, and a Like of one or
+	// its withdrawal, is recorded by the activities writer and sent to the
+	// post's own peer.
 	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool},
 		Activities: s.activities, BaseURL: sysconfigBaseURLFn(sysCfg)}
-	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool})
+	// #73: local abuse reports of a received post or asset, decided under
+	// each record's own read rule in the transaction that records the
+	// report; never sent to the peer. The admin queue is system.admin only.
+	s.reports = &moderationreports.Handler{Service: &moderationreports.Service{Pool: pool,
+		AuthorizePost: func(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (uuid.UUID, bool, error) {
+			t, ok, err := receivedposts.Service{Pool: pool}.AuthorizeReport(ctx, tx, caller, id)
+			return t.PeerID, ok, err
+		},
+		AuthorizeAsset: func(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (uuid.UUID, bool, error) {
+			t, ok, err := receivedassets.AuthorizeReport(ctx, tx, caller, id)
+			return t.PeerID, ok, err
+		},
+		Audit: reportAudit{auditRec}}}
+	// #1608: the receiver writes the in-app notice of a conversation
+	// comment applied under a grant bound to one user (notifWriter).
+	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool, Notifier: notifWriter})
 	// Phase 1.22.I-e per-recipient encryption hooks. A delivery
 	// is encrypted when the peer negotiated E2E (e2e-encrypted +
 	// nacl-box + x25519, all in KnownCapabilities since I-f) and
@@ -2036,7 +2134,11 @@ func (a inboxPeerLookupAdapter) ByKeyID(ctx context.Context, keyID string) (inbo
 	base = strings.TrimSuffix(base, "/federation/instance")
 	base = strings.TrimSuffix(base, "/instance")
 
-	p, err := a.reg.ByInstanceURL(ctx, base)
+	// #73: the committed peer row, never this process's by-URL cache: the
+	// admission (and CAS serving) decision must honour a block, pause or
+	// key change another process committed, before its invalidation
+	// arrives here.
+	p, err := a.reg.CommittedByInstanceURL(ctx, base)
 	if err != nil {
 		return inbox.PeerInfo{}, inbox.ErrPeerNotFound
 	}
@@ -2050,6 +2152,9 @@ func (a inboxPeerLookupAdapter) ByKeyID(ctx context.Context, keyID string) (inbo
 		InstancePublicKey: pub,
 		Enabled:           p.Enabled,
 		Connected:         p.Status == federation.PeerStatusConnected,
+		Blocked:           p.Blocked,
+		InboundMuted:      p.InboundMuted,
+		InboundFilters:    p.InboundFilters,
 		Capabilities:      capabilityTokens(p.Capabilities),
 	}, nil
 }
@@ -2108,6 +2213,7 @@ func outboxDeliveryPeerLookup(reg *peer.Registry) outbox.PeerLookup {
 			InstanceURL: p.InstanceURL,
 			Enabled:     p.Enabled,
 			Connected:   p.Status == federation.PeerStatusConnected,
+			Blocked:     p.Blocked,
 		}, nil
 	}
 }
@@ -2224,11 +2330,14 @@ func newOutboxDispatcher(pool *pgxpool.Pool, cacheReg *cache.Registry, peers *pe
 	resolver := outbox.NewResolver(pool, cacheReg,
 		func(context.Context) bool { return atrest.Initialised() })
 	// #1611: a Like of another instance's object is sent only under a
-	// live grant received from its owner covering the liking user. nil
-	// grants (a caller without the record) refuses every such Like.
+	// live grant received from its owner covering the liking user at view
+	// scope; #1608: a comment bound to a received post's peer only under
+	// one covering the commenting user at comment scope; #1608: a received
+	// asset's Like only under a direct asset grant (directKind). nil grants
+	// (a caller without the record) refuses every such Like and comment.
 	if grants != nil {
-		resolver.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string) (bool, error) {
-			_, err := grants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI})
+		resolver.SetReceivedGrants(func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope, directKind federation.ShareObjectKind) (bool, error) {
+			_, err := grants.Allows(ctx, inboundgrants.Query{PeerID: peerID, ActorURI: actorURI, ObjectURI: objectURI, MinScope: minScope, DirectKind: directKind})
 			switch {
 			case err == nil:
 				return true, nil
@@ -2568,6 +2677,9 @@ func inboxDispatchPeerLookup(reg *peer.Registry) func(ctx context.Context, peerI
 			InstancePublicKey: pub,
 			Enabled:           p.Enabled,
 			Connected:         p.Status == federation.PeerStatusConnected,
+			Blocked:           p.Blocked,
+			InboundMuted:      p.InboundMuted,
+			InboundFilters:    p.InboundFilters,
 			Capabilities:      capabilityTokens(p.Capabilities),
 		}, nil
 	}
@@ -3599,12 +3711,144 @@ func (s *apiServer) UnlikeReceivedPost(ctx context.Context, req openapi.UnlikeRe
 	return s.receivedPosts.UnlikeReceivedPost(ctx, req)
 }
 
+func (s *apiServer) ListOwnReceivedPostLikes(ctx context.Context, req openapi.ListOwnReceivedPostLikesRequestObject) (openapi.ListOwnReceivedPostLikesResponseObject, error) {
+	return s.receivedPosts.ListOwnReceivedPostLikes(ctx, req)
+}
+
+func (s *apiServer) WithdrawOwnReceivedPostLike(ctx context.Context, req openapi.WithdrawOwnReceivedPostLikeRequestObject) (openapi.WithdrawOwnReceivedPostLikeResponseObject, error) {
+	return s.receivedPosts.WithdrawOwnReceivedPostLike(ctx, req)
+}
+
+func (s *apiServer) ListOwnReceivedPostComments(ctx context.Context, req openapi.ListOwnReceivedPostCommentsRequestObject) (openapi.ListOwnReceivedPostCommentsResponseObject, error) {
+	return s.receivedPosts.ListOwnReceivedPostComments(ctx, req)
+}
+
+func (s *apiServer) RetractOwnReceivedPostComment(ctx context.Context, req openapi.RetractOwnReceivedPostCommentRequestObject) (openapi.RetractOwnReceivedPostCommentResponseObject, error) {
+	return s.receivedPosts.RetractOwnReceivedPostComment(ctx, req)
+}
+
+func (s *apiServer) EditOwnReceivedPostComment(ctx context.Context, req openapi.EditOwnReceivedPostCommentRequestObject) (openapi.EditOwnReceivedPostCommentResponseObject, error) {
+	return s.receivedPosts.EditOwnReceivedPostComment(ctx, req)
+}
+
+func (s *apiServer) GetOwnReceivedPostComment(ctx context.Context, req openapi.GetOwnReceivedPostCommentRequestObject) (openapi.GetOwnReceivedPostCommentResponseObject, error) {
+	return s.receivedPosts.GetOwnReceivedPostComment(ctx, req)
+}
+
+// #73: local abuse reports (moderationreports): a reader's report of a
+// received post or asset, and the system.admin queue and its decisions.
+func (s *apiServer) ReportReceivedPost(ctx context.Context, req openapi.ReportReceivedPostRequestObject) (openapi.ReportReceivedPostResponseObject, error) {
+	return s.reports.ReportReceivedPost(ctx, req)
+}
+
+func (s *apiServer) ReportReceivedAsset(ctx context.Context, req openapi.ReportReceivedAssetRequestObject) (openapi.ReportReceivedAssetResponseObject, error) {
+	return s.reports.ReportReceivedAsset(ctx, req)
+}
+
+func (s *apiServer) ListFederationReports(ctx context.Context, req openapi.ListFederationReportsRequestObject) (openapi.ListFederationReportsResponseObject, error) {
+	return s.reports.ListFederationReports(ctx, req)
+}
+
+func (s *apiServer) DecideFederationReport(ctx context.Context, req openapi.DecideFederationReportRequestObject) (openapi.DecideFederationReportResponseObject, error) {
+	return s.reports.DecideFederationReport(ctx, req)
+}
+
+// reportAudit records the two report events through the production
+// Recorder in the transaction that made them (#73).
+type reportAudit struct{ rec *audit.Recorder }
+
+func (a reportAudit) Submitted(ctx context.Context, tx pgx.Tx, reporter int64, reportID, peerID uuid.UUID, kind moderationreports.TargetKind, category moderationreports.Category) {
+	if a.rec != nil {
+		a.rec.FederationReportSubmittedInTx(ctx, audit.New(tx), reporter, reportID.String(), peerID.String(), string(kind), string(category))
+	}
+}
+
+func (a reportAudit) Decided(ctx context.Context, tx pgx.Tx, actor int64, reportID, peerID uuid.UUID, previous, current moderationreports.State) {
+	if a.rec != nil {
+		a.rec.FederationReportDecidedInTx(ctx, audit.New(tx), actor, reportID.String(), peerID.String(), string(previous), string(current))
+	}
+}
+
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {
 	return s.receivedAssets.GetReceivedAsset(ctx, req)
 }
 
 func (s *apiServer) DownloadReceivedAssetOriginal(ctx context.Context, req openapi.DownloadReceivedAssetOriginalRequestObject) (openapi.DownloadReceivedAssetOriginalResponseObject, error) {
 	return s.receivedAssets.DownloadReceivedAssetOriginal(ctx, req)
+}
+
+// #1608: the caller's own Like of a received asset, its state and its
+// withdrawal (receivedassets like.go).
+func (s *apiServer) GetReceivedAssetLike(ctx context.Context, req openapi.GetReceivedAssetLikeRequestObject) (openapi.GetReceivedAssetLikeResponseObject, error) {
+	return s.receivedAssets.GetReceivedAssetLike(ctx, req)
+}
+
+func (s *apiServer) LikeReceivedAsset(ctx context.Context, req openapi.LikeReceivedAssetRequestObject) (openapi.LikeReceivedAssetResponseObject, error) {
+	return s.receivedAssets.LikeReceivedAsset(ctx, req)
+}
+
+func (s *apiServer) UnlikeReceivedAsset(ctx context.Context, req openapi.UnlikeReceivedAssetRequestObject) (openapi.UnlikeReceivedAssetResponseObject, error) {
+	return s.receivedAssets.UnlikeReceivedAsset(ctx, req)
+}
+
+// #1578: the caller's new canvas annotation of a received asset
+// (receivedassets annotation_http.go), sent to the asset's own studio.
+func (s *apiServer) CreateReceivedAssetAnnotation(ctx context.Context, req openapi.CreateReceivedAssetAnnotationRequestObject) (openapi.CreateReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.CreateReceivedAssetAnnotation(ctx, req)
+}
+
+// #1608: the caller's top-level comment on a received asset (receivedassets
+// comment.go).
+func (s *apiServer) CreateReceivedAssetComment(ctx context.Context, req openapi.CreateReceivedAssetCommentRequestObject) (openapi.CreateReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.CreateReceivedAssetComment(ctx, req)
+}
+
+// #1578: the caller's own annotations of received assets, one of them, its
+// revision and its withdrawal (receivedassets own_annotation_http.go).
+func (s *apiServer) ListOwnReceivedAssetAnnotations(ctx context.Context, req openapi.ListOwnReceivedAssetAnnotationsRequestObject) (openapi.ListOwnReceivedAssetAnnotationsResponseObject, error) {
+	return s.receivedAssets.ListOwnReceivedAssetAnnotations(ctx, req)
+}
+
+func (s *apiServer) GetOwnReceivedAssetAnnotation(ctx context.Context, req openapi.GetOwnReceivedAssetAnnotationRequestObject) (openapi.GetOwnReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.GetOwnReceivedAssetAnnotation(ctx, req)
+}
+
+func (s *apiServer) ReviseOwnReceivedAssetAnnotation(ctx context.Context, req openapi.ReviseOwnReceivedAssetAnnotationRequestObject) (openapi.ReviseOwnReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.ReviseOwnReceivedAssetAnnotation(ctx, req)
+}
+
+func (s *apiServer) WithdrawOwnReceivedAssetAnnotation(ctx context.Context, req openapi.WithdrawOwnReceivedAssetAnnotationRequestObject) (openapi.WithdrawOwnReceivedAssetAnnotationResponseObject, error) {
+	return s.receivedAssets.WithdrawOwnReceivedAssetAnnotation(ctx, req)
+}
+
+// #1608: the caller's own comments on received assets, and the retraction
+// of one (receivedassets own_comment.go).
+func (s *apiServer) ListOwnReceivedAssetComments(ctx context.Context, req openapi.ListOwnReceivedAssetCommentsRequestObject) (openapi.ListOwnReceivedAssetCommentsResponseObject, error) {
+	return s.receivedAssets.ListOwnReceivedAssetComments(ctx, req)
+}
+
+func (s *apiServer) RetractOwnReceivedAssetComment(ctx context.Context, req openapi.RetractOwnReceivedAssetCommentRequestObject) (openapi.RetractOwnReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.RetractOwnReceivedAssetComment(ctx, req)
+}
+
+// #1608: the caller's own Likes of received assets, and the withdrawal of
+// one by its Like record id (receivedassets own_like.go).
+func (s *apiServer) ListOwnReceivedAssetLikes(ctx context.Context, req openapi.ListOwnReceivedAssetLikesRequestObject) (openapi.ListOwnReceivedAssetLikesResponseObject, error) {
+	return s.receivedAssets.ListOwnReceivedAssetLikes(ctx, req)
+}
+
+func (s *apiServer) WithdrawOwnReceivedAssetLike(ctx context.Context, req openapi.WithdrawOwnReceivedAssetLikeRequestObject) (openapi.WithdrawOwnReceivedAssetLikeResponseObject, error) {
+	return s.receivedAssets.WithdrawOwnReceivedAssetLike(ctx, req)
+}
+
+// #1608: the caller's read and edit of their own comment on a received
+// asset (receivedassets own_comment_edit.go).
+func (s *apiServer) GetOwnReceivedAssetComment(ctx context.Context, req openapi.GetOwnReceivedAssetCommentRequestObject) (openapi.GetOwnReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.GetOwnReceivedAssetComment(ctx, req)
+}
+
+func (s *apiServer) EditOwnReceivedAssetComment(ctx context.Context, req openapi.EditOwnReceivedAssetCommentRequestObject) (openapi.EditOwnReceivedAssetCommentResponseObject, error) {
+	return s.receivedAssets.EditOwnReceivedAssetComment(ctx, req)
 }
 
 // #1575: a received version's IIIF manifest, under the viewing rule
@@ -4638,6 +4882,8 @@ func (s *apiServer) RequeueFederationOutbox(ctx context.Context, req openapi.Req
 			return openapi.RequeueFederationOutbox404JSONResponse{Error: "outbox row not found"}, nil
 		case errors.Is(err, outbox.ErrOutboxNotFailed):
 			return openapi.RequeueFederationOutbox409JSONResponse{Error: "row is not in status=failed; re-queue refused per idempotency guard"}, nil
+		case errors.Is(err, outbox.ErrOutboxPeerBlocked):
+			return openapi.RequeueFederationOutbox409JSONResponse{Error: "the row's peer is blocked; unblock and resume it, then re-queue"}, nil
 		}
 		return nil, err
 	}
@@ -6072,8 +6318,11 @@ type iiifPairAdapter struct {
 	loader *presentation.Loader
 }
 
-func (a iiifPairAdapter) LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, isAnonymous bool) ([]contentsearch.Pair, error) {
-	pairs, err := a.loader.LoadMetadataPairs(ctx, assetID, isAnonymous)
+func (a iiifPairAdapter) LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, caller visibility.Caller) ([]contentsearch.Pair, error) {
+	pairs, err := a.loader.LoadMetadataPairs(ctx, assetID, caller)
+	if errors.Is(err, presentation.ErrNotFound) {
+		return nil, contentsearch.ErrAssetNotFound
+	}
 	if err != nil {
 		return nil, err
 	}

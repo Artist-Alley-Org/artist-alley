@@ -62,7 +62,7 @@ func newReceiptRig(t *testing.T) *receiptRig {
 	}
 	svc := storage.NewService(backend, pool)
 	svc.TempDir = t.TempDir()
-	h := storage.NewHandler(svc, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := storage.NewHandler(svc, slog.New(slog.NewTextHandler(io.Discard, nil)), nil) // uploads only
 	router := chi.NewRouter()
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

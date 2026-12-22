@@ -4,9 +4,11 @@
 // #1581 (ADR 0105, proposed), capture only: migrations 00112 and 00113 add
 // the verified actor key pair to federation_inbox and validate its shape
 // check in a separate step. Pinned against real, fresh databases, using
-// the exact text of today's inbox insert from federation/inbox/queries.sql
-// and, for an older binary, the same insert without the two capture
-// columns:
+// the two historical inbox inserts these migrations were written for:
+// the one #1581's capture commit introduced (9ab3d7f7,
+// federation/inbox/queries.sql InsertInbox) and, for an older binary,
+// the one it replaced (its parent c0ab8576). Both are fixed text, so a
+// later change to the live statement cannot change these fixtures:
 //
 //   - 00112 on a populated table: both columns nullable with no default,
 //     every existing row kept byte for byte with a NULL pair, and the
@@ -46,41 +48,59 @@ const (
 	inboxCaptureAddVersion      = 112 // 00112_federation_inbox_verified_actor_key
 	inboxCaptureValidateVersion = 113 // 00113_validate_federation_inbox_verified_actor_key
 	inboxCaptureCheck           = "federation_inbox_verified_actor_key_check"
-	// insertBefore00112 names the older binary's inbox insert in the
-	// inboxCaptureQueries map.
-	insertBefore00112 = "InsertInbox before 00112"
 )
 
-// inboxCaptureQueries returns today's InsertInbox, verbatim, and the
-// insert an older binary issues: the same text without the two capture
-// columns, their parameters and their RETURNING columns.
-func inboxCaptureQueries(t *testing.T) map[string]string {
-	t.Helper()
-	out := sqlcQueries(t, "../federation/inbox/queries.sql", "InsertInbox")
-	old := out["InsertInbox"]
-	for _, r := range [][2]string{
-		{"    http_sig_key,\n    verified_key_lifetime,\n    verified_signing_key\n)", "    http_sig_key\n)"},
-		{"($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", "($1, $2, $3, $4, $5, $6, $7, $8)"},
-		{"decrypted_with_key_version,\n          verified_key_lifetime, verified_signing_key;", "decrypted_with_key_version;"},
-	} {
-		if strings.Count(old, r[0]) != 1 {
-			t.Fatalf("InsertInbox no longer contains %q once", r[0])
-		}
-		old = strings.Replace(old, r[0], r[1], 1)
-	}
-	out[insertBefore00112] = old
-	return out
-}
+// insertInboxBefore00112 is the older binary's inbox insert: InsertInbox
+// as federation/inbox/queries.sql held it at c0ab8576, the parent of the
+// capture commit, without its comment lines.
+const insertInboxBefore00112 = `INSERT INTO federation_inbox (
+    activity_uri,
+    peer_id,
+    actor_uri,
+    activity_type,
+    object_kind,
+    object_id,
+    envelope_json,
+    http_sig_key
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, activity_uri, peer_id, actor_uri, activity_type,
+          object_kind, object_id, envelope_json, http_sig_key,
+          received_at, status, reject_reason, dispatch_attempts,
+          last_attempt_at, last_error, processed_at,
+          correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version;`
+
+// insertInboxCapture is the capture binary's inbox insert: InsertInbox as
+// the capture commit 9ab3d7f7 wrote it, without its comment lines, with
+// the verified actor key pair as $9 and $10.
+const insertInboxCapture = `INSERT INTO federation_inbox (
+    activity_uri,
+    peer_id,
+    actor_uri,
+    activity_type,
+    object_kind,
+    object_id,
+    envelope_json,
+    http_sig_key,
+    verified_key_lifetime,
+    verified_signing_key
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, activity_uri, peer_id, actor_uri, activity_type,
+          object_kind, object_id, envelope_json, http_sig_key,
+          received_at, status, reject_reason, dispatch_attempts,
+          last_attempt_at, last_error, processed_at,
+          correlation_activity_id, created_at, updated_at, was_encrypted, decrypted_with_key_version,
+          verified_key_lifetime, verified_signing_key;`
 
 type inboxCaptureFixture struct {
 	*keyLifetimeFixture
-	iq   map[string]string
 	peer string
 }
 
 func newInboxCaptureFixture(t *testing.T, sqlDB *sql.DB) *inboxCaptureFixture {
 	f := newKeyLifetimeFixture(t, sqlDB)
-	return &inboxCaptureFixture{keyLifetimeFixture: f, iq: inboxCaptureQueries(t), peer: f.peer()}
+	return &inboxCaptureFixture{keyLifetimeFixture: f, peer: f.peer()}
 }
 
 // oldArgs are the eight parameters both inserts share.
@@ -90,13 +110,13 @@ func (f *inboxCaptureFixture) oldArgs(uri string) []any {
 
 // insertOld runs the older binary's insert.
 func (f *inboxCaptureFixture) insertOld(q queryer, uri string) error {
-	_, err := q.ExecContext(f.ctx, f.iq[insertBefore00112], f.oldArgs(uri)...)
+	_, err := q.ExecContext(f.ctx, insertInboxBefore00112, f.oldArgs(uri)...)
 	return err
 }
 
-// insert runs today's insert with the given capture pair.
+// insert runs the capture binary's insert with the given capture pair.
 func (f *inboxCaptureFixture) insert(q queryer, uri string, lifetime, key any) error {
-	_, err := q.ExecContext(f.ctx, f.iq["InsertInbox"], append(f.oldArgs(uri), lifetime, key)...)
+	_, err := q.ExecContext(f.ctx, insertInboxCapture, append(f.oldArgs(uri), lifetime, key)...)
 	return err
 }
 
@@ -237,10 +257,10 @@ func TestMigration00112_InboxVerifiedActorKey_PhasedUpgradeAndRollback(t *testin
 		t.Fatalf("older binary's insert: %v", err)
 	}
 	if err := f.insert(sqlDB, "https://m112.example/none", nil, nil); err != nil {
-		t.Fatalf("today's insert, no capture: %v", err)
+		t.Fatalf("capture insert, no capture: %v", err)
 	}
 	if err := f.insert(sqlDB, "https://m112.example/full", int64(41), key); err != nil {
-		t.Fatalf("today's insert, complete pair: %v", err)
+		t.Fatalf("capture insert, complete pair: %v", err)
 	}
 	for _, c := range []struct {
 		name     string

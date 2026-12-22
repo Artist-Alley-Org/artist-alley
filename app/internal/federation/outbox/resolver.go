@@ -210,6 +210,17 @@ type Input struct {
 	TargetPeerID   uuid.UUID
 	RecipientActor string
 
+	// TargetObjectKind is the kind of a comment Create's or a comment
+	// Update's target on its origin when its emitter named one (#1608:
+	// "asset" for a comment on a received asset and its author's edit,
+	// emit.TargetObjectKindKey); "" for every other activity, a comment on
+	// a post and its edit included. A comment on a received asset, and its
+	// edit, goes only to its bound peer (TargetPeerID), under a direct
+	// asset grant of the target at comment scope, to a canonical actor of
+	// that peer's origin (boundCommentPeer), an edit only where its Create
+	// went (boundCommentEditRecipients); any other value refuses it.
+	TargetObjectKind string
+
 	// ObjectURI is the activity's own object URI: for a revision or a
 	// retraction of a post (#1608), the post on this instance.
 	ObjectURI string
@@ -232,6 +243,13 @@ type Input struct {
 	// follow-up goes exactly where that activity went.
 	PriorActivityURI string
 	PriorType        string
+
+	// AnnotationChange is the aa:annotationChange a canvas annotation's
+	// local record holds (#1578, federation.LocalAnnotationChange): a
+	// revision or a withdrawal of the author's own earlier annotation,
+	// addressed only where its create went. Nil for a create and for every
+	// other activity.
+	AnnotationChange *federation.ArchivalAnnotationChange
 
 	// Tx, when set, is what an Undo's recipients are read through: the
 	// dispatcher's batch transaction, so an Undo sees the delivery rows
@@ -304,8 +322,9 @@ type Resolver struct {
 	emissionSkippedForPeer EmissionSkippedForPeerHook
 
 	// receivedGrant answers whether a live grant this instance received
-	// from peerID covers actorURI's use of objectURI at view scope
-	// (#1611). nil refuses every Like of another instance's object.
+	// from peerID covers actorURI's use of objectURI at a scope: view for
+	// a Like (#1611), comment for a comment bound to a received post's
+	// peer (#1608). nil refuses every such Like and bound comment.
 	receivedGrant ReceivedGrantLookup
 
 	// conversationSensitivity is the commented post's tier for the
@@ -320,14 +339,18 @@ type Querier interface {
 }
 
 // ReceivedGrantLookup reports whether this instance holds, from peerID,
-// a live grant covering actorURI (a local user) on objectURI at view
-// scope or above. A refusal is (false, nil); an error is a lookup
-// failure, which never authorises. Boot wires it to
-// inboundgrants.Store.Allows.
-type ReceivedGrantLookup func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string) (bool, error)
+// a live grant covering actorURI (a local user) on objectURI at minScope
+// or above: a peer-wide grant, or one bound to that user. directKind, when
+// set, admits only a grant of exactly that kind naming objectURI itself
+// (#1608: a received asset's Like); "" keeps the lookup as it was. A
+// refusal is (false, nil); an error is a lookup failure, which never
+// authorises. Boot wires it to inboundgrants.Store.Allows with minScope
+// as the query's MinScope and directKind as its DirectKind.
+type ReceivedGrantLookup func(ctx context.Context, peerID uuid.UUID, actorURI, objectURI string, minScope federation.ShareScope, directKind federation.ShareObjectKind) (bool, error)
 
 // SetReceivedGrants installs the received-grant check for Likes of
-// another instance's objects (#1611).
+// another instance's objects (#1611, view scope) and for comments bound
+// to a received post's peer (#1608, comment scope).
 func (r *Resolver) SetReceivedGrants(f ReceivedGrantLookup) { r.receivedGrant = f }
 
 const (
@@ -428,6 +451,14 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	if isShareVerb(in.Verb) {
 		return r.shareRecipient(ctx, in)
 	}
+	// A holder's canvas annotation of a received asset (#1578) goes to the
+	// one peer and actor its emitter bound, under a live direct grant at
+	// annotate scope, never by a visibility tier. It has no local tier
+	// (unresolved), so it is queued only when this instance can encrypt
+	// (the refusal above) and is sealed to its recipient or not sent.
+	if in.Verb == string(federation.ActivityAAAnnotation) {
+		return r.canvasAnnotationRecipient(ctx, in)
+	}
 	// An aa:AssetVersion (#1574) rides on one original-file share and
 	// goes to that share's peer only, like the share itself.
 	if in.Verb == string(federation.ActivityAAAssetVersion) {
@@ -438,6 +469,12 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	// aa:AssetVersion, under the same live checks.
 	if in.Verb == string(federation.ActivityUpdate) && in.TargetKind == "asset" {
 		return r.assetVersionRecipient(ctx, in)
+	}
+	// An aa:Provenance of an origin transfer (#1577) goes to the one peer
+	// the bytes went to, named by its emitter, through the share they were
+	// allowed under, never to any other audience.
+	if in.Verb == string(federation.ActivityAAProvenance) {
+		return r.assetProvenanceRecipient(ctx, in)
 	}
 	// An asset's withdrawal (#1575) goes to the one peer it was announced
 	// to, named by its emitter.
@@ -461,6 +498,15 @@ func (r *Resolver) Resolve(ctx context.Context, in Input) (Result, error) {
 	// no other instance to go to.
 	if in.Verb == string(federation.ActivityLike) {
 		return r.likeRecipient(ctx, in)
+	}
+	// An edit of a comment bound to a peer (#1608, a comment on a received
+	// post or asset) is rechecked against that peer and its received
+	// comment grant before it goes where its Create went, on that peer
+	// only. An edit naming a target kind is always bound: without its peer
+	// boundCommentPeer refuses it, never the unchecked follow-up path.
+	if in.Verb == string(federation.ActivityUpdate) && in.TargetKind == "comment" &&
+		(in.TargetPeerID != (uuid.UUID{}) || in.TargetObjectKind != "") {
+		return r.boundCommentEditRecipients(ctx, in)
 	}
 	// A follow-up (an Undo of a Like, a Delete or an Update of a comment)
 	// goes where the activity it refers to went (#1572), never by a
@@ -635,6 +681,58 @@ func (r *Resolver) assetVersionRecipient(ctx context.Context, in Input) (Result,
 	return Result{Recipients: []Recipient{{PeerID: id, EncryptionTier: encryption}}}, nil
 }
 
+// assetProvenanceRecipient addresses an aa:Provenance (#1577) to the one
+// peer its emitter named (TargetPeerID, the peer the transfer went to),
+// read live through the share it names: that share is still an
+// unrevoked, unexpired, peer-wide original-file grant of exactly this asset
+// TO THAT PEER, the asset public or team, the peer enabled and connected,
+// with archival-1 and original-transfer-1 (profile_not_negotiated
+// otherwise, audited per peer). Anything else has no recipient: a share of
+// another peer, or a peer or share recreated since, never stands in. The
+// delivery worker checks everything again (assetsend.Source.
+// ProvenanceMember).
+func (r *Resolver) assetProvenanceRecipient(ctx context.Context, in Input) (Result, error) {
+	if in.ShareID == (uuid.UUID{}) || in.TargetPeerID == (uuid.UUID{}) || in.TargetKind != "asset" {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if in.Sensitivity != SensitivityPublic && in.Sensitivity != SensitivityTeam {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	var (
+		encryption string
+		grants     bool
+		usable     bool
+		profiles   bool
+	)
+	err := r.pool.QueryRow(ctx, `
+		SELECT p.encryption_policy,
+		       (s.object_kind = 'asset' AND s.object_id = $3 AND s.allow_original AND s.target_user_url IS NULL
+		        AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())),
+		       (p.enabled AND p.status = 'connected'),
+		       (p.capabilities ? $4 AND p.capabilities ? $5)
+		  FROM federation_shares s
+		  JOIN federation_peers p ON p.id = s.peer_id
+		 WHERE s.id = $1 AND s.peer_id = $2
+	`, in.ShareID, in.TargetPeerID, in.TargetID, federation.ProfileArchival1, federation.ProfileOriginalTransfer1).
+		Scan(&encryption, &grants, &usable, &profiles)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Result{Skipped: SkippedShareNotFound}, nil
+	}
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve asset provenance recipient: %w", err)
+	}
+	if !grants || !usable {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	if !profiles {
+		if r.emissionSkippedForPeer != nil {
+			r.emissionSkippedForPeer(ctx, in.TargetPeerID, SkippedProfileNotNegotiated, in.Verb)
+		}
+		return Result{Skipped: SkippedProfileNotNegotiated}, nil
+	}
+	return Result{Recipients: []Recipient{{PeerID: in.TargetPeerID, EncryptionTier: encryption}}}, nil
+}
+
 // assetWithdrawalRecipient addresses an asset's withdrawal (#1575) to the
 // one peer its emitter named (TargetPeerID: a peer the asset was announced
 // to), read live: enabled and connected, with both archival-1 and
@@ -684,27 +782,30 @@ func (r *Resolver) assetWithdrawalRecipient(ctx context.Context, in Input) (Resu
 // A comment whose emitter named its peer (target_peer_id: a comment on a
 // received post is bound to the peer that sent the post, #1608) goes to
 // exactly that peer, and only while it is enabled, connected and the
-// target's origin. Otherwise it goes to nobody: a named peer that is
+// target's origin, and while a live grant received from that peer still
+// covers the commenting actor on the target at comment scope (a
+// peer-wide grant, or one bound to that actor): the grant
+// CreateReceivedPostComment authorised can end between the comment's
+// acceptance and this resolution, and then nothing is queued
+// (no_received_grant). Otherwise it goes to nobody: a named peer that is
 // missing, unusable or of another origin never falls back to the origin
 // match below, so another peer of the same origin is never sent it.
+//
+// A comment on a received asset (TargetObjectKind "asset", #1608) is only
+// ever bound: without its peer it goes to nobody, never to the origin
+// match.
 func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, error) {
 	target := federation.OriginOf(in.TargetURI)
 	if target == "" {
 		return Result{Skipped: SkippedRecipientSetEmpty}, nil
 	}
+	if in.TargetObjectKind != "" && in.TargetPeerID == (uuid.UUID{}) {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
 	if in.TargetPeerID != (uuid.UUID{}) {
-		var instanceURL, enc string
-		var usable bool
-		err := r.pool.QueryRow(ctx, `SELECT instance_url, encryption_policy, (enabled AND status = 'connected')
-			FROM federation_peers WHERE id = $1`, in.TargetPeerID).Scan(&instanceURL, &enc, &usable)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return Result{Skipped: SkippedRecipientSetEmpty}, nil
-		}
-		if err != nil {
-			return Result{}, fmt.Errorf("resolve comment recipient: %w", err)
-		}
-		if !usable || federation.OriginOf(instanceURL) != target {
-			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		enc, skipped, err := r.boundCommentPeer(ctx, in)
+		if err != nil || skipped != "" {
+			return Result{Skipped: skipped}, err
 		}
 		rec := Recipient{PeerID: in.TargetPeerID, EncryptionTier: enc}
 		if federation.OriginOf(in.RecipientActor) == target {
@@ -748,6 +849,108 @@ func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, erro
 	return Result{Recipients: out}, nil
 }
 
+// boundCommentPeer is the guard of a comment bound by its emitter to a
+// peer (target_peer_id, a comment on a received post, #1608): that peer is
+// enabled, connected and the origin of the target (in.TargetURI), and a live
+// grant received from it still covers the commenting actor (in.AuthorURI) on
+// the target at comment scope (a peer-wide grant, or one bound to that
+// actor). It answers the peer's encryption policy, or why nothing may be
+// sent: recipient_set_empty for a missing, unusable or other-origin peer,
+// no_received_grant without such a grant. It is read when the activity is
+// resolved, so a grant or peer lost after the activity was accepted is
+// seen, and nothing is queued.
+//
+// A comment on a received asset (in.TargetObjectKind "asset", #1608) is
+// held to the rules its recording applied (receivedassets.AuthorizeComment):
+// the grant must be a direct asset grant of exactly the target (no
+// collection membership, no grant of another kind with the same URI), and
+// its recipient (in.RecipientActor, the record's verified announcing actor)
+// a canonical actor of the peer's origin, as federation.LocalUsername reads
+// one (receivedassets.RecipientOK); otherwise recipient_set_empty. Any
+// other non-empty kind is refused the same way.
+func (r *Resolver) boundCommentPeer(ctx context.Context, in Input) (enc string, skipped SkippedReason, err error) {
+	target := federation.OriginOf(in.TargetURI)
+	if target == "" {
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	var instanceURL string
+	var usable bool
+	err = r.pool.QueryRow(ctx, `SELECT instance_url, encryption_policy, (enabled AND status = 'connected')
+		FROM federation_peers WHERE id = $1`, in.TargetPeerID).Scan(&instanceURL, &enc, &usable)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("resolve comment recipient: %w", err)
+	}
+	if !usable || federation.OriginOf(instanceURL) != target {
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	var directKind federation.ShareObjectKind
+	switch in.TargetObjectKind {
+	case "":
+	case string(federation.ShareObjectKindAsset):
+		if _, ok := federation.LocalUsername(in.RecipientActor, target); !ok {
+			return "", SkippedRecipientSetEmpty, nil
+		}
+		directKind = federation.ShareObjectKindAsset
+	default:
+		return "", SkippedRecipientSetEmpty, nil
+	}
+	if r.receivedGrant == nil {
+		return "", SkippedNoReceivedGrant, nil
+	}
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeComment, directKind)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve comment recipient: received grant: %w", err)
+	}
+	if !ok {
+		return "", SkippedNoReceivedGrant, nil
+	}
+	return enc, "", nil
+}
+
+// boundCommentEditRecipients addresses an edit (an Update) of a comment its
+// emitter bound to a peer (#1608: the edit of a comment on a received post
+// carries its Create's target_peer_id and target_uri; the edit of a comment
+// on a received asset also its target_object_kind, so boundCommentPeer holds
+// it to a direct asset grant at comment scope and a canonical recipient, as
+// it held the Create). An edit adds content,
+// so, like the Create, it first passes boundCommentPeer when it is resolved:
+// a grant that ended or a peer lost after the edit was accepted queues
+// nothing. Then it goes where its Create went (priorRecipients: the
+// Create's own delivery rows, each with its target user and tier) and only
+// on that bound peer: never to another peer, and never to anyone the Create
+// was not queued for. The edit of a comment on a received asset (a target
+// kind named) goes only to the Create's row on that peer addressed to
+// exactly its recorded canonical recipient (in.RecipientActor): the asset
+// Create is queued to that one actor, so a row to another actor of the peer
+// or a row with no target user is never followed. The edit of a comment on
+// a received post keeps every row of its Create on the bound peer.
+func (r *Resolver) boundCommentEditRecipients(ctx context.Context, in Input) (Result, error) {
+	if _, skipped, err := r.boundCommentPeer(ctx, in); err != nil || skipped != "" {
+		return Result{Skipped: skipped}, err
+	}
+	res, err := r.priorRecipients(ctx, in)
+	if err != nil || res.Skipped != "" {
+		return res, err
+	}
+	var out []Recipient
+	for _, rec := range res.Recipients {
+		if rec.PeerID != in.TargetPeerID {
+			continue
+		}
+		if in.TargetObjectKind != "" && (in.RecipientActor == "" || rec.TargetUserURL != in.RecipientActor) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	if len(out) == 0 {
+		return Result{Skipped: SkippedRecipientSetEmpty}, nil
+	}
+	return Result{Recipients: out}, nil
+}
+
 // likeRecipient addresses a Like of another instance's object (#1611,
 // spec v1 §7.5.6) to exactly the peer its emitter named as the owner,
 // and only when all of these hold, checked before anything is queued:
@@ -766,6 +969,16 @@ func (r *Resolver) commentRecipient(ctx context.Context, in Input) (Result, erro
 // The owner re-authorises the Like against its own shares on receipt
 // (#1570); this check keeps a Like from being sent where no grant says
 // the object was shared, so nothing about a private object leaves.
+//
+// A Like of a received asset (#1608: object kind asset) is held to the
+// received-asset read rule: the grant must be a direct asset grant of that
+// URI (no collection membership, no grant of another kind with the same
+// URI), and its recipient, the `to` its emitter took from the record's
+// verified announcing actor, must be a canonical actor of that peer's
+// origin as federation.LocalUsername reads one, the same rule the
+// receiver applied when it recorded the Like (receivedassets.RecipientOK).
+// Without one it is not sent at all, never to the peer as a whole. Every
+// other Like is decided as before.
 func (r *Resolver) likeRecipient(ctx context.Context, in Input) (Result, error) {
 	origin := federation.OriginOf(in.TargetURI)
 	if origin == "" || in.TargetPeerID == (uuid.UUID{}) {
@@ -784,7 +997,17 @@ func (r *Resolver) likeRecipient(ctx context.Context, in Input) (Result, error) 
 	if !usable || federation.OriginOf(instanceURL) != origin || r.receivedGrant == nil {
 		return Result{Skipped: SkippedNoReceivedGrant}, nil
 	}
-	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI)
+	asset := in.TargetKind == string(federation.ShareObjectKindAsset)
+	if asset {
+		if _, ok := federation.LocalUsername(in.RecipientActor, origin); !ok {
+			return Result{Skipped: SkippedRecipientSetEmpty}, nil
+		}
+	}
+	var directKind federation.ShareObjectKind
+	if asset {
+		directKind = federation.ShareObjectKindAsset
+	}
+	ok, err := r.receivedGrant(ctx, in.TargetPeerID, in.AuthorURI, in.TargetURI, federation.ShareScopeView, directKind)
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve like recipient: received grant: %w", err)
 	}

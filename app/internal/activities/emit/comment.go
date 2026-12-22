@@ -35,7 +35,33 @@ type CommentRef struct {
 	// activity id of a comment that was itself federated. Empty for a
 	// reply means the local parent comment (ParentID on this instance).
 	ParentURI string
+
+	// ReceivedAssetID, when set, makes this a top-level comment on a
+	// received asset (#1608): the local received record (the commented
+	// asset is TargetURI, on its origin, and PostAuthorURI is the record's
+	// verified announcing actor). Its payload names that record
+	// (ReceivedAssetIDKey) and the asset kind (TargetObjectKindKey) in
+	// place of target_post_id and target_post_title, so the post-only
+	// lists of a user's own comments never select it; it has no local
+	// inReplyTo and no parent, and fires no notification (the asset's
+	// owner is on another instance). PostID, PostTitle, PostAuthorRef and
+	// the parent fields are ignored.
+	ReceivedAssetID string
 }
+
+// The local payload keys of a comment on a received asset (#1608). They
+// are routing and record metadata only: federation.WireMembers never
+// projects them onto the wire, so a receiver sees an ordinary v1 comment
+// Create of the asset's URI.
+const (
+	// ReceivedAssetIDKey names the local received asset record.
+	ReceivedAssetIDKey = "target_received_asset_id"
+	// TargetObjectKindKey names the kind of the commented object on its
+	// origin, "asset"; the outbox reads it to hold the comment to the
+	// received-asset rules (a direct asset grant at comment scope, a
+	// canonical recipient). A comment on a post has none.
+	TargetObjectKindKey = "target_object_kind"
+)
 
 // Excerpt returns the first 120 chars of the comment body,
 // suitable for the inbox-card render. Centralised here so the
@@ -61,6 +87,9 @@ func (c CommentRef) Excerpt() string {
 //     from the post author — the writer's notifier guards on
 //     actor != recipient but doesn't dedup across notifications).
 func CreateComment(actor ActorContext, comment CommentRef) Emission {
+	if comment.ReceivedAssetID != "" {
+		return createReceivedAssetComment(actor, comment)
+	}
 	actorRef := actor.UserRef
 	commentObjectURI := actor.ObjectURI(activities.ObjectKindComment, comment.ID)
 	postObjectURI := actor.ObjectURI(activities.ObjectKindPost, comment.PostID)
@@ -146,6 +175,37 @@ func CreateComment(actor ActorContext, comment CommentRef) Emission {
 	return em
 }
 
+// createReceivedAssetComment is CreateComment for a top-level comment on a
+// received asset (comment.ReceivedAssetID set): the comment Create of
+// comment.TargetURI, to comment.PostAuthorURI, with object_type, content
+// and target_uri as for any comment, the record and kind keys, and nothing
+// that names a post, a parent or a notification.
+func createReceivedAssetComment(actor ActorContext, comment CommentRef) Emission {
+	actorRef := actor.UserRef
+	return Emission{
+		Activity: activities.Input{
+			Type:         federation.ActivityCreate,
+			ActivityURI:  actor.MintActivityURI(),
+			ActorUserRef: &actorRef,
+			ActorURI:     actor.URI(),
+			Object: &activities.ObjectRef{
+				URI:     actor.ObjectURI(activities.ObjectKindComment, comment.ID),
+				Kind:    activities.ObjectKindComment,
+				LocalID: comment.ID,
+			},
+			To: []string{comment.PostAuthorURI},
+			Payload: map[string]any{
+				"object_type":       "Note",
+				"content":           comment.Body,
+				"comment_depth":     1,
+				"target_uri":        comment.TargetURI,
+				ReceivedAssetIDKey:  comment.ReceivedAssetID,
+				TargetObjectKindKey: string(activities.ObjectKindAsset),
+			},
+		},
+	}
+}
+
 // UpdateComment builds the Emission for an Update of a comment (#1572):
 // its author's edit, carrying the new text. Like DeleteComment,
 // createActivityURI and to are set only when the editor is the
@@ -224,4 +284,37 @@ func DeleteComment(actor ActorContext, commentID, postID, createActivityURI stri
 			Payload: payload,
 		},
 	}
+}
+
+// DeleteReceivedAssetComment builds the Emission for the retraction of a
+// top-level comment on a received asset (#1608): DeleteComment for the
+// comment's local identity, naming its Create (createActivityURI) and
+// addressed to that Create's recorded `to`, with the local received asset
+// record (ReceivedAssetIDKey) in place of a post id. It never names a post:
+// no target_post_id is recorded, empty or otherwise. The outbox sends it
+// where its Create went (priorRecipients); on the wire it is the v1
+// Delete of that Create (object_type "Note", object the Create's id).
+func DeleteReceivedAssetComment(actor ActorContext, commentID, receivedAssetID, createActivityURI string, to []string) Emission {
+	em := DeleteComment(actor, commentID, "", createActivityURI, to)
+	delete(em.Activity.Payload, "target_post_id")
+	em.Activity.Payload[ReceivedAssetIDKey] = receivedAssetID
+	return em
+}
+
+// UpdateReceivedAssetComment builds the Emission for its author's edit of a
+// top-level comment on a received asset (#1608): UpdateComment for the
+// comment's local identity, naming its Create (createActivityURI),
+// addressed to that Create's recorded `to`, with the new text and a
+// published time the caller keeps strictly increasing per comment, and the
+// local received asset record (ReceivedAssetIDKey) in place of a post id:
+// no target_post_id is recorded. The caller adds the routing keys the
+// Create carried (target_peer_id, target_uri, TargetObjectKindKey), so the
+// outbox rechecks the asset's grant before it goes where the Create went.
+// On the wire it is the v1 Update of that Create (object_type "Note" and
+// content, object the Create's id).
+func UpdateReceivedAssetComment(actor ActorContext, commentID, receivedAssetID, createActivityURI string, to []string, body string, published time.Time) Emission {
+	em := UpdateComment(actor, commentID, "", createActivityURI, to, body, published)
+	delete(em.Activity.Payload, "target_post_id")
+	em.Activity.Payload[ReceivedAssetIDKey] = receivedAssetID
+	return em
 }

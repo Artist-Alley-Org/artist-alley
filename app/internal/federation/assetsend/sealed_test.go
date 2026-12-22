@@ -132,7 +132,7 @@ func (f *fx) dispatched(ids []uuid.UUID, peer uuid.UUID, status string) {
 	f.t.Helper()
 	for _, id := range ids {
 		if _, err := f.pool.Exec(context.Background(), `INSERT INTO federation_outbox (activity_id, peer_id, status) VALUES ($1, $2, $3)
-			ON CONFLICT (activity_id, peer_id) WHERE target_user_url IS NULL DO UPDATE SET status = EXCLUDED.status`, id, peer, status); err != nil {
+			ON CONFLICT (activity_id, peer_id) WHERE target_user_url IS NULL AND conversation_share_id IS NULL DO UPDATE SET status = EXCLUDED.status`, id, peer, status); err != nil {
 			f.t.Fatal(err)
 		}
 	}

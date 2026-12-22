@@ -32,6 +32,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/logging"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/memlimit"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/memwatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
@@ -617,6 +618,16 @@ func run() error {
 			slog.Int64("embedded_max", freshness.EmbeddedMaxVer),
 			slog.String("warning", freshness.Warning),
 		)
+	}
+
+	// #1577: a read capability on a mirrored field definition (title,
+	// description) is not honoured by the surfaces that emit the asset
+	// column, so the server refuses to start on one rather than keep a
+	// protection that does not hold. The error names each definition and
+	// the statement that clears it; the row is not changed here.
+	if err := metadata.CheckMirroredFieldGates(ctx, pool); err != nil {
+		logger.LogAttrs(ctx, slog.LevelError, "mirrored field gate refuse to start", slog.String("error", err.Error()))
+		return err
 	}
 
 	// First-boot bootstrap: create the default admin when none

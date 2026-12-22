@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: artist-alley API
-  version: 0.11.1
+  version: 0.12.0
   description: |
     The Artist Alley REST API. Every endpoint lives under the `/api/v1`
     base path and speaks JSON.
@@ -962,8 +962,9 @@ paths:
       operationId: createReceivedPostComment
       summary: Comment on a received post; the comment goes to the post's own studio (#1608, proposed)
       description: |
-        A top-level comment by the caller on a post another studio shared
-        here. Nothing is stored as a local post or comment: the comment is
+        A comment by the caller on a post another studio shared here:
+        top-level, or, with `in_reply_to`, a reply to a comment of the
+        post's conversation as `getReceivedPost` shows it. Nothing is stored as a local post or comment: the comment is
         recorded as the caller's activity, a federation v1 comment
         `Create` (spec v1 §7.5.5) whose `object` is the post's own URI and
         whose `to` is its author, bound to the peer the post came from.
@@ -971,8 +972,21 @@ paths:
         it to that peer alone, and only while that peer is enabled,
         connected and the post's origin; it is never sent to another peer,
         including another of the same origin. That studio decides, from
-        its own shares, whether it accepts it (#1570). Replies, edits and
+        its own shares, whether it accepts it (#1570). Edits and
         retractions of such a comment are not part of this operation.
+
+        A reply names its parent by the parent's Create id, the
+        `activity_uri` of one of the record's `comments`. It is accepted
+        only when, in the same transaction and after the checks below
+        allow the comment, that parent is still one of exactly those
+        comments: delivered by the post's peer under the grant this record
+        arrived under, with the record, and not deleted. That comment is
+        read with a shared lock until the reply is recorded. Anything else
+        (an unknown id, a comment of another post, record or grant, or a
+        deleted one) is the same 404 as an unknown post, and nothing is
+        recorded. The reply is sent as a v1 comment `Create` whose
+        `inReplyTo` is exactly that id, to the same single recipient as a
+        top-level comment; it is not a conversation-1 delivery.
 
         Everything that names the comment's target is taken from the
         received record and the session, never from the request: the
@@ -1005,7 +1019,7 @@ paths:
             schema: { $ref: "#/components/schemas/ReceivedPostCommentCreate" }
       responses:
         "201":
-          description: The comment is recorded as the caller's activity. Nothing has been sent or queued for delivery yet; the outbox addresses it to the post's own peer asynchronously.
+          description: The comment (or reply) is recorded as the caller's activity. Nothing has been sent or queued for delivery yet; the outbox addresses it to the post's own peer asynchronously.
           headers:
             Cache-Control:
               description: Always `no-store`.
@@ -1160,6 +1174,377 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /federation/received-posts/{id}/report:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: reportReceivedPost
+      summary: Report a received post to this instance's administrators (#73)
+      description: |
+        The caller reports the received post with this local id to the
+        administrators of this instance. The report stays on this
+        instance: nothing is sent to the peer the post came from, no
+        policy changes by itself and nobody outside this instance is
+        notified.
+
+        The report names only the local received record, by this id, and
+        the peer it came from, both taken from the record and never from
+        the request. Nothing of the post is copied into it.
+
+        Decided in one transaction that holds the peer, every grant received for the post from that peer and the received post and records the report only
+        when, at that point, the post is readable by the caller under the
+        rule of `getReceivedPost` (any scope, `view` included); otherwise the
+        same 404 as `getReceivedPost`, also for a caller who reported it
+        before. Needs no capability beyond being signed in.
+
+        `category` is one of a closed list. `note` is an optional
+        plain-text explanation: it is trimmed, an empty note is none, and
+        after trimming it may be at most 1000 characters, with no control
+        characters other than line breaks and tabs. It is shown only to
+        this instance's administrators in their report queue, never in
+        logs or audit records.
+
+        At most one open report per caller and record: while the caller's
+        earlier report of it is open, the answer is the same 200 with the
+        same id and state, and nothing is recorded or replaced. Requests
+        over 16 KiB receive 413 before JSON decoding, and nothing is
+        decided or written. Operation responses use
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationReportRequest" }
+      responses:
+        "200":
+          description: The report is recorded on this instance (by this request or an earlier open one).
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReportReceipt" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: Requests over 16 KiB receive 413 before JSON decoding. When the length is unknown, the server reads up to 16 KiB plus one byte to enforce the limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /federation/received-post-contributions/likes:
+    get:
+      operationId: listOwnReceivedPostLikes
+      summary: My own Likes of received posts that I can still withdraw (#1608, proposed)
+      description: |
+        The caller's own authored Likes of posts other studios shared here
+        that are not withdrawn, as `likeReceivedPost` recorded them, so the
+        caller can withdraw one with `withdrawOwnReceivedPostLike` after
+        the post itself is gone from view (ADR 0108, "Retracting one's own
+        contribution"). This is the author's own list of contributions,
+        not access to the posts: it is answered from the caller's Like
+        records alone, whether or not the received post is still readable,
+        its share is still live or its snapshot is still held here.
+
+        Each item is only the opaque id of the Like record and when it was
+        recorded. No post title, snapshot, URI, text, actor, peer or share
+        detail is returned, and never another user's Like.
+
+        Newest first by `liked_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own Likes that are not withdrawn, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedPostLikeList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-post-contributions/likes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own Like records, as `listOwnReceivedPostLikes` returns it. It is not a received post id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: withdrawOwnReceivedPostLike
+      summary: Withdraw one of my own Likes of a received post by its record id (#1608, proposed)
+      description: |
+        Withdraws the caller's own Like record `id` when it is not
+        withdrawn. Like `unlikeReceivedPost`, the withdrawal is the
+        federation v1 `Undo` of that Like (spec v1 §7.5.4), naming the
+        Like's id and addressed to the author it was sent to, both as
+        recorded with the Like, and recorded as the caller's activity in
+        the transaction that marks the Like withdrawn. Delivery is
+        asynchronous and not tied to this answer: the outbox sends it to
+        exactly the recipients the Like was queued for, while each is still
+        enabled and connected. It needs no grant, no received snapshot and
+        no readable post, so it works after the share has ended and the
+        post is gone from view; it adds no reader and carries no content.
+
+        Uniform: every signed-in request answers 204 with no content,
+        whether the record was withdrawn now, was already withdrawn, does
+        not exist or belongs to another user, so the answer says nothing
+        about the record. When nothing is withdrawn, nothing is recorded.
+        Only the caller's own Like is ever affected. Needs no capability
+        beyond being signed in. Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own Like record, if it was one that was not withdrawn, is now withdrawn and its Undo recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-post-contributions/comments:
+    get:
+      operationId: listOwnReceivedPostComments
+      summary: My own comments on received posts that I can still retract (#1608, proposed)
+      description: |
+        The caller's own comments on posts other studios shared here that
+        are not retracted, as `createReceivedPostComment` recorded them, so
+        the caller can retract one with `retractOwnReceivedPostComment`
+        after the post itself is gone from view (ADR 0108, "Retracting
+        one's own contribution"). This is the author's own list of
+        contributions, not access to the posts: it is answered from the
+        caller's own recorded comment activities alone, whether or not the
+        received post is still readable, its share is still live, its peer
+        is still connected or its snapshot is still held here. A comment
+        the caller made on a post of this instance is not listed.
+
+        Each item is only the opaque id of the comment's record and when it
+        was recorded. No comment text, post title, snapshot, URI, actor,
+        peer or share detail is returned, and never another user's
+        comment.
+
+        Newest first by `recorded_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own comments on received posts that are not retracted, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedPostCommentList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-post-contributions/comments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own comment records, as `listOwnReceivedPostComments` returns it. It is not a received post id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: retractOwnReceivedPostComment
+      summary: Retract one of my own comments on a received post by its record id (#1608, proposed)
+      description: |
+        Retracts the caller's own comment record `id` when it is not
+        retracted. The retraction is the federation v1 `Delete` of that
+        comment (spec v1 §7.5.5), naming the `Create` that carried it and
+        addressed to that `Create`'s recorded `to`, recorded as the
+        caller's activity in one transaction that holds the original
+        `Create`'s record. Delivery is asynchronous and not tied to this
+        answer: the outbox sends it to exactly the recipients the `Create`
+        was queued for, while each is still enabled and connected. It
+        needs no grant, no received snapshot, no readable post and no
+        `posts.comment` capability, so it works after the share has ended
+        and the post is gone from view; it adds no reader and carries no
+        content.
+
+        Uniform: every signed-in request with nothing to retract answers
+        204 with no content, whether the record was already retracted,
+        does not exist, belongs to another user or is a comment on a post
+        of this instance, and records nothing; that answer does not need a
+        configured public base URL. A retraction that matches the caller's
+        own record needs this instance's public base URL, and the
+        `Create`'s recorded identity and recipients; when they cannot
+        produce its `Delete`, nothing is recorded and the request fails.
+        Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own comment record, if it was one that was not retracted, is now retracted and its Delete recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    get:
+      operationId: getOwnReceivedPostComment
+      summary: The current text of one of my own comments on a received post, for editing (#1608, proposed)
+      description: |
+        The current text of the caller's own comment record `id`, a
+        comment on a post another studio shared here that is not
+        retracted, so the caller can edit it with
+        `editOwnReceivedPostComment`: the text of its newest recorded edit
+        (by the edits' signed published time, then their record), or else
+        the text it was posted with. Only `body` is returned: nothing of
+        the post, its studio, the author it was addressed to or any other
+        user's contribution.
+
+        Gated like `editOwnReceivedPostComment`, which it serves: it
+        needs the `posts.comment` capability (`system.admin` also passes
+        that check and no other), and the comment's own received post
+        must still be one the caller may comment on now, with the same
+        peer, post and author the comment was bound and addressed to.
+        Every signed-in request whose record is not the caller's own
+        comment on a received post, is retracted or may not be edited now
+        answers the same 404 as the edit, which says nothing about the
+        record or its post. It records nothing. Every answer, refusals
+        included, is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The comment's current text.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedPostCommentBody" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: editOwnReceivedPostComment
+      summary: Edit one of my own comments on a received post by its record id (#1608, proposed)
+      description: |
+        Records the caller's edit of their own comment record `id`, a
+        comment on a post another studio shared here that is not
+        retracted. The edit is the federation v1 `Update` of that comment
+        (spec v1 §7.5.5) carrying the new text, naming the `Create` that
+        carried the comment and addressed to that `Create`'s recorded
+        `to`, recorded as the caller's activity in one transaction that
+        holds the original `Create`'s record (an edit and a retraction of
+        one comment are serialized). Its published time is strictly after
+        the comment's previous edit, so the post's own studio applies
+        edits in order. Nothing is stored as a local comment and no
+        notification is sent.
+
+        An edit adds content, so unlike a retraction it needs current
+        access: the comment's own received post (as the comment was
+        recorded, never from the request) must be readable by the caller
+        under the rule of `getReceivedPost`, its conversation readable
+        (the grant the snapshot arrived under and the current one both
+        cover `comment` scope, the current one live) and the snapshot must
+        take comments, with the same peer, post and author the comment was
+        bound and addressed to. Delivery is asynchronous and not tied to
+        this answer: the outbox checks again that the peer is enabled,
+        connected and the post's origin and that a live grant from it
+        still covers the caller at comment scope, and sends the edit only
+        to the recipients the `Create` was queued for on that peer; if
+        that no longer holds, nothing is sent. That studio decides, from
+        its own shares, whether it accepts it.
+
+        Requires the `posts.comment` capability (Base default);
+        `system.admin` also passes that check and no other. The body is
+        validated like a new comment's. Every signed-in request whose
+        record is not the caller's own comment on a received post, is
+        retracted or may not be edited now answers the same 404 and
+        records nothing; that answer says nothing about the record or its
+        post. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommentUpdate" }
+      responses:
+        "204":
+          description: No content. The edit is recorded as the caller's activity for asynchronous delivery; this answer does not say whether it has been sent or accepted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /federation/received-assets:
     get:
       operationId: listReceivedAssets
@@ -1281,6 +1666,905 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
+
+  /federation/received-assets/{id}/like:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getReceivedAssetLike
+      summary: Whether I have an authored Like of a received asset (#1608, proposed)
+      description: |
+        The caller's own authored Like state for the asset this received
+        record is a version of, as `likeReceivedAsset` and
+        `unlikeReceivedAsset` keep it: `liked` is true while the caller has
+        a Like of that asset (by its peer and its URI on its origin,
+        through any received version of it) that is not withdrawn. It is
+        the caller's state only: it never says whether anyone else likes
+        the asset, and it is not a count or the owning studio's view.
+
+        Answered from one read under the rule of `getReceivedAsset`: the
+        record must be viewable by the caller now (complete, public tier,
+        its peer enabled and connected, a live direct grant of the asset
+        covering the caller) before the Like state is read; otherwise the
+        same 404, also for a withdrawn record or an earlier version a later
+        one replaced. Needs no capability beyond being signed in. Every
+        answer, refusals included, is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The caller's own authored Like state for the asset.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PostLikeState" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: likeReceivedAsset
+      summary: Like a received asset; the Like goes to the asset's own studio (#1608, proposed)
+      description: |
+        The caller likes an asset another studio shared here. The Like is
+        recorded as the caller's activity, a federation v1 `Like` (spec v1
+        §7.5.6) whose `object` is the asset's own URI on its origin and
+        whose `to` is the verified actor of the received record's
+        announcement (the reference sender announces as the asset's
+        owner), bound to the peer the record came from. In the same
+        transaction this studio keeps the caller's own authored Like state,
+        private to this studio and keyed by that peer and that URI. That
+        state is never a local Like, never counted here and never the
+        owning studio's count.
+
+        Delivery is asynchronous and not tied to this answer: the outbox
+        addresses it to that peer alone, and only while that peer is
+        enabled, connected and the asset's origin, a live direct grant of
+        the asset from it still covers the caller, and the recipient is an
+        actor of that origin. That studio decides, from its own shares,
+        whether it accepts it.
+
+        Everything that names the Like's target is taken from the received
+        record and the session, never from the request.
+
+        Decided in one transaction that holds the peer, every grant of the
+        asset received from that peer and the received record, and
+        records the Like only when, at that point, the record is viewable
+        under the rule of `getReceivedAsset` (any scope, `view` included),
+        a covering grant has not expired by the database clock, and the
+        record, its announcing actor and the peer share one origin;
+        otherwise the same 404 as `getReceivedAsset` (a withdrawn record
+        included).
+
+        Idempotent: while the caller's earlier Like of the same asset (by
+        the same peer and URI, through this or any other received version
+        of it) is not withdrawn, the answer is 204 and nothing new is
+        recorded. A Like after a withdrawal is a new Like with a new id.
+
+        Requires the `posts.like` capability (Base default), as a Like of
+        a received post does; `system.admin` also passes that check and no
+        other. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: The caller's authored Like of the asset is durably recorded on this studio (by this request or an earlier one) and is not withdrawn. Delivery to the owning studio is asynchronous; this answer does not say whether it has been sent or accepted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: unlikeReceivedAsset
+      summary: Withdraw my Like of a received asset (#1608, proposed)
+      description: |
+        When this received record (in any state: complete, superseded or
+        withdrawn) is a version of an asset (by its peer and its URI on
+        its origin) for which the caller has an authored Like that is not
+        withdrawn, withdraws that Like. The withdrawal is the federation
+        v1 `Undo` of that Like (spec v1 §7.5.4), naming the Like's id and
+        addressed to the recipient the Like was addressed to, recorded as
+        the caller's activity in the transaction that marks the Like
+        withdrawn. Delivery is asynchronous: the outbox sends it to
+        exactly the recipients the Like was queued for, while each is
+        still enabled and connected; no grant is needed, so a Like can be
+        withdrawn after the share has ended or the record was withdrawn.
+
+        Uniform: every signed-in request answers 204 with no content,
+        whether or not a matching Like was found, so the answer says
+        nothing about the record or about any earlier Like. When there is
+        no matching Like that is not withdrawn, nothing is recorded. Only
+        the caller's own Like is ever affected. Needs no capability
+        beyond being signed in. Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; a matching authored Like of the caller's that was not withdrawn, if there was one, is now withdrawn and its Undo recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-assets/{id}/comments:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: createReceivedAssetComment
+      summary: Comment on a received asset; the comment goes to the asset's own studio (#1608, proposed)
+      description: |
+        A top-level comment by the caller on an asset another studio shared
+        here. Nothing is stored as a local comment: the comment is recorded
+        as the caller's activity, a federation v1 comment `Create` (spec v1
+        §7.5.5) whose `object` is the asset's own URI on its origin and
+        whose `to` is the verified actor of the received record's
+        announcement, bound to the peer the record came from. It has no
+        `inReplyTo`. Replies, edits and retractions of such a comment are
+        not part of this operation, and a request that names a parent
+        (`in_reply_to`) is refused with 400 and nothing is recorded; it is
+        never recorded as a top-level comment instead.
+
+        Delivery is asynchronous, after this answer: the outbox addresses
+        it to that peer alone, and only while that peer is enabled,
+        connected and the asset's origin, a live direct grant of the asset
+        from it still covers the caller at `comment` scope or above, and
+        the recipient is an actor of that origin. It is never sent to
+        another peer, including another of the same origin. That studio
+        decides, from its own shares, whether it accepts it; this answer
+        does not say whether it has been sent or applied.
+
+        Everything that names the comment's target is taken from the
+        received record and the session, never from the request.
+
+        Decided in one transaction that holds the peer, every grant of the
+        asset received from that peer and the received record, and records
+        the activity only when, at that point:
+
+        - the record is viewable under the rule of `getReceivedAsset`, a
+          covering grant has not expired by the database clock, and the
+          record, its announcing actor and the peer share one origin (else
+          the same 404 as `getReceivedAsset`, a withdrawn record
+          included); and
+        - a covering grant it holds is at `comment` scope or above (else
+          403: a `view` share lets the caller see and like the asset, not
+          comment on it).
+
+        The body is trimmed and must then hold 1 to 10,000 characters
+        (Unicode code points). Requires the `posts.comment` capability
+        (Base default), as a comment on a received post does;
+        `system.admin` also passes that check and no other. Every answer,
+        refusals included, is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReceivedAssetCommentCreate" }
+      responses:
+        "201":
+          description: The comment is recorded as the caller's activity. Nothing has been sent or queued for delivery yet; the outbox addresses it to the asset's own peer asynchronously, and the owning studio decides whether it applies it.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetCommentCreated" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /federation/received-assets/{id}/annotations:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: createReceivedAssetAnnotation
+      summary: Annotate a received asset's canvas; the annotation goes to the asset's own studio (#1578, proposed)
+      description: |
+        A new annotation by the caller on the canvas of an asset another
+        studio shared here, sent back to that studio as an archival-1
+        `aa:Annotation` (spec v1 §17.5). Nothing is stored as a local
+        annotation: it is recorded as the caller's activity, bound to the
+        peer the record came from, and delivered asynchronously after this
+        answer.
+
+        Everything that names the annotation's target is taken from the
+        received record and the session, never from the request: the asset,
+        its exact signed version and original, the origin's canonical canvas,
+        the peer and the recipient (the record's verified announcing actor).
+        The request supplies only the text, an optional motivation and
+        language, and an optional rectangle in the original's pixels. There
+        is no time selector, and no edit or retraction here.
+
+        Decided in one transaction that holds the peer, every grant of the
+        asset received from that peer and the received record, and records
+        the activity only when the record is viewable under the rule of
+        `getReceivedAsset`, a live, unexpired, direct grant of the asset
+        covers the caller at `annotate` scope or above, the peer is enabled,
+        connected and has archival-1, the record is the asset's current
+        complete version with one verified original and an exact signed
+        version, and the asset is not mature content the caller may not see.
+        Any of these failing answers the same 404 as `getReceivedAsset`. A
+        rectangle must lie inside this instance's measurement of the verified
+        original (400 otherwise, and 400 when the original was not measured).
+
+        Transport: the annotation has no local tier, so it is sealed to its
+        one recipient or not sent at all; it is never sent in plaintext.
+        Before anything is recorded, the two transport facts this instance
+        knows are checked: it can seal deliveries now, and the record's peer
+        is enabled, connected and advertises end-to-end encryption. If either
+        does not hold, the answer is the same 404, which does not say which
+        prerequisite failed, and nothing is recorded. No remote key is
+        fetched for this check: a recipient without a usable key, or a change
+        after this answer, is refused when the delivery worker builds the
+        delivery, and the worker checks the record, grant and media again
+        before every attempt.
+
+        A 202 says only that the annotation is recorded on this instance for
+        asynchronous dispatch: not that it was sent or delivered, and not
+        that the owning studio accepted it.
+
+        The text is trimmed and must then hold 1 to 4096 bytes of UTF-8.
+        Requires the `posts.comment` capability (Base default), as a comment
+        on a received asset does; `system.admin` also passes that check and
+        no other. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReceivedAssetAnnotationCreate" }
+      responses:
+        "202":
+          description: The annotation is recorded on this instance as the caller's activity, for asynchronous dispatch to the asset's own studio. It has not been sent yet; sending, delivery and acceptance are not implied.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetAnnotationRecorded" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /federation/received-assets/{id}/report:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: reportReceivedAsset
+      summary: Report a received asset to this instance's administrators (#73)
+      description: |
+        The caller reports the received asset with this local id to the
+        administrators of this instance. The report stays on this
+        instance: nothing is sent to the peer the asset came from, no
+        policy changes by itself and nobody outside this instance is
+        notified.
+
+        The report names only the local received record, by this id, and
+        the peer it came from, both taken from the record and never from
+        the request. Nothing of the asset is copied into it.
+
+        Decided in one transaction that holds the peer, every grant received for the asset from that peer and the received record and records the report only
+        when, at that point, the asset is readable by the caller under the
+        rule of `getReceivedAsset` (any scope, `view` included); otherwise the
+        same 404 as `getReceivedAsset`, also for a caller who reported it
+        before. Needs no capability beyond being signed in.
+
+        `category` is one of a closed list. `note` is an optional
+        plain-text explanation: it is trimmed, an empty note is none, and
+        after trimming it may be at most 1000 characters, with no control
+        characters other than line breaks and tabs. It is shown only to
+        this instance's administrators in their report queue, never in
+        logs or audit records.
+
+        At most one open report per caller and record: while the caller's
+        earlier report of it is open, the answer is the same 200 with the
+        same id and state, and nothing is recorded or replaced. Requests
+        over 16 KiB receive 413 before JSON decoding, and nothing is
+        decided or written. Operation responses use
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationReportRequest" }
+      responses:
+        "200":
+          description: The report is recorded on this instance (by this request or an earlier open one).
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReportReceipt" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: Requests over 16 KiB receive 413 before JSON decoding. When the length is unknown, the server reads up to 16 KiB plus one byte to enforce the limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /federation/received-asset-contributions/annotations:
+    get:
+      operationId: listOwnReceivedAssetAnnotations
+      summary: My own annotations of received assets that are not withdrawn (#1578, proposed)
+      description: |
+        The caller's own canvas annotations of assets other studios shared
+        here, as `createReceivedAssetAnnotation` recorded them, that are not
+        withdrawn on this instance, so the caller can revise one with
+        `reviseOwnReceivedAssetAnnotation` or withdraw it with
+        `withdrawOwnReceivedAssetAnnotation`. This is the author's own list of
+        contributions, not access to the assets: it is answered from the
+        caller's own recorded activities alone (an annotation whose create was
+        recorded by this exact local user under this instance's own actor for
+        that user, with no change of its own), whether or not the received
+        record is still viewable, its share is still live or its peer is still
+        connected. A withdrawn annotation is not listed.
+
+        Each item is the annotation's own text and selection as the caller
+        last recorded them (the newest recorded revision, else the create),
+        its local revision number, and two facts read now from the caller's
+        own access, never stored: `received_asset_id`, the received record it
+        was made on, only while the caller can still view that record; and
+        `can_revise`, whether a revision would be recorded now (the checks of
+        `reviseOwnReceivedAssetAnnotation`, read in a read-only snapshot),
+        with `original_size` only then, only when the verified original was
+        measured, and only while the caller may receive that original (the
+        rule of `downloadReceivedAssetOriginal`). No studio, peer, actor, recipient, grant, asset URI or other
+        user's contribution is returned. Recorded is a local fact: nothing
+        here says whether a revision was sent, delivered or accepted.
+
+        Newest first by `recorded_at` (when the create was recorded), then
+        `id`; the order is stable. Cursor-paginated: when more remain,
+        `next_cursor` is set; pass it as `cursor` for the older entries. Needs
+        no capability beyond being signed in. Every answer, refusals included,
+        is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own annotations of received assets that are not withdrawn, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotationList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-asset-contributions/annotations/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own annotation records (its create), as `listOwnReceivedAssetAnnotations` returns it. It is not a received asset id.
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getOwnReceivedAssetAnnotation
+      summary: One of my own annotations of a received asset, as I last recorded it (#1578, proposed)
+      description: |
+        The caller's own annotation record `id`, shaped as an item of
+        `listOwnReceivedAssetAnnotations`, read in one read-only snapshot. A
+        withdrawn annotation answers only its id, when it was recorded, its
+        local revision and `withdrawn`: never its text or selection, a
+        received record or an edit. Every signed-in request whose `id` is not
+        the caller's own annotation record answers the same 404, which says
+        nothing about the record. It records nothing. Needs no capability
+        beyond being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The caller's own annotation as last recorded on this instance.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotation" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: reviseOwnReceivedAssetAnnotation
+      summary: Revise one of my own annotations of a received asset by its record id (#1578, proposed)
+      description: |
+        Records the caller's revision of their own annotation record `id`:
+        a new `aa:Annotation` carrying the whole new annotation and the
+        `aa:annotationChange` (spec v1 §17.5) that names the original create,
+        with the next local revision number, bound entirely to that create as
+        recorded (the received record, the asset on its studio, the studio,
+        the recipient and the exact media). Nothing about the target comes
+        from the request.
+
+        `expected_revision` is the revision the caller last read (1 is the
+        create). When another revision or the withdrawal was recorded since,
+        the answer is 409 and nothing is recorded: read the annotation again
+        and revise the current revision. Concurrent revisions of one
+        annotation are decided one at a time and never take the same number.
+
+        A revision adds content, so it needs what a new annotation needs
+        now, in the recording transaction: the record (the one the create was
+        made on, never a newer version) viewable by the caller, a live direct
+        grant of the asset at `annotate` scope or above, the peer enabled,
+        connected and with archival-1, the record's media still exactly the
+        create's, and mature content only for a viewer who may see it; and,
+        before anything is recorded, the two transport facts this instance
+        knows (it can seal deliveries, the record's peer advertises
+        end-to-end encryption). A rectangle must lie inside this instance's
+        measurement of the verified original (400 otherwise). The rectangle
+        belongs to the original: while the caller may not receive the
+        original, a revision must keep the rectangle already recorded (or
+        the whole image) exactly, and any other `region`, including none in
+        place of one, is refused with 400 and nothing is recorded. Every
+        signed-in request whose `id` is not the caller's own annotation
+        record, is withdrawn or may not be revised now answers the same 404
+        and records nothing.
+
+        A 202 says only that the revision is recorded on this instance for
+        asynchronous dispatch: it is sealed to the create's recipient or not
+        sent, and the delivery worker checks it again before every attempt;
+        sending, delivery and acceptance are not implied. Requires the
+        `posts.comment` capability; `system.admin` also passes that check and
+        no other. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotationRevision" }
+      responses:
+        "202":
+          description: The revision is recorded on this instance as the caller's activity, for asynchronous dispatch. Sending, delivery and acceptance are not implied.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetAnnotationRevised" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+    delete:
+      operationId: withdrawOwnReceivedAssetAnnotation
+      summary: Withdraw one of my own annotations of a received asset by its record id (#1578, proposed)
+      description: |
+        Records the withdrawal of the caller's own annotation record `id`: a
+        new `aa:Annotation` carrying the create's media and an
+        `aa:annotationChange` of operation `withdraw` naming that create, and
+        no text, bound to the create as recorded. It needs no grant, no
+        viewable record, no current media and no capability beyond being
+        signed in, so the author can withdraw after the share has ended or the
+        record was superseded or withdrawn. Once recorded, no revision of the
+        annotation is recorded or sent, and nothing of it still queued is sent
+        after it.
+
+        Uniform and repeat-safe: every signed-in request answers 204 with no
+        content, whether the withdrawal was recorded now, was recorded
+        before, or the `id` is not the caller's own annotation record, and
+        only the first records anything. The 204 acknowledges the request on
+        this instance; delivery is asynchronous and not implied. Every answer
+        is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own annotation record, if it was one, is withdrawn on this instance and its withdrawal recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-asset-contributions/comments:
+    get:
+      operationId: listOwnReceivedAssetComments
+      summary: My own comments on received assets that I can still retract (#1608, proposed)
+      description: |
+        The caller's own top-level comments on assets other studios shared
+        here that are not retracted, as `createReceivedAssetComment`
+        recorded them, so the caller can retract one with
+        `retractOwnReceivedAssetComment` after the asset itself is gone from
+        view (ADR 0108, "Retracting one's own contribution"). This is the
+        author's own list of contributions, not access to the assets: it is
+        answered from the caller's own recorded comment activities alone,
+        whether or not the received record is still viewable, superseded or
+        withdrawn, its share is still live, its peer is still connected or
+        the caller still holds `posts.comment`. Comments on received posts
+        (`listOwnReceivedPostComments`) and on posts of this instance are
+        not listed.
+
+        Each item is only the opaque id of the comment's record and when it
+        was recorded. No comment text, asset, URI, actor, peer, recipient
+        or share detail is returned, and never another user's comment.
+
+        Newest first by `recorded_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own comments on received assets that are not retracted, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetCommentList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-asset-contributions/comments/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own comment records, as `listOwnReceivedAssetComments` returns it. It is not a received asset id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: retractOwnReceivedAssetComment
+      summary: Retract one of my own comments on a received asset by its record id (#1608, proposed)
+      description: |
+        Retracts the caller's own comment record `id` on a received asset
+        when it is not retracted. The retraction is the federation v1
+        `Delete` of that comment (spec v1 §7.5.5), naming the `Create` that
+        carried it, carrying that `Create`'s recorded actor and comment
+        identity and addressed to its recorded recipient, recorded as the
+        caller's activity in one transaction that holds the original
+        `Create`'s record; concurrent retractions of one comment record one
+        `Delete`. Delivery is asynchronous and not tied to this answer: the
+        outbox sends it to exactly the recipients the `Create` was queued
+        for, at their recorded tier, while each is still enabled and
+        connected. It needs no grant, no viewable record and no
+        `posts.comment` capability, so it works after the share has ended
+        or the record was superseded or withdrawn; it adds no reader and
+        carries no content.
+
+        Uniform: every signed-in request with nothing to retract answers
+        204 with no content, whether the record was already retracted,
+        does not exist, belongs to another user or is a comment on a post,
+        and records nothing; that answer does not need a configured
+        activities writer or public base URL. A retraction that matches the
+        caller's own record needs this instance's public base URL, and the
+        `Create`'s recorded identity and recipient; when they cannot
+        produce its `Delete`, nothing is recorded and the request fails.
+        Every answer is `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own comment record, if it was one that was not retracted, is now retracted and its Delete recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    get:
+      operationId: getOwnReceivedAssetComment
+      summary: The current text of one of my own comments on a received asset, for editing (#1608, proposed)
+      description: |
+        The current text of the caller's own comment record `id`, a
+        top-level comment on an asset another studio shared here that is
+        not retracted, so the caller can edit it with
+        `editOwnReceivedAssetComment`: the text of its newest recorded edit
+        (by the edits' signed published time, then their record), or else
+        the text it was posted with. Only `body` is returned: nothing of
+        the asset, its studio, the recipient the comment was addressed to
+        or any other user's contribution.
+
+        Gated like `editOwnReceivedAssetComment`, which it serves, from one
+        read-only consistent snapshot: it needs the `posts.comment`
+        capability (`system.admin` also passes that check and no other),
+        and the comment's own received record (as the comment was recorded,
+        never from the request, and never a newer version) must still be
+        viewable by the caller under the rule of `getReceivedAsset`, with a
+        live direct grant of the asset at `comment` scope or above covering
+        the caller, and with the same peer, asset and recipient the comment
+        was bound and addressed to. Every signed-in request whose record is
+        not the caller's own complete comment on a received asset, is
+        retracted or may not be edited now answers the same 404 as the
+        edit, which says nothing about the record or its asset. It records
+        nothing. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The comment's current text.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetCommentBody" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: editOwnReceivedAssetComment
+      summary: Edit one of my own comments on a received asset by its record id (#1608, proposed)
+      description: |
+        Records the caller's edit of their own comment record `id`, a
+        top-level comment on an asset another studio shared here that is
+        not retracted. The edit is the federation v1 `Update` of that
+        comment (spec v1 §7.5.5) carrying the new text, naming the `Create`
+        that carried the comment, with that `Create`'s recorded actor and
+        comment identity, and addressed to its recorded recipient, recorded
+        as the caller's activity in one transaction that holds the original
+        `Create`'s record (an edit and a retraction of one comment are
+        serialized). Its published time is strictly after the comment's
+        previous edit, so the asset's own studio applies edits in order.
+        Nothing is stored as a local comment and no notification is sent.
+
+        An edit adds content, so unlike a retraction it needs current
+        access: in that transaction, holding the peer, every grant of the
+        asset from it and the received record, the comment's own received
+        record (as the comment was recorded, never from the request, and
+        never a newer version) must be viewable by the caller under the
+        rule of `getReceivedAsset`, a direct grant of the asset it holds
+        must be live by the database clock, cover the caller and be at
+        `comment` scope or above, and the record must name the same peer,
+        asset and recipient the comment was bound and addressed to.
+        Delivery is asynchronous and not tied to this answer: the outbox
+        checks again that the peer is enabled, connected and the asset's
+        origin, that a live direct grant of the asset from it still covers
+        the caller at comment scope and that the recipient is an actor of
+        that origin, and sends the edit only to the recipients the `Create`
+        was queued for on that peer; if that no longer holds, nothing is
+        sent. That studio decides, from its own shares, whether it accepts
+        it.
+
+        Requires the `posts.comment` capability (Base default);
+        `system.admin` also passes that check and no other. The body is
+        validated like a new comment's. Every signed-in request whose
+        record is not the caller's own complete comment on a received
+        asset, is retracted or may not be edited now answers the same 404
+        and records nothing; that answer says nothing about the record or
+        its asset. Every answer, refusals included, is `Cache-Control:
+        no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CommentUpdate" }
+      responses:
+        "204":
+          description: No content. The edit is recorded as the caller's activity for asynchronous delivery; this answer does not say whether it has been sent or accepted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /federation/received-asset-contributions/likes:
+    get:
+      operationId: listOwnReceivedAssetLikes
+      summary: My own Likes of received assets that I can still withdraw (#1608, proposed)
+      description: |
+        The caller's own authored Likes of assets other studios shared here
+        that are not withdrawn, as `likeReceivedAsset` recorded them, so the
+        caller can withdraw one with `withdrawOwnReceivedAssetLike` after
+        the asset itself is gone from view (ADR 0108, "Retracting one's own
+        contribution"). This is the author's own list of contributions, not
+        access to the assets: it is answered from the caller's Like records
+        alone, whether or not a received record of the asset is still held
+        or viewable, superseded or withdrawn, or its share is still live.
+        Likes of received posts (`listOwnReceivedPostLikes`) are not listed.
+
+        Each item is only the opaque id of the Like record and when it was
+        recorded. No asset, record, URI, actor, peer, recipient or share
+        detail is returned, no count, and never another user's Like.
+
+        Newest first by `liked_at`, then `id`; the order is stable.
+        Cursor-paginated: when more remain, `next_cursor` is set; pass it
+        as `cursor` for the older entries. Needs no capability beyond
+        being signed in. Every answer, refusals included, is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: A page of the caller's own Likes of received assets that are not withdrawn, newest first.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnReceivedAssetLikeList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /federation/received-asset-contributions/likes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: The id of one of the caller's own Like records, as `listOwnReceivedAssetLikes` returns it. It is not a received asset id.
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: withdrawOwnReceivedAssetLike
+      summary: Withdraw one of my own Likes of a received asset by its record id (#1608, proposed)
+      description: |
+        Withdraws the caller's own Like record `id` when it is not
+        withdrawn. As `unlikeReceivedAsset` does, the withdrawal is the
+        federation v1 `Undo` of that Like (spec v1 §7.5.4), naming the
+        Like's id and addressed to the recipient it was sent to, both as
+        recorded with the Like, and recorded as the caller's activity in
+        the transaction that holds that Like record and marks it withdrawn;
+        concurrent withdrawals of one Like, through either operation,
+        record one `Undo`. Delivery is asynchronous and not tied to this
+        answer: the outbox sends it to exactly the recipients the Like was
+        queued for, at their recorded tier, while each is still enabled and
+        connected. It reads no received record and needs no grant, so it
+        works after the share has ended or when no received record of the
+        asset is held any more; it adds no reader and carries no content.
+        Only that record is withdrawn: a Like recorded later for the same
+        asset is never withdrawn by an earlier record's id.
+
+        Uniform: every signed-in request with nothing to withdraw answers
+        204 with no content, whether the record was already withdrawn,
+        does not exist or belongs to another user, and records nothing;
+        that answer does not need a configured activities writer or public
+        base URL. A withdrawal that matches the caller's own Like needs
+        both; without them nothing is recorded and the request fails.
+        Needs no capability beyond being signed in. Every answer is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: No content. Acknowledges the request; the caller's own Like record, if it was one that was not withdrawn, is now withdrawn and its Undo recorded for asynchronous delivery.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
 
   /federation/received-assets/{id}/original:
     parameters:
@@ -1526,6 +2810,9 @@ paths:
         Admin "Pair by URL" entry. Creates a local
         pending_outbound row + sends a signed offer envelope to
         the peer. Idempotent on instance_url.
+
+        A URL that names a blocked peer (#73) is refused with 409 and
+        nothing is sent; unblock the peer first.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -1547,6 +2834,11 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The URL names a blocked peer. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/peers/pending-inbound:
     get:
@@ -1594,8 +2886,8 @@ paths:
         so a changed key is refused on either side. A token is stored
         only if both instances advertise it.
 
-        Only a connected, enabled peer is renegotiated (409 otherwise;
-        nothing is sent). A peer that does not complete the exchange is
+        Only a connected, enabled peer that is not blocked is
+        renegotiated (409 otherwise; nothing is sent). A peer that does not complete the exchange is
         a 502 with the stored sets before and after the attempt: a
         failure before the peer's confirm changes nothing here; if the
         confirm arrived but the final answer was lost, this instance may
@@ -1619,7 +2911,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: The peer is not connected, or is disabled. Nothing was sent.
+          description: The peer is not connected, is disabled, or is blocked. Nothing was sent.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -1641,7 +2933,8 @@ paths:
       description: |
         Admin clicks "Accept" on a pending_inbound row. Flips
         local status to connected + sends a confirm envelope
-        back to the peer.
+        back to the peer. A blocked peer (#73) is refused with 409
+        and nothing is sent.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -1660,6 +2953,11 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The peer is blocked. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/suggestions:
     get:
@@ -1922,6 +3220,125 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/FederationShare" }
 
+  /admin/federation/reports:
+    get:
+      operationId: listFederationReports
+      summary: List local abuse reports about received material (#73)
+      description: |
+        The reports this instance's users made about received posts and
+        assets, newest first, for the administrators' queue. `state`
+        selects `open` reports (the default), `processed` ones (resolved
+        or dismissed), or one terminal state. Each report names the local
+        received record by kind and id, and the peer it came from; it
+        never carries the received content. `note` is the reporter's
+        explanation, shown only here.
+
+        Gated on `system.admin` only: no other capability, a read
+        capability included, opens it. Every answer is
+        `Cache-Control: no-store`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, processed, resolved, dismissed]
+            default: open
+            # Pinned: oapi-codegen prefixes enum identifiers only while
+            # they collide with another schema's values.
+            x-enum-varnames:
+              - ListFederationReportsParamsStateOpen
+              - ListFederationReportsParamsStateProcessed
+              - ListFederationReportsParamsStateResolved
+              - ListFederationReportsParamsStateDismissed
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: Pagination cursor from a prior response (opaque).
+          schema: { type: string }
+      responses:
+        "200":
+          description: One page of reports.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReportList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/federation/reports/{id}/decision:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: decideFederationReport
+      summary: Resolve or dismiss an open abuse report (#73)
+      description: |
+        Moves an open report to `resolved` or `dismissed`, recording when
+        and by whom, in one statement that only an open report passes: of
+        two concurrent decisions exactly one wins. Repeating the decision
+        a report already has answers 200 with the report and records
+        nothing; a different decision on a report that is no longer open
+        is refused with 409 and changes nothing. Each real decision writes
+        one `federation.report.decided` audit record (the report, the
+        peer, the acting administrator and the states). A decision
+        changes no policy and sends nothing to the peer.
+
+        Gated on `system.admin` only. Requests over 16 KiB receive 413
+        before JSON decoding, and nothing is decided or written. Operation
+        responses use `Cache-Control: no-store`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationReportDecisionRequest" }
+      responses:
+        "200":
+          description: The report with its decision.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReport" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          description: Requests over 16 KiB receive 413 before JSON decoding. When the length is unknown, the server reads up to 16 KiB plus one byte to enforce the limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /admin/federation/outbox:
     get:
       operationId: listFederationOutbox
@@ -1998,7 +3415,10 @@ paths:
 
         Refuses (409) if the row is NOT in status=failed — re-
         queuing a queued row is a no-op race; re-queuing a sent
-        row would duplicate-deliver. The admin UI's confirmation
+        row would duplicate-deliver. Also refuses (409) while the
+        row's peer is blocked (#73), checked against the peer's
+        current state in the same transaction; unblock and resume
+        the peer, then re-queue. The admin UI's confirmation
         prompt SHOULD warn before re-queueing rows whose
         last_error references a non-retriable §12.1 reason
         (unknown_object, sig_invalid, encryption_required, etc.)
@@ -2026,7 +3446,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Row not in status=failed (idempotency guard).
+          description: Row not in status=failed (idempotency guard), or its peer is blocked.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -2376,11 +3796,33 @@ paths:
           $ref: "#/components/responses/NotFound"
     patch:
       operationId: updateFederationPeer
-      summary: Edit a federation peer (tier / encryption_policy / enabled / notes / display_name)
+      summary: Edit a federation peer (tier / encryption_policy / enabled / blocked / notes / display_name)
       description: |
         Cannot change instance_url or instance_public_key — those
         require defederate + re-pair (the public_key change in
         particular signals re-handshake).
+
+        `blocked: true` blocks the peer (#73): it is paused in the same
+        transaction, every delivery still queued for it (including
+        scheduled retries) becomes a failed row, and it stays stopped
+        until an administrator unblocks it. `blocked: false` unblocks it
+        and leaves it paused; resuming it (`enabled: true`) is a separate
+        request, and failed rows are sent again only when re-queued.
+        Resuming a blocked peer is refused with 409, and a request that
+        both blocks and resumes is refused with 400. Repeating a block or
+        an unblock changes nothing. Each real pause, resume, block or
+        unblock records one audit event.
+
+        `inbound_muted` and `inbound_filters` set this instance's inbound
+        policy for the peer (#73): a mute refuses new or edited incoming
+        social material (`peer_muted`), and each filter refuses one kind
+        of incoming material (`content_filtered`). `inbound_filters`
+        replaces the whole list; an empty list clears it, and a value
+        outside the catalogue is refused with 400. Withdrawals, transport,
+        handshakes, stored content and outward traffic are unaffected,
+        and clearing either replays nothing. A block still wins over
+        both. Each real policy change records one
+        `federation.peer.inbound_policy_changed` audit event.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -2404,6 +3846,11 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The peer is blocked, so it cannot be resumed. Unblock it first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
     delete:
       operationId: deleteFederationPeer
       summary: Defederate a peer
@@ -2414,6 +3861,9 @@ paths:
         they purge their local cache.
         Cascade + activity emission happen automatically when
         those phases ship; this endpoint is the entry point.
+
+        A blocked peer (#73) is not removed (409): removing it would
+        forget the block. Unblock it first.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -2427,6 +3877,11 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The peer is blocked and was not removed. Unblock it first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/key-health:
     get:
@@ -4641,7 +6096,16 @@ paths:
       description: |
         Returns the bytes of the `original` variant. Supports HTTP
         Range requests for partial downloads (video scrub, resumable
-        downloads). 404 when the hash isn't known to this server.
+        downloads). 404 when the hash isn't known to this server, and
+        the same 404 when this caller may not read the object by its
+        hash: bytes received from a federation peer are read only
+        through the received-asset routes (#1575). The one exception is
+        a subtitle track's file on a live local asset, which the player
+        reads here: it stays readable by a caller who may read that asset
+        and its content, even when the same bytes also arrived from a
+        peer. Every answer,
+        refusals and partial bodies included, is
+        `Cache-Control: no-store`.
       tags: [storage]
       security:
         - cookieAuth: []
@@ -4683,9 +6147,12 @@ paths:
       operationId: downloadStorageObjectVariant
       summary: Download a specific variant of a stored object
       description: |
-        Same semantics as the original download but for any named
-        variant key (e.g. "preview_2048", "thumb_512",
-        "hls/seg00001.ts").
+        Unavailable: this route serves no variant (#1575). An anonymous
+        caller gets 401, and every signed-in request gets 404
+        (`object not found`), whatever the hash, variant key or Range.
+        Every answer is `Cache-Control: no-store`. Read a variant
+        through its asset, `/assets/{id}/variants/{variant}`, which
+        decides per asset.
       tags: [storage]
       security:
         - cookieAuth: []
@@ -23574,6 +25041,141 @@ components:
       properties:
         liked: { type: boolean }
 
+    OwnReceivedPostLike:
+      type: object
+      description: One of the caller's own Likes of a received post that is not withdrawn (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, liked_at]
+      properties:
+        id: { type: string, format: uuid, description: "The Like record's id, for `withdrawOwnReceivedPostLike`. Not a received post id." }
+        liked_at: { type: string, format: date-time }
+
+    OwnReceivedPostLikeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedPostLike" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedPostComment:
+      type: object
+      description: One of the caller's own comments on a received post that is not retracted (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, recorded_at]
+      properties:
+        id: { type: string, format: uuid, description: "The comment record's id, for `retractOwnReceivedPostComment`. Not a received post id." }
+        recorded_at: { type: string, format: date-time }
+
+    OwnReceivedAssetAnnotation:
+      type: object
+      description: One of the caller's own annotations of a received asset, as the caller last recorded it on this instance (#1578, proposed). No studio, peer, actor, recipient, grant or asset URI.
+      required: [id, recorded_at, revision, withdrawn, can_revise]
+      properties:
+        id: { type: string, format: uuid, description: "The annotation record's id (its create), for the operations on `/federation/received-asset-contributions/annotations/{id}`. Not a received asset id." }
+        recorded_at: { type: string, format: date-time, description: When the create was recorded. }
+        revision: { type: integer, format: int64, minimum: 1, description: "The newest revision recorded on this instance (1 is the create). A local fact: not whether it was sent or accepted." }
+        withdrawn: { type: boolean, description: "True once the withdrawal is recorded on this instance. A withdrawn annotation has no text, selection, received record or edit." }
+        body: { type: string, description: The text as last recorded. Absent once withdrawn. }
+        motivation: { type: string, description: "The W3C motivation as last recorded: commenting, highlighting, describing or tagging. Absent once withdrawn." }
+        language: { type: string, description: "The BCP 47 tag as last recorded, when one was given." }
+        region:
+          $ref: "#/components/schemas/ReceivedAssetAnnotationRegion"
+        received_asset_id: { type: string, format: uuid, description: "The received record the annotation was made on, only while the caller can still view it and the annotation is not withdrawn." }
+        can_revise: { type: boolean, description: "Whether a revision would be recorded now (read in a read-only snapshot; the revision checks again)." }
+        original_size:
+          $ref: "#/components/schemas/OwnReceivedAssetAnnotationOriginalSize"
+
+    OwnReceivedAssetAnnotationOriginalSize:
+      type: object
+      description: The verified original's measured size in pixels, given only while a revision is possible and the caller may receive that original, for a rectangle inside it.
+      required: [width, height]
+      properties:
+        width: { type: integer, format: int32, minimum: 1 }
+        height: { type: integer, format: int32, minimum: 1 }
+
+    OwnReceivedAssetAnnotationList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedAssetAnnotation" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedAssetAnnotationRevision:
+      type: object
+      required: [expected_revision, annotation]
+      properties:
+        expected_revision: { type: integer, format: int64, minimum: 1, description: "The revision the caller last read (1 is the create)." }
+        annotation:
+          $ref: "#/components/schemas/ReceivedAssetAnnotationCreate"
+
+    OwnReceivedAssetAnnotationRevised:
+      type: object
+      description: A revision recorded on this instance for asynchronous dispatch. Sending, delivery and acceptance are not implied.
+      required: [id, revision, activity_uri]
+      properties:
+        id: { type: string, format: uuid }
+        revision: { type: integer, format: int64, minimum: 2 }
+        activity_uri: { type: string, description: "The id of the recorded revision, stable across delivery attempts." }
+
+    OwnReceivedAssetComment:
+      type: object
+      description: One of the caller's own comments on a received asset that is not retracted (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, recorded_at]
+      properties:
+        id: { type: string, format: uuid, description: "The comment record's id, for `retractOwnReceivedAssetComment`. Not a received asset id." }
+        recorded_at: { type: string, format: date-time }
+
+    OwnReceivedAssetCommentBody:
+      type: object
+      description: The current text of one of the caller's own comments on a received asset (#1608, proposed). Nothing else.
+      required: [body]
+      properties:
+        body: { type: string }
+
+    OwnReceivedAssetCommentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedAssetComment" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedAssetLike:
+      type: object
+      description: One of the caller's own Likes of a received asset that is not withdrawn (#1608, proposed). Only the record's opaque id and when it was recorded.
+      required: [id, liked_at]
+      properties:
+        id: { type: string, format: uuid, description: "The Like record's id, for `withdrawOwnReceivedAssetLike`. Not a received asset id." }
+        liked_at: { type: string, format: date-time }
+
+    OwnReceivedAssetLikeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedAssetLike" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
+    OwnReceivedPostCommentBody:
+      type: object
+      description: The current text of one of the caller's own comments on a received post (#1608, proposed). Nothing else.
+      required: [body]
+      properties:
+        body: { type: string }
+
+    OwnReceivedPostCommentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OwnReceivedPostComment" }
+        next_cursor: { type: string, description: Set when older entries remain; pass it as `cursor`. }
+
     SocialUserSummary:
       type: object
       description: |
@@ -23822,6 +25424,39 @@ components:
           description: Whether the caller may receive the original now.
         current_metadata:
           $ref: "#/components/schemas/ReceivedAssetCurrentMetadata"
+        can_comment:
+          type: boolean
+          description: |
+            Whether the caller may open the comment composer for this asset
+            now (#1608, proposed): true only when the caller holds
+            `posts.comment` (`system.admin` also passes), the record is still
+            complete and viewable by the caller, a live, unexpired, direct
+            grant of the asset at `comment` scope or above covers the caller,
+            and the record's announcing actor is a recipient of the asset's
+            origin, as `createReceivedAssetComment` decides them, read in one
+            consistent read-only snapshot after the rest of this answer. It
+            is a display hint, not a permission: the comment itself is
+            decided again when it is posted. The server sends it on every
+            200; an answer without it means the composer stays closed.
+        can_annotate:
+          type: boolean
+          description: |
+            Whether the caller may open the annotation composer for this
+            version now (#1578, proposed): true only when the caller holds
+            `posts.comment` (`system.admin` also passes) and, read in one
+            consistent read-only snapshot after the rest of this answer, the
+            record is still complete and viewable by the caller, a live,
+            unexpired, direct grant of the asset at `annotate` scope or above
+            covers the caller, the announcing actor is a recipient of the
+            asset's origin, the peer is enabled, connected and has archival-1,
+            the record is the current version with one verified original and
+            an exact signed version, the asset is not mature content the
+            caller may not see, this instance can seal deliveries and the peer
+            advertises end-to-end encryption (the same two transport checks
+            `createReceivedAssetAnnotation` makes before recording). No remote
+            key is fetched for it. It is a display hint, not a permission:
+            `createReceivedAssetAnnotation` decides again. An answer without
+            it means the composer stays closed.
     ReceivedAssetCurrentMetadata:
       type: object
       additionalProperties: false
@@ -24080,11 +25715,72 @@ components:
           type: string
           minLength: 1
           maxLength: 10000
+        in_reply_to:
+          type: string
+          minLength: 1
+          description: The parent's Create id, the `activity_uri` of a comment in this received post's conversation (`ReceivedPostComment`), for a reply. Absent for a top-level comment.
     ReceivedPostCommentCreated:
       type: object
       required: [received_post_id, activity_uri, content]
       properties:
         received_post_id: { type: string, format: uuid }
+        activity_uri: { type: string, description: "The id of the comment's Create, the comment's identity on the wire." }
+        content: { type: string }
+    ReceivedAssetCommentCreate:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 10000
+        in_reply_to:
+          type: string
+          description: Not accepted. A comment on a received asset is top-level only; a request that names a parent is refused with 400 and nothing is recorded.
+    ReceivedAssetAnnotationCreate:
+      type: object
+      required: [body]
+      properties:
+        body:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: The plain-text annotation. Trimmed; then 1 to 4096 bytes of UTF-8.
+        motivation:
+          type: string
+          enum: [commenting, highlighting, describing, tagging]
+          description: The W3C motivation; `commenting` when omitted.
+        language:
+          type: string
+          maxLength: 35
+          pattern: '^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$'
+          description: An optional BCP 47 language tag of the text.
+        region:
+          $ref: "#/components/schemas/ReceivedAssetAnnotationRegion"
+    ReceivedAssetAnnotationRegion:
+      type: object
+      description: A rectangle in the verified original's pixels (Media Fragments xywh=). Omit it for the whole canvas.
+      required: [x, y, w, h]
+      properties:
+        x: { type: integer, format: int64, minimum: 0 }
+        y: { type: integer, format: int64, minimum: 0 }
+        w: { type: integer, format: int64, minimum: 1 }
+        h: { type: integer, format: int64, minimum: 1 }
+    ReceivedAssetAnnotationRecorded:
+      type: object
+      required: [received_asset_id, activity_uri, status]
+      properties:
+        received_asset_id: { type: string, format: uuid }
+        activity_uri: { type: string, description: "The id of the recorded aa:Annotation, stable across delivery attempts." }
+        status:
+          type: string
+          enum: [recorded]
+          description: Recorded on this instance for asynchronous dispatch; sending, delivery and acceptance are not implied.
+    ReceivedAssetCommentCreated:
+      type: object
+      required: [received_asset_id, activity_uri, content]
+      properties:
+        received_asset_id: { type: string, format: uuid }
         activity_uri: { type: string, description: "The id of the comment's Create, the comment's identity on the wire." }
         content: { type: string }
     ReceivedAssetList:
@@ -24433,6 +26129,96 @@ components:
           description: HTTP-Sig keyId used on the successful delivery (forensics).
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    FederationReportCategory:
+      type: string
+      description: The closed list of abuse report categories (#73).
+      enum: [spam, harassment, unsafe_content, rights_violation, other]
+      x-enum-varnames:
+        - FederationReportCategorySpam
+        - FederationReportCategoryHarassment
+        - FederationReportCategoryUnsafeContent
+        - FederationReportCategoryRightsViolation
+        - FederationReportCategoryOther
+
+    FederationReportRequest:
+      type: object
+      additionalProperties: false
+      required: [category]
+      properties:
+        category: { $ref: "#/components/schemas/FederationReportCategory" }
+        note:
+          type: string
+          nullable: true
+          description: Optional plain-text explanation, trimmed; at most 1000 characters after trimming.
+
+    FederationReportReceipt:
+      type: object
+      description: The confirmation of a report recorded on this instance. It is never sent to the peer.
+      required: [id, state]
+      properties:
+        id: { type: string, format: uuid }
+        state:
+          type: string
+          enum: [open]
+          x-enum-varnames: [FederationReportReceiptStateOpen]
+
+    FederationReport:
+      type: object
+      description: One local abuse report, as the administrators' queue shows it (#73). It names the received record by kind and local id and never carries the received content.
+      required: [id, target_kind, target_id, peer_id, category, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        target_kind:
+          type: string
+          enum: [received_post, received_asset]
+          x-enum-varnames: [FederationReportTargetKindReceivedPost, FederationReportTargetKindReceivedAsset]
+        target_id: { type: string, format: uuid }
+        peer_id: { type: string, format: uuid }
+        peer_display_name:
+          type: string
+          nullable: true
+          description: The peer's current display name on this instance; null when the peer is no longer paired.
+        category: { $ref: "#/components/schemas/FederationReportCategory" }
+        note:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [open, resolved, dismissed]
+          x-enum-varnames: [FederationReportStateOpen, FederationReportStateResolved, FederationReportStateDismissed]
+        created_at: { type: string, format: date-time }
+        reporter_username:
+          type: string
+          nullable: true
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+        decided_by_username:
+          type: string
+          nullable: true
+
+    FederationReportList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FederationReport" }
+        next_cursor:
+          type: string
+          nullable: true
+
+    FederationReportDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [resolved, dismissed]
+          x-enum-varnames: [FederationReportDecisionResolved, FederationReportDecisionDismissed]
 
     FederationOutboxList:
       type: object
@@ -24873,6 +26659,9 @@ components:
         - trust_tier
         - encryption_policy
         - enabled
+        - blocked
+        - inbound_muted
+        - inbound_filters
         - status
         - handshake_at
         - handshake_by_user_ref
@@ -24899,6 +26688,30 @@ components:
           type: string
           enum: [plaintext, e2e-encrypted]
         enabled: { type: boolean }
+        blocked:
+          type: boolean
+          description: |
+            An administrator's persistent block (#73), distinct from a
+            pause. A blocked peer is never enabled; while blocked it
+            cannot be resumed, removed, re-offered, accepted or
+            renegotiated, and its inbound handshakes and activities are
+            refused.
+        inbound_muted:
+          type: boolean
+          description: |
+            This instance refuses new or edited incoming social material
+            from the peer (#73): post snapshots and revisions, comments
+            and their revisions, Likes, and new or revised annotations
+            (`peer_muted`). Withdrawals, transport, handshakes, stored
+            content and outward traffic are unaffected.
+        inbound_filters:
+          type: array
+          description: |
+            The kinds of incoming material this instance refuses from the
+            peer (#73, `content_filtered`), in catalogue order.
+            `mature_asset_versions` refuses only asset versions whose
+            verified asset member declares mature.
+          items: { $ref: "#/components/schemas/FederationInboundFilter" }
         status:
           type: string
           enum: [pending_outbound, pending_inbound, connected]
@@ -25295,6 +27108,16 @@ components:
         enabled: { type: boolean, default: true }
         notes: { type: string }
 
+    FederationInboundFilter:
+      type: string
+      description: |
+        One kind of incoming material an administrator can filter for a
+        peer (#73): `post_snapshots` (a post's snapshot on a share or a
+        revision), `comments` (a comment and its edits), `reactions`
+        (Likes), `annotations` (new or revised annotations),
+        `asset_versions` (archival asset versions) and
+        `mature_asset_versions` (only those declared mature).
+      enum: [post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions]
     FederationPeerUpdate:
       type: object
       description: |
@@ -25310,6 +27133,21 @@ components:
           type: string
           enum: [plaintext, e2e-encrypted]
         enabled: { type: boolean }
+        blocked:
+          type: boolean
+          description: |
+            true blocks the peer and pauses it; false unblocks it and
+            leaves it paused (#73). Cannot be true together with
+            `enabled: true`.
+        inbound_muted:
+          type: boolean
+          description: Mute (true) or unmute (false) the peer's incoming social material (#73).
+        inbound_filters:
+          type: array
+          description: |
+            The complete new list of filtered incoming kinds (#73); an
+            empty list clears it. Duplicates are kept once.
+          items: { $ref: "#/components/schemas/FederationInboundFilter" }
         notes: { type: string }
         share_in_visible_list:
           type: boolean

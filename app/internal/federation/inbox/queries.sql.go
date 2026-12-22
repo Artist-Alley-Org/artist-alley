@@ -130,6 +130,29 @@ func (q *Queries) GetInboxByID(ctx context.Context, id pgtype.UUID) (FederationI
 	return i, err
 }
 
+const getInboxDispatchState = `-- name: GetInboxDispatchState :one
+SELECT i.status, i.reject_reason, p.blocked
+  FROM federation_inbox i
+  JOIN federation_peers p ON p.id = i.peer_id
+ WHERE i.id = $1
+`
+
+type GetInboxDispatchStateRow struct {
+	Status       string
+	RejectReason *string
+	Blocked      bool
+}
+
+// #73: read under the dispatcher's lock (LockInboxDispatch), after it: the
+// row's committed status and reason, and its peer's block. A row that is no
+// longer pending (a block retired it) is not dispatched again.
+func (q *Queries) GetInboxDispatchState(ctx context.Context, id pgtype.UUID) (GetInboxDispatchStateRow, error) {
+	row := q.db.QueryRow(ctx, getInboxDispatchState, id)
+	var i GetInboxDispatchStateRow
+	err := row.Scan(&i.Status, &i.RejectReason, &i.Blocked)
+	return i, err
+}
+
 const insertInbox = `-- name: InsertInbox :one
 INSERT INTO federation_inbox (
     activity_uri,
@@ -143,7 +166,10 @@ INSERT INTO federation_inbox (
     verified_key_lifetime,
     verified_signing_key
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+  FROM federation_peers p
+ WHERE p.id = $2 AND NOT p.blocked
+   FOR SHARE OF p
 RETURNING id, activity_uri, peer_id, actor_uri, activity_type,
           object_kind, object_id, envelope_json, http_sig_key,
           received_at, status, reject_reason, dispatch_attempts,
@@ -171,6 +197,12 @@ type InsertInboxParams struct {
 // stored row's capture. verified_key_lifetime and verified_signing_key
 // are the actor key stage 10b verified the envelope against, from one
 // actor row read (#1581, ADR 0105, proposed); nothing reads them yet.
+//
+// #73: the row is stored only while its peer is not blocked, read on the
+// peer's committed row under a share lock: an insert racing a block
+// either commits first (the block then retires it) or waits for the
+// block and stores nothing (no row: the caller's transient error, and the
+// sender's retry meets the admission refusal).
 func (q *Queries) InsertInbox(ctx context.Context, arg InsertInboxParams) (FederationInbox, error) {
 	row := q.db.QueryRow(ctx, insertInbox,
 		arg.ActivityUri,
@@ -505,6 +537,22 @@ func (q *Queries) ListPendingInbox(ctx context.Context, limit int32) ([]Federati
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockInboxDispatch = `-- name: LockInboxDispatch :one
+SELECT pg_try_advisory_xact_lock(hashtextextended('federation inbox dispatch ' || $1::uuid::text, 73)) AS held
+`
+
+// #73: the dispatcher's claim of one stored row, a transaction-scoped
+// advisory lock held for the whole dispatch (the row's apply and its
+// outcome write); false when another dispatcher, or a block retiring the
+// row, holds it. The block skips a row whose lock is held: its dispatch
+// already began.
+func (q *Queries) LockInboxDispatch(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockInboxDispatch, id)
+	var held bool
+	err := row.Scan(&held)
+	return held, err
 }
 
 const markInboxAttemptFailed = `-- name: MarkInboxAttemptFailed :one

@@ -266,7 +266,7 @@ const (
 // never proxies tiles.
 func (b *Builder) canvasFor(entity EntityRef) Canvas {
 	base := b.canvasIDBase(entity)
-	canvasID := base + "/canvas/1"
+	canvasID := base + canvasSuffix
 	imageID := b.imageAPIURL(entity) + "/full/max/0/default.jpg"
 	infoID := b.imageAPIURL(entity) + "/info.json"
 	w, h := defaultCanvasWidth, defaultCanvasHeight
@@ -407,6 +407,17 @@ func (b *Builder) remoteImageBase(entity EntityRef) string  { return entity.Remo
 // builders. Every manifest ID / homepage / seeAlso in the entire
 // package routes through these so a sysconfig SiteBaseURL change
 // takes effect on the next request.
+// canvasSuffix names an asset manifest's one canvas (canvasFor).
+const canvasSuffix = "/canvas/1"
+
+// AssetCanvasURI is the canonical canvas URI of a LOCAL asset's manifest on
+// siteBaseURL, exactly as canvasFor names it: the one IIIF canvas a
+// federated aa:annotation may target on this instance (#1578, spec v1
+// §17.5). A pure naming function: it never reads or fetches anything.
+func AssetCanvasURI(siteBaseURL string, id uuid.UUID) string {
+	return (&Builder{Config: BuilderConfig{SiteBaseURL: siteBaseURL}}).assetManifestURL(id) + canvasSuffix
+}
+
 func (b *Builder) assetManifestURL(id uuid.UUID) string {
 	return strings.TrimRight(b.Config.SiteBaseURL, "/") + "/iiif/3/asset/" + id.String() + "/manifest.json"
 }

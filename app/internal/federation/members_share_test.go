@@ -250,8 +250,8 @@ func TestShareLifecycleToken_IsAdvertisedAndMatches(t *testing.T) {
 	if string(peer.CapOriginalTransfer1) != federation.ProfileOriginalTransfer1 {
 		t.Fatalf("peer token %q != federation token %q", peer.CapOriginalTransfer1, federation.ProfileOriginalTransfer1)
 	}
-	if peer.KnownCapabilities.Has(peer.CapOriginalTransfer1) {
-		t.Fatal("original-transfer-1 must stay unadvertised until #1574")
+	if !peer.KnownCapabilities.Has(peer.CapOriginalTransfer1) {
+		t.Fatal("original-transfer-1 is advertised in the normal set since #1574, beside archival-1")
 	}
 }
 

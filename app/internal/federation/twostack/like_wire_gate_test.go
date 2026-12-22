@@ -289,7 +289,7 @@ func (g *likeGate) stateOnA(post uuid.UUID, actorURI string) (rows, count, notes
 	rows = g.countOn(g.a, `SELECT count(*) FROM likes WHERE target_kind = 'post' AND target_id = $1 AND peer_id = $2 AND actor_uri = $3`,
 		post, g.peerBonA, actorURI)
 	count = g.countOn(g.a, `SELECT like_count FROM posts WHERE id = $1`, post)
-	notes = g.countOn(g.a, `SELECT count(*) FROM notifications WHERE verb = 'post.like' AND target_id = $1`, post.String())
+	notes = g.countOn(g.a, `SELECT count(*) FROM notifications WHERE verb = 'like_on_my_post' AND target_id = $1`, post.String())
 	return rows, count, notes
 }
 

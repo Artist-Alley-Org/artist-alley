@@ -425,6 +425,10 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		// #1574: every answer of the received-asset routes is no-store,
 		// refusals included (receivedassets.NoStore).
 		r.Use(receivedassets.NoStore)
+		// #1575: every answer of the by-hash storage GET routes is
+		// no-store, refusals and partial bodies included
+		// (storage_read_gate.go).
+		r.Use(storageObjectsNoStore)
 
 		// HLS variants live at multi-segment keys like
 		// `hls/master.m3u8`, `hls/720p/seg00012.ts`. chi's default
@@ -546,6 +550,10 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		}
 		r.With(middleware.CapRequestBody(metadata.FieldSchemaExportMaxRequestBytes)).
 			Post("/fields/export", exportRoute.ExportFieldSchema)
+
+		// #73: the abuse report and decision bodies, bounded the same way
+		// ahead of the generated adapter (mountFederationReportRoutes).
+		mountFederationReportRoutes(r, strict)
 
 		// The schema-import preview (#1576), served raw over the
 		// generated route: it authorizes before reading the body, caps
@@ -987,6 +995,17 @@ func BuildStorageBackend(cfg config.Config) (storage.Backend, error) {
 // from their own listener (the #72 two-database gate).
 func (s *Server) Handler() http.Handler { return s.srv.Handler }
 
+// ReceivedAssets is the server's received-asset service (#1574), nil
+// before the API is built. Exported for in-process harnesses that drive a
+// production operation with no HTTP route yet: a holder's canvas annotation
+// (#1578, receivedassets.Handler.AnnotateReceivedAsset).
+func (s *Server) ReceivedAssets() *receivedassets.Handler {
+	if s.api == nil {
+		return nil
+	}
+	return s.api.receivedAssets
+}
+
 // Close cancels the server's lifecycle context without running it. For
 // in-process harnesses that never call Run.
 func (s *Server) Close() {
@@ -1152,6 +1171,13 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.api != nil && s.api.metadataWork != nil {
 		go s.api.metadataWork.Run(runCtx)
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "metadata_work.start")
+	}
+
+	// Federation provenance work (#1577): decides the obligation each
+	// completed origin transfer wrote, one row at a time.
+	if s.api != nil && s.api.provenanceWork != nil {
+		go s.api.provenanceWork.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "provenance_work.start")
 	}
 
 	// Federation user-keys retained-row sweeper (Phase 1.22.I-h).
@@ -1400,4 +1426,29 @@ func serveLegacyHandshakeRefusal(w http.ResponseWriter) {
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusBadRequest)
 	_, _ = io.WriteString(w, legacyHandshakeRefusal)
+}
+
+// FederationReportMaxRequestBytes bounds the body of the two local abuse
+// report routes and the administrators' report decision (#73): 16 KiB holds
+// a 1000-character note written entirely as JSON \u escapes and the fixed
+// fields, with room to spare.
+const FederationReportMaxRequestBytes = 16 << 10
+
+// mountFederationReportRoutes re-registers the report and decision routes
+// with a body cap in front of the generated adapter HandlerFromMux mounted
+// for them, as the field-schema export is: the strict adapter decodes the
+// whole body before the operation runs, so the bound has to sit ahead of it.
+// A larger body is refused 413 before anything is decoded, authorized or
+// written. chi's last write wins for each route.
+func mountFederationReportRoutes(r chi.Router, strict openapi.ServerInterface) {
+	w := openapi.ServerInterfaceWrapper{
+		Handler: strict,
+		ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		},
+	}
+	capped := r.With(middleware.CapRequestBody(FederationReportMaxRequestBytes))
+	capped.Post("/federation/received-posts/{id}/report", w.ReportReceivedPost)
+	capped.Post("/federation/received-assets/{id}/report", w.ReportReceivedAsset)
+	capped.Post("/admin/federation/reports/{id}/decision", w.DecideFederationReport)
 }

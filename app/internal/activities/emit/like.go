@@ -22,6 +22,11 @@ type PostRef struct {
 	// this instance, whose Like stays local.
 	TargetURI   string
 	OwnerPeerID string
+	// TargetKind is the kind of that other instance's object (#1608): a
+	// received asset's Like names ObjectKindAsset explicitly. Empty is a
+	// post, as before. It is read only with TargetURI; a local Like is
+	// always of a post.
+	TargetKind activities.ActivityObjectKind
 }
 
 // Like builds the Emission for a Like activity per AP §6.8.
@@ -41,10 +46,25 @@ type PostRef struct {
 // peer only, and is addressed to the post's author there (post.AuthorURI,
 // an actor on the target's instance). It notifies nobody here: the
 // author is not a local user, and the owner notifies on receipt. Its
-// activity id is the stable handle a later Undo names (#1572).
+// activity id is the stable handle a later Undo names (#1572). Its object
+// kind is post.TargetKind, a post when empty: a received asset's Like
+// records the asset kind, so nothing downstream reads it as a post. The
+// wire Like is the same for either kind.
 func Like(actor ActorContext, post PostRef) Emission {
 	actorRef := actor.UserRef
 	if post.TargetURI != "" {
+		kind := post.TargetKind
+		if kind == "" {
+			kind = activities.ObjectKindPost
+		}
+		payload := map[string]any{
+			"target_uri":     post.TargetURI,
+			"target_peer_id": post.OwnerPeerID,
+		}
+		// A post's title, as before; another kind has none to keep.
+		if kind == activities.ObjectKindPost {
+			payload["post_title"] = post.Title
+		}
 		return Emission{
 			Activity: activities.Input{
 				Type:         federation.ActivityLike,
@@ -53,14 +73,10 @@ func Like(actor ActorContext, post PostRef) Emission {
 				ActorURI:     actor.URI(),
 				Object: &activities.ObjectRef{
 					URI:  post.TargetURI,
-					Kind: activities.ObjectKindPost,
+					Kind: kind,
 				},
-				To: []string{post.AuthorURI},
-				Payload: map[string]any{
-					"post_title":     post.Title,
-					"target_uri":     post.TargetURI,
-					"target_peer_id": post.OwnerPeerID,
-				},
+				To:      []string{post.AuthorURI},
+				Payload: payload,
 			},
 		}
 	}

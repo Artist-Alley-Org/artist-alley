@@ -159,7 +159,7 @@ func (g *deleteGate) wantComment(t *testing.T, post uuid.UUID, create, state str
 	t.Helper()
 	got := g.commentOnA(create)
 	c := g.countOn(g.a, `SELECT comment_count FROM posts WHERE id = $1`, post)
-	n := g.countOn(g.a, `SELECT count(*) FROM notifications WHERE verb = 'post.comment' AND target_id = $1`, post.String())
+	n := g.countOn(g.a, `SELECT count(*) FROM notifications WHERE verb = 'comment_on_my_post' AND target_id = $1`, post.String())
 	if got != state || c != count || n != notes {
 		t.Fatalf("A holds comment %q, comment_count %d, %d notifications; want %q, %d, %d", got, c, n, state, count, notes)
 	}

@@ -192,7 +192,8 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     slug: 'moderation',
     iconKey: 'moderation',
     tiles: [
-      { key: 'reports',         status: 'future' },
+      // #73: local abuse reports of received posts and assets (system.admin API).
+      { key: 'reports',         status: 'live',   href: '/admin/moderation/reports', cap: 'system.admin' },
       { key: 'queue',           status: 'future' },
       { key: 'comments',        status: 'future' },
       { key: 'banned',          status: 'future' },

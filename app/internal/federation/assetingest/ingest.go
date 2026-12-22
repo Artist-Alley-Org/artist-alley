@@ -2,8 +2,10 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // Package assetingest is the receiver core of #1574: it turns one
-// aa:AssetVersion announcement carrying an archival-1 aa:asset member
-// (spec v1 §17.2) into a received asset record whose original files are
+// version announcement carrying an archival-1 aa:asset member (spec v1
+// §17.2), an aa:AssetVersion or a Create of the asset (§17.1, received
+// the same way, its signed type kept on its revision), into a received
+// asset record whose original files are
 // held and verified here (§17.6, §8.5), or into a recorded refusal.
 //
 // # What a record is
@@ -22,7 +24,8 @@
 //     is enabled, connected, and has both archival-1 and
 //     original-transfer-1 in its stored intersection
 //     (profile_not_negotiated otherwise; §16.2, §16.3). The envelope is
-//     aa:AssetVersion, the one activity that requires aa:asset (§17.1);
+//     aa:AssetVersion, the one activity that requires aa:asset, or a
+//     Create carrying it (§17.1);
 //     federation.ValidateArchivalMembers checks the member strictly
 //     (archival_invalid). Its actor and object are on the peer's own
 //     origin and the object is /assets/<uuid> (foreign_origin).
@@ -79,9 +82,10 @@
 // Worker.ScheduleAsset) for an aa:AssetVersion from a peer that
 // negotiated both profiles; steps 3 and 4 are Process, which the Worker
 // runs in the background for every pending record (worker.go). Receive
-// is both in one call. No production peer reaches it yet: archival-1 and
-// original-transfer-1 are not advertised (peer.KnownCapabilities), no
-// sender emits aa:AssetVersion, and a complete record is not shown.
+// is both in one call. A peer reaches it only when both instances
+// advertise archival-1 and original-transfer-1 (peer.KnownCapabilities)
+// and negotiated them; a complete record is shown only through the
+// grant-gated received-asset view (receivedassets).
 package assetingest
 
 import (
@@ -400,8 +404,14 @@ func (s *Service) Receive(ctx context.Context, a Announcement) (Outcome, error) 
 // durable task, which Process (the Worker) runs. A complete record is
 // returned as it is, never fetched again; a refusal is recorded on a
 // rejected record where step 2 says so, or returned with no record.
+//
+// An announcement is an aa:AssetVersion or a Create of an asset (#1574,
+// §17.1: a Create carrying aa:asset): the same version announcement,
+// received the same way. Its signed type is kept on its revision, so a
+// later attempt rebuilds it as the same type (Process) and an activity id
+// kept as one type is never taken as the other.
 func (s *Service) Schedule(ctx context.Context, a Announcement) (Outcome, error) {
-	an, err := s.validate(ctx, a, federation.ActivityAAAssetVersion)
+	an, err := s.validate(ctx, a, announcedType(a.Envelope))
 	if err != nil {
 		meta := map[string]any{"peer_id": a.PeerID.String(), "reason": ReasonOf(err), "error": err.Error()}
 		if a.Envelope != nil {
@@ -484,7 +494,14 @@ func (s *Service) validate(ctx context.Context, a Announcement, want federation.
 	an := &announced{peer: p, env: env, asset: asset, raw: raw, originAssetID: assetID, signer: a.Signer}
 	seen := map[string]bool{}
 	for i, f := range asset.Files {
-		hash := strings.TrimPrefix(f.ContentURI, "cas://")
+		// A file is identified by the bare hash of its content URI
+		// (§8.5, §17.2.2). Query parameters on that URI are advisory
+		// metadata: they never name the file, a destination, a size or a
+		// media type. The signed member itself is kept as received (raw).
+		hash, err := federation.ArchivalContentHash(f.ContentURI)
+		if err != nil {
+			return nil, &Error{Reason: ReasonArchivalInvalid, Err: err}
+		}
 		fl := file{pos: i, role: f.Role, hash: hash, size: *f.Size, checksums: f.Checksums,
 			mediaType: f.MediaType, filename: f.OriginalFilename}
 		an.files = append(an.files, fl)
@@ -497,6 +514,16 @@ func (s *Service) validate(ctx context.Context, a Announcement, want federation.
 	sort.Slice(an.originals, func(i, j int) bool { return an.originals[i].hash < an.originals[j].hash })
 	an.digest = fileSetDigest(an.files)
 	return an, nil
+}
+
+// announcedType is the type Schedule receives an announcement as: a Create
+// of an asset as Create, anything else as aa:AssetVersion (validate refuses
+// an envelope of another type, unsupported_activity).
+func announcedType(env *federation.Envelope) federation.ActivityType {
+	if federation.IsAssetCreate(env) {
+		return federation.ActivityCreate
+	}
+	return federation.ActivityAAAssetVersion
 }
 
 func profilesInEffect(caps []string) bool {
@@ -906,12 +933,17 @@ type stored struct {
 	signerKey, signerAs string
 	versionNumber       int64
 	predecessorURI      string
+	// activityType is the announcement's signed type, from its revision
+	// (#1574): aa:AssetVersion, or Create for a Create of an asset. A
+	// record bound before revisions were kept is an aa:AssetVersion.
+	activityType federation.ActivityType
 }
 
-// announcement rebuilds the announcement the record was bound from.
+// announcement rebuilds the announcement the record was bound from, as the
+// type it was signed as.
 func (st stored) announcement(signer casfetch.Signer) Announcement {
 	return Announcement{PeerID: st.ref.peerID, Signer: signer, Envelope: &federation.Envelope{
-		Context: federation.ContextV1, Type: federation.ActivityAAAssetVersion, ID: st.ref.activityURI,
+		Context: federation.ContextV1, Type: st.activityType, ID: st.ref.activityURI,
 		Actor: st.actorURI, Object: st.ref.originAssetURI,
 		Extra: map[string]json.RawMessage{federation.MemberArchivalAsset: st.record},
 	}}
@@ -930,12 +962,19 @@ func (s *Service) Process(ctx context.Context, id uuid.UUID, signers SignerResol
 
 func (s *Service) process(ctx context.Context, id uuid.UUID, signers SignerResolver) (Outcome, error) {
 	var st stored
-	err := s.d.Pool.QueryRow(ctx, `SELECT peer_id, activity_uri, actor_uri, origin_asset_uri, version_uri,
-		    file_set_sha256, record, signer_key_id, COALESCE(signer_actor_uri, ''),
-		    version_number, COALESCE(predecessor_version_uri, '')
-		  FROM federation_received_assets WHERE id = $1 AND state = 'pending'`, id).
+	var activityType string
+	// The signed type is the revision's (one per peer and activity, kept in
+	// the binding transaction); a record without one predates revisions and
+	// is an aa:AssetVersion.
+	err := s.d.Pool.QueryRow(ctx, `SELECT a.peer_id, a.activity_uri, a.actor_uri, a.origin_asset_uri, a.version_uri,
+		    a.file_set_sha256, a.record, a.signer_key_id, COALESCE(a.signer_actor_uri, ''),
+		    a.version_number, COALESCE(a.predecessor_version_uri, ''),
+		    COALESCE((SELECT r.activity_type FROM federation_received_asset_revisions r
+		               WHERE r.peer_id = a.peer_id AND r.activity_uri = a.activity_uri), $2)
+		  FROM federation_received_assets a WHERE a.id = $1 AND a.state = 'pending'`, id, string(federation.ActivityAAAssetVersion)).
 		Scan(&st.ref.peerID, &st.ref.activityURI, &st.actorURI, &st.ref.originAssetURI, &st.ref.versionURI,
-			&st.digest, &st.record, &st.signerKey, &st.signerAs, &st.versionNumber, &st.predecessorURI)
+			&st.digest, &st.record, &st.signerKey, &st.signerAs, &st.versionNumber, &st.predecessorURI, &activityType)
+	st.activityType = federation.ActivityType(activityType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s.current(ctx, id)
 	}
@@ -975,7 +1014,10 @@ func (s *Service) process(ctx context.Context, id uuid.UUID, signers SignerResol
 	if serr != nil {
 		return s.fail(ctx, st.ref, id, attempts, casfetch.ReasonForeignSigner, false, serr, nil)
 	}
-	an, err := s.validate(ctx, st.announcement(signer), federation.ActivityAAAssetVersion)
+	// The rebuilt announcement keeps its signed type; only the two
+	// announcement types are received (anything else is refused here).
+	again := st.announcement(signer)
+	an, err := s.validate(ctx, again, announcedType(again.Envelope))
 	if err != nil {
 		reason := ReasonOf(err)
 		return s.fail(ctx, st.ref, id, attempts, reason, reason == casfetch.ReasonPeerUnavailable, err, nil)

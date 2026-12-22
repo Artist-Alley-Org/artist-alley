@@ -40,6 +40,24 @@ architecture only. It changes no code, no normative v1 text, no capability
 set and no production wiring. Advertising the profile is a later decision
 with its own gate.
 
+**Amendment (2026-12-16, private review candidate).** For the bilateral
+negotiation review of #1608, the private review candidate adds the exact
+`conversation-1` token to the reference implementation's normal
+capability set (`peer.KnownCapabilities`, with a dispatch purpose). Two
+candidate builds negotiate it in the normal handshake, and the profile is
+in effect only where the stored intersection holds both `conversation-1`
+and `share-lifecycle-1`, under the unchanged peer, owner and grant scope
+rules; a pairing with a build that does not advertise it, or without
+`share-lifecycle-1`, stays quiet. The two-instance gates below run on that
+normal handshake, with no test-only advertisement; the one test of a peer
+without the profile suppresses the token for its own handshake. No
+published build advertises it, so this is not the advertisement decision
+above, not a release and not a freeze of the v1 §16.8 draft. It enables no
+asset profile: `archival-1`, `original-transfer-1`, `derived-transfer-1`
+and `asset-metadata-1` stay unadvertised, and the received-asset release
+gates (#1574, #1582) still apply. No wire, member, schema, API or UI
+change comes with it.
+
 ## Context
 
 #1608 asks for two directions. A person on the receiving instance acts on
@@ -138,6 +156,28 @@ at all, and a refusal at its dispatch never reaches the sender. The sender
 therefore shows such an action as sent, not as applied, and states every
 kind other than received posts and received assets as unsupported.
 
+Coverage differs by kind (clarified 2026-12-16 for #1608):
+
+- **A received post.** A user likes it, comments on it, replies to a
+  comment its conversation shows, and edits or withdraws their own
+  contribution. The origin's own conversation on the post reaches them
+  under `conversation-1`.
+- **A received asset.** A user likes it, comments on it at top level, and
+  edits or withdraws their own contribution. Replies are not offered: this
+  record carries the conversation of shared posts only, so no comment of
+  the asset's origin reaches the receiver to be replied to.
+- **Every other kind** (collections, annotations and whiteboards among
+  them) has no action and is stated as unsupported.
+
+The answer to each action is its local result: the activity is recorded
+for asynchronous delivery, which the grant the object was received under
+does not guarantee. Withdrawing one's own contribution follows
+Retracting one's own contribution below for both kinds. The receiving
+profiles of both kinds are advertised by no published build (the private
+review candidate advertises `conversation-1` only, see the Status
+amendment), so these actions remain experimental until each profile passes
+its own advertisement gate.
+
 ### Profile `conversation-1`
 
 `conversation-1` is a new profile token, in effect only together with
@@ -174,7 +214,8 @@ nothing changes for a peer without the profile. The spec slice reserves the
 token in §16.5 and specifies it in §16.8, with conformance vectors in
 app/internal/federation/testdata/conformance/conversation-1/, beside the
 existing profile vectors. The wire draft there is a proposal. It is not
-implemented, not advertised and not frozen, and v1 §7.5.5 and §7.5.6 keep
+frozen, no published build advertises it (the private review candidate
+does, see the Status amendment), and v1 §7.5.5 and §7.5.6 keep
 their owner-directed behaviour.
 
 ### Audience binding
@@ -563,7 +604,9 @@ application on production wiring. It checks these invariants:
   above).
 - Sending a post's earlier comments when it is shared. This record sends
   activity from the grant on.
-- Conversations on shared collections, annotations and whiteboards.
+- Conversations on shared assets, collections, annotations and
+  whiteboards. The owner-directed actions on a received asset (above) are
+  not a conversation of the asset.
 
 ## References
 

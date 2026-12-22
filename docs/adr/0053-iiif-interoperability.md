@@ -167,6 +167,38 @@ in place of the 1200 x 900 default. The federation section above
 (remote canvas URIs, no proxy) describes assets referenced on another
 instance, not records this instance received and holds.
 
+## Amendment 2026-12-16: an annotation names its media (#1578)
+
+A federated annotation under `archival-1` now names the exact media it
+was made on: the required `aa:annotationMedia` sibling (spec §17.5)
+gives the asset version URI and the `cas://` sha256 of that version's
+original. The receiver keeps an annotation only when that version is the
+asset's current sealed version with that original, which is also the
+asset's backing file; the IIIF view (#1578) then shows it only while the
+manifest is built from that same media. A delivery made before the
+asset moved on, even to a new version of the same bytes, is refused
+`archival_invalid` and nothing is written, so an annotation is never
+shown on media its author did not see. A replay is decided on the kept
+binding. Time selectors stay a wire contract the current receiver
+refuses (no verified duration).
+
+## Amendment 2026-12-16: an annotation's author may revise or withdraw it (#1578)
+
+A received canvas annotation keeps its first form unchanged: revisions and
+withdrawal arrive as further `aa:Annotation` activities carrying the closed
+`aa:annotationChange` (spec §17.5: the create's id, a revision number and
+revise or withdraw) and are kept in an append-only ledger beside it. The
+IIIF view shows each annotation under its create's stable id with its latest
+accepted revision, a revision only while its author could still annotate
+the same media, and leaves it out entirely once its author withdraws it,
+even after the share ended or the original was replaced. The author's
+revision numbers order revisions and withdrawals alike on the annotation's
+exact binding (its asset, canvas and media): a change at or below the
+highest one accepted there is stale and changes nothing, and an early
+withdrawal bound to other media never affects the actual create. A withdrawal never
+touches another author's annotation, and one that arrives first suppresses
+only that author's matching create.
+
 ## Reference
 
 - IIIF Image API 3.0 specification: https://iiif.io/api/image/3.0/

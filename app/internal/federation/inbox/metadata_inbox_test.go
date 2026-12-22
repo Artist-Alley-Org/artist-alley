@@ -23,7 +23,8 @@ import (
 
 // #1577 (spec v1 §18.1, §18.5): an asset Update carrying aa:metadata
 // through the real inbox (singleton and batch, real actor and HTTP
-// signatures) and dispatcher (plaintext and sealed). These are fixture
+// signatures) and dispatcher (plaintext and sealed; a valid sealed one is
+// refused at the application boundary, #1575). These are fixture
 // routing tests: the updater is a fake, so they prove admission, reasons
 // and routing, not storage. The storage worker against a real sender is
 // tested in assetingest and in twostack (metadata_inbox_gate_test.go).
@@ -416,6 +417,11 @@ func sealedMembers(t *testing.T, metadata string) []byte {
 	return []byte(`{"` + federation.MemberArchivalAsset + `":` + string(asset) + `,"` + federation.MemberAssetMetadata + `":` + metadata + `}`)
 }
 
+// A sealed metadata Update is opened and its restored members validated
+// like any other (the malformed and repeated-name cases keep their
+// reasons), and only then refused: it has one recipient, while the
+// received asset is peer-wide (#1575), so a valid one ends
+// unsupported_activity and the asset receiver is never asked.
 func TestDispatch_SealedMetadataUpdate(t *testing.T) {
 	fx := newDecryptFx(t)
 	valid, _ := json.Marshal(mdValidMember())
@@ -427,7 +433,7 @@ func TestDispatch_SealedMetadataUpdate(t *testing.T) {
 		reason    federation.InboxStatus
 		calls     int
 	}{
-		{"valid restored metadata: to the asset receiver", sealedMembers(t, string(valid)), nil, inbox.OutcomeProcessed, "", 1},
+		{"valid restored metadata: refused, the receiver never asked", sealedMembers(t, string(valid)), nil, inbox.OutcomeRejected, federation.InboxStatusUnsupportedActivity, 0},
 		{"malformed restored metadata: metadata_invalid", sealedMembers(t, `{"title":"","description":null,"rights":null,"requiredStatement":null}`),
 			nil, inbox.OutcomeRejected, federation.InboxStatusMetadataInvalid, 0},
 		{"a repeated name in the sealed members: invalid_member", sealedMembers(t, `{"title":"a","title":"b","description":null,"rights":null,"requiredStatement":null}`),

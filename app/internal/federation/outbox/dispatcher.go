@@ -338,19 +338,29 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 		// its target (and a Like its owning peer), #1604 / #1611.
 		// A local Like of a post of this instance names the like row it
 		// is bound to (#1608).
+		// A comment Create on a received asset, and its author's edit
+		// (Update), names the commented object's kind (#1608,
+		// emit.TargetObjectKindKey), a local key.
 		var shareID, targetPeerID, likeID uuid.UUID
-		var targetURI string
+		var targetURI, targetObjectKind string
 		if len(row.Payload) > 0 {
 			var p struct {
-				ShareID      string `json:"share_id"`
-				TargetURI    string `json:"target_uri"`
-				TargetPeerID string `json:"target_peer_id"`
-				LikeID       string `json:"like_id"` // federation.LocalLikeIDKey
+				ShareID          string `json:"share_id"`
+				TargetURI        string `json:"target_uri"`
+				TargetPeerID     string `json:"target_peer_id"`
+				LikeID           string `json:"like_id"`            // federation.LocalLikeIDKey
+				TargetObjectKind string `json:"target_object_kind"` // emit.TargetObjectKindKey
 			}
 			if json.Unmarshal(row.Payload, &p) == nil {
 				shareID, _ = uuid.Parse(p.ShareID)
 				targetURI = p.TargetURI
 				targetPeerID, _ = uuid.Parse(p.TargetPeerID)
+				switch federation.ActivityType(row.ActivityType) {
+				case federation.ActivityCreate, federation.ActivityUpdate:
+					if targetKind == "comment" {
+						targetObjectKind = p.TargetObjectKind
+					}
+				}
 				if federation.ActivityType(row.ActivityType) == federation.ActivityLike {
 					likeID, _ = uuid.Parse(p.LikeID)
 				}
@@ -370,6 +380,20 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 		case federation.ActivityDelete, federation.ActivityUpdate:
 			priorURI = federation.CommentCreateURI(row.Payload)
 			priorType = string(federation.ActivityCreate)
+		}
+		// #1578: a revision or a withdrawal of a canvas annotation names its
+		// create (its recorded aa:annotationChange). A record whose change
+		// does not parse names no create (the zero change), so it is not
+		// addressed at all.
+		var annotationChange *federation.ArchivalAnnotationChange
+		if federation.ActivityType(row.ActivityType) == federation.ActivityAAAnnotation {
+			c, present, err := federation.LocalAnnotationChange(row.Payload, row.ActorUri, row.ActivityUri)
+			if present && err != nil {
+				c = federation.ArchivalAnnotationChange{}
+			}
+			if present {
+				annotationChange = &c
+			}
 		}
 		// A comment Create or a Like is addressed to the target's
 		// instance, and to the actor it is for there (its `to`).
@@ -401,9 +425,11 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 			ShareID:          shareID,
 			TargetURI:        targetURI,
 			TargetPeerID:     targetPeerID,
+			TargetObjectKind: targetObjectKind,
 			RecipientActor:   recipientActor,
 			PriorActivityURI: priorURI,
 			PriorType:        priorType,
+			AnnotationChange: annotationChange,
 			PostRetraction:   postRetraction,
 			LikeID:           likeID,
 			Tx:               tx,
@@ -484,11 +510,6 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 
 		// Insert one outbox row per recipient.
 		for _, rec := range result.Recipients {
-			targetURLPtr := (*string)(nil)
-			if rec.TargetUserURL != "" {
-				u := rec.TargetUserURL
-				targetURLPtr = &u
-			}
 			rowSensitivity := sensitivityPtr
 			if rec.Conversation != nil {
 				// #1608: the commented post's tier, decided by the
@@ -501,34 +522,9 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, skipped, enqueued 
 				st := string(stricterSensitivity(sen, rec.Sensitivity))
 				rowSensitivity = &st
 			}
-			_, err := qtx.InsertOutboxRow(ctx, InsertOutboxRowParams{
-				ActivityID:    row.ID,
-				PeerID:        pgtype.UUID{Bytes: rec.PeerID, Valid: true},
-				TargetUserUrl: targetURLPtr,
-				Sensitivity:   rowSensitivity,
-			})
-			// pgx.ErrNoRows on conflict (RETURNING + DO NOTHING)
-			// is the idempotent-no-op signal; not an error.
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			if err := EnqueueRecipient(ctx, qtx, tx, row.ID, rec, rowSensitivity); err != nil {
 				d.logErr(ctx, "outbox.dispatcher.insert.error", err)
 				return 0, 0, 0
-			}
-			if rec.Conversation != nil {
-				// #1608: the exact share this row is sent under, in the
-				// same transaction as the row itself.
-				var parent *string
-				if rec.Conversation.ParentActivity != "" {
-					p := rec.Conversation.ParentActivity
-					parent = &p
-				}
-				if _, err := tx.Exec(ctx, `INSERT INTO federation_conversation_deliveries
-					 (activity_id, peer_id, share_id, audience_activity_uri, parent_activity_uri)
-					 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (activity_id, peer_id) DO NOTHING`,
-					row.ID, pgtype.UUID{Bytes: rec.PeerID, Valid: true}, rec.Conversation.ShareID,
-					rec.Conversation.AudienceURI, parent); err != nil {
-					d.logErr(ctx, "outbox.dispatcher.conversation_route.error", err)
-					return 0, 0, 0
-				}
 			}
 			enqueued++
 		}
@@ -636,4 +632,67 @@ func (d *Dispatcher) logErr(ctx context.Context, msg string, err error) {
 	if d.logger != nil {
 		d.logger.LogAttrs(ctx, slog.LevelError, msg, slog.String("err", err.Error()))
 	}
+}
+
+// EnqueueRecipient writes one recipient's outbox row of activityID inside
+// the dispatcher's transaction (q bound to tx) and, for a conversation-1
+// recipient (#1608, 00124), the route of exactly that row: the row names
+// its share (conversation_share_id), so one activity may be queued to one
+// peer under several shares, even to one recipient URI, each its own row
+// with its own attempts and status; the route is linked to that row
+// (outbox_id). Every other row keeps the one-row dedup per (activity,
+// peer[, target_user_url]). Both inserts are idempotent: a retried batch
+// adds nothing and never rebinds a route to another row.
+//
+// A recipient peer that is blocked (#73) gets no row: the peer is
+// share-locked and rechecked here, in the dispatcher's transaction, so
+// recipients resolved before a block committed add nothing after it, and
+// a block that comes later waits for this transaction, then retires what
+// it queued.
+func EnqueueRecipient(ctx context.Context, q *Queries, tx pgx.Tx, activityID pgtype.UUID, rec Recipient, sensitivity *string) error {
+	var target *string
+	if rec.TargetUserURL != "" {
+		u := rec.TargetUserURL
+		target = &u
+	}
+	var share pgtype.UUID
+	if rec.Conversation != nil {
+		share = pgtype.UUID{Bytes: rec.Conversation.ShareID, Valid: true}
+	}
+	peer := pgtype.UUID{Bytes: rec.PeerID, Valid: true}
+	blocked, err := q.LockPeerForEnqueue(ctx, peer)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("recipient peer: %w", err)
+	}
+	if blocked {
+		return nil
+	}
+	// pgx.ErrNoRows on conflict (RETURNING + DO NOTHING) is the
+	// idempotent no-op signal, not an error.
+	if _, err := q.InsertOutboxRow(ctx, InsertOutboxRowParams{
+		ActivityID:          activityID,
+		PeerID:              peer,
+		TargetUserUrl:       target,
+		Sensitivity:         sensitivity,
+		ConversationShareID: share,
+	}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("outbox row: %w", err)
+	}
+	if rec.Conversation == nil {
+		return nil
+	}
+	var parent *string
+	if rec.Conversation.ParentActivity != "" {
+		p := rec.Conversation.ParentActivity
+		parent = &p
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO federation_conversation_deliveries
+		 (activity_id, peer_id, share_id, audience_activity_uri, parent_activity_uri, outbox_id)
+		 SELECT $1, $2, $3, $4, $5, o.id FROM federation_outbox o
+		  WHERE o.activity_id = $1 AND o.peer_id = $2 AND o.conversation_share_id = $3
+		 ON CONFLICT (activity_id, peer_id, share_id) DO NOTHING`,
+		activityID, peer, share, rec.Conversation.AudienceURI, parent); err != nil {
+		return fmt.Errorf("conversation route: %w", err)
+	}
+	return nil
 }

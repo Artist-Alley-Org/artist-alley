@@ -3,16 +3,18 @@
 
 // Profile archival-1 (docs/spec/federation/v1.md §17; #1513).
 //
-// Pure, side-effect-free validators for the three archival-1 envelope
-// members and the receiver's byte-stream fixity check. Nothing in the
-// reference implementation emits these members (WireMembers projects
-// none of them), and the profile is not advertised (peer.CapArchival1 is
-// deliberately absent from KnownCapabilities). Since #1580 the inbox
-// calls ValidateArchivalMembers through ValidateMembers, before storing
-// and again after decryption, so every peer's archival-1 member or
-// aa:Provenance is refused with profile_not_negotiated. The byte fetch
-// that feeds VerifyFileFixity is #72, and applying a received asset or
-// tombstone is #1574 / #1575; they reuse these validators.
+// Pure, side-effect-free validators for the archival-1 envelope members
+// and the receiver's byte-stream fixity check. peer.CapArchival1 is in
+// KnownCapabilities, so the profile is in effect only for a peer whose
+// stored intersection holds it. Since #1580 the inbox calls
+// ValidateArchivalMembers through ValidateMembers, before storing and
+// again after decryption, so a peer without the profile has every
+// archival-1 member and aa:Provenance refused with
+// profile_not_negotiated. The byte fetch that feeds
+// VerifyFileFixity is #72; receiving an asset, its withdrawal and its flag
+// Updates are #1574 / #1575, and keeping a peer's aa:Provenance event as
+// that peer's claim is #1577 (assetingest.Service.ApplyProvenance); they
+// reuse these validators.
 //
 // Every validator is strict: unknown keys are rejected at every level
 // (§3.2), so a member either matches archival-1 exactly or fails with
@@ -33,6 +35,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,7 +45,9 @@ import (
 // capability in the handshake's supported_capabilities (§16).
 const ProfileArchival1 = "archival-1"
 
-// The three top-level envelope members archival-1 defines (§17.1).
+// The top-level envelope members archival-1 defines (§17.1): the four
+// members (at most one per envelope) and aa:annotation's required sibling
+// aa:annotationMedia, which is not counted as a member.
 const (
 	MemberArchivalAsset     = "aa:asset"
 	MemberArchivalTombstone = "aa:tombstone"
@@ -50,7 +55,179 @@ const (
 	// MemberArchivalAnnotation is a W3C Web Annotation on aa:Annotation
 	// (§17.5).
 	MemberArchivalAnnotation = "aa:annotation"
+	// MemberArchivalAnnotationMedia is aa:annotation's required sibling on
+	// aa:Annotation (§17.5, #1578): the exact immutable media the
+	// annotation was made on, the asset's version and its original's bytes.
+	// It is legal only beside aa:annotation, and only on aa:Annotation.
+	MemberArchivalAnnotationMedia = "aa:annotationMedia"
+	// MemberArchivalAnnotationChange is the closed lifecycle extension of
+	// an aa:Annotation (§17.5, #1578): which earlier annotation it changes
+	// (create), its place in the author's sequence (revision) and what it
+	// does (operation: revise or withdraw). An ordinary create has none.
+	// Like aa:annotationMedia it is a sibling, not counted as a member,
+	// and legal only on aa:Annotation.
+	MemberArchivalAnnotationChange = "aa:annotationChange"
 )
+
+// The two operations of aa:annotationChange (§17.5).
+const (
+	AnnotationChangeRevise   = "revise"
+	AnnotationChangeWithdraw = "withdraw"
+)
+
+// ArchivalGated reports whether t is an activity type only archival-1
+// carries (§16.3, §17): aa:AssetVersion, aa:Provenance and aa:Annotation.
+// From a peer whose stored intersection lacks archival-1 such an envelope
+// is refused with profile_not_negotiated, sealed or not and with or without
+// a member in clear (ValidateMembers at receipt, and the inbox dispatcher
+// again for a row stored while the peer had the profile). With archival-1
+// every other gate and member check applies unchanged: the inbox registry
+// still needs original-transfer-1 for aa:AssetVersion and aa:Provenance.
+func ArchivalGated(t ActivityType) bool {
+	switch t {
+	case ActivityAAAssetVersion, ActivityAAProvenance, ActivityAAAnnotation:
+		return true
+	}
+	return false
+}
+
+// AnnotationChangeMaxRevision is the largest revision a JSON number holds
+// exactly (2^53-1).
+const AnnotationChangeMaxRevision = 1<<53 - 1
+
+// ArchivalAnnotationChange is a parsed aa:annotationChange.
+type ArchivalAnnotationChange struct {
+	Create    string
+	Revision  int64
+	Operation string
+}
+
+// annotationRevisionToken is a canonical positive JSON integer: digits
+// only, no sign, leading zero, fraction or exponent.
+var annotationRevisionToken = regexp.MustCompile(`^[1-9][0-9]{0,15}$`)
+
+// ParseArchivalAnnotationChange strictly decodes an aa:annotationChange
+// for the envelope by actorURI with id activityID (§17.5): an object with
+// exactly the literal, case-sensitive members create, revision and
+// operation, each once (CheckDuplicateMembers first, then exact map keys,
+// as for aa:annotationMedia), where create is an absolute https URI on the
+// actor's own origin other than this activity's id (the first activity of
+// the annotation, by the same author's instance), revision is a canonical
+// JSON integer from 2 to 2^53-1 (the create is 1), and operation is exactly
+// "revise" or "withdraw". Nothing is fetched.
+func ParseArchivalAnnotationChange(raw json.RawMessage, actorURI, activityID string) (ArchivalAnnotationChange, error) {
+	p := MemberArchivalAnnotationChange
+	if err := CheckDuplicateMembers(raw); err != nil {
+		return ArchivalAnnotationChange{}, invalid(p, "%v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := strictDecode(raw, &fields, p); err != nil {
+		return ArchivalAnnotationChange{}, err
+	}
+	create, hasCreate := fields["create"]
+	revision, hasRevision := fields["revision"]
+	operation, hasOperation := fields["operation"]
+	if len(fields) != 3 || !hasCreate || !hasRevision || !hasOperation {
+		return ArchivalAnnotationChange{}, invalid(p, "must have exactly the members create, revision and operation")
+	}
+	var c ArchivalAnnotationChange
+	if json.Unmarshal(create, &c.Create) != nil || json.Unmarshal(operation, &c.Operation) != nil {
+		return ArchivalAnnotationChange{}, invalid(p, "create and operation must be strings")
+	}
+	if !absoluteHTTPS(c.Create) || strings.ContainsAny(c.Create, "#?") {
+		return ArchivalAnnotationChange{}, invalid(p+".create", "must be an absolute https activity URI")
+	}
+	if origin := OriginOf(c.Create); origin == "" || origin != OriginOf(actorURI) {
+		return ArchivalAnnotationChange{}, invalid(p+".create", "must be on the actor's origin")
+	}
+	if c.Create == activityID {
+		return ArchivalAnnotationChange{}, invalid(p+".create", "must name an earlier activity, not this one")
+	}
+	token := string(bytes.TrimSpace(revision))
+	if !annotationRevisionToken.MatchString(token) {
+		return ArchivalAnnotationChange{}, invalid(p+".revision", "must be a canonical positive JSON integer")
+	}
+	n, err := strconv.ParseInt(token, 10, 64)
+	if err != nil || n < 2 || n > AnnotationChangeMaxRevision {
+		return ArchivalAnnotationChange{}, invalid(p+".revision", "must be from 2 to 2^53-1")
+	}
+	c.Revision = n
+	switch c.Operation {
+	case AnnotationChangeRevise, AnnotationChangeWithdraw:
+	default:
+		return ArchivalAnnotationChange{}, invalid(p+".operation", "must be revise or withdraw")
+	}
+	return c, nil
+}
+
+// ArchivalAnnotationMedia is the aa:annotationMedia object: the version of
+// the envelope's asset (§17.2.1: the object's URI, "/versions/" and its
+// number) and the cas:// URI of that version's original, both required,
+// nothing else. Its JSON names are exactly "version" and "contentUri",
+// matched case-sensitively (ParseArchivalAnnotationMedia).
+type ArchivalAnnotationMedia struct {
+	Version    string `json:"version"`
+	ContentURI string `json:"contentUri"`
+}
+
+// annotationMediaContent is a bare cas:// URI: no qualifier.
+var annotationMediaContent = regexp.MustCompile(`^cas://([0-9a-f]{64})$`)
+
+// annotationVersionNumber is a canonical positive decimal: no sign, no
+// leading zero, at most 19 digits (a signed 64-bit range check follows).
+var annotationVersionNumber = regexp.MustCompile(`^[1-9][0-9]{0,18}$`)
+
+// ParseArchivalAnnotationMedia strictly decodes and validates an
+// aa:annotationMedia member against the envelope object it names the
+// media of, returning the version number and the original's sha256. The
+// version must be exactly objectURI + "/versions/" + a canonical positive
+// signed 64-bit number (no query, fragment, trailing slash, alias or other
+// asset); the content URI exactly cas:// and 64 lowercase hex. Nothing is
+// fetched.
+//
+// The object must have exactly the two literal, case-sensitive names
+// "version" and "contentUri", each once, with string values. Go's struct
+// decoder folds case even with DisallowUnknownFields (so "Version" or
+// "contentURI" would decode), so the names are matched as exact map keys,
+// and a repeated name is refused (CheckDuplicateMembers) before decoding.
+func ParseArchivalAnnotationMedia(raw json.RawMessage, objectURI string) (number int64, sha256 string, err error) {
+	p := MemberArchivalAnnotationMedia
+	if err := CheckDuplicateMembers(raw); err != nil {
+		return 0, "", invalid(p, "%v", err)
+	}
+	var fields map[string]json.RawMessage
+	if err := strictDecode(raw, &fields, p); err != nil {
+		return 0, "", err
+	}
+	version, hasVersion := fields["version"]
+	content, hasContent := fields["contentUri"]
+	if len(fields) != 2 || !hasVersion || !hasContent {
+		return 0, "", invalid(p, "must have exactly the members version and contentUri")
+	}
+	var m ArchivalAnnotationMedia
+	if json.Unmarshal(version, &m.Version) != nil || json.Unmarshal(content, &m.ContentURI) != nil {
+		return 0, "", invalid(p, "version and contentUri must be strings")
+	}
+	if m.Version == "" || m.ContentURI == "" {
+		return 0, "", invalid(p, "requires version and contentUri")
+	}
+	if objectURI == "" {
+		return 0, "", invalid(p+".version", "needs the envelope object")
+	}
+	digits, ok := strings.CutPrefix(m.Version, objectURI+"/versions/")
+	if !ok || !annotationVersionNumber.MatchString(digits) {
+		return 0, "", invalid(p+".version", "must be the envelope object's /versions/<number>")
+	}
+	n, err := strconv.ParseInt(digits, 10, 64)
+	if err != nil || n < 1 {
+		return 0, "", invalid(p+".version", "the version number is out of range")
+	}
+	c := annotationMediaContent.FindStringSubmatch(m.ContentURI)
+	if c == nil {
+		return 0, "", invalid(p+".contentUri", "must be cas://<64 lowercase hex>")
+	}
+	return n, c[1], nil
+}
 
 // Bounds (§17.2).
 const (
@@ -390,6 +567,50 @@ func ValidateArchivalMembers(env *Envelope, negotiated bool) error {
 	tomb, hasTomb := env.Extra[MemberArchivalTombstone]
 	event, hasEvent := env.Extra[MemberArchivalEvent]
 	annotation, hasAnnotation := env.Extra[MemberArchivalAnnotation]
+	media, hasMedia := env.Extra[MemberArchivalAnnotationMedia]
+	change, hasChange := env.Extra[MemberArchivalAnnotationChange]
+	// #1578: aa:annotationChange is legal only on aa:Annotation, with its
+	// media; a withdrawal carries no aa:annotation, a revision the whole
+	// new one (below).
+	if hasChange && env.Type != ActivityAAAnnotation {
+		if !negotiated {
+			return fmt.Errorf("%w: %s carries archival-1 members", ErrProfileNotNegotiated, env.Type)
+		}
+		return invalid(MemberArchivalAnnotationChange, "is allowed only on %s", ActivityAAAnnotation)
+	}
+	if hasChange {
+		if !negotiated {
+			return fmt.Errorf("%w: %s carries archival-1 members", ErrProfileNotNegotiated, env.Type)
+		}
+		c, err := ParseArchivalAnnotationChange(change, env.Actor, env.ID)
+		if err != nil {
+			return err
+		}
+		if c.Operation == AnnotationChangeWithdraw {
+			// A withdrawal names what it withdraws and the media it was made
+			// on; it carries no body and no other member.
+			if hasAnnotation || hasAsset || hasTomb || hasEvent {
+				return invalid(string(env.Type), "a withdrawal carries no %s or other member", MemberArchivalAnnotation)
+			}
+			if !hasMedia {
+				return invalid(string(env.Type), "requires %s beside %s", MemberArchivalAnnotationMedia, MemberArchivalAnnotationChange)
+			}
+			_, _, err := ParseArchivalAnnotationMedia(media, env.Object)
+			return err
+		}
+		// A revision carries the whole new aa:annotation: the checks below.
+		if !hasAnnotation {
+			return invalid(string(env.Type), "a revision requires %s", MemberArchivalAnnotation)
+		}
+	}
+	// #1578: aa:annotationMedia is aa:annotation's sibling on aa:Annotation
+	// only; anywhere else, or alone, it is refused like any other member.
+	if hasMedia && (env.Type != ActivityAAAnnotation || !hasAnnotation) {
+		if !negotiated {
+			return fmt.Errorf("%w: %s carries archival-1 members", ErrProfileNotNegotiated, env.Type)
+		}
+		return invalid(MemberArchivalAnnotationMedia, "is allowed only beside %s on %s", MemberArchivalAnnotation, ActivityAAAnnotation)
+	}
 	if !hasAsset && !hasTomb && !hasEvent && !hasAnnotation {
 		// The activities that require a member are themselves
 		// profile-gated.
@@ -466,6 +687,13 @@ func ValidateArchivalMembers(env *Envelope, negotiated bool) error {
 		}
 		if !sameOrigin(a.Target.Source, env.Object) {
 			return invalid(MemberArchivalAnnotation+".target.source", "must be a canvas on the annotated asset's origin")
+		}
+		// #1578: the exact media the annotation was made on, required.
+		if !hasMedia {
+			return invalid(string(env.Type), "requires %s beside %s", MemberArchivalAnnotationMedia, MemberArchivalAnnotation)
+		}
+		if _, _, err := ParseArchivalAnnotationMedia(media, env.Object); err != nil {
+			return err
 		}
 	default:
 		return invalid(string(env.Type), "carries no archival-1 member")
@@ -786,6 +1014,25 @@ func (a *ArchivalAnnotation) Validate() error {
 	return nil
 }
 
+// ArchivalXYWH parses an aa:annotation selector value of the xywh= form
+// (§17.5: integer canvas pixels, width and height above zero). ok is false
+// for a time selector or anything else (#1578).
+func ArchivalXYWH(v string) (x, y, w, h int, ok bool) {
+	m := xywhPattern.FindStringSubmatch(v)
+	if m == nil {
+		return 0, 0, 0, 0, false
+	}
+	n := [4]int{}
+	for i := range n {
+		v, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return 0, 0, 0, 0, false
+		}
+		n[i] = v
+	}
+	return n[0], n[1], n[2], n[3], n[2] > 0 && n[3] > 0
+}
+
 func timeOrdered(v string) bool {
 	parts := strings.SplitN(strings.TrimPrefix(v, "t="), ",", 2)
 	var a, b float64
@@ -850,6 +1097,12 @@ func VerifyFileFixity(f ArchivalFile, r io.Reader) error {
 		}
 	}
 	return nil
+}
+
+// ArchivalContentHash returns the lowercase sha256 hex of a cas:// content
+// URI (§17.2), or an ErrArchivalInvalid error when uri is not one.
+func ArchivalContentHash(uri string) (string, error) {
+	return casHashOf("contentUri", uri)
 }
 
 // --- helpers --------------------------------------------------------------
