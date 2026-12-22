@@ -106,15 +106,21 @@ as a pass of the candidate.
 
 ## Release-candidate run
 
-No run of the release candidate is recorded yet. Record it here, and
-do not call v0.12.0 federation verified, until every line is filled
-from a run of the exact candidate.
+This page does not record the candidate's results. A commit cannot name
+itself, so editing this file after the run would change the candidate
+that was tested. The release-prep PR records the run instead, next to
+this checklist: the exact app commit, the image identity, the commands
+run, their outcomes, the CI run links and the artifact checksums.
 
-| Check | Result |
+Verification is complete when the release-prep PR records each result
+below for its exact candidate. Until it does, do not call v0.12.0
+federation verified.
+
+| Check | Recorded in the release-prep PR |
 |---|---|
-| Candidate commit and image | not recorded yet |
-| `./scripts/test.sh`, all packages, twostack time within its bound | not recorded yet |
-| CI "Integration tests (full compose stack)" on the candidate | not recorded yet |
-| `run-received-post-actions.sh` | not recorded yet |
-| Live four-field metadata gate | not recorded yet |
-| Cross-release refusal check, both directions | not recorded yet |
+| Candidate commit and image | the exact app commit and the image identity |
+| `./scripts/test.sh`, all packages, twostack time within its bound | the command, its outcome, package counts and the twostack time |
+| CI "Integration tests (full compose stack)" on the candidate | the CI run link and its outcome |
+| `run-received-post-actions.sh` | the command and its outcome |
+| Live four-field metadata gate | the command, its outcome and the build it ran on |
+| Cross-release refusal check, both directions | the images used and the answers in each direction |

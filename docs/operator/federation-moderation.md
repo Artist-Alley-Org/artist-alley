@@ -67,8 +67,9 @@ While a peer is paused:
   at delivery time". It is not retried, and it is not replayed when the
   peer is resumed.
 - **File transfers.** A file fetch from the peer is refused
-  (`peer_unavailable`). Peer file transfer is not active in production
-  yet (#72).
+  (`peer_unavailable`). v0.11.1 has no peer file transfer; between two
+  v0.12.0 instances this refusal applies to original-file transfer
+  (#72).
 
 Every real change writes one `federation.peer.enabled_changed` audit
 row. It carries the acting admin, `peer_id`, `previous_enabled`,
@@ -465,8 +466,12 @@ table above.)
 
 ## What is still open
 
-Cross-version release testing of these controls is tracked separately
-in #1582.
+Both instances need v0.12.0 for these controls to apply between peers.
+The release checks, including the check that v0.11.1 is refused in both
+directions, are in
+[Federation release verification](federation-release-verification.md);
+a pairing between two different releases is supported only where a
+release says so (#1582).
 
 ## Sources
 

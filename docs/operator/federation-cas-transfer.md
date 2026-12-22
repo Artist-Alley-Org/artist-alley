@@ -4,11 +4,18 @@ This guide is for administrators who want to know how many file bytes
 this instance has received from peers, and how many it avoided receiving
 because it already held them.
 
-**Status.** Peer-to-peer file transfer (#72) is not active in production
-yet. The `original-transfer-1` profile is reserved and not advertised,
-and the receiving side refuses every fetch until its remaining work
-(#1574) lands. Until then a production instance records no fetch events,
-and the queries below return nothing.
+**Status by version.** v0.11.1 transfers no files between instances: it
+records no fetch events, and the queries below return nothing for it.
+From v0.12.0, two v0.12.0 instances that have negotiated the
+`archival-1` and `original-transfer-1` profiles transfer original files
+(#72, #1574); a pairing made before both were upgraded picks the
+profiles up with **Negotiate again**. Every fetch is a signed request,
+and each one is checked against the receiving instance's peer record
+and its own record of grants, and authorised again by the origin for
+that exact file. The receiver keeps the bytes only once their size and
+SHA-256 match. Deduplication is local and independent: bytes it already
+holds are reused, which is what `avoided_bytes` counts, only after the
+same checks pass and the bytes are verified again.
 
 ## What is recorded
 
