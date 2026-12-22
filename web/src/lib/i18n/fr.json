@@ -235,6 +235,40 @@
         "outcome_skipped": "ignoré ; non adopté"
       }
     },
+    "moderation_reports": {
+      "title": "Signalements",
+      "intro": "Signalements des utilisateurs de cette instance sur des publications et ressources reçues d'autres studios.",
+      "privacy": "Les signalements restent sur cette instance. En décider un ne change aucune règle et ne contacte personne ; l'élément reçu est désigné par son id local et n'est pas affiché ici.",
+      "view_label": "Quels signalements",
+      "view_open": "Ouverts",
+      "view_processed": "Traités",
+      "empty_open": "Aucun signalement ouvert.",
+      "empty_processed": "Aucun signalement traité.",
+      "target": "Élément",
+      "target_received_post": "Publication reçue",
+      "target_received_asset": "Ressource reçue",
+      "peer": "Du pair",
+      "peer_removed": "un pair qui n'est plus appairé",
+      "reporter": "Signalé par",
+      "decided": "Décidé",
+      "category_spam": "Spam",
+      "category_harassment": "Harcèlement",
+      "category_unsafe_content": "Contenu dangereux",
+      "category_rights_violation": "Atteinte aux droits",
+      "category_other": "Autre",
+      "state_open": "ouvert",
+      "state_resolved": "résolu",
+      "state_dismissed": "rejeté",
+      "resolve": "Résoudre",
+      "dismiss": "Rejeter",
+      "resolved_notice": "Signalement résolu.",
+      "dismissed_notice": "Signalement rejeté.",
+      "decided_elsewhere": "Un autre administrateur a déjà décidé ce signalement. La liste est à jour.",
+      "decide_error": "La décision n'a pas été enregistrée. Réessayez.",
+      "load_error": "Impossible de charger les signalements.",
+      "load_more": "Charger plus",
+      "forbidden": "Seuls les administrateurs peuvent voir les signalements."
+    },
     "federation": {
       "shares": {
         "col_delivery": "Livraison",
@@ -500,6 +534,27 @@
         "blurb": "Publications qu'un autre studio a partagées avec cette instance pour en discuter, avec les commentaires que vous pouvez lire."
       }
     }
+  },
+  "federation_report": {
+    "open": "Signaler",
+    "title_post": "Signaler cette publication",
+    "title_asset": "Signaler cette ressource",
+    "intro": "Votre signalement est transmis uniquement aux administrateurs de cette instance. Il n'est pas envoyé au studio qui a partagé cet élément et ne change pas ce que vous voyez.",
+    "category_label": "Quel est le problème ?",
+    "category_spam": "Spam",
+    "category_harassment": "Harcèlement",
+    "category_unsafe_content": "Contenu dangereux",
+    "category_rights_violation": "Atteinte aux droits",
+    "category_other": "Autre chose",
+    "note_label": "Explication (facultative)",
+    "note_help": "{count} sur {limit} caractères. Texte brut uniquement ; seuls les administrateurs de cette instance la voient.",
+    "send": "Envoyer le signalement",
+    "sending": "Envoi…",
+    "sent": "Signalement envoyé aux administrateurs de cette instance. Il n'a pas été envoyé au studio qui a partagé cet élément.",
+    "not_found": "Cet élément ne vous est plus accessible, il ne peut donc pas être signalé.",
+    "signed_out": "Reconnectez-vous pour envoyer un signalement.",
+    "invalid": "Choisissez une catégorie et limitez l'explication à 1000 caractères de texte brut.",
+    "error": "Le signalement n'a pas été envoyé. Réessayez."
   },
   "common": {
     "save": "Enregistrer",

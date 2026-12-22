@@ -585,6 +585,7 @@ describe('/account/received/[id] (rendered)', () => {
     await waitFor(() => expect(screen.getByTestId('received-missing')).toBeTruthy());
     expect(container.querySelector('[data-testid="received-title"]')).toBeNull();
     expect(container.querySelector('[data-testid="received-download"]')).toBeNull();
+    expect(container.querySelector('[data-testid="federation-report-open"]')).toBeNull();
   });
 
   // #1575: a record the sending studio withdrew answers 410 with the
@@ -607,7 +608,7 @@ describe('/account/received/[id] (rendered)', () => {
     expect(container.textContent).toContain('account.received.withdrawn_title');
     expect(screen.getByTestId('received-withdrawn-reason').textContent).toBe("Withdrawn at the artist's request");
     expect(container.textContent).toContain(`https://studio-a.example/assets/${ID}/versions/1`);
-    for (const id of ['received-title', 'received-download', 'received-files', 'received-missing']) {
+    for (const id of ['received-title', 'received-download', 'received-files', 'received-missing', 'federation-report-open']) {
       expect(container.querySelector(`[data-testid="${id}"]`)).toBeNull();
     }
     expect(container.querySelector('[role="alert"]')).toBeNull();
@@ -707,6 +708,39 @@ describe('ReceivedAssetView when the id changes (client navigation)', () => {
     expect(container.querySelector('[data-testid="received-download"]')?.getAttribute('href')).toBe(
       `/api/v1/federation/received-assets/${ID2}/original`,
     );
+  });
+
+  // #73: Report is part of the authorized detail only, and bound to it.
+  it('offers Report only inside a readable record, not while it loads', async () => {
+    const first = deferred();
+    state.detail.set(ID, first.promise);
+    const { container } = render(ReceivedAssetView, { props: { id: ID } });
+    await waitFor(() => expect(state.asked).toEqual([ID]));
+    expect(container.querySelector('[data-testid="federation-report-open"]')).toBeNull();
+    first.resolve(ok(detailOf(ID, 'first.jpg')));
+    await waitFor(() => expect(screen.getByTestId('federation-report-open')).toBeTruthy());
+  });
+
+  it('a report answered after a navigation is not shown for the next record', async () => {
+    state.detail.set(ID, ok(detailOf(ID, 'first.jpg')));
+    state.detail.set(ID2, ok(detailOf(ID2, 'second.jpg')));
+    const answer = deferred();
+    state.likeAnswers = [answer.promise];
+    const { container, rerender } = render(ReceivedAssetView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('federation-report-open')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('federation-report-open'));
+    await fireEvent.change(await screen.findByTestId('federation-report-category-rights_violation'));
+    await fireEvent.click(screen.getByTestId('federation-report-send'));
+    await waitFor(() =>
+      expect(state.likeCalls).toEqual([{ method: 'POST', path: '/federation/received-assets/{id}/report', id: ID }]),
+    );
+    await rerender({ id: ID2 });
+    await waitFor(() => expect(screen.getByTestId('received-title').textContent).toContain('second.jpg'));
+    answer.resolve(ok({ id: 'r-1', state: 'open' }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.querySelector('[data-testid="federation-report-sent"]')).toBeNull();
+    expect(document.querySelector('[data-testid="federation-report-error"]')).toBeNull();
+    expect(container.querySelector('[data-testid="federation-report-open"]')).toBeTruthy();
   });
 
   it('clears a shown record when the next one is refused (revoked or not granted)', async () => {

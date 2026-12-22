@@ -7575,6 +7575,52 @@ CREATE TABLE public."user" (
 
 
 --
+-- Name: federation_abuse_reports; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_abuse_reports (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    reporter_user_ref bigint NOT NULL,
+    target_kind text NOT NULL,
+    target_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    category text NOT NULL,
+    note text,
+    state text DEFAULT 'open'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp with time zone,
+    decided_by_user_ref bigint,
+    CONSTRAINT federation_abuse_reports_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_abuse_reports_target_kind_check CHECK ((target_kind = ANY (ARRAY['received_post'::text, 'received_asset'::text]))),
+    CONSTRAINT federation_abuse_reports_category_check CHECK ((category = ANY (ARRAY['spam'::text, 'harassment'::text, 'unsafe_content'::text, 'rights_violation'::text, 'other'::text]))),
+    CONSTRAINT federation_abuse_reports_note_check CHECK (((note IS NULL) OR ((char_length(note) >= 1) AND (char_length(note) <= 1000)))),
+    CONSTRAINT federation_abuse_reports_state_check CHECK ((state = ANY (ARRAY['open'::text, 'resolved'::text, 'dismissed'::text]))),
+    CONSTRAINT federation_abuse_reports_decision_check CHECK (((state = 'open'::text) = (decided_at IS NULL)))
+);
+
+
+--
+-- Name: federation_abuse_reports_open_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_abuse_reports_open_key ON public.federation_abuse_reports USING btree (reporter_user_ref, target_kind, target_id) WHERE (state = 'open'::text);
+
+
+--
+-- Name: federation_abuse_reports_queue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_abuse_reports_queue_idx ON public.federation_abuse_reports USING btree (state, created_at DESC, id DESC);
+
+
+--
+-- Name: TABLE federation_abuse_reports; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_abuse_reports IS '#73: local abuse reports by this instance''s users about received posts and assets, for this instance''s administrators only. Never sent to the peer. The target is the local received record by id (no content copied, no foreign key so the report outlives the record); the peer is derived from the record when reported. At most one open report per reporter and record. Removed with the reporter''s account.';
+
+
+--
 -- Name: user_blocks; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -11548,6 +11594,22 @@ ALTER TABLE ONLY public.featured_items
 
 ALTER TABLE ONLY public.featured_items
     ADD CONSTRAINT featured_items_team_id_fkey FOREIGN KEY (team_id) REFERENCES public.teams(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_abuse_reports federation_abuse_reports_decided_by_user_ref_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_abuse_reports
+    ADD CONSTRAINT federation_abuse_reports_decided_by_user_ref_fkey FOREIGN KEY (decided_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
+-- Name: federation_abuse_reports federation_abuse_reports_reporter_user_ref_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_abuse_reports
+    ADD CONSTRAINT federation_abuse_reports_reporter_user_ref_fkey FOREIGN KEY (reporter_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE;
 
 
 --

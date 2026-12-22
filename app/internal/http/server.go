@@ -551,6 +551,10 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		r.With(middleware.CapRequestBody(metadata.FieldSchemaExportMaxRequestBytes)).
 			Post("/fields/export", exportRoute.ExportFieldSchema)
 
+		// #73: the abuse report and decision bodies, bounded the same way
+		// ahead of the generated adapter (mountFederationReportRoutes).
+		mountFederationReportRoutes(r, strict)
+
 		// The schema-import preview (#1576), served raw over the
 		// generated route: it authorizes before reading the body, caps
 		// the read itself, and decodes the whole request strictly.
@@ -1422,4 +1426,29 @@ func serveLegacyHandshakeRefusal(w http.ResponseWriter) {
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusBadRequest)
 	_, _ = io.WriteString(w, legacyHandshakeRefusal)
+}
+
+// FederationReportMaxRequestBytes bounds the body of the two local abuse
+// report routes and the administrators' report decision (#73): 16 KiB holds
+// a 1000-character note written entirely as JSON \u escapes and the fixed
+// fields, with room to spare.
+const FederationReportMaxRequestBytes = 16 << 10
+
+// mountFederationReportRoutes re-registers the report and decision routes
+// with a body cap in front of the generated adapter HandlerFromMux mounted
+// for them, as the field-schema export is: the strict adapter decodes the
+// whole body before the operation runs, so the bound has to sit ahead of it.
+// A larger body is refused 413 before anything is decoded, authorized or
+// written. chi's last write wins for each route.
+func mountFederationReportRoutes(r chi.Router, strict openapi.ServerInterface) {
+	w := openapi.ServerInterfaceWrapper{
+		Handler: strict,
+		ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		},
+	}
+	capped := r.With(middleware.CapRequestBody(FederationReportMaxRequestBytes))
+	capped.Post("/federation/received-posts/{id}/report", w.ReportReceivedPost)
+	capped.Post("/federation/received-assets/{id}/report", w.ReportReceivedAsset)
+	capped.Post("/admin/federation/reports/{id}/decision", w.DecideFederationReport)
 }

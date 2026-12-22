@@ -418,6 +418,40 @@
         "outcome_skipped": "omitido; no adoptado"
       }
     },
+    "moderation_reports": {
+      "title": "Denuncias",
+      "intro": "Denuncias de los usuarios de esta instancia sobre publicaciones y recursos recibidos de otros estudios.",
+      "privacy": "Las denuncias se quedan en esta instancia. Decidir una no cambia ninguna política ni contacta con nadie; el elemento recibido se identifica por su id local y no se muestra aquí.",
+      "view_label": "Qué denuncias",
+      "view_open": "Abiertas",
+      "view_processed": "Procesadas",
+      "empty_open": "No hay denuncias abiertas.",
+      "empty_processed": "No hay denuncias procesadas.",
+      "target": "Elemento",
+      "target_received_post": "Publicación recibida",
+      "target_received_asset": "Recurso recibido",
+      "peer": "Del par",
+      "peer_removed": "un par que ya no está emparejado",
+      "reporter": "Denunciada por",
+      "decided": "Decidida",
+      "category_spam": "Spam",
+      "category_harassment": "Acoso",
+      "category_unsafe_content": "Contenido inseguro",
+      "category_rights_violation": "Infracción de derechos",
+      "category_other": "Otra",
+      "state_open": "abierta",
+      "state_resolved": "resuelta",
+      "state_dismissed": "descartada",
+      "resolve": "Resolver",
+      "dismiss": "Descartar",
+      "resolved_notice": "Denuncia resuelta.",
+      "dismissed_notice": "Denuncia descartada.",
+      "decided_elsewhere": "Otro administrador ya decidió esta denuncia. La lista está actualizada.",
+      "decide_error": "La decisión no se guardó. Inténtalo de nuevo.",
+      "load_error": "No se pudieron cargar las denuncias.",
+      "load_more": "Cargar más",
+      "forbidden": "Solo los administradores pueden ver las denuncias."
+    },
     "federation": {
       "shares": {
         "col_delivery": "Entrega",
@@ -517,6 +551,27 @@
   },
   "demo": {
     "banner": "Demo de solo lectura: los cambios que hagas no se guardarán."
+  },
+  "federation_report": {
+    "open": "Denunciar",
+    "title_post": "Denunciar esta publicación",
+    "title_asset": "Denunciar este recurso",
+    "intro": "Tu denuncia solo llega a los administradores de esta instancia. No se envía al estudio que compartió este elemento y no cambia lo que ves.",
+    "category_label": "¿Qué ocurre?",
+    "category_spam": "Spam",
+    "category_harassment": "Acoso",
+    "category_unsafe_content": "Contenido inseguro",
+    "category_rights_violation": "Infracción de derechos",
+    "category_other": "Otra cosa",
+    "note_label": "Explicación (opcional)",
+    "note_help": "{count} de {limit} caracteres. Solo texto; solo la ven los administradores de esta instancia.",
+    "send": "Enviar denuncia",
+    "sending": "Enviando…",
+    "sent": "Denuncia enviada a los administradores de esta instancia. No se ha enviado al estudio que compartió este elemento.",
+    "not_found": "Este elemento ya no está disponible para ti, así que no se puede denunciar.",
+    "signed_out": "Vuelve a iniciar sesión para enviar una denuncia.",
+    "invalid": "Elige una categoría y limita la explicación a 1000 caracteres de texto.",
+    "error": "La denuncia no se envió. Inténtalo de nuevo."
   },
   "common": {
     "save": "Guardar",

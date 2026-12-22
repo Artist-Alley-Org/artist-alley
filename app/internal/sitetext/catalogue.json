@@ -1333,6 +1333,40 @@
       "err_forbidden": "You do not have permission to change email templates.",
       "loading": "Loading…"
     },
+    "moderation_reports": {
+      "title": "Reports",
+      "intro": "Reports this instance's users made about posts and assets received from other studios.",
+      "privacy": "Reports stay on this instance. Deciding one changes no policy and contacts nobody; the received item is named by its local id and is not shown here.",
+      "view_label": "Which reports",
+      "view_open": "Open",
+      "view_processed": "Processed",
+      "empty_open": "No open reports.",
+      "empty_processed": "No processed reports.",
+      "target": "Item",
+      "target_received_post": "Received post",
+      "target_received_asset": "Received asset",
+      "peer": "From peer",
+      "peer_removed": "a peer no longer paired",
+      "reporter": "Reported by",
+      "decided": "Decided",
+      "category_spam": "Spam",
+      "category_harassment": "Harassment",
+      "category_unsafe_content": "Unsafe content",
+      "category_rights_violation": "Rights violation",
+      "category_other": "Other",
+      "state_open": "open",
+      "state_resolved": "resolved",
+      "state_dismissed": "dismissed",
+      "resolve": "Resolve",
+      "dismiss": "Dismiss",
+      "resolved_notice": "Report resolved.",
+      "dismissed_notice": "Report dismissed.",
+      "decided_elsewhere": "Another administrator already decided this report. The list is up to date.",
+      "decide_error": "The decision was not saved. Try again.",
+      "load_error": "Reports could not be loaded.",
+      "load_more": "Load more",
+      "forbidden": "Only administrators can see reports."
+    },
     "federation": {
       "title": "Federation peers",
       "intro": "Trusted Artist Alley instances this install will exchange activities with. Pairing alone shares no content until you explicitly share something.",
@@ -1946,7 +1980,7 @@
         "tiles": {
           "reports": {
             "title": "Reports",
-            "blurb": "User-submitted reports awaiting review."
+            "blurb": "Reports by this instance's users about received posts and assets."
           },
           "queue": {
             "title": "Moderation queue",
@@ -3387,6 +3421,27 @@
     "banner_started_by": "(started by {admin})",
     "end_button": "End impersonation",
     "end_failed": "Could not end impersonation."
+  },
+  "federation_report": {
+    "open": "Report",
+    "title_post": "Report this post",
+    "title_asset": "Report this asset",
+    "intro": "Your report goes to this instance's administrators only. It is not sent to the studio that shared this item, and it does not change what you see.",
+    "category_label": "What is wrong?",
+    "category_spam": "Spam",
+    "category_harassment": "Harassment",
+    "category_unsafe_content": "Unsafe content",
+    "category_rights_violation": "Rights violation",
+    "category_other": "Something else",
+    "note_label": "Explanation (optional)",
+    "note_help": "{count} of {limit} characters. Plain text only; only this instance's administrators see it.",
+    "send": "Send report",
+    "sending": "Sending…",
+    "sent": "Report sent to this instance's administrators. It was not sent to the studio that shared this item.",
+    "not_found": "This item is no longer available to you, so it cannot be reported.",
+    "signed_out": "Sign in again to send a report.",
+    "invalid": "Choose a category, and keep the explanation to 1000 characters of plain text.",
+    "error": "The report was not sent. Try again."
   },
   "common": {
     "option_deprecated": "{label} (deprecated)",

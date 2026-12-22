@@ -1,8 +1,8 @@
 # Federation moderation: operator runbook
 
 This runbook is for administrators who need to stop traffic with a
-peer instance, find out why traffic was refused, and recover queued
-work afterwards. It covers only controls that exist in v0.12.0; see
+peer instance, find out why traffic was refused, recover queued work
+afterwards, and review their users' reports about received material. It covers only controls that exist in v0.12.0; see
 [What is still open](#what-is-still-open) for the rest.
 
 ## Who can do this
@@ -22,6 +22,7 @@ instance's `/api/v1` base.
 | Inspect traffic from peers | Admin, Federation, Inbox | `GET /admin/federation/inbox` |
 | Retry one failed delivery | Admin, Federation, Outbox: Requeue | `POST /admin/federation/outbox/{id}/requeue` |
 | Read the audit trail | Admin, Audit | `GET /admin/audit` |
+| Review abuse reports about received posts and assets | Admin, Community & moderation, Reports | `GET /admin/federation/reports`, then `POST /admin/federation/reports/{id}/decision` |
 
 ## Pause and resume a peer
 
@@ -229,8 +230,11 @@ share that grants access without carrying a post, and an update of an
 asset's access or safety flags are applied as before.
 
 **How a refusal shows.** The decision is taken once the content is
-known: at your inbox for a plaintext delivery, and after decryption,
-before anything is applied, for an encrypted one. The reason is
+known. That is at your inbox for a plaintext delivery, and also for a
+protected post record that your inbox opens in the ordinary way at
+receipt: either can be refused at once. Any other sealed delivery is
+decided at dispatch, after the ordinary decryption and before anything
+is applied. The reason is
 `peer_muted` for the mute and `content_filtered` for a filter; neither
 names the setting or the content.
 
@@ -238,8 +242,8 @@ names the setting or the content.
   entry rejected with it. Nothing is stored, and a
   `federation.activity.rejected` audit row records the reason. The
   sender marks its delivery `failed` and does not retry it.
-- Refused after decryption: your Inbox list shows the row `rejected`
-  with that reason. The sender saw the delivery accepted, as for any
+- Refused at dispatch, after decryption: your Inbox list shows the row
+  `rejected` with that reason. The sender saw the delivery accepted, as for any
   activity your instance refuses after receipt.
 
 **Clearing does not replay.** Turning the mute or a filter off affects
@@ -258,6 +262,66 @@ users see content already received.
 Each real change writes one `federation.peer.inbound_policy_changed`
 audit row; a PATCH that leaves both as they were writes none.
 
+## Abuse reports about received material
+
+Your users can report a post or an asset that another studio shared
+with your instance. A report is local: it goes to this instance's
+administrators only. It is never sent to the peer, it changes no policy
+by itself, and nobody outside your instance is notified.
+
+**Intake.** On a received post or asset they can read, a signed-in user
+selects Report (it is shown only on an item that has loaded and that they
+can read), chooses a category (spam, harassment, unsafe content,
+rights violation or other) and can add a plain-text explanation of up
+to 1000 characters. Viewing access is enough: commenting, liking or
+downloading is not needed. The confirmation says the report went to
+this instance's administrators and not to the sharing studio.
+
+- Whether someone may report an item is decided by that item's own read
+  rule, in the same transaction that records the report: a user who
+  cannot read it now (another user's named share, an ended or expired
+  share, a paused or blocked peer) gets the same "not found" answer as a
+  read, also when they reported it before.
+- One open report per user and item. Reporting again while it is open,
+  or sending the same report twice at once, gives the same confirmation
+  and keeps the first report as it was.
+- Report and decision requests over 16 KiB receive `413` before JSON
+  decoding, and nothing is decided or written. When the length is
+  unknown, the server reads up to 16 KiB plus one byte to enforce the
+  limit. Report and queue responses use `Cache-Control: no-store`.
+
+**What a report keeps.** The reporter, the item's kind and its local id,
+the peer it came from, the category, the explanation and the state. No
+title, text, image or remote address of the item is copied, and the
+report stays if the item is later withdrawn or access to it ends. A
+report is removed with the reporter's account; a decision keeps no
+reference to an administrator whose account is removed.
+
+**Review.** Admin, Community & moderation, Reports lists open reports,
+newest first, and a Processed view of resolved and dismissed ones. Only
+`system.admin` opens it, through the page or the API: an Auditor or a
+federation operator without `system.admin` cannot. A report shows the
+item's kind and local id, the peer, the reporter and the explanation;
+the page does not load or preview the item. Resolve or Dismiss an open
+report:
+
+```
+POST /api/v1/admin/federation/reports/{id}/decision
+{"decision": "resolved"}
+```
+
+Each report is decided once. If another administrator decided it
+first, a different decision is refused with `409` and changes nothing;
+repeating the same decision changes nothing either. Act on the report
+with the controls above (mute, filters, pause or block) as you judge
+right; a decision itself does none of that.
+
+**Audit.** `federation.report.submitted` (the reporter, `report_id`,
+`peer_id`, `target_kind`, `category`) once per new report, and
+`federation.report.decided` (the administrator, `report_id`, `peer_id`,
+`previous_state`, `current_state`) once per decision. The explanation is
+never written to an audit record or a log line.
+
 ## Find out why traffic was refused
 
 ### Audit log
@@ -270,6 +334,8 @@ look for:
 | `federation.peer.enabled_changed` | `peer_id`, `previous_enabled`, `current_enabled`, `note`, `note_truncated` |
 | `federation.peer.blocked_changed` | `peer_id`, `instance_url`, `previous_blocked`, `current_blocked`, `previous_enabled`, `current_enabled`, `retired_outbox` (a block only), `note`, `note_truncated` |
 | `federation.peer.inbound_policy_changed` | `peer_id`, `instance_url`, `previous_muted`, `current_muted`, `previous_filters`, `current_filters`, `note`, `note_truncated` |
+| `federation.report.submitted` | `report_id`, `peer_id`, `target_kind`, `category` |
+| `federation.report.decided` | `report_id`, `peer_id`, `previous_state`, `current_state` |
 | `federation.activity.rejected` | `peer_id`, `reason`, `correlation_id` (the activity URI when known) |
 | `federation.outbox.requeued` | `outbox_id`, `peer_id`, `activity_id`, `prior_last_error` |
 | `federation.peer.cascade_cancelled` | `peer_id`, `cancelled_count` |
@@ -399,10 +465,6 @@ table above.)
 
 ## What is still open
 
-This part of #73 is not covered by the controls above:
-
-- abuse report intake and reporting.
-
 Cross-version release testing of these controls is tracked separately
 in #1582.
 
@@ -454,4 +516,14 @@ This runbook describes the code and tests at the time of writing:
   `TestTwoStack_ModerationInboundPolicy` (single and batched snapshot
   shares refused at receipt, a grant and its revoke applied, an
   encrypted comment refused after decryption, no replay on clear).
+- `app/internal/federation/moderationreports`: abuse report intake, the
+  queue and its decisions, with the read rules of
+  `receivedposts/report.go` and `receivedassets/report.go`; its package
+  tests, `audit/federation_report_test.go`,
+  `http/api_federation_report_test.go`; `FederationReportDialog.test.ts`
+  and `federation-reports.test.ts`: the pages;
+  `twostack/moderation_report_gate_test.go`:
+  `TestTwoStack_ModerationLocalReports` (a view-only reader reports a
+  received post and asset, the admin decides, nothing is sent to the
+  peer).
 - `app/api/openapi.yaml`: the admin endpoints listed here.

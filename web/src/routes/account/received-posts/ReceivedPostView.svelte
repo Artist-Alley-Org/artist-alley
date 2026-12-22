@@ -101,6 +101,7 @@
   import type { components } from '$api/schema';
   import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
+  import FederationReportDialog from '$lib/components/FederationReportDialog.svelte';
 
   type ReceivedPostDetail = components['schemas']['ReceivedPostDetail'];
   type LikeState = components['schemas']['PostLikeState'];
@@ -631,6 +632,13 @@
       <dd>{new Date(post.updated_at).toLocaleString()}</dd>
     </dl>
   </article>
+
+  <!-- #73: report the shown post to this instance's administrators (local
+       only), from inside the authorized detail and bound to its own id: a
+       new record is a new dialog. -->
+  {#key post.id}
+    <FederationReportDialog kind="post" id={post.id} />
+  {/key}
 
   {#if likeShown}
     <section class="mb-8" aria-labelledby="received-post-like-heading" aria-busy={likeBusy} data-testid="received-post-like">

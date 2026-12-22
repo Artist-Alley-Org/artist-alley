@@ -514,6 +514,21 @@ type FeaturedItem struct {
 	BandID pgtype.UUID `json:"band_id"`
 }
 
+// #73: local abuse reports by this instance's users about received posts and assets, for this instance's administrators only. Never sent to the peer. The target is the local received record by id (no content copied, no foreign key so the report outlives the record); the peer is derived from the record when reported. At most one open report per reporter and record. Removed with the reporter's account.
+type FederationAbuseReport struct {
+	ID               pgtype.UUID        `json:"id"`
+	ReporterUserRef  int64              `json:"reporter_user_ref"`
+	TargetKind       string             `json:"target_kind"`
+	TargetID         pgtype.UUID        `json:"target_id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	Category         string             `json:"category"`
+	Note             *string            `json:"note"`
+	State            string             `json:"state"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	DecidedAt        pgtype.Timestamptz `json:"decided_at"`
+	DecidedByUserRef *int64             `json:"decided_by_user_ref"`
+}
+
 // archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee's W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.
 type FederationAssetAnnotation struct {
 	ID               pgtype.UUID        `json:"id"`

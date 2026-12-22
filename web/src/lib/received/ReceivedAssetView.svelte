@@ -103,6 +103,7 @@
     type ReceivedAssetDetail,
     type ReceivedAssetWithdrawal,
   } from '$lib/received/received';
+  import FederationReportDialog from '$lib/components/FederationReportDialog.svelte';
 
   type LikeState = components['schemas']['PostLikeState'];
 
@@ -568,6 +569,13 @@
       </p>
     {/if}
   </div>
+
+  <!-- #73: report the shown asset to this instance's administrators (local
+       only), from inside the authorized detail and bound to its own id: a
+       new record is a new dialog. -->
+  {#key detail.asset.id}
+    <FederationReportDialog kind="asset" id={detail.asset.id} />
+  {/key}
 
   {#if likeShown}
     <section class="mb-6" aria-labelledby="received-like-heading" aria-busy={likeBusy} data-testid="received-like">

@@ -272,11 +272,12 @@ describe('/account/received-posts/[id] (rendered)', () => {
     expect(comments[0].textContent).toContain('Nice <b>light</b>');
     expect(comments[1].getAttribute('data-reply')).toBe('true');
     expect(screen.getByTestId('received-post-comment-form')).toBeTruthy();
-    // No link to the sending studio, and no edit or delete action: one Reply
-    // per comment and the submit; no Like action either, for an account
-    // without posts.like and no Like.
+    // No link to the sending studio, and no edit or delete action: the local
+    // Report (#73), one Reply per comment and the submit; no Like action
+    // either, for an account without posts.like and no Like.
     expect([...container.querySelectorAll('a')].length).toBe(0);
     expect([...container.querySelectorAll('button')].map((b) => b.getAttribute('data-testid'))).toEqual([
+      'federation-report-open',
       'received-post-reply',
       'received-post-reply',
       'received-post-comment-submit',
@@ -288,6 +289,45 @@ describe('/account/received-posts/[id] (rendered)', () => {
     await waitFor(() => expect(screen.getByTestId('received-post-missing')).toBeTruthy());
     expect(container.querySelector('[data-testid="received-post"]')).toBeNull();
     expect(container.querySelector('form')).toBeNull();
+    expect(container.querySelector('[data-testid="federation-report-open"]')).toBeNull();
+  });
+
+  // #73: Report is part of the authorized detail only.
+  it('offers Report only inside a readable post: not while loading, signed out or missing', async () => {
+    const first = deferred();
+    state.detail.set(ID, [first.promise]);
+    const { container, unmount } = render(ReceivedPostView, { props: { id: ID } });
+    await settle();
+    expect(screen.getByTestId('received-post-loading')).toBeTruthy();
+    expect(container.querySelector('[data-testid="federation-report-open"]')).toBeNull();
+    first.resolve(ok(detailOf(ID, 'Harbour at dusk', { conversation_visible: false, comments: [] })));
+    await waitFor(() => expect(screen.getByTestId('federation-report-open')).toBeTruthy());
+    unmount();
+    state.detail.set(ID, [refused(401, 'authentication required')]);
+    const out = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('received-post-signed-out')).toBeTruthy());
+    expect(out.container.querySelector('[data-testid="federation-report-open"]')).toBeNull();
+  });
+
+  it('a report answered after a navigation is not shown for the next post', async () => {
+    state.detail.set(ID, [ok(detailOf(ID, 'First post'))]);
+    state.detail.set(ID2, [ok(detailOf(ID2, 'Second post'))]);
+    const answer = deferred();
+    state.post = [answer.promise];
+    const { container, rerender } = render(ReceivedPostView, { props: { id: ID } });
+    await waitFor(() => expect(screen.getByTestId('federation-report-open')).toBeTruthy());
+    await fireEvent.click(screen.getByTestId('federation-report-open'));
+    await fireEvent.change(await screen.findByTestId('federation-report-category-spam'));
+    await fireEvent.click(screen.getByTestId('federation-report-send'));
+    await settle();
+    expect(state.posted).toEqual([{ path: '/federation/received-posts/{id}/report', id: ID, body: { category: 'spam' } }]);
+    await rerender({ id: ID2 });
+    await waitFor(() => expect(screen.getByTestId('received-post-title').textContent).toContain('Second post'));
+    answer.resolve(ok({ id: 'r-1', state: 'open' }));
+    await settle();
+    expect(document.querySelector('[data-testid="federation-report-sent"]')).toBeNull();
+    expect(document.querySelector('[data-testid="federation-report-error"]')).toBeNull();
+    expect(container.querySelector('[data-testid="federation-report-open"]')).toBeTruthy();
   });
 
   it('a view-only share shows the post without its conversation and without a form', async () => {

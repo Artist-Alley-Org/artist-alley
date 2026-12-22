@@ -1174,6 +1174,76 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /federation/received-posts/{id}/report:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: reportReceivedPost
+      summary: Report a received post to this instance's administrators (#73)
+      description: |
+        The caller reports the received post with this local id to the
+        administrators of this instance. The report stays on this
+        instance: nothing is sent to the peer the post came from, no
+        policy changes by itself and nobody outside this instance is
+        notified.
+
+        The report names only the local received record, by this id, and
+        the peer it came from, both taken from the record and never from
+        the request. Nothing of the post is copied into it.
+
+        Decided in one transaction that holds the peer, every grant received for the post from that peer and the received post and records the report only
+        when, at that point, the post is readable by the caller under the
+        rule of `getReceivedPost` (any scope, `view` included); otherwise the
+        same 404 as `getReceivedPost`, also for a caller who reported it
+        before. Needs no capability beyond being signed in.
+
+        `category` is one of a closed list. `note` is an optional
+        plain-text explanation: it is trimmed, an empty note is none, and
+        after trimming it may be at most 1000 characters, with no control
+        characters other than line breaks and tabs. It is shown only to
+        this instance's administrators in their report queue, never in
+        logs or audit records.
+
+        At most one open report per caller and record: while the caller's
+        earlier report of it is open, the answer is the same 200 with the
+        same id and state, and nothing is recorded or replaced. Requests
+        over 16 KiB receive 413 before JSON decoding, and nothing is
+        decided or written. Operation responses use
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationReportRequest" }
+      responses:
+        "200":
+          description: The report is recorded on this instance (by this request or an earlier open one).
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReportReceipt" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: Requests over 16 KiB receive 413 before JSON decoding. When the length is unknown, the server reads up to 16 KiB plus one byte to enforce the limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
   /federation/received-post-contributions/likes:
     get:
       operationId: listOwnReceivedPostLikes
@@ -1900,6 +1970,76 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /federation/received-assets/{id}/report:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: reportReceivedAsset
+      summary: Report a received asset to this instance's administrators (#73)
+      description: |
+        The caller reports the received asset with this local id to the
+        administrators of this instance. The report stays on this
+        instance: nothing is sent to the peer the asset came from, no
+        policy changes by itself and nobody outside this instance is
+        notified.
+
+        The report names only the local received record, by this id, and
+        the peer it came from, both taken from the record and never from
+        the request. Nothing of the asset is copied into it.
+
+        Decided in one transaction that holds the peer, every grant received for the asset from that peer and the received record and records the report only
+        when, at that point, the asset is readable by the caller under the
+        rule of `getReceivedAsset` (any scope, `view` included); otherwise the
+        same 404 as `getReceivedAsset`, also for a caller who reported it
+        before. Needs no capability beyond being signed in.
+
+        `category` is one of a closed list. `note` is an optional
+        plain-text explanation: it is trimmed, an empty note is none, and
+        after trimming it may be at most 1000 characters, with no control
+        characters other than line breaks and tabs. It is shown only to
+        this instance's administrators in their report queue, never in
+        logs or audit records.
+
+        At most one open report per caller and record: while the caller's
+        earlier report of it is open, the answer is the same 200 with the
+        same id and state, and nothing is recorded or replaced. Requests
+        over 16 KiB receive 413 before JSON decoding, and nothing is
+        decided or written. Operation responses use
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationReportRequest" }
+      responses:
+        "200":
+          description: The report is recorded on this instance (by this request or an earlier open one).
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReportReceipt" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: Requests over 16 KiB receive 413 before JSON decoding. When the length is unknown, the server reads up to 16 KiB plus one byte to enforce the limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /federation/received-asset-contributions/annotations:
     get:
@@ -3079,6 +3219,125 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/FederationShare" }
+
+  /admin/federation/reports:
+    get:
+      operationId: listFederationReports
+      summary: List local abuse reports about received material (#73)
+      description: |
+        The reports this instance's users made about received posts and
+        assets, newest first, for the administrators' queue. `state`
+        selects `open` reports (the default), `processed` ones (resolved
+        or dismissed), or one terminal state. Each report names the local
+        received record by kind and id, and the peer it came from; it
+        never carries the received content. `note` is the reporter's
+        explanation, shown only here.
+
+        Gated on `system.admin` only: no other capability, a read
+        capability included, opens it. Every answer is
+        `Cache-Control: no-store`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [open, processed, resolved, dismissed]
+            default: open
+            # Pinned: oapi-codegen prefixes enum identifiers only while
+            # they collide with another schema's values.
+            x-enum-varnames:
+              - ListFederationReportsParamsStateOpen
+              - ListFederationReportsParamsStateProcessed
+              - ListFederationReportsParamsStateResolved
+              - ListFederationReportsParamsStateDismissed
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: cursor
+          in: query
+          required: false
+          description: Pagination cursor from a prior response (opaque).
+          schema: { type: string }
+      responses:
+        "200":
+          description: One page of reports.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReportList" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/federation/reports/{id}/decision:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      operationId: decideFederationReport
+      summary: Resolve or dismiss an open abuse report (#73)
+      description: |
+        Moves an open report to `resolved` or `dismissed`, recording when
+        and by whom, in one statement that only an open report passes: of
+        two concurrent decisions exactly one wins. Repeating the decision
+        a report already has answers 200 with the report and records
+        nothing; a different decision on a report that is no longer open
+        is refused with 409 and changes nothing. Each real decision writes
+        one `federation.report.decided` audit record (the report, the
+        peer, the acting administrator and the states). A decision
+        changes no policy and sends nothing to the peer.
+
+        Gated on `system.admin` only. Requests over 16 KiB receive 413
+        before JSON decoding, and nothing is decided or written. Operation
+        responses use `Cache-Control: no-store`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationReportDecisionRequest" }
+      responses:
+        "200":
+          description: The report with its decision.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationReport" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          description: Requests over 16 KiB receive 413 before JSON decoding. When the length is unknown, the server reads up to 16 KiB plus one byte to enforce the limit.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/outbox:
     get:
@@ -25870,6 +26129,96 @@ components:
           description: HTTP-Sig keyId used on the successful delivery (forensics).
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    FederationReportCategory:
+      type: string
+      description: The closed list of abuse report categories (#73).
+      enum: [spam, harassment, unsafe_content, rights_violation, other]
+      x-enum-varnames:
+        - FederationReportCategorySpam
+        - FederationReportCategoryHarassment
+        - FederationReportCategoryUnsafeContent
+        - FederationReportCategoryRightsViolation
+        - FederationReportCategoryOther
+
+    FederationReportRequest:
+      type: object
+      additionalProperties: false
+      required: [category]
+      properties:
+        category: { $ref: "#/components/schemas/FederationReportCategory" }
+        note:
+          type: string
+          nullable: true
+          description: Optional plain-text explanation, trimmed; at most 1000 characters after trimming.
+
+    FederationReportReceipt:
+      type: object
+      description: The confirmation of a report recorded on this instance. It is never sent to the peer.
+      required: [id, state]
+      properties:
+        id: { type: string, format: uuid }
+        state:
+          type: string
+          enum: [open]
+          x-enum-varnames: [FederationReportReceiptStateOpen]
+
+    FederationReport:
+      type: object
+      description: One local abuse report, as the administrators' queue shows it (#73). It names the received record by kind and local id and never carries the received content.
+      required: [id, target_kind, target_id, peer_id, category, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        target_kind:
+          type: string
+          enum: [received_post, received_asset]
+          x-enum-varnames: [FederationReportTargetKindReceivedPost, FederationReportTargetKindReceivedAsset]
+        target_id: { type: string, format: uuid }
+        peer_id: { type: string, format: uuid }
+        peer_display_name:
+          type: string
+          nullable: true
+          description: The peer's current display name on this instance; null when the peer is no longer paired.
+        category: { $ref: "#/components/schemas/FederationReportCategory" }
+        note:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [open, resolved, dismissed]
+          x-enum-varnames: [FederationReportStateOpen, FederationReportStateResolved, FederationReportStateDismissed]
+        created_at: { type: string, format: date-time }
+        reporter_username:
+          type: string
+          nullable: true
+        decided_at:
+          type: string
+          format: date-time
+          nullable: true
+        decided_by_username:
+          type: string
+          nullable: true
+
+    FederationReportList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FederationReport" }
+        next_cursor:
+          type: string
+          nullable: true
+
+    FederationReportDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [resolved, dismissed]
+          x-enum-varnames: [FederationReportDecisionResolved, FederationReportDecisionDismissed]
 
     FederationOutboxList:
       type: object

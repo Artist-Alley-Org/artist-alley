@@ -82,6 +82,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/moderationreports"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/p2p"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
@@ -318,6 +319,9 @@ type apiServer struct {
 	iiifPresHandler          *presentation.Handler
 	iiifContentSearchHandler *contentsearch.Handler
 	iiifRedirectHandler      *iiifredirect.Handler
+
+	// #73: local abuse reports of received material and the admin queue.
+	reports *moderationreports.Handler
 }
 
 func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, storageSvc *storage.Service, sessions *auth.SessionManager, limiter *auth.LoginLimiter, auditRec *audit.Recorder, sysCfg *sysconfig.Store, cacheReg *cache.Registry, jobSvc *jobs.Service, licState *licensing.State, storageBackend string) *apiServer {
@@ -1772,6 +1776,19 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// post's own peer.
 	s.receivedPosts = &receivedposts.Handler{Service: receivedposts.Service{Pool: pool},
 		Activities: s.activities, BaseURL: sysconfigBaseURLFn(sysCfg)}
+	// #73: local abuse reports of a received post or asset, decided under
+	// each record's own read rule in the transaction that records the
+	// report; never sent to the peer. The admin queue is system.admin only.
+	s.reports = &moderationreports.Handler{Service: &moderationreports.Service{Pool: pool,
+		AuthorizePost: func(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (uuid.UUID, bool, error) {
+			t, ok, err := receivedposts.Service{Pool: pool}.AuthorizeReport(ctx, tx, caller, id)
+			return t.PeerID, ok, err
+		},
+		AuthorizeAsset: func(ctx context.Context, tx pgx.Tx, caller int64, id uuid.UUID) (uuid.UUID, bool, error) {
+			t, ok, err := receivedassets.AuthorizeReport(ctx, tx, caller, id)
+			return t.PeerID, ok, err
+		},
+		Audit: reportAudit{auditRec}}}
 	// #1608: the receiver writes the in-app notice of a conversation
 	// comment applied under a grant bound to one user (notifWriter).
 	s.inboxDispatcher.SetConversationReceiver(receivedposts.Service{Pool: pool, Notifier: notifWriter})
@@ -3716,6 +3733,40 @@ func (s *apiServer) EditOwnReceivedPostComment(ctx context.Context, req openapi.
 
 func (s *apiServer) GetOwnReceivedPostComment(ctx context.Context, req openapi.GetOwnReceivedPostCommentRequestObject) (openapi.GetOwnReceivedPostCommentResponseObject, error) {
 	return s.receivedPosts.GetOwnReceivedPostComment(ctx, req)
+}
+
+// #73: local abuse reports (moderationreports): a reader's report of a
+// received post or asset, and the system.admin queue and its decisions.
+func (s *apiServer) ReportReceivedPost(ctx context.Context, req openapi.ReportReceivedPostRequestObject) (openapi.ReportReceivedPostResponseObject, error) {
+	return s.reports.ReportReceivedPost(ctx, req)
+}
+
+func (s *apiServer) ReportReceivedAsset(ctx context.Context, req openapi.ReportReceivedAssetRequestObject) (openapi.ReportReceivedAssetResponseObject, error) {
+	return s.reports.ReportReceivedAsset(ctx, req)
+}
+
+func (s *apiServer) ListFederationReports(ctx context.Context, req openapi.ListFederationReportsRequestObject) (openapi.ListFederationReportsResponseObject, error) {
+	return s.reports.ListFederationReports(ctx, req)
+}
+
+func (s *apiServer) DecideFederationReport(ctx context.Context, req openapi.DecideFederationReportRequestObject) (openapi.DecideFederationReportResponseObject, error) {
+	return s.reports.DecideFederationReport(ctx, req)
+}
+
+// reportAudit records the two report events through the production
+// Recorder in the transaction that made them (#73).
+type reportAudit struct{ rec *audit.Recorder }
+
+func (a reportAudit) Submitted(ctx context.Context, tx pgx.Tx, reporter int64, reportID, peerID uuid.UUID, kind moderationreports.TargetKind, category moderationreports.Category) {
+	if a.rec != nil {
+		a.rec.FederationReportSubmittedInTx(ctx, audit.New(tx), reporter, reportID.String(), peerID.String(), string(kind), string(category))
+	}
+}
+
+func (a reportAudit) Decided(ctx context.Context, tx pgx.Tx, actor int64, reportID, peerID uuid.UUID, previous, current moderationreports.State) {
+	if a.rec != nil {
+		a.rec.FederationReportDecidedInTx(ctx, audit.New(tx), actor, reportID.String(), peerID.String(), string(previous), string(current))
+	}
 }
 
 func (s *apiServer) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedAssetRequestObject) (openapi.GetReceivedAssetResponseObject, error) {

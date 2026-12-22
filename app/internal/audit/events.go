@@ -238,6 +238,18 @@ const (
 	// Distinct from the block, the pause and any presentation preference.
 	EventFederationPeerInboundPolicyChanged = "federation.peer.inbound_policy_changed"
 
+	// #73: a local user reported a received post or asset to this
+	// instance's administrators. Written in the transaction that recorded
+	// the report, only when a new report was recorded (a repeat while it is
+	// open writes none). Metadata: the report id, the peer, the target kind
+	// and the category; never the note, the content or a remote URI.
+	EventFederationReportSubmitted = "federation.report.submitted"
+
+	// #73: an administrator resolved or dismissed an open report. Written
+	// in the transaction of the decision, only for a real one. Metadata:
+	// the report id, the peer and the previous and current state.
+	EventFederationReportDecided = "federation.report.decided"
+
 	// #1639: an operator's preview retry for one asset version's draft
 	// (aa reconcile-asset-versions -preview-retry -apply). Requested: the
 	// jobs it queued, in the transaction that queued them. Refused: a
@@ -1330,6 +1342,41 @@ func (r *Recorder) PeerInboundPolicyChangedInTx(ctx context.Context, q *Queries,
 		actor = &actorUserRef
 	}
 	r.WriteInTx(ctx, q, EventFederationPeerInboundPolicyChanged, nil, actor, meta)
+}
+
+// FederationReportSubmittedInTx records federation.report.submitted (#73):
+// the reporter as the actor, the report id, the peer the reported record
+// came from, its kind (received_post or received_asset) and the category.
+// q must be bound to the transaction that recorded the report. The note,
+// the record's content and any remote URI are never recorded.
+func (r *Recorder) FederationReportSubmittedInTx(ctx context.Context, q *Queries, reporterUserRef int64, reportID, peerID, targetKind, category string) {
+	var actor *int64
+	if reporterUserRef > 0 {
+		actor = &reporterUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationReportSubmitted, nil, actor, map[string]any{
+		"report_id":   reportID,
+		"peer_id":     peerID,
+		"target_kind": targetKind,
+		"category":    category,
+	})
+}
+
+// FederationReportDecidedInTx records federation.report.decided (#73): the
+// acting administrator, the report id, the peer and the state before and
+// after (open, then resolved or dismissed). q must be bound to the
+// transaction that made the decision.
+func (r *Recorder) FederationReportDecidedInTx(ctx context.Context, q *Queries, actorUserRef int64, reportID, peerID, previousState, currentState string) {
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationReportDecided, nil, actor, map[string]any{
+		"report_id":      reportID,
+		"peer_id":        peerID,
+		"previous_state": previousState,
+		"current_state":  currentState,
+	})
 }
 
 // WriteInTx is the tx-aware public funnel. Callers needing the
