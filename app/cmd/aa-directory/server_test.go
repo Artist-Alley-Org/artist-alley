@@ -194,6 +194,52 @@ func TestFullFlow_ChallengeRegisterList(t *testing.T) {
 	}
 }
 
+// #1520: a directory with no listings answers GET /v1/listing with the
+// empty entries array (spec §3), never null, and signs exactly those
+// bytes: the transmitted signature verifies over [] against the
+// fixture's trusted operator key, not a key read from the response.
+func TestGetListing_EmptyIsASignedEmptyArray(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	resp, err := http.Get(srv.URL + "/v1/listing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("listing: got %d: %s", resp.StatusCode, raw)
+	}
+	var body struct {
+		Directory struct {
+			Signature string `json:"signature"`
+		} `json:"directory"`
+		Entries json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if string(body.Entries) != "[]" {
+		t.Fatalf("entries: got %s, want the empty array []", body.Entries)
+	}
+	canonical, err := federation.Canonicalize(body.Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(canonical) != "[]" {
+		t.Fatalf("canonical entries: got %s, want []", canonical)
+	}
+	sig, err := base64.StdEncoding.DecodeString(body.Directory.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed25519.Verify(cfg.signingKey.Public().(ed25519.PublicKey), canonical, sig) {
+		t.Fatal("the empty listing's signature does not verify over [] against the operator key")
+	}
+}
+
 func TestRegister_RejectsUnknownToken(t *testing.T) {
 	srv, _ := newServerForTest(t)
 	pub, _, _ := federation.GenerateActorKeyPair()
