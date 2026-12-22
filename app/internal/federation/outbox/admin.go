@@ -268,6 +268,11 @@ var ErrOutboxNotFound = errors.New("admin: outbox row not found")
 // of currently-delivering / sent / cancelled rows.
 var ErrOutboxNotFailed = errors.New("admin: outbox row is not in status=failed")
 
+// ErrOutboxPeerBlocked is returned when re-queue targets a row whose
+// peer is blocked (#73). The row stays failed; unblocking and resuming
+// the peer, then re-queueing, is the way to send it.
+var ErrOutboxPeerBlocked = errors.New("admin: the row's peer is blocked; unblock and resume it, then re-queue")
+
 // RequeueOutbox flips a failed row to queued + attempts=0 +
 // fires the federation.outbox.requeued audit. Returns the
 // updated row.
@@ -285,10 +290,31 @@ var ErrOutboxNotFailed = errors.New("admin: outbox row is not in status=failed")
 // re-queueing rows whose last_error references a non-retriable
 // §12.1 reason — but that decision is UI-only; the backend
 // proceeds either way once the operator confirms.
+//
+// A row whose peer is blocked is refused (ErrOutboxPeerBlocked, #73).
+// The check and the flip run in one transaction that share-locks that
+// row's own peer before it changes the row, the order a block takes
+// too: a block committed first is seen, and a block that comes later
+// retires the re-queued row again. A paused peer's row is re-queued as
+// before (the delivery gate fails it again while the peer is paused).
 func (h *AdminHandler) RequeueOutbox(ctx context.Context, req *http.Request, actorUserRef int64, outboxID uuid.UUID) (AdminOutboxRow, error) {
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return AdminOutboxRow{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := h.outboxQ.WithTx(tx)
+	id := pgtype.UUID{Bytes: outboxID, Valid: true}
+	blocked, err := q.LockOutboxTargetPeer(ctx, id)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return AdminOutboxRow{}, ErrOutboxNotFound
+		}
+		return AdminOutboxRow{}, err
+	}
 	// Snapshot the current state for the audit (prior_last_error)
 	// + the idempotency check.
-	current, err := h.outboxQ.GetOutboxByID(ctx, pgtype.UUID{Bytes: outboxID, Valid: true})
+	current, err := q.GetOutboxByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return AdminOutboxRow{}, ErrOutboxNotFound
@@ -298,10 +324,13 @@ func (h *AdminHandler) RequeueOutbox(ctx context.Context, req *http.Request, act
 	if current.Status != "failed" {
 		return AdminOutboxRow{}, ErrOutboxNotFailed
 	}
+	if blocked {
+		return AdminOutboxRow{}, ErrOutboxPeerBlocked
+	}
 	priorErr := current.LastError
 
 	// Flip via the existing RequeueFailedOutbox query (1.22.D-b-1).
-	rows, err := h.outboxQ.RequeueFailedOutbox(ctx, current.ID)
+	rows, err := q.RequeueFailedOutbox(ctx, current.ID)
 	if err != nil {
 		return AdminOutboxRow{}, err
 	}
@@ -319,8 +348,11 @@ func (h *AdminHandler) RequeueOutbox(ctx context.Context, req *http.Request, act
 	// pool-bound pattern — the audit row records the operator
 	// decision; it doesn't need to be tx-atomic with the
 	// re-queue (the re-queue is its own atomic UPDATE).
-	updated, err := h.outboxQ.GetOutboxByID(ctx, current.ID)
+	updated, err := q.GetOutboxByID(ctx, current.ID)
 	if err != nil {
+		return AdminOutboxRow{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return AdminOutboxRow{}, err
 	}
 	if h.auditReq != nil {

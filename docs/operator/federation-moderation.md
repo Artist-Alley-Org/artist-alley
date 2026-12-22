@@ -14,6 +14,7 @@ instance's `/api/v1` base.
 | Task | Admin UI | API |
 |---|---|---|
 | Pause or resume a peer, with an optional note | Admin, Federation, Peers: the peer's Status button (enabled or disabled), then Pause or Resume | `PATCH /admin/federation/peers/{id}` |
+| Block or unblock a peer, with an optional note | Admin, Federation, Peers: the peer's Block or Unblock button | `PATCH /admin/federation/peers/{id}` with `blocked` |
 | Cancel a peer's queued deliveries | not in the UI | `POST /admin/federation/peers/{id}/cancel-pending` |
 | Defederate a peer | Admin, Federation, Peers | `GET /admin/federation/peers/{id}/defederation-preview`, then `DELETE /admin/federation/peers/{id}` |
 | Inspect deliveries to peers | Admin, Federation, Outbox | `GET /admin/federation/outbox` |
@@ -94,10 +95,97 @@ and pairing again needs a new handshake. Check
 `GET /admin/federation/peers/{id}/defederation-preview` first. Use this
 for a permanent break; use pause for anything you may want to undo.
 
-### Mute, block and per-user Block
+## Block and unblock a peer
 
-There is no separate per-peer mute or block. Pause is the only
-reversible per-peer stop.
+Blocking is a persistent stop for one existing peer, separate from
+pause: only an administrator's unblock lifts it. It is the peer's
+`blocked` flag:
+
+```
+PATCH /api/v1/admin/federation/peers/{id}
+{"blocked": true, "notes": "why it was blocked"}
+```
+
+On the Peers page, select the peer's Block button, optionally type a
+reason, and select Block. The note works as for pause. A blocked peer
+shows a "blocked" badge in the Status column; its Status button,
+Renegotiate and Defederate are unavailable until it is unblocked.
+
+In the same transaction, a block:
+
+- pauses the peer (`enabled` becomes `false`). It stays paused while
+  blocked: resuming it is refused with `409`, and a request that both
+  blocks and resumes is refused with `400`;
+- marks every delivery still queued for the peer, including one waiting
+  for a scheduled retry, `failed` with `last_error` "peer blocked by an
+  administrator". Nothing sends these rows again unless you retry them
+  (see [Retry one failed delivery](#retry-one-failed-delivery));
+- marks every activity the peer sent that this instance accepted (`202`)
+  but has not yet applied, including one waiting for a dependency,
+  `rejected`, with `reject_reason` `peer_disabled` and `last_error` "peer
+  blocked: an activity admitted before the block was not applied". Its
+  wait is dropped. These rows are final: they are not applied after you
+  unblock and resume the peer, and the peer sending the same activity
+  again is answered from the stored row and applies nothing. An activity
+  whose application had already started when the block committed
+  finishes.
+
+The peer's record, key, shares, received content, notes and history are
+kept. The block applies to that peer record (its normalized instance
+URL), not to a domain: an instance on a neighbouring name is not
+affected.
+
+While a peer is blocked, besides everything a pause does:
+
+- **Inbound.** Its requests get the same `403 peer_disabled` answer a
+  paused peer gets; nothing tells the peer it is blocked. Locally, the
+  `inbox.rejected` line carries `local_reason` "peer blocked". The check
+  reads the peer's stored record, not a cached copy, so every server
+  process refuses the peer as soon as the block is saved, also one that
+  has not yet received the cache update. A request already past that
+  check while the block is saved stores nothing and gets a temporary
+  `5xx` error; the peer's retry is then refused.
+- **Outbound.** No new delivery is queued for the peer. A delivery
+  attempted while it is blocked fails with "peer blocked at delivery
+  time".
+- **Handshakes.** Its offers and confirms are refused with `400` and a
+  fixed message, before anything is sent back or changed, also by a
+  server process whose cache still holds the peer. Pair by URL, Accept and
+  Renegotiate refuse the peer with `409` and send nothing. A handshake
+  already sending when the block is saved changes nothing on this side:
+  the peer is not connected and its capabilities are not refreshed.
+- **Removal.** Defederating it is refused with `409`: removing the record
+  would forget the block.
+- **File transfers.** Fetches in either direction are refused, as for a
+  pause.
+- **Retry.** Retrying its failed deliveries is refused with `409`.
+
+A block cannot recall what already left. A delivery sent before the
+block, or being sent when it commits, may reach the peer even if its row
+then shows the block's failure. The first attempt after the block
+commits is refused.
+
+Unblocking (`{"blocked": false}`, or Unblock on the Peers page) clears
+only the block. The peer stays paused: resume it as a separate step,
+then retry the failed deliveries you still want sent. Unblocking also
+marks `rejected`, as above, any activity of the peer that is still
+waiting to be applied, so nothing accepted before the block is applied
+afterwards. Repeating a block or an unblock changes nothing and records
+nothing.
+
+Each real block or unblock writes one `federation.peer.blocked_changed`
+audit row: the acting admin, `peer_id`, `instance_url`,
+`previous_blocked`, `current_blocked`, `previous_enabled`,
+`current_enabled`, for a block `retired_outbox` (how many queued
+deliveries it failed), and the note as for pause. Blocking an enabled
+peer writes this one row, not an `enabled_changed` row as well; the later
+resume writes an `enabled_changed` row.
+
+### Mute and per-user Block
+
+There is no separate per-peer mute. Pause and block are the per-peer
+stops: pause for a stop you expect to undo soon, block for one that
+must hold until an administrator lifts it.
 
 A user-level `Block` activity from a peer is not applied in v0.12.0. It
 is recorded as a rejected inbox row with reason `unsupported_activity`
@@ -113,6 +201,7 @@ look for:
 | `event_type` | Fields |
 |---|---|
 | `federation.peer.enabled_changed` | `peer_id`, `previous_enabled`, `current_enabled`, `note`, `note_truncated` |
+| `federation.peer.blocked_changed` | `peer_id`, `instance_url`, `previous_blocked`, `current_blocked`, `previous_enabled`, `current_enabled`, `retired_outbox` (a block only), `note`, `note_truncated` |
 | `federation.activity.rejected` | `peer_id`, `reason`, `correlation_id` (the activity URI when known) |
 | `federation.outbox.requeued` | `outbox_id`, `peer_id`, `activity_id`, `prior_last_error` |
 | `federation.peer.cascade_cancelled` | `peer_id`, `cancelled_count` |
@@ -145,6 +234,7 @@ text.
 | `limit_bytes` | with `payload_too_large`: 2097152 (`inbox`) or 1048576 (`inbox_batch`) |
 | `max_envelopes` | with `batch_too_large`: 50 |
 | `retry_after_seconds`, `peer_id` | with `rate_limited` only |
+| `local_reason` | with `peer_disabled`, when the peer is blocked: `peer blocked` |
 
 The `ops_reason` labels:
 
@@ -176,7 +266,7 @@ the peer sent it:
 
 | Where | Temporary (retried) | Final (not retried) |
 |---|---|---|
-| Your deliveries to a peer | `429`, `5xx` or a timeout: retried after 30 seconds, 5 minutes, 1 hour and 6 hours, then `failed` | any other `4xx`, which is `failed` at once; the peer paused or not connected on your side, which is `failed` at once |
+| Your deliveries to a peer | `429`, `5xx` or a timeout: retried after 30 seconds, 5 minutes, 1 hour and 6 hours, then `failed` | any other `4xx`, which is `failed` at once; the peer paused, blocked or not connected on your side, which is `failed` at once |
 | A peer's requests to you | `429 rate_limited` (with `Retry-After`) and `5xx` | every other refusal in the tables above |
 
 On your side, a delivery that a peer refused is `failed` at once, and
@@ -217,7 +307,9 @@ table above.)
 1. **The row is `failed`.** Retrying any other status is refused with
    `409`.
 2. **The cause is gone.**
-   - Your side has the peer enabled and connected.
+   - Your side has the peer enabled and connected, and not blocked:
+     a blocked peer's row is refused with `409`, checked against the
+     peer's current state. Unblock and resume it first.
    - The peer has resumed you, if it had paused you.
    - The `last_error` is not a refusal that will happen again, such as
      an unknown object or a bad signature.
@@ -241,7 +333,7 @@ table above.)
 
 These parts of #73 are not covered by the controls above:
 
-- per-peer mute and block, and content filters;
+- per-peer mute, and content filters;
 - abuse report intake and reporting.
 
 Cross-version release testing of these controls is tracked separately
@@ -274,4 +366,16 @@ This runbook describes the code and tests at the time of writing:
   failures and audit rows above (the paused receiver's
   `peer_disabled` in the sender's Outbox `last_error`), and recover
   with one requeue.
+- `app/internal/federation/twostack/moderation_block_gate_test.go`:
+  `TestTwoStack_ModerationBlockWithQueuedWorkAndRecovery` (a block with
+  a scheduled retry queued, the refusals while blocked, no replay on
+  unblock and resume, one requeue, the audit rows; on the receiver, an
+  admitted activity not applied, single and batched deliveries and the
+  handshake refused) and
+  `TestTwoStack_ModerationBlockStopsOriginalFileTransfer`.
+- `app/internal/federation/peer/block_test.go`,
+  `outbox/block_test.go`, `inbox/block_test.go` and
+  `audit/peer_block_test.go`: the block rules per package;
+  `peers-block.test.ts` and `outbox-requeue-blocked.test.ts`: the
+  pages.
 - `app/api/openapi.yaml`: the admin endpoints listed here.

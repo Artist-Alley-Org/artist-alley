@@ -556,6 +556,41 @@ func (q *Queries) ListOutboxForAdmin(ctx context.Context, arg ListOutboxForAdmin
 	return items, nil
 }
 
+const lockOutboxTargetPeer = `-- name: LockOutboxTargetPeer :one
+SELECT p.blocked
+FROM federation_outbox o
+JOIN federation_peers p ON p.id = o.peer_id
+WHERE o.id = $1
+FOR SHARE OF p
+`
+
+// #73: the requeue's recheck of the row's own peer, in the requeue's
+// transaction: that peer's row is share-locked before the outbox row is
+// changed (the peer-before-outbox order a block also takes), so a block
+// committed first is seen and a block that comes later waits, then
+// retires the requeued row with the others.
+func (q *Queries) LockOutboxTargetPeer(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockOutboxTargetPeer, id)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
+}
+
+const lockPeerForEnqueue = `-- name: LockPeerForEnqueue :one
+SELECT blocked FROM federation_peers WHERE id = $1 FOR SHARE
+`
+
+// #73: the dispatcher's recheck of a recipient peer before it queues a
+// row for it, in the dispatcher's transaction. A peer blocked after the
+// recipients were resolved gets no new row; a block that comes later
+// waits for this transaction and then retires the row it added.
+func (q *Queries) LockPeerForEnqueue(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockPeerForEnqueue, id)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
+}
+
 const markOutboxAttemptFailed = `-- name: MarkOutboxAttemptFailed :execrows
 UPDATE federation_outbox
    SET attempts        = attempts + 1,

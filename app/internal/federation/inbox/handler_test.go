@@ -257,6 +257,9 @@ type staticPeerLookup struct {
 	pubKey    ed25519.PublicKey
 	enabled   bool
 	connected bool
+	// blocked is an administrator's block (#73); a blocked peer is also
+	// not enabled. False for every older test.
+	blocked bool
 	// capabilities is the stored negotiated intersection (#1571 tests
 	// set share-lifecycle-1); nil for every older test.
 	capabilities []string
@@ -272,6 +275,7 @@ func (l *staticPeerLookup) ByKeyID(_ context.Context, keyID string) (inbox.PeerI
 		InstancePublicKey: l.pubKey,
 		Enabled:           l.enabled,
 		Connected:         l.connected,
+		Blocked:           l.blocked,
 		Capabilities:      l.capabilities,
 	}, nil
 }

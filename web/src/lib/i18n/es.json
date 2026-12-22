@@ -466,7 +466,22 @@
       "resume_intro": "El tráfico con {name} vuelve a estar permitido. Las entregas que ya fallaron siguen fallidas hasta que las reintentes en la página de la bandeja de salida.",
       "pause_note_label": "Nota (opcional)",
       "pause_note_help": "Se guarda como la nota de este par, y sus primeros 500 caracteres se registran con este cambio en el registro de auditoría. Déjala en blanco para conservar la nota actual.",
-      "pause_error": "No se guardó."
+      "pause_error": "No se guardó.",
+      "blocked_badge": "bloqueado",
+      "block": "Bloquear",
+      "unblock": "Desbloquear",
+      "block_action_help": "Bloquear este par: queda en pausa y detenido hasta que lo desbloquees",
+      "unblock_action_help": "Desbloquear este par; sigue en pausa hasta que lo reanudes",
+      "block_title": "¿Bloquear {name}?",
+      "unblock_title": "¿Desbloquear {name}?",
+      "block_intro": "Al bloquear {name} queda en pausa y detenido hasta que lo desbloquees. Sus entregas pendientes de envío se marcan como fallidas; puedes volver a ponerlas en cola después de desbloquearlo y reanudarlo. Mientras está bloqueado no se puede reanudar, eliminar, volver a emparejar ni renegociar, y se rechazan sus negociaciones y entregas. Una entrega ya enviada no se puede recuperar.",
+      "unblock_intro": "Al desbloquear {name} solo se quita el bloqueo. El par sigue en pausa: reanúdalo aparte y después vuelve a poner en cola las entregas fallidas que quieras enviar.",
+      "block_note_label": "Motivo (opcional)",
+      "block_note_help": "Se guarda como la nota de este par, y sus primeros 500 caracteres se registran con este cambio en el registro de auditoría. Déjala en blanco para conservar la nota actual.",
+      "block_error": "No se guardó.",
+      "resume_blocked_help": "Bloqueado: desbloquea este par antes de reanudarlo",
+      "renegotiate_blocked_help": "Bloqueado: desbloquea y reanuda este par antes de volver a negociar.",
+      "requeue_blocked_help": "El par de esta fila está bloqueado: desbloquéalo y reanúdalo, y después vuelve a ponerla en cola."
     }
   },
   "collection_fields": {

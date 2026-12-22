@@ -19,7 +19,7 @@ WHERE id = $1
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 `
 
 type AppendPeerNoteParams struct {
@@ -51,6 +51,7 @@ func (q *Queries) AppendPeerNote(ctx context.Context, arg AppendPeerNoteParams) 
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }
@@ -60,11 +61,11 @@ UPDATE federation_peers
 SET instance_public_key = $2,
     status              = 'connected',
     updated_at          = NOW()
-WHERE id = $1 AND status = 'pending_outbound'
+WHERE id = $1 AND status = 'pending_outbound' AND NOT blocked
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 `
 
 type CompleteOutboundHandshakeParams struct {
@@ -77,7 +78,8 @@ type CompleteOutboundHandshakeParams struct {
 // + flips status to connected. The atomic write is important —
 // a separate UPDATE-pubkey-then-UPDATE-status sequence could
 // leave us with the new key but still pending_outbound on a
-// mid-flight crash.
+// mid-flight crash. A blocked row (#73) is never completed, also when
+// the block commits while its handshake is applied.
 func (q *Queries) CompleteOutboundHandshake(ctx context.Context, arg CompleteOutboundHandshakeParams) (FederationPeer, error) {
 	row := q.db.QueryRow(ctx, completeOutboundHandshake, arg.ID, arg.InstancePublicKey)
 	var i FederationPeer
@@ -99,6 +101,7 @@ func (q *Queries) CompleteOutboundHandshake(ctx context.Context, arg CompleteOut
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }
@@ -121,7 +124,7 @@ const getPeerByID = `-- name: GetPeerByID :one
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 FROM federation_peers
 WHERE id = $1
 `
@@ -149,6 +152,7 @@ func (q *Queries) GetPeerByID(ctx context.Context, id pgtype.UUID) (FederationPe
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }
@@ -157,7 +161,7 @@ const getPeerByInstanceURL = `-- name: GetPeerByInstanceURL :one
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 FROM federation_peers
 WHERE instance_url = $1
 `
@@ -188,6 +192,7 @@ func (q *Queries) GetPeerByInstanceURL(ctx context.Context, instanceUrl string) 
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }
@@ -208,7 +213,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 `
 
 type InsertPeerParams struct {
@@ -262,6 +267,7 @@ func (q *Queries) InsertPeer(ctx context.Context, arg InsertPeerParams) (Federat
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }
@@ -270,7 +276,7 @@ const listEnabledPeers = `-- name: ListEnabledPeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 FROM federation_peers
 WHERE enabled = TRUE AND status = 'connected'
 ORDER BY instance_url
@@ -309,6 +315,7 @@ func (q *Queries) ListEnabledPeers(ctx context.Context) ([]FederationPeer, error
 			&i.UpdatedAt,
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
+			&i.Blocked,
 		); err != nil {
 			return nil, err
 		}
@@ -324,7 +331,7 @@ const listPeers = `-- name: ListPeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 FROM federation_peers
 ORDER BY handshake_at DESC, id DESC
 LIMIT $1
@@ -360,6 +367,7 @@ func (q *Queries) ListPeers(ctx context.Context, limit int32) ([]FederationPeer,
 			&i.UpdatedAt,
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
+			&i.Blocked,
 		); err != nil {
 			return nil, err
 		}
@@ -413,7 +421,7 @@ const listPendingInboundPeers = `-- name: ListPendingInboundPeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 FROM federation_peers
 WHERE status = 'pending_inbound'
 ORDER BY handshake_at DESC, id DESC
@@ -449,6 +457,7 @@ func (q *Queries) ListPendingInboundPeers(ctx context.Context) ([]FederationPeer
 			&i.UpdatedAt,
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
+			&i.Blocked,
 		); err != nil {
 			return nil, err
 		}
@@ -464,7 +473,7 @@ const listVisiblePeers = `-- name: ListVisiblePeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 FROM federation_peers
 WHERE enabled = TRUE AND status = 'connected' AND share_in_visible_list = TRUE
 ORDER BY instance_url
@@ -501,6 +510,7 @@ func (q *Queries) ListVisiblePeers(ctx context.Context) ([]FederationPeer, error
 			&i.UpdatedAt,
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
+			&i.Blocked,
 		); err != nil {
 			return nil, err
 		}
@@ -512,25 +522,127 @@ func (q *Queries) ListVisiblePeers(ctx context.Context) ([]FederationPeer, error
 	return items, nil
 }
 
-const lockPeerEnabled = `-- name: LockPeerEnabled :one
-SELECT enabled FROM federation_peers WHERE id = $1 FOR UPDATE
+const lockPeerControl = `-- name: LockPeerControl :one
+SELECT enabled, blocked, instance_url FROM federation_peers WHERE id = $1 FOR UPDATE
 `
 
-// #73: the peer's enabled flag, row-locked for the admin PATCH that may
-// change it, so the audited previous state is exact when PATCHes race.
-func (q *Queries) LockPeerEnabled(ctx context.Context, id pgtype.UUID) (bool, error) {
-	row := q.db.QueryRow(ctx, lockPeerEnabled, id)
-	var enabled bool
-	err := row.Scan(&enabled)
-	return enabled, err
+type LockPeerControlRow struct {
+	Enabled     bool
+	Blocked     bool
+	InstanceUrl string
 }
 
-const setPeerCapabilities = `-- name: SetPeerCapabilities :exec
+// #73: the peer's control state (enabled and blocked) and its URL,
+// row-locked for the admin PATCH or DELETE that may change it, so the
+// audited previous state is exact when requests race and a blocked peer
+// is refused against its committed state.
+func (q *Queries) LockPeerControl(ctx context.Context, id pgtype.UUID) (LockPeerControlRow, error) {
+	row := q.db.QueryRow(ctx, lockPeerControl, id)
+	var i LockPeerControlRow
+	err := row.Scan(&i.Enabled, &i.Blocked, &i.InstanceUrl)
+	return i, err
+}
+
+const retirePendingInboundForBlockedPeer = `-- name: RetirePendingInboundForBlockedPeer :one
+WITH pending_rows AS (
+    SELECT fi.id FROM federation_inbox fi WHERE fi.peer_id = $1::uuid AND fi.status = 'pending'
+), free_rows AS (
+    SELECT id FROM pending_rows
+     WHERE pg_try_advisory_xact_lock(hashtextextended('federation inbox dispatch ' || id::text, 73))
+), retired_rows AS (
+    UPDATE federation_inbox i
+       SET status        = 'rejected',
+           reject_reason = 'peer_disabled',
+           last_error    = 'peer blocked: an activity admitted before the block was not applied',
+           updated_at    = NOW()
+      FROM free_rows f
+     WHERE i.id = f.id AND i.status = 'pending'
+    RETURNING i.id
+), dropped_waits AS (
+    DELETE FROM federation_conversation_waits w
+     USING retired_rows r
+     WHERE w.inbox_id = r.id
+    RETURNING w.inbox_id
+), pending_claims AS (
+    SELECT c.inbox_id, c.grant_activity_uri
+      FROM federation_inbox_conversation_claims c
+      JOIN federation_inbox i ON i.id = c.inbox_id
+     WHERE i.peer_id = $1::uuid AND c.status = 'pending'
+), free_claims AS (
+    SELECT inbox_id, grant_activity_uri FROM pending_claims
+     WHERE pg_try_advisory_xact_lock(hashtextextended('federation inbox conversation claim ' || inbox_id::text || ' ' || grant_activity_uri, 1608))
+), retired_claims AS (
+    UPDATE federation_inbox_conversation_claims c
+       SET status          = 'rejected',
+           reject_reason   = 'peer_disabled',
+           last_error      = 'peer blocked: an activity admitted before the block was not applied',
+           wait_reason     = NULL,
+           waiting_for     = NULL,
+           wait_not_before = NULL,
+           wait_expires_at = NULL,
+           updated_at      = NOW()
+      FROM free_claims f
+     WHERE c.inbox_id = f.inbox_id AND c.grant_activity_uri = f.grant_activity_uri AND c.status = 'pending'
+    RETURNING c.inbox_id
+)
+SELECT (SELECT count(*) FROM retired_rows)::bigint   AS inbox_rows,
+       (SELECT count(*) FROM retired_claims)::bigint AS claims,
+       (SELECT count(*) FROM dropped_waits)::bigint  AS waits
+`
+
+type RetirePendingInboundForBlockedPeerRow struct {
+	InboxRows int64
+	Claims    int64
+	Waits     int64
+}
+
+// #73: in the transaction that blocks the peer, and again in the one that
+// unblocks it, after the peer's row lock: every stored inbound row of the
+// peer still pending (its dependency wait, if any, included), and every
+// pending secondary conversation claim of it, becomes terminal, refused as
+// peer_disabled with the local blocked reason. Nothing it holds is ever
+// applied, also after unblock and resume. Work whose dispatch already
+// began is left to finish: the dispatcher holds a transaction-scoped
+// advisory lock for each row or claim it is dispatching (the inbox
+// dispatcher's 'federation inbox dispatch' lock, the claim runtime's own),
+// and a row or claim whose lock is held is skipped, not retired. Run at
+// unblock, it retires what reached the queue while the peer was blocked:
+// a request whose admission was checked just before the block committed.
+func (q *Queries) RetirePendingInboundForBlockedPeer(ctx context.Context, peerID pgtype.UUID) (RetirePendingInboundForBlockedPeerRow, error) {
+	row := q.db.QueryRow(ctx, retirePendingInboundForBlockedPeer, peerID)
+	var i RetirePendingInboundForBlockedPeerRow
+	err := row.Scan(&i.InboxRows, &i.Claims, &i.Waits)
+	return i, err
+}
+
+const retireQueuedOutboxForBlockedPeer = `-- name: RetireQueuedOutboxForBlockedPeer :execrows
+UPDATE federation_outbox
+   SET status     = 'failed',
+       last_error = 'peer blocked by an administrator',
+       updated_at = NOW()
+ WHERE peer_id = $1 AND status = 'queued'
+`
+
+// #73: in the transaction that blocks the peer, after its row lock (the
+// peer-before-outbox order requeue also takes), every row still queued
+// for it, due now or a scheduled retry, becomes a terminal failure. Each
+// stays eligible for an operator's requeue once the peer is unblocked and
+// resumed; nothing replays it automatically. A transmission already
+// begun is not recalled: its result can no longer change this row.
+func (q *Queries) RetireQueuedOutboxForBlockedPeer(ctx context.Context, peerID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, retireQueuedOutboxForBlockedPeer, peerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setPeerCapabilities = `-- name: SetPeerCapabilities :execrows
 
 UPDATE federation_peers
    SET capabilities = $2,
        capabilities_negotiated_at = NOW()
- WHERE id = $1
+ WHERE id = $1 AND NOT blocked
 `
 
 type SetPeerCapabilitiesParams struct {
@@ -544,21 +656,25 @@ type SetPeerCapabilitiesParams struct {
 // — is what we record, so the I-e/I-g dispatch gates can rely on
 // "this peer supports X" without re-doing the intersection at
 // every check site. capabilities_negotiated_at moves to NOW() so
-// ListPeersMissingCapabilities stops surfacing this peer.
-func (q *Queries) SetPeerCapabilities(ctx context.Context, arg SetPeerCapabilitiesParams) error {
-	_, err := q.db.Exec(ctx, setPeerCapabilities, arg.ID, arg.Capabilities)
-	return err
+// ListPeersMissingCapabilities stops surfacing this peer. A blocked
+// row's (#73) stored intersection is never refreshed; no row changes then.
+func (q *Queries) SetPeerCapabilities(ctx context.Context, arg SetPeerCapabilitiesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPeerCapabilities, arg.ID, arg.Capabilities)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setPeerStatus = `-- name: SetPeerStatus :one
 UPDATE federation_peers
 SET status     = $2,
     updated_at = NOW()
-WHERE id = $1
+WHERE id = $1 AND NOT blocked
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 `
 
 type SetPeerStatusParams struct {
@@ -570,6 +686,7 @@ type SetPeerStatusParams struct {
 // connected, pending_inbound → connected, etc. Bypasses
 // UpdatePeer because the public PATCH endpoint doesn't expose
 // status changes — those are protocol-driven, not admin-driven.
+// A blocked row (#73) keeps its status.
 func (q *Queries) SetPeerStatus(ctx context.Context, arg SetPeerStatusParams) (FederationPeer, error) {
 	row := q.db.QueryRow(ctx, setPeerStatus, arg.ID, arg.Status)
 	var i FederationPeer
@@ -591,6 +708,7 @@ func (q *Queries) SetPeerStatus(ctx context.Context, arg SetPeerStatusParams) (F
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }
@@ -618,12 +736,13 @@ SET display_name          = COALESCE($2::TEXT,       display_name),
     enabled               = COALESCE($5::BOOLEAN,          enabled),
     notes                 = COALESCE($6::TEXT,               notes),
     share_in_visible_list = COALESCE($7::BOOLEAN, share_in_visible_list),
+    blocked               = COALESCE($8::BOOLEAN,          blocked),
     updated_at            = NOW()
 WHERE id = $1
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
 `
 
 type UpdatePeerParams struct {
@@ -634,10 +753,11 @@ type UpdatePeerParams struct {
 	Enabled            *bool
 	Notes              *string
 	ShareInVisibleList *bool
+	Blocked            *bool
 }
 
 // Admin edit: change display_name / trust_tier / encryption_policy
-// / enabled / notes. Does NOT change instance_url or
+// / enabled / notes / blocked. Does NOT change instance_url or
 // instance_public_key — those require defederate+repair (the
 // public_key change in particular signals re-handshake).
 func (q *Queries) UpdatePeer(ctx context.Context, arg UpdatePeerParams) (FederationPeer, error) {
@@ -649,6 +769,7 @@ func (q *Queries) UpdatePeer(ctx context.Context, arg UpdatePeerParams) (Federat
 		arg.Enabled,
 		arg.Notes,
 		arg.ShareInVisibleList,
+		arg.Blocked,
 	)
 	var i FederationPeer
 	err := row.Scan(
@@ -669,6 +790,7 @@ func (q *Queries) UpdatePeer(ctx context.Context, arg UpdatePeerParams) (Federat
 		&i.UpdatedAt,
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
+		&i.Blocked,
 	)
 	return i, err
 }

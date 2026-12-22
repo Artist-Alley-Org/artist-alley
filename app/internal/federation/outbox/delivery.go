@@ -123,6 +123,20 @@ type PeerInfo struct {
 	InstanceURL string
 	Enabled     bool
 	Connected   bool
+	// Blocked is an administrator's block (#73). A blocked peer is never
+	// Enabled, so the delivery gate already stops it; Blocked only gives
+	// the stop its own local reason.
+	Blocked bool
+}
+
+// undeliverableReason is the local last_error of a row whose peer may
+// not receive it at delivery time: blocked (#73), or disabled or not
+// connected.
+func undeliverableReason(p PeerInfo) string {
+	if p.Blocked {
+		return "peer blocked at delivery time"
+	}
+	return "peer disabled or not connected at delivery time"
 }
 
 // PeerLookup resolves PeerInfo by id at delivery time.
@@ -632,7 +646,7 @@ func (w *Worker) deliverOneBatch(ctx context.Context, rows []FederationOutbox, s
 		for _, row := range rows {
 			_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 				ID:        row.ID,
-				LastError: "peer disabled or not connected at delivery time",
+				LastError: undeliverableReason(peer),
 			})
 			failed++
 		}
@@ -945,7 +959,7 @@ func (w *Worker) deliverOne(ctx context.Context, row FederationOutbox) deliveryO
 		unsent()
 		_, _ = w.q.MarkOutboxFailedTerminal(ctx, MarkOutboxFailedTerminalParams{
 			ID:        row.ID,
-			LastError: "peer disabled or not connected at delivery time",
+			LastError: undeliverableReason(peer),
 		})
 		return deliveryOutcomeFailedTerminal
 	}

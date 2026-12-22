@@ -900,6 +900,8 @@ type FederationPeer struct {
 	Capabilities []byte `json:"capabilities"`
 	// When the handshake completed with capability exchange. NULL means "never negotiated" (pre-1.22.I-d peer); peers in that state are surfaced via ListPeersMissingCapabilities for operator re-pairing. Distinct from `capabilities = '[]'` which means "we negotiated and got an empty intersection" — also legal.
 	CapabilitiesNegotiatedAt pgtype.Timestamptz `json:"capabilities_negotiated_at"`
+	// An administrator's persistent block of this peer (#73), distinct from pause. A blocked peer is always disabled (federation_peers_blocked_disabled_check); while blocked it cannot be resumed, defederated, re-offered, accepted or renegotiated, and its inbound handshake is refused. Unblocking leaves the peer disabled until it is resumed.
+	Blocked bool `json:"blocked"`
 }
 
 type FederationPeerSuggestion struct {

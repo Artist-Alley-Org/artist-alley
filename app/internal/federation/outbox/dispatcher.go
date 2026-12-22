@@ -643,6 +643,12 @@ func (d *Dispatcher) logErr(ctx context.Context, msg string, err error) {
 // (outbox_id). Every other row keeps the one-row dedup per (activity,
 // peer[, target_user_url]). Both inserts are idempotent: a retried batch
 // adds nothing and never rebinds a route to another row.
+//
+// A recipient peer that is blocked (#73) gets no row: the peer is
+// share-locked and rechecked here, in the dispatcher's transaction, so
+// recipients resolved before a block committed add nothing after it, and
+// a block that comes later waits for this transaction, then retires what
+// it queued.
 func EnqueueRecipient(ctx context.Context, q *Queries, tx pgx.Tx, activityID pgtype.UUID, rec Recipient, sensitivity *string) error {
 	var target *string
 	if rec.TargetUserURL != "" {
@@ -654,6 +660,13 @@ func EnqueueRecipient(ctx context.Context, q *Queries, tx pgx.Tx, activityID pgt
 		share = pgtype.UUID{Bytes: rec.Conversation.ShareID, Valid: true}
 	}
 	peer := pgtype.UUID{Bytes: rec.PeerID, Valid: true}
+	blocked, err := q.LockPeerForEnqueue(ctx, peer)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("recipient peer: %w", err)
+	}
+	if blocked {
+		return nil
+	}
 	// pgx.ErrNoRows on conflict (RETURNING + DO NOTHING) is the
 	// idempotent no-op signal, not an error.
 	if _, err := q.InsertOutboxRow(ctx, InsertOutboxRowParams{

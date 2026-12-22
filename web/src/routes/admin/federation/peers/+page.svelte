@@ -38,6 +38,8 @@
     trust_tier: 'connected' | 'directory-listed' | 'auto-sync';
     encryption_policy: 'plaintext' | 'e2e-encrypted';
     enabled: boolean;
+    // #73: an administrator's block; a blocked peer is never enabled.
+    blocked: boolean;
     status: 'pending_outbound' | 'pending_inbound' | 'connected';
     handshake_at: string;
     handshake_by_user_ref: number;
@@ -258,14 +260,15 @@
   }
 
   // updatedPeer returns the PATCH answer as the row to show, only when it is
-  // the peer the request was for, in the state it asked for, with every
-  // field the row renders; otherwise null.
-  function updatedPeer(data: unknown, id: string, enabled: boolean): Peer | null {
+  // the peer the request was for, in the state it asked for (each of
+  // `want`'s members), with every field the row renders; otherwise null.
+  function updatedPeer(data: unknown, id: string, want: { enabled?: boolean; blocked?: boolean }): Peer | null {
     if (!data || typeof data !== 'object') return null;
     const d = data as Record<string, unknown>;
     const strings = ['id', 'instance_url', 'display_name', 'instance_public_key', 'trust_tier', 'encryption_policy', 'status', 'notes'];
     if (!strings.every((k) => typeof d[k] === 'string') || typeof d.enabled !== 'boolean') return null;
-    if (d.id !== id || d.enabled !== enabled) return null;
+    if (d.id !== id || (want.enabled !== undefined && d.enabled !== want.enabled)) return null;
+    if (want.blocked !== undefined && d.blocked !== want.blocked) return null;
     return d as unknown as Peer;
   }
 
@@ -287,7 +290,7 @@
         pauseError = `${t('admin.federation.pause_error')} ${detail}`;
         return;
       }
-      const updated = updatedPeer(r.data, p.id, body.enabled);
+      const updated = updatedPeer(r.data, p.id, { enabled: body.enabled });
       if (!updated) {
         // The request may or may not have been applied: say only that
         // something went wrong, keep the dialog and the note, and leave
@@ -302,6 +305,66 @@
       pauseError = t('common.error_generic');
     } finally {
       pauseBusy = false;
+    }
+  }
+
+  // #73: blocking or unblocking a peer, the same way: a confirmation with an
+  // optional note, sent in the one PATCH that changes `blocked`, and the
+  // returned row shown in place. A block also pauses the peer; an unblock
+  // leaves it paused, so the answer is the peer with the requested block and
+  // enabled false either way. The server refuses what cannot be done while
+  // a peer is blocked (resume, defederate, renegotiate); the row hides or
+  // disables those controls too, and shows the server's reason for any
+  // refusal in the dialog.
+  let blockFor = $state<Peer | null>(null);
+  let blockNote = $state('');
+  let blockBusy = $state(false);
+  let blockError = $state<string | null>(null);
+
+  function openBlockDialog(p: Peer): void {
+    blockFor = p;
+    blockNote = '';
+    blockError = null;
+    blockBusy = false;
+  }
+
+  function closeBlockDialog(): void {
+    if (blockBusy) return;
+    blockFor = null;
+    blockNote = '';
+    blockError = null;
+  }
+
+  async function confirmBlock(): Promise<void> {
+    if (!blockFor || blockBusy) return;
+    const p = blockFor;
+    blockBusy = true;
+    blockError = null;
+    const body: { blocked: boolean; notes?: string } = { blocked: !p.blocked };
+    const note = blockNote.trim();
+    if (note) body.notes = note;
+    try {
+      const r = await api.PATCH('/admin/federation/peers/{id}', {
+        params: { path: { id: p.id } },
+        body,
+      });
+      if (r.error) {
+        const detail = (r.error as { error?: string } | undefined)?.error ?? t('common.error_generic');
+        blockError = `${t('admin.federation.block_error')} ${detail}`;
+        return;
+      }
+      const updated = updatedPeer(r.data, p.id, { blocked: body.blocked, enabled: false });
+      if (!updated) {
+        blockError = t('common.error_generic');
+        return;
+      }
+      peers = peers.map((x) => (x.id === updated.id ? updated : x));
+      blockFor = null;
+      blockNote = '';
+    } catch {
+      blockError = t('common.error_generic');
+    } finally {
+      blockBusy = false;
     }
   }
 
@@ -691,6 +754,12 @@
               {:else}
                 <span class="rounded bg-warning/20 px-1.5 py-0.5 text-[10px] font-medium text-warning">{statusLabel(p.status)}</span>
               {/if}
+              {#if p.blocked}
+                <span
+                  data-testid="peer-blocked-badge"
+                  class="ml-1 rounded bg-danger/15 px-1.5 py-0.5 text-[10px] font-medium text-danger"
+                >{t('admin.federation.blocked_badge')}</span>
+              {/if}
             </td>
             <td class="px-3 py-2">
               <select
@@ -711,16 +780,25 @@
               {/if}
             </td>
             <td class="px-3 py-2">
-              <button
-                type="button"
-                class={p.enabled
-                  ? 'rounded bg-accent-container px-2 py-0.5 text-xs text-on-accent-container'
-                  : 'rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted'}
-                data-testid="peer-enabled"
-                aria-haspopup="dialog"
-                title={p.enabled ? t('admin.federation.pause_action_help') : t('admin.federation.resume_action_help')}
-                onclick={() => openPauseDialog(p)}
-              >{p.enabled ? t('admin.federation.enabled_yes') : t('admin.federation.enabled_no')}</button>
+              {#if p.blocked}
+                <!-- #73: a blocked peer cannot be resumed; unblock it first. -->
+                <span
+                  data-testid="peer-enabled-blocked"
+                  class="rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted"
+                  title={t('admin.federation.resume_blocked_help')}
+                >{t('admin.federation.enabled_no')}</span>
+              {:else}
+                <button
+                  type="button"
+                  class={p.enabled
+                    ? 'rounded bg-accent-container px-2 py-0.5 text-xs text-on-accent-container'
+                    : 'rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted'}
+                  data-testid="peer-enabled"
+                  aria-haspopup="dialog"
+                  title={p.enabled ? t('admin.federation.pause_action_help') : t('admin.federation.resume_action_help')}
+                  onclick={() => openPauseDialog(p)}
+                >{p.enabled ? t('admin.federation.enabled_yes') : t('admin.federation.enabled_no')}</button>
+              {/if}
             </td>
             <td class="px-3 py-2">
               {#if p.status === 'connected'}
@@ -747,15 +825,28 @@
                     data-testid="renegotiate"
                     class="rounded-md border border-border bg-surface px-2 py-0.5 text-xs hover:bg-state-hover disabled:opacity-50"
                     onclick={() => renegotiate(p)}
-                    disabled={!p.enabled || renegotiating !== null}
-                    title={p.enabled ? t('admin.federation.renegotiate_help') : t('admin.federation.renegotiate_disabled_help')}
+                    disabled={!p.enabled || p.blocked || renegotiating !== null}
+                    title={p.blocked
+                      ? t('admin.federation.renegotiate_blocked_help')
+                      : p.enabled ? t('admin.federation.renegotiate_help') : t('admin.federation.renegotiate_disabled_help')}
                   >{renegotiating === p.id ? t('common.loading') : t('admin.federation.renegotiate')}</button>
                 {/if}
                 <button
                   type="button"
-                  class="rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-xs text-danger hover:bg-danger/20"
-                  onclick={() => openDefederateModal(p)}
-                >{t('admin.federation.defederate')}</button>
+                  data-testid="peer-block"
+                  aria-haspopup="dialog"
+                  class="rounded-md border border-danger/40 bg-surface px-2 py-0.5 text-xs text-danger hover:bg-danger/10"
+                  title={p.blocked ? t('admin.federation.unblock_action_help') : t('admin.federation.block_action_help')}
+                  onclick={() => openBlockDialog(p)}
+                >{p.blocked ? t('admin.federation.unblock') : t('admin.federation.block')}</button>
+                {#if !p.blocked}
+                  <!-- #73: a blocked peer is not removed; unblock it first. -->
+                  <button
+                    type="button"
+                    class="rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-xs text-danger hover:bg-danger/20"
+                    onclick={() => openDefederateModal(p)}
+                  >{t('admin.federation.defederate')}</button>
+                {/if}
               </div>
               {#if renegotiation?.id === p.id}
                 <div
@@ -972,5 +1063,62 @@
       class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent/90 disabled:opacity-50"
       disabled={pauseBusy}
     >{pauseBusy ? t('common.saving') : pauseFor?.enabled ? t('common.pause') : t('common.resume')}</button>
+  {/snippet}
+</Modal>
+
+<!-- #73: block or unblock one peer, with an optional note recorded by the
+     same PATCH (see confirmBlock). The shared Modal handles focus, Escape
+     and the backdrop. -->
+<Modal
+  title={blockFor
+    ? t(blockFor.blocked ? 'admin.federation.unblock_title' : 'admin.federation.block_title', { name: blockFor.display_name })
+    : ''}
+  open={blockFor !== null}
+  onclose={closeBlockDialog}
+>
+  {#if blockFor}
+    <form
+      id="peer-block-form"
+      class="space-y-3 text-sm"
+      data-testid="peer-block-dialog"
+      onsubmit={(e) => { e.preventDefault(); void confirmBlock(); }}
+    >
+      <p class="text-fg">
+        {t(blockFor.blocked ? 'admin.federation.unblock_intro' : 'admin.federation.block_intro', { name: blockFor.display_name })}
+      </p>
+      <p class="font-mono text-xs text-fg-muted">{blockFor.instance_url}</p>
+      <label class="block">
+        <span class="mb-1 block text-xs font-medium text-fg-muted">{t('admin.federation.block_note_label')}</span>
+        <textarea
+          bind:value={blockNote}
+          rows="3"
+          data-testid="peer-block-note"
+          disabled={blockBusy}
+          placeholder={t('common.optional_note_placeholder')}
+          class="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+        ></textarea>
+        <span class="mt-1 block text-xs text-fg-muted">{t('admin.federation.block_note_help')}</span>
+      </label>
+      {#if blockError}
+        <p role="alert" data-testid="peer-block-error" class="rounded border border-danger/40 bg-danger/10 px-2 py-1 text-xs text-danger">
+          {blockError}
+        </p>
+      {/if}
+    </form>
+  {/if}
+  {#snippet footer()}
+    <button
+      type="button"
+      class="rounded border border-border px-4 py-2 text-sm hover:bg-bg-soft disabled:opacity-50"
+      disabled={blockBusy}
+      onclick={closeBlockDialog}
+    >{t('common.cancel')}</button>
+    <button
+      type="submit"
+      form="peer-block-form"
+      data-testid="peer-block-confirm"
+      class="rounded bg-danger px-4 py-2 text-sm text-white hover:bg-danger-strong disabled:opacity-50"
+      disabled={blockBusy}
+    >{blockBusy ? t('common.saving') : blockFor?.blocked ? t('admin.federation.unblock') : t('admin.federation.block')}</button>
   {/snippet}
 </Modal>

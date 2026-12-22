@@ -109,7 +109,12 @@ func (h *Handler) PostInboxBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !peer.Enabled || !peer.Connected {
-		refused(string(federation.InboxStatusPeerDisabled), http.StatusForbidden)
+		if peer.Blocked {
+			// #73: the same answer on the wire; the local log says why.
+			refused(string(federation.InboxStatusPeerDisabled), http.StatusForbidden, slog.String("local_reason", "peer blocked"))
+		} else {
+			refused(string(federation.InboxStatusPeerDisabled), http.StatusForbidden)
+		}
 		writeBatchError(w, http.StatusForbidden, "peer disabled or not connected")
 		return
 	}

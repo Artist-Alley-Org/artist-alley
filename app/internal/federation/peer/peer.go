@@ -87,6 +87,15 @@ var (
 
 	// ErrEncryptionPolicyInvalid is the same for encryption_policy.
 	ErrEncryptionPolicyInvalid = errors.New("peer: encryption_policy not in the closed catalogue")
+
+	// ErrPeerBlocked is returned when an action needs a peer that is
+	// not blocked (#73): resuming, defederating, re-offering, accepting
+	// or renegotiating it. Unblocking it first is the way out.
+	ErrPeerBlocked = errors.New("peer: blocked; unblock it first")
+
+	// ErrPeerBlockConflict is returned for a PATCH that both blocks and
+	// resumes a peer. A block always pauses the peer.
+	ErrPeerBlockConflict = errors.New("peer: a block pauses the peer, so blocked and enabled cannot both be true")
 )
 
 // Peer is the in-memory representation of one row. Public so
@@ -124,6 +133,10 @@ type Peer struct {
 	// [Registry.ListPeersMissingCapabilities] for operator
 	// re-pairing.
 	CapabilitiesNegotiatedAt pgtype.Timestamptz
+
+	// Blocked is an administrator's persistent block (#73), distinct
+	// from pause. A blocked peer is never Enabled.
+	Blocked bool
 }
 
 // AddInput is the typed argument to Registry.Add.
@@ -156,25 +169,44 @@ type UpdateInput struct {
 	Enabled            *bool
 	Notes              *string
 	ShareInVisibleList *bool
+	// Blocked blocks (true) or unblocks (false) the peer (#73). A block
+	// also pauses it; an unblock leaves it paused.
+	Blocked *bool
 	// ActorUserRef is the admin making the change, recorded when the
-	// enabled flag changes (#73). Zero when there is no acting user.
+	// peer's control state changes (#73). Zero when there is no acting
+	// user.
 	ActorUserRef int64
 }
 
-// EnabledChange is one real change of a peer's enabled flag: the
-// pause or resume an operator made (#73). Note is the notes value the
-// same PATCH supplied, if any.
-type EnabledChange struct {
-	ActorUserRef      int64
-	PeerID            uuid.UUID
-	Previous, Current bool
-	Note              *string
+// ControlState is a peer's control state (#73): paused or resumed
+// (Enabled), and blocked or not.
+type ControlState struct {
+	Enabled, Blocked bool
 }
 
-// EnabledChangeAudit records an EnabledChange inside tx, the
+// ControlChange is one real change of a peer's control state (#73): a
+// pause or resume, or a block or unblock. Note is the notes value the
+// same PATCH supplied, if any. RetiredOutbox is the number of queued
+// deliveries a block retired; RetiredInbound the stored inbound rows and
+// secondary claims of the peer a block or an unblock retired.
+type ControlChange struct {
+	ActorUserRef      int64
+	PeerID            uuid.UUID
+	InstanceURL       string
+	Previous, Current ControlState
+	Note              *string
+	RetiredOutbox     int64
+	RetiredInbound    int64
+}
+
+// BlockChanged reports whether the change blocked or unblocked the
+// peer, rather than only pausing or resuming it.
+func (c ControlChange) BlockChanged() bool { return c.Previous.Blocked != c.Current.Blocked }
+
+// ControlChangeAudit records a ControlChange inside tx, the
 // transaction that made it, so the record commits or rolls back with
 // the change.
-type EnabledChangeAudit func(ctx context.Context, tx pgx.Tx, change EnabledChange)
+type ControlChangeAudit func(ctx context.Context, tx pgx.Tx, change ControlChange)
 
 // Registry is the package's central state. Constructed once at
 // boot; safe for concurrent use.
@@ -186,9 +218,9 @@ type Registry struct {
 	enabledSnapshot *cache.Cache[enabledSnapshot]
 	visibleSnapshot *cache.Cache[enabledSnapshot]
 
-	// enabledAudit, when set, records each real change of a peer's
-	// enabled flag in the transaction that made it (#73).
-	enabledAudit EnabledChangeAudit
+	// controlAudit, when set, records each real change of a peer's
+	// control state in the transaction that made it (#73).
+	controlAudit ControlChangeAudit
 }
 
 // enabledSnapshot is the cached list of all enabled peers —
@@ -237,6 +269,23 @@ func (r *Registry) ByInstanceURL(ctx context.Context, url string) (*Peer, error)
 		r.byURL.Add(url, *p)
 	}
 	return p, nil
+}
+
+// CommittedByInstanceURL resolves a peer by its instance URL from its
+// committed row, never from this process's cache (#73). The by-URL cache
+// of another process drops an entry only when that process receives the
+// invalidation, after the writer committed, so a decision to admit
+// traffic from a peer or to answer its handshake reads this instead.
+// Returns ErrPeerNotFound when no row exists for the URL.
+func (r *Registry) CommittedByInstanceURL(ctx context.Context, url string) (*Peer, error) {
+	row, err := New(r.Pool).GetPeerByInstanceURL(ctx, url)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrPeerNotFound
+		}
+		return nil, err
+	}
+	return rowToPeer(row), nil
 }
 
 // ByID resolves a peer by primary key. Less hot than ByInstanceURL
@@ -359,18 +408,30 @@ func (r *Registry) Add(ctx context.Context, in AddInput) (*Peer, error) {
 	return p, nil
 }
 
-// SetEnabledChangeAudit installs the hook that records each real
-// change of a peer's enabled flag (#73).
-func (r *Registry) SetEnabledChangeAudit(fn EnabledChangeAudit) { r.enabledAudit = fn }
+// SetControlChangeAudit installs the hook that records each real
+// change of a peer's control state (#73).
+func (r *Registry) SetControlChangeAudit(fn ControlChangeAudit) { r.controlAudit = fn }
 
 // Update applies a PATCH. Returns ErrPeerNotFound when the row
 // doesn't exist. Invalidates the cached row + the enabled
 // snapshot (since enabled/tier/policy may have changed).
 //
-// A PATCH that sets enabled runs in one transaction: the row is
-// locked, its previous enabled value read, the update applied and, only
-// when the value actually changed, the EnabledChangeAudit hook called
-// in the same transaction (#73). Caches are invalidated after commit.
+// A PATCH that sets enabled or blocked runs in one transaction: the row
+// is locked, its previous control state read, the update applied and,
+// only when that state actually changed, the ControlChangeAudit hook
+// called in the same transaction (#73). Caches are invalidated after
+// commit.
+//
+// Blocking (#73) sets blocked and clears enabled together, and retires
+// every delivery still queued for the peer in the same transaction, after
+// the peer's row lock, and every stored inbound row and secondary claim of
+// it still pending, except one whose dispatch already began. Unblocking
+// retires the inbound work again: what reached the queue while the peer
+// was blocked was admitted before the block committed, and is never
+// applied either. A blocked peer cannot be resumed (ErrPeerBlocked);
+// unblocking clears only the block, so the peer stays paused until a
+// separate resume. Repeating a block or an unblock changes nothing and
+// records nothing.
 func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Peer, error) {
 	// Validate the typed fields before hitting the DB — fail
 	// fast so the caller sees the right error class.
@@ -380,12 +441,21 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 	if in.EncryptionPolicy != nil && !in.EncryptionPolicy.Valid() {
 		return nil, fmt.Errorf("%w: %q", ErrEncryptionPolicyInvalid, *in.EncryptionPolicy)
 	}
+	blocking := in.Blocked != nil && *in.Blocked
+	if blocking && in.Enabled != nil && *in.Enabled {
+		return nil, ErrPeerBlockConflict
+	}
 	params := UpdatePeerParams{
 		ID:                 pgtype.UUID{Bytes: id, Valid: true},
 		DisplayName:        in.DisplayName,
 		Enabled:            in.Enabled,
 		Notes:              in.Notes,
 		ShareInVisibleList: in.ShareInVisibleList,
+		Blocked:            in.Blocked,
+	}
+	if blocking {
+		paused := false
+		params.Enabled = &paused
 	}
 	if in.TrustTier != nil {
 		s := string(*in.TrustTier)
@@ -395,7 +465,7 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 		s := string(*in.EncryptionPolicy)
 		params.EncryptionPolicy = &s
 	}
-	if in.Enabled == nil {
+	if params.Enabled == nil && params.Blocked == nil {
 		row, err := New(r.Pool).UpdatePeer(ctx, params)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -413,25 +483,52 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := New(tx)
-	previous, err := q.LockPeerEnabled(ctx, pgtype.UUID{Bytes: id, Valid: true})
+	locked, err := q.LockPeerControl(ctx, pgtype.UUID{Bytes: id, Valid: true})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrPeerNotFound
 		}
 		return nil, err
 	}
+	if locked.Blocked && params.Enabled != nil && *params.Enabled {
+		return nil, ErrPeerBlocked
+	}
 	row, err := q.UpdatePeer(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	if row.Enabled != previous && r.enabledAudit != nil {
-		r.enabledAudit(ctx, tx, EnabledChange{
-			ActorUserRef: in.ActorUserRef,
-			PeerID:       id,
-			Previous:     previous,
-			Current:      row.Enabled,
-			Note:         in.Notes,
-		})
+	change := ControlChange{
+		ActorUserRef: in.ActorUserRef,
+		PeerID:       id,
+		InstanceURL:  row.InstanceUrl,
+		Previous:     ControlState{Enabled: locked.Enabled, Blocked: locked.Blocked},
+		Current:      ControlState{Enabled: row.Enabled, Blocked: row.Blocked},
+		Note:         in.Notes,
+	}
+	if row.Blocked && !locked.Blocked {
+		change.RetiredOutbox, err = q.RetireQueuedOutboxForBlockedPeer(ctx, row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("retire queued deliveries: %w", err)
+		}
+	}
+	if row.Blocked != locked.Blocked {
+		in, err := q.RetirePendingInboundForBlockedPeer(ctx, row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("retire pending inbound work: %w", err)
+		}
+		change.RetiredInbound = in.InboxRows + in.Claims
+		if r.Logger != nil && (in.InboxRows+in.Claims+in.Waits) > 0 {
+			r.Logger.LogAttrs(ctx, slog.LevelInfo, "peer.block.retired_inbound",
+				slog.String("peer_id", id.String()),
+				slog.Bool("blocked", row.Blocked),
+				slog.Int64("inbox_rows", in.InboxRows),
+				slog.Int64("claims", in.Claims),
+				slog.Int64("waits", in.Waits),
+			)
+		}
+	}
+	if change.Previous != change.Current && r.controlAudit != nil {
+		r.controlAudit(ctx, tx, change)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -446,16 +543,37 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 // audit row — those land with the federation outbox dispatcher
 // in 1.22.D. This method just removes the row + invalidates
 // caches.
+//
+// A blocked peer is not deleted (ErrPeerBlocked, #73): deleting it would
+// forget the block and let the same instance pair again. The check and
+// the delete run in one transaction under the peer's row lock, so a
+// block committed first is always seen.
 func (r *Registry) Delete(ctx context.Context, id uuid.UUID) error {
-	// Resolve the URL first so we can invalidate the right cache key.
-	p, err := r.ByID(ctx, id)
+	tx, err := r.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if err := New(r.Pool).DeletePeer(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := New(tx)
+	pgID := pgtype.UUID{Bytes: id, Valid: true}
+	locked, err := q.LockPeerControl(ctx, pgID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPeerNotFound
+		}
 		return err
 	}
-	r.invalidate(ctx, p.InstanceURL)
+	if locked.Blocked {
+		return ErrPeerBlocked
+	}
+	if err := q.DeletePeer(ctx, pgID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	// The URL comes from the locked row, so the right cache key drops.
+	r.invalidate(ctx, locked.InstanceUrl)
 	return nil
 }
 
@@ -491,11 +609,19 @@ func (r *Registry) SetCapabilities(ctx context.Context, id uuid.UUID, caps Capab
 		return fmt.Errorf("peer: marshal capabilities: %w", err)
 	}
 	q := New(r.Pool)
-	if err := q.SetPeerCapabilities(ctx, SetPeerCapabilitiesParams{
+	n, err := q.SetPeerCapabilities(ctx, SetPeerCapabilitiesParams{
 		ID:           pgtype.UUID{Bytes: id, Valid: true},
 		Capabilities: blob,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("peer: set capabilities: %w", err)
+	}
+	// #73: a blocked row keeps its intersection (the write refuses it, also
+	// when the block committed during the handshake that called this).
+	if n == 0 {
+		if p, err := r.ByID(ctx, id); err == nil && p.Blocked {
+			return ErrPeerBlocked
+		}
 	}
 	// Resolve the URL so the by-URL cache invalidation hits the
 	// right key. A read failure here doesn't propagate — the
@@ -589,6 +715,7 @@ func rowToPeer(r FederationPeer) *Peer {
 		Notes:                    r.Notes,
 		ShareInVisibleList:       r.ShareInVisibleList,
 		CapabilitiesNegotiatedAt: r.CapabilitiesNegotiatedAt,
+		Blocked:                  r.Blocked,
 	}
 	// Capabilities JSONB → typed CapabilitySet. Unknown values
 	// preserve per ADR 0042. Malformed JSON falls through to an
@@ -649,7 +776,7 @@ func (r *Registry) setStatus(ctx context.Context, id uuid.UUID, status federatio
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrPeerNotFound
+			return nil, r.unchangedReason(ctx, id)
 		}
 		return nil, err
 	}
@@ -671,13 +798,23 @@ func (r *Registry) completeOutboundHandshake(ctx context.Context, id uuid.UUID, 
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrPeerNotFound
+			return nil, r.unchangedReason(ctx, id)
 		}
 		return nil, err
 	}
 	p := rowToPeer(row)
 	r.invalidate(ctx, p.InstanceURL)
 	return p, nil
+}
+
+// unchangedReason explains a handshake state write that matched no
+// row: ErrPeerBlocked when the peer exists and is blocked (#73; the
+// write refuses a blocked row), ErrPeerNotFound otherwise.
+func (r *Registry) unchangedReason(ctx context.Context, id uuid.UUID) error {
+	if p, err := r.ByID(ctx, id); err == nil && p.Blocked {
+		return ErrPeerBlocked
+	}
+	return ErrPeerNotFound
 }
 
 // appendNote appends a free-text line to the notes column so

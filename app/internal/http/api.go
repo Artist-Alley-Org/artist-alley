@@ -1245,8 +1245,18 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	// with the shared cache.Registry so federated replicas
 	// invalidate in lockstep on every peer mutation.
 	s.peers = peer.NewRegistry(pool, logger, cacheReg)
-	s.peers.SetEnabledChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.EnabledChange) {
-		auditRec.PeerEnabledChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.Previous, c.Current, c.Note)
+	// #73: one audit event per real control change, in its transaction:
+	// a block or unblock is federation.peer.blocked_changed, a pause or
+	// resume federation.peer.enabled_changed.
+	s.peers.SetControlChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.ControlChange) {
+		if c.BlockChanged() {
+			auditRec.PeerBlockedChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.InstanceURL,
+				audit.PeerControlState{Enabled: c.Previous.Enabled, Blocked: c.Previous.Blocked},
+				audit.PeerControlState{Enabled: c.Current.Enabled, Blocked: c.Current.Blocked},
+				c.RetiredOutbox, c.Note)
+			return
+		}
+		auditRec.PeerEnabledChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.Previous.Enabled, c.Current.Enabled, c.Note)
 	})
 	s.peersAdmin = peer.NewAdminHandler(s.peers)
 
@@ -2101,7 +2111,11 @@ func (a inboxPeerLookupAdapter) ByKeyID(ctx context.Context, keyID string) (inbo
 	base = strings.TrimSuffix(base, "/federation/instance")
 	base = strings.TrimSuffix(base, "/instance")
 
-	p, err := a.reg.ByInstanceURL(ctx, base)
+	// #73: the committed peer row, never this process's by-URL cache: the
+	// admission (and CAS serving) decision must honour a block, pause or
+	// key change another process committed, before its invalidation
+	// arrives here.
+	p, err := a.reg.CommittedByInstanceURL(ctx, base)
 	if err != nil {
 		return inbox.PeerInfo{}, inbox.ErrPeerNotFound
 	}
@@ -2115,6 +2129,7 @@ func (a inboxPeerLookupAdapter) ByKeyID(ctx context.Context, keyID string) (inbo
 		InstancePublicKey: pub,
 		Enabled:           p.Enabled,
 		Connected:         p.Status == federation.PeerStatusConnected,
+		Blocked:           p.Blocked,
 		Capabilities:      capabilityTokens(p.Capabilities),
 	}, nil
 }
@@ -2173,6 +2188,7 @@ func outboxDeliveryPeerLookup(reg *peer.Registry) outbox.PeerLookup {
 			InstanceURL: p.InstanceURL,
 			Enabled:     p.Enabled,
 			Connected:   p.Status == federation.PeerStatusConnected,
+			Blocked:     p.Blocked,
 		}, nil
 	}
 }
@@ -2636,6 +2652,7 @@ func inboxDispatchPeerLookup(reg *peer.Registry) func(ctx context.Context, peerI
 			InstancePublicKey: pub,
 			Enabled:           p.Enabled,
 			Connected:         p.Status == federation.PeerStatusConnected,
+			Blocked:           p.Blocked,
 			Capabilities:      capabilityTokens(p.Capabilities),
 		}, nil
 	}
@@ -4804,6 +4821,8 @@ func (s *apiServer) RequeueFederationOutbox(ctx context.Context, req openapi.Req
 			return openapi.RequeueFederationOutbox404JSONResponse{Error: "outbox row not found"}, nil
 		case errors.Is(err, outbox.ErrOutboxNotFailed):
 			return openapi.RequeueFederationOutbox409JSONResponse{Error: "row is not in status=failed; re-queue refused per idempotency guard"}, nil
+		case errors.Is(err, outbox.ErrOutboxPeerBlocked):
+			return openapi.RequeueFederationOutbox409JSONResponse{Error: "the row's peer is blocked; unblock and resume it, then re-queue"}, nil
 		}
 		return nil, err
 	}

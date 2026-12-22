@@ -119,6 +119,10 @@ type PeerInfo struct {
 	InstancePublicKey ed25519.PublicKey
 	Enabled           bool
 	Connected         bool
+	// Blocked is an administrator's block (#73). A blocked peer is never
+	// Enabled, so it is refused as peer_disabled on the wire; Blocked
+	// only gives the refusal its own local reason.
+	Blocked bool
 	// Capabilities is the stored, negotiated capability intersection
 	// with the peer (§11, §16): which profiles are in effect.
 	Capabilities []string
@@ -340,9 +344,16 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 
 	// Stage 4: peer enabled + connected.
 	if !peer.Enabled {
-		h.auditReject(ctx, peer.ID, federation.InboxStatusPeerDisabled, "", "peer disabled")
-		writeRejection(w, r, h.logger, reject(federation.InboxStatusPeerDisabled, http.StatusForbidden,
-			"peer disabled"))
+		// #73: a blocked peer gets the paused answer on the wire; only the
+		// local audit message and log line say it is blocked.
+		local := "peer disabled"
+		rej := rejection{status: federation.InboxStatusPeerDisabled, httpStatus: http.StatusForbidden, message: "peer disabled"}
+		if peer.Blocked {
+			local = "peer blocked"
+			rej.logAttrs = []slog.Attr{slog.String("local_reason", local)}
+		}
+		h.auditReject(ctx, peer.ID, federation.InboxStatusPeerDisabled, "", local)
+		writeRejection(w, r, h.logger, rej)
 		return
 	}
 	if !peer.Connected {

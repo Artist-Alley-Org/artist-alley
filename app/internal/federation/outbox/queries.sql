@@ -125,6 +125,25 @@ UPDATE federation_outbox
        updated_at      = NOW()
  WHERE id = $1 AND status = 'failed';
 
+-- name: LockOutboxTargetPeer :one
+-- #73: the requeue's recheck of the row's own peer, in the requeue's
+-- transaction: that peer's row is share-locked before the outbox row is
+-- changed (the peer-before-outbox order a block also takes), so a block
+-- committed first is seen and a block that comes later waits, then
+-- retires the requeued row with the others.
+SELECT p.blocked
+FROM federation_outbox o
+JOIN federation_peers p ON p.id = o.peer_id
+WHERE o.id = $1
+FOR SHARE OF p;
+
+-- name: LockPeerForEnqueue :one
+-- #73: the dispatcher's recheck of a recipient peer before it queues a
+-- row for it, in the dispatcher's transaction. A peer blocked after the
+-- recipients were resolved gets no new row; a block that comes later
+-- waits for this transaction and then retires the row it added.
+SELECT blocked FROM federation_peers WHERE id = $1 FOR SHARE;
+
 -- name: GetOutboxByID :one
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,

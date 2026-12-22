@@ -283,7 +283,22 @@
       "resume_intro": "Le trafic avec {name} est de nouveau autorisé. Les livraisons déjà en échec le restent jusqu'à ce que vous les relanciez depuis la page de la boîte d'envoi.",
       "pause_note_label": "Note (facultative)",
       "pause_note_help": "Enregistrée comme note de ce pair ; ses 500 premiers caractères sont consignés avec ce changement dans le journal d'audit. Laissez-la vide pour conserver la note actuelle.",
-      "pause_error": "Non enregistré."
+      "pause_error": "Non enregistré.",
+      "blocked_badge": "bloqué",
+      "block": "Bloquer",
+      "unblock": "Débloquer",
+      "block_action_help": "Bloquer ce pair : il est mis en pause et reste arrêté jusqu'à ce que vous le débloquiez",
+      "unblock_action_help": "Débloquer ce pair ; il reste en pause jusqu'à ce que vous le repreniez",
+      "block_title": "Bloquer {name} ?",
+      "unblock_title": "Débloquer {name} ?",
+      "block_intro": "Bloquer {name} le met en pause et le garde arrêté jusqu'à ce que vous le débloquiez. Ses livraisons encore en attente sont marquées en échec ; vous pourrez les remettre en file après l'avoir débloqué et repris. Tant qu'il est bloqué, il ne peut être ni repris, ni supprimé, ni appairé à nouveau, ni renégocié, et ses négociations et livraisons sont refusées. Une livraison déjà envoyée ne peut pas être rappelée.",
+      "unblock_intro": "Débloquer {name} lève seulement le blocage. Le pair reste en pause : reprenez-le séparément, puis remettez en file les livraisons en échec que vous voulez envoyer.",
+      "block_note_label": "Motif (facultatif)",
+      "block_note_help": "Enregistré comme note de ce pair ; ses 500 premiers caractères sont consignés avec ce changement dans le journal d'audit. Laissez-le vide pour conserver la note actuelle.",
+      "block_error": "Non enregistré.",
+      "resume_blocked_help": "Bloqué : débloquez ce pair avant de le reprendre",
+      "renegotiate_blocked_help": "Bloqué : débloquez et reprenez ce pair avant de négocier à nouveau.",
+      "requeue_blocked_help": "Le pair de cette ligne est bloqué : débloquez-le et reprenez-le, puis remettez-la en file."
     }
   },
   "collection_fields": {

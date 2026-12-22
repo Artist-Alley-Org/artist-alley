@@ -2670,6 +2670,9 @@ paths:
         Admin "Pair by URL" entry. Creates a local
         pending_outbound row + sends a signed offer envelope to
         the peer. Idempotent on instance_url.
+
+        A URL that names a blocked peer (#73) is refused with 409 and
+        nothing is sent; unblock the peer first.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -2691,6 +2694,11 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          description: The URL names a blocked peer. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/peers/pending-inbound:
     get:
@@ -2738,8 +2746,8 @@ paths:
         so a changed key is refused on either side. A token is stored
         only if both instances advertise it.
 
-        Only a connected, enabled peer is renegotiated (409 otherwise;
-        nothing is sent). A peer that does not complete the exchange is
+        Only a connected, enabled peer that is not blocked is
+        renegotiated (409 otherwise; nothing is sent). A peer that does not complete the exchange is
         a 502 with the stored sets before and after the attempt: a
         failure before the peer's confirm changes nothing here; if the
         confirm arrived but the final answer was lost, this instance may
@@ -2763,7 +2771,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: The peer is not connected, or is disabled. Nothing was sent.
+          description: The peer is not connected, is disabled, or is blocked. Nothing was sent.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -2785,7 +2793,8 @@ paths:
       description: |
         Admin clicks "Accept" on a pending_inbound row. Flips
         local status to connected + sends a confirm envelope
-        back to the peer.
+        back to the peer. A blocked peer (#73) is refused with 409
+        and nothing is sent.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -2804,6 +2813,11 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The peer is blocked. Nothing was sent.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/suggestions:
     get:
@@ -3142,7 +3156,10 @@ paths:
 
         Refuses (409) if the row is NOT in status=failed — re-
         queuing a queued row is a no-op race; re-queuing a sent
-        row would duplicate-deliver. The admin UI's confirmation
+        row would duplicate-deliver. Also refuses (409) while the
+        row's peer is blocked (#73), checked against the peer's
+        current state in the same transaction; unblock and resume
+        the peer, then re-queue. The admin UI's confirmation
         prompt SHOULD warn before re-queueing rows whose
         last_error references a non-retriable §12.1 reason
         (unknown_object, sig_invalid, encryption_required, etc.)
@@ -3170,7 +3187,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
         "409":
-          description: Row not in status=failed (idempotency guard).
+          description: Row not in status=failed (idempotency guard), or its peer is blocked.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
@@ -3520,11 +3537,22 @@ paths:
           $ref: "#/components/responses/NotFound"
     patch:
       operationId: updateFederationPeer
-      summary: Edit a federation peer (tier / encryption_policy / enabled / notes / display_name)
+      summary: Edit a federation peer (tier / encryption_policy / enabled / blocked / notes / display_name)
       description: |
         Cannot change instance_url or instance_public_key — those
         require defederate + re-pair (the public_key change in
         particular signals re-handshake).
+
+        `blocked: true` blocks the peer (#73): it is paused in the same
+        transaction, every delivery still queued for it (including
+        scheduled retries) becomes a failed row, and it stays stopped
+        until an administrator unblocks it. `blocked: false` unblocks it
+        and leaves it paused; resuming it (`enabled: true`) is a separate
+        request, and failed rows are sent again only when re-queued.
+        Resuming a blocked peer is refused with 409, and a request that
+        both blocks and resumes is refused with 400. Repeating a block or
+        an unblock changes nothing. Each real pause, resume, block or
+        unblock records one audit event.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -3548,6 +3576,11 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The peer is blocked, so it cannot be resumed. Unblock it first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
     delete:
       operationId: deleteFederationPeer
       summary: Defederate a peer
@@ -3558,6 +3591,9 @@ paths:
         they purge their local cache.
         Cascade + activity emission happen automatically when
         those phases ship; this endpoint is the entry point.
+
+        A blocked peer (#73) is not removed (409): removing it would
+        forget the block. Unblock it first.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -3571,6 +3607,11 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: The peer is blocked and was not removed. Unblock it first.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
 
   /admin/federation/key-health:
     get:
@@ -26258,6 +26299,7 @@ components:
         - trust_tier
         - encryption_policy
         - enabled
+        - blocked
         - status
         - handshake_at
         - handshake_by_user_ref
@@ -26284,6 +26326,14 @@ components:
           type: string
           enum: [plaintext, e2e-encrypted]
         enabled: { type: boolean }
+        blocked:
+          type: boolean
+          description: |
+            An administrator's persistent block (#73), distinct from a
+            pause. A blocked peer is never enabled; while blocked it
+            cannot be resumed, removed, re-offered, accepted or
+            renegotiated, and its inbound handshakes and activities are
+            refused.
         status:
           type: string
           enum: [pending_outbound, pending_inbound, connected]
@@ -26695,6 +26745,12 @@ components:
           type: string
           enum: [plaintext, e2e-encrypted]
         enabled: { type: boolean }
+        blocked:
+          type: boolean
+          description: |
+            true blocks the peer and pauses it; false unblocks it and
+            leaves it paused (#73). Cannot be true together with
+            `enabled: true`.
         notes: { type: string }
         share_in_visible_list:
           type: boolean

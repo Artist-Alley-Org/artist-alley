@@ -53,6 +53,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -407,7 +408,7 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed i
 	}
 	for i := range rows {
 		row := rows[i]
-		switch d.dispatchOne(ctx, row) {
+		switch d.dispatchOne(ctx, row, true) {
 		case OutcomeProcessed:
 			processed++
 		case OutcomeRejected:
@@ -447,13 +448,27 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed i
 // lookup (unsupported → rejected), peer lookup, encryption policy
 // gate, stage-4 decrypt branch, verb handler invocation, mark-as-
 // processed / mark-as-rejected.
+//
+// #73: it takes the same dispatch claim. Its fixtures may store a row
+// under another status so a live dispatcher leaves it alone, so the row's
+// status is not required to be pending here; only a row a block retired
+// (rejected, peer_disabled) is never dispatched again, and a blocked
+// peer's row is refused, as in [RunOnce].
 func (d *Dispatcher) DispatchRow(ctx context.Context, row FederationInbox) DispatchOutcome {
-	return d.dispatchOne(ctx, row)
+	return d.dispatchOne(ctx, row, false)
 }
 
 // dispatchOne processes a single row. Returns the outcome so
 // the batch loop can tally.
-func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) DispatchOutcome {
+func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox, listed bool) DispatchOutcome {
+	// #73: claim the row and read its committed state before anything,
+	// and keep the claim until the row's outcome is written.
+	release, claimed, proceed := d.claimRow(ctx, row, listed)
+	if !proceed {
+		return claimed
+	}
+	defer release()
+
 	// Parse the captured envelope JSON. If it doesn't parse,
 	// something's deeply wrong (the inbox-side stage 8 already
 	// validated). Terminal-fail.
@@ -499,6 +514,14 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	if err != nil {
 		d.markFailed(ctx, row, "peer lookup: "+err.Error())
 		return OutcomeFailed
+	}
+
+	// #73: a peer blocked after the claim (its block skipped this claimed
+	// row): the row is still not applied, refused as peer_disabled with the
+	// local reason, before any decryption or receiver call. Only a block
+	// does this: a paused peer's admitted rows are applied as before.
+	if peer.Blocked {
+		return d.rejectBlocked(ctx, row)
 	}
 
 	// §16.3: an archival-only verb (federation.ArchivalGated) stored while
@@ -889,6 +912,120 @@ func (d *Dispatcher) markRejectedEncryptionRequired(
 			slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
 			slog.String("activity_id", env.ID),
 			slog.String("sender_actor", env.Actor),
+		)
+	}
+}
+
+// blockedReason is the local last_error of a stored row of a blocked peer
+// that was never applied (the block's own retirement writes the same).
+const blockedReason = "peer blocked: an activity admitted before the block was not applied"
+
+// claimRow is the dispatch boundary of a persistent block (#73). It begins
+// a transaction that holds the row's dispatch lock (LockInboxDispatch) and
+// reads, after taking it, the row's committed status and its peer's block
+// (GetInboxDispatchState). The transaction holds no row lock and writes
+// nothing; release ends it, after the row's outcome is written.
+//
+//   - Lock held elsewhere (another dispatcher, or a block retiring the
+//     row): deferred, nothing written; a later tick reads it again.
+//   - The row is no longer pending (a block retired it, or another
+//     dispatcher settled it): deferred, nothing written, so a retired row
+//     is never applied nor rejected twice, also when it was listed before
+//     the block. For a row not listed by RunOnce (listed false, the
+//     DispatchRow test path) only a row a block retired (rejected,
+//     peer_disabled) counts as settled.
+//   - Its peer is blocked: rejected once, with the local blocked reason.
+//   - Otherwise the dispatch begins (proceed). A block that commits while
+//     it runs skips this row: its dispatch already began, and it finishes.
+func (d *Dispatcher) claimRow(ctx context.Context, row FederationInbox, listed bool) (release func(), outcome DispatchOutcome, proceed bool) {
+	settled := func(st GetInboxDispatchStateRow) bool {
+		if listed {
+			return st.Status != "pending"
+		}
+		return st.Status == "rejected" && st.RejectReason != nil && *st.RejectReason == string(federation.InboxStatusPeerDisabled)
+	}
+	beginner, ok := d.pool.db.(interface {
+		Begin(ctx context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		// Not a pool (a caller's transaction): no claim to take, but the
+		// committed state is still read.
+		st, err := d.pool.GetInboxDispatchState(ctx, row.ID)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return nil, OutcomeDeferred, false
+		case err != nil:
+			return nil, OutcomeFailed, false
+		case settled(st):
+			return nil, OutcomeDeferred, false
+		case st.Blocked:
+			return nil, d.rejectBlocked(ctx, row), false
+		}
+		return func() {}, 0, true
+	}
+	tx, err := beginner.Begin(ctx)
+	if err != nil {
+		d.logClaimRow(ctx, row, "begin", err)
+		return nil, OutcomeFailed, false
+	}
+	release = func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+	q := d.pool.WithTx(tx)
+	held, err := q.LockInboxDispatch(ctx, row.ID)
+	if err != nil {
+		release()
+		d.logClaimRow(ctx, row, "lock", err)
+		return nil, OutcomeFailed, false
+	}
+	if !held {
+		release()
+		return nil, OutcomeDeferred, false
+	}
+	st, err := q.GetInboxDispatchState(ctx, row.ID)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		release()
+		return nil, OutcomeDeferred, false
+	case err != nil:
+		release()
+		d.logClaimRow(ctx, row, "read", err)
+		return nil, OutcomeFailed, false
+	case settled(st):
+		release()
+		return nil, OutcomeDeferred, false
+	case st.Blocked:
+		out := d.rejectBlocked(ctx, row)
+		release()
+		return nil, out, false
+	}
+	return release, 0, true
+}
+
+// rejectBlocked records a pending row of a blocked peer as rejected,
+// peer_disabled with the local blocked reason, never applied (#73).
+func (d *Dispatcher) rejectBlocked(ctx context.Context, row FederationInbox) DispatchOutcome {
+	if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+		ID:           row.ID,
+		RejectReason: ptrTo(string(federation.InboxStatusPeerDisabled)),
+		LastError:    blockedReason,
+	}); err != nil {
+		d.markFailed(ctx, row, "mark peer blocked: "+err.Error())
+		return OutcomeFailed
+	}
+	if d.logger != nil {
+		d.logger.LogAttrs(ctx, slog.LevelInfo, "inbox.dispatcher.peer_blocked",
+			slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
+			slog.String("peer_id", uuid.UUID(row.PeerID.Bytes).String()),
+		)
+	}
+	return OutcomeRejected
+}
+
+func (d *Dispatcher) logClaimRow(ctx context.Context, row FederationInbox, stage string, err error) {
+	if d.logger != nil {
+		d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.claim.error",
+			slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
+			slog.String("stage", stage),
+			slog.String("err", err.Error()),
 		)
 	}
 }
