@@ -37,7 +37,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "happy-dom": "^21.0.4",
     "openapi-typescript": "7.13.0",
-    "svelte": "^5.57.3",
+    "svelte": "^5.62.0",
     "svelte-check": "^4.8.1",
     "tailwindcss": "^4.3.0",
     "typescript": "~6.0.0",
