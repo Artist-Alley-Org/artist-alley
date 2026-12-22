@@ -400,6 +400,24 @@ var polymorphicRefs = []polymorphicRef{
 		Sweep:   false,
 		Reason:  "outbound grant history held by peers; federation state is out of scope for a content reset",
 	},
+	{
+		// KEEP (#73): a local abuse report names the received post or
+		// asset it is about by id, with no foreign key on purpose
+		// (migration 00142): the report is moderation history for this
+		// instance's administrators and outlives its target, so it must
+		// not be swept when the target is gone. Its other references are
+		// real foreign keys and stay in charge: a report is removed with
+		// its reporter's account (ON DELETE CASCADE), and a decision
+		// keeps no reference to a removed administrator (ON DELETE SET
+		// NULL).
+		Table: "federation_abuse_reports", KindColumn: "target_kind", IDColumn: "target_id",
+		Targets: map[string]polyTarget{
+			"received_post":  {"federation_received_posts", "id"},
+			"received_asset": {"federation_received_assets", "id"},
+		},
+		Sweep:  false,
+		Reason: "#73: moderation reports deliberately outlive their received target (00142); removed only with the reporter's account",
+	},
 }
 
 // nonReferenceKindColumns are the text `…kind` / `…type` columns that
