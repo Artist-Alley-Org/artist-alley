@@ -232,6 +232,12 @@ const (
 	// this one event, not an enabled_changed as well.
 	EventFederationPeerBlockedChanged = "federation.peer.blocked_changed"
 
+	// #73: an admin changed this instance's inbound policy for a peer:
+	// its social mute or its content filters. Written in the transaction
+	// that made the change; never for a PATCH that left both as they were.
+	// Distinct from the block, the pause and any presentation preference.
+	EventFederationPeerInboundPolicyChanged = "federation.peer.inbound_policy_changed"
+
 	// #1639: an operator's preview retry for one asset version's draft
 	// (aa reconcile-asset-versions -preview-retry -apply). Requested: the
 	// jobs it queued, in the transaction that queued them. Refused: a
@@ -1288,6 +1294,42 @@ func (r *Recorder) PeerBlockedChangedInTx(ctx context.Context, q *Queries, actor
 		actor = &actorUserRef
 	}
 	r.WriteInTx(ctx, q, EventFederationPeerBlockedChanged, nil, actor, meta)
+}
+
+// PeerInboundPolicyChangedInTx records federation.peer.inbound_policy_changed
+// (#73): the acting admin, the peer's id and normalized instance URL, its
+// inbound mute and filters before and after (filters in catalogue order),
+// and the note the same PATCH supplied, cut to peerEnabledNoteLimit
+// characters. q must be bound to the transaction that changed the policy.
+func (r *Recorder) PeerInboundPolicyChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID, instanceURL string,
+	previousMuted, currentMuted bool, previousFilters, currentFilters []string, note *string) {
+	nonNil := func(fs []string) []string {
+		if fs == nil {
+			return []string{}
+		}
+		return fs
+	}
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"instance_url":     instanceURL,
+		"previous_muted":   previousMuted,
+		"current_muted":    currentMuted,
+		"previous_filters": nonNil(previousFilters),
+		"current_filters":  nonNil(currentFilters),
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerInboundPolicyChanged, nil, actor, meta)
 }
 
 // WriteInTx is the tx-aware public funnel. Callers needing the

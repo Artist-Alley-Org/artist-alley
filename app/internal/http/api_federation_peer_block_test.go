@@ -8,7 +8,9 @@
 // and another writer, the production registry with no cache of its own,
 // commits a block, so no invalidation reaches this cache. The resolver still
 // answers the peer blocked and not enabled, keeps the canonical URL and key
-// check, and follows the unblock and resume the same way.
+// check, and follows the unblock and resume the same way. It, and the
+// dispatcher's resolver (inboxDispatchPeerLookup), also carry the inbound
+// mute and filters the other writer commits.
 //
 // Skips without AA_DB_PASSWORD.
 
@@ -98,6 +100,37 @@ func TestInboxPeerLookup_HonoursABlockBehindAStaleCache(t *testing.T) {
 	want("unblocked, still paused", false, false)
 	set(peer.UpdateInput{Enabled: &yes})
 	want("resumed", true, false)
+
+	// #73: both production resolvers carry the inbound policy another
+	// writer committed, behind the same stale cache.
+	filters := []string{"reactions", "comments"}
+	set(peer.UpdateInput{InboundMuted: &yes, InboundFilters: &filters})
+	dispatch := inboxDispatchPeerLookup(reg)
+	wantPolicy := func(what string, muted bool, filters ...string) {
+		t.Helper()
+		info, err := lookup.ByKeyID(ctx, keyID)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		d, err := dispatch(ctx, p.ID)
+		if err != nil {
+			t.Fatalf("%s (dispatch): %v", what, err)
+		}
+		for _, got := range []inbox.PeerInfo{info, d} {
+			if got.InboundMuted != muted || len(got.InboundFilters) != len(filters) {
+				t.Fatalf("%s: muted=%v filters=%v, want muted=%v filters=%v", what, got.InboundMuted, got.InboundFilters, muted, filters)
+			}
+			for i := range filters {
+				if got.InboundFilters[i] != filters[i] {
+					t.Fatalf("%s: filters=%v, want %v", what, got.InboundFilters, filters)
+				}
+			}
+		}
+	}
+	wantPolicy("muted and filtered by another writer", true, "comments", "reactions")
+	none := []string{}
+	set(peer.UpdateInput{InboundMuted: &no, InboundFilters: &none})
+	wantPolicy("cleared", false)
 
 	if _, err := lookup.ByKeyID(ctx, "https://unknown-"+uuid.NewString()[:8]+".example/federation/instance#main-key"); err != inbox.ErrPeerNotFound {
 		t.Fatalf("unknown key id: %v, want ErrPeerNotFound", err)

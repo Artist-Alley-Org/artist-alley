@@ -36,6 +36,7 @@ import (
 	"log/slog"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -137,6 +138,14 @@ type Peer struct {
 	// Blocked is an administrator's persistent block (#73), distinct
 	// from pause. A blocked peer is never Enabled.
 	Blocked bool
+
+	// InboundMuted and InboundFilters are the administrator's inbound
+	// policy for the peer (#73): refused incoming social material, and
+	// the refused kinds of incoming material, from
+	// federation.KnownInboundFilters in catalogue order. A block still
+	// wins over both.
+	InboundMuted   bool
+	InboundFilters []string
 }
 
 // AddInput is the typed argument to Registry.Add.
@@ -172,6 +181,12 @@ type UpdateInput struct {
 	// Blocked blocks (true) or unblocks (false) the peer (#73). A block
 	// also pauses it; an unblock leaves it paused.
 	Blocked *bool
+	// InboundMuted and InboundFilters set the peer's inbound policy
+	// (#73). A nil InboundFilters leaves the filters as they are; an
+	// empty one clears them. Values outside the catalogue are
+	// federation.ErrInboundFilterInvalid.
+	InboundMuted   *bool
+	InboundFilters *[]string
 	// ActorUserRef is the admin making the change, recorded when the
 	// peer's control state changes (#73). Zero when there is no acting
 	// user.
@@ -203,6 +218,32 @@ type ControlChange struct {
 // peer, rather than only pausing or resuming it.
 func (c ControlChange) BlockChanged() bool { return c.Previous.Blocked != c.Current.Blocked }
 
+// InboundPolicy is a peer's inbound policy as an audit record keeps it
+// (#73): the social mute and the filtered kinds, in catalogue order.
+type InboundPolicy struct {
+	Muted   bool
+	Filters []string
+}
+
+// Equal reports whether p and o are the same policy.
+func (p InboundPolicy) Equal(o InboundPolicy) bool {
+	return p.Muted == o.Muted && slices.Equal(p.Filters, o.Filters)
+}
+
+// PolicyChange is one real change of a peer's inbound policy (#73), made
+// by ActorUserRef. Note is the notes value the same PATCH supplied.
+type PolicyChange struct {
+	ActorUserRef      int64
+	PeerID            uuid.UUID
+	InstanceURL       string
+	Previous, Current InboundPolicy
+	Note              *string
+}
+
+// PolicyChangeAudit records a PolicyChange inside tx, the transaction
+// that made it.
+type PolicyChangeAudit func(ctx context.Context, tx pgx.Tx, change PolicyChange)
+
 // ControlChangeAudit records a ControlChange inside tx, the
 // transaction that made it, so the record commits or rolls back with
 // the change.
@@ -221,6 +262,9 @@ type Registry struct {
 	// controlAudit, when set, records each real change of a peer's
 	// control state in the transaction that made it (#73).
 	controlAudit ControlChangeAudit
+	// policyAudit, when set, records each real change of a peer's
+	// inbound policy in the transaction that made it (#73).
+	policyAudit PolicyChangeAudit
 }
 
 // enabledSnapshot is the cached list of all enabled peers —
@@ -412,6 +456,10 @@ func (r *Registry) Add(ctx context.Context, in AddInput) (*Peer, error) {
 // change of a peer's control state (#73).
 func (r *Registry) SetControlChangeAudit(fn ControlChangeAudit) { r.controlAudit = fn }
 
+// SetPolicyChangeAudit installs the hook that records each real change of
+// a peer's inbound policy (#73).
+func (r *Registry) SetPolicyChangeAudit(fn PolicyChangeAudit) { r.policyAudit = fn }
+
 // Update applies a PATCH. Returns ErrPeerNotFound when the row
 // doesn't exist. Invalidates the cached row + the enabled
 // snapshot (since enabled/tier/policy may have changed).
@@ -452,6 +500,14 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 		Notes:              in.Notes,
 		ShareInVisibleList: in.ShareInVisibleList,
 		Blocked:            in.Blocked,
+		InboundMuted:       in.InboundMuted,
+	}
+	if in.InboundFilters != nil {
+		filters, err := federation.CanonicalInboundFilters(*in.InboundFilters)
+		if err != nil {
+			return nil, err
+		}
+		params.InboundFilters = filters // never nil: an empty list clears
 	}
 	if blocking {
 		paused := false
@@ -465,7 +521,8 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 		s := string(*in.EncryptionPolicy)
 		params.EncryptionPolicy = &s
 	}
-	if params.Enabled == nil && params.Blocked == nil {
+	policy := params.InboundMuted != nil || params.InboundFilters != nil
+	if params.Enabled == nil && params.Blocked == nil && !policy {
 		row, err := New(r.Pool).UpdatePeer(ctx, params)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -529,6 +586,17 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 	}
 	if change.Previous != change.Current && r.controlAudit != nil {
 		r.controlAudit(ctx, tx, change)
+	}
+	pc := PolicyChange{
+		ActorUserRef: in.ActorUserRef,
+		PeerID:       id,
+		InstanceURL:  row.InstanceUrl,
+		Previous:     InboundPolicy{Muted: locked.InboundMuted, Filters: nonNil(locked.InboundFilters)},
+		Current:      InboundPolicy{Muted: row.InboundMuted, Filters: nonNil(row.InboundFilters)},
+		Note:         in.Notes,
+	}
+	if !pc.Previous.Equal(pc.Current) && r.policyAudit != nil {
+		r.policyAudit(ctx, tx, pc)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
@@ -716,6 +784,8 @@ func rowToPeer(r FederationPeer) *Peer {
 		ShareInVisibleList:       r.ShareInVisibleList,
 		CapabilitiesNegotiatedAt: r.CapabilitiesNegotiatedAt,
 		Blocked:                  r.Blocked,
+		InboundMuted:             r.InboundMuted,
+		InboundFilters:           nonNil(r.InboundFilters),
 	}
 	// Capabilities JSONB → typed CapabilitySet. Unknown values
 	// preserve per ADR 0042. Malformed JSON falls through to an
@@ -805,6 +875,14 @@ func (r *Registry) completeOutboundHandshake(ctx context.Context, id uuid.UUID, 
 	p := rowToPeer(row)
 	r.invalidate(ctx, p.InstanceURL)
 	return p, nil
+}
+
+// nonNil is fs, or an empty list for nil.
+func nonNil(fs []string) []string {
+	if fs == nil {
+		return []string{}
+	}
+	return fs
 }
 
 // unchangedReason explains a handshake state write that matched no

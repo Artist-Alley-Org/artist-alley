@@ -407,6 +407,11 @@ func (h *Handler) storeBatchEnvelope(ctx context.Context, peer PeerInfo, keyID s
 		// PostInbox answers it.
 		return batchResult{ActivityURI: activityURI, Status: "replayed"}, nil
 	}
+	// #73: the same inbound policy decision as PostInbox.
+	if rej := receiptPolicyRejection(peer, env, sealed); rej != nil {
+		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+		return batchResult{ActivityURI: activityURI, Status: "rejected", Reason: string(rej.status)}, nil
+	}
 	_, err = h.storeReceipt(ctx, InsertInboxParams{
 		ActivityUri:  activityURI,
 		PeerID:       pgtype.UUID{Bytes: peer.ID, Valid: true},

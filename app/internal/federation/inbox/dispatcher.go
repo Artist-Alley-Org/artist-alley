@@ -621,6 +621,22 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox, liste
 		return OutcomeRejected
 	}
 
+	// #73: the inbound policy for the peer, on the validated material
+	// after any decryption and before any handler applies it
+	// (peer_moderation.go). The peer's committed state is read by the
+	// lookup above; the refusal is terminal and nothing is applied.
+	if status := inboundPolicyRefusal(peer, env); status != "" {
+		if _, merr := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(status)),
+			LastError:    policyMessage(status),
+		}); merr != nil {
+			d.markFailed(ctx, row, "mark policy refusal: "+merr.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
+	}
+
 	// #1608: a successful authenticated open is passed on explicitly. The
 	// handler's row says it arrived sealed (the column itself is written
 	// only when the row is marked processed), and a sealed conversation

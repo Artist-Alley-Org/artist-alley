@@ -4617,8 +4617,11 @@ CREATE TABLE public.federation_peers (
     capabilities jsonb DEFAULT '[]'::jsonb NOT NULL,
     capabilities_negotiated_at timestamp with time zone,
     blocked boolean DEFAULT false NOT NULL,
+    inbound_muted boolean DEFAULT false NOT NULL,
+    inbound_filters text[] DEFAULT '{}'::text[] NOT NULL,
     CONSTRAINT federation_peers_blocked_disabled_check CHECK ((NOT (blocked AND enabled))),
     CONSTRAINT federation_peers_encryption_policy_check CHECK ((encryption_policy = ANY (ARRAY['plaintext'::text, 'e2e-encrypted'::text]))),
+    CONSTRAINT federation_peers_inbound_filters_check CHECK ((inbound_filters <@ ARRAY['post_snapshots'::text, 'comments'::text, 'reactions'::text, 'annotations'::text, 'asset_versions'::text, 'mature_asset_versions'::text])),
     CONSTRAINT federation_peers_status_check CHECK ((status = ANY (ARRAY['pending_outbound'::text, 'pending_inbound'::text, 'connected'::text]))),
     CONSTRAINT federation_peers_trust_tier_check CHECK ((trust_tier = ANY (ARRAY['connected'::text, 'directory-listed'::text, 'auto-sync'::text])))
 );
@@ -4643,6 +4646,20 @@ COMMENT ON COLUMN public.federation_peers.capabilities_negotiated_at IS 'When th
 --
 
 COMMENT ON COLUMN public.federation_peers.blocked IS 'An administrator''s persistent block of this peer (#73), distinct from pause. A blocked peer is always disabled (federation_peers_blocked_disabled_check); while blocked it cannot be resumed, defederated, re-offered, accepted or renegotiated, and its inbound handshake is refused. Unblocking leaves the peer disabled until it is resumed.';
+
+
+--
+-- Name: COLUMN federation_peers.inbound_muted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_peers.inbound_muted IS 'An administrator''s inbound social mute of this peer (#73): new or edited incoming post snapshots and revisions, comments and revisions, Likes and new or revised annotations are refused (peer_muted). Withdrawals, transport, handshakes, stored content and outward traffic are unaffected. Distinct from blocked and enabled.';
+
+
+--
+-- Name: COLUMN federation_peers.inbound_filters; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_peers.inbound_filters IS 'An administrator''s inbound content filters for this peer (#73), from a closed catalogue: post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions. Incoming material of a named kind is refused (content_filtered); withdrawals and stored content are unaffected.';
 
 
 --

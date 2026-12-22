@@ -15,6 +15,7 @@ instance's `/api/v1` base.
 |---|---|---|
 | Pause or resume a peer, with an optional note | Admin, Federation, Peers: the peer's Status button (enabled or disabled), then Pause or Resume | `PATCH /admin/federation/peers/{id}` |
 | Block or unblock a peer, with an optional note | Admin, Federation, Peers: the peer's Block or Unblock button | `PATCH /admin/federation/peers/{id}` with `blocked` |
+| Mute a peer's incoming social activity, or filter kinds of incoming content | Admin, Federation, Peers: the peer's Incoming button | `PATCH /admin/federation/peers/{id}` with `inbound_muted` and `inbound_filters` |
 | Cancel a peer's queued deliveries | not in the UI | `POST /admin/federation/peers/{id}/cancel-pending` |
 | Defederate a peer | Admin, Federation, Peers | `GET /admin/federation/peers/{id}/defederation-preview`, then `DELETE /admin/federation/peers/{id}` |
 | Inspect deliveries to peers | Admin, Federation, Outbox | `GET /admin/federation/outbox` |
@@ -181,15 +182,81 @@ deliveries it failed), and the note as for pause. Blocking an enabled
 peer writes this one row, not an `enabled_changed` row as well; the later
 resume writes an `enabled_changed` row.
 
-### Mute and per-user Block
+### Per-user Block
 
-There is no separate per-peer mute. Pause and block are the per-peer
-stops: pause for a stop you expect to undo soon, block for one that
-must hold until an administrator lifts it.
+Pause and block are the per-peer stops: pause for a stop you expect to
+undo soon, block for one that must hold until an administrator lifts it.
+To keep a peer connected but refuse some of what it sends, use the
+inbound mute and filters below.
 
 A user-level `Block` activity from a peer is not applied in v0.12.0. It
 is recorded as a rejected inbox row with reason `unsupported_activity`
 (answered `422`), and never shown as applied.
+
+## Mute incoming activity and filter content
+
+The inbound mute and filters refuse new material one peer sends to your
+instance. They are local settings: the peer is not told, nothing changes
+in the pairing, and your own deliveries to the peer, its handshakes and
+everything you already received from it are left as they are. Both are
+off for every peer until you set them.
+
+```
+PATCH /api/v1/admin/federation/peers/{id}
+{"inbound_muted": true, "inbound_filters": ["comments", "reactions"], "notes": "why"}
+```
+
+On the Peers page, select the peer's Incoming button, choose the
+settings and select Save. A row shows "incoming muted" or "incoming
+filtered" while one is set. `inbound_filters` replaces the whole list;
+send `[]` to clear it. Leaving a field out keeps it as it is.
+
+| Setting | Refuses |
+|---|---|
+| `inbound_muted` | new and revised shared posts (an `aa:Share` or `Update` carrying the post), comments and their edits, likes, and new and revised annotations |
+| filter `post_snapshots` | new and revised shared posts |
+| filter `comments` | comments and their edits |
+| filter `reactions` | likes |
+| filter `annotations` | new and revised annotations |
+| filter `asset_versions` | every archival asset version (`aa:AssetVersion`, or an asset `Create`) |
+| filter `mature_asset_versions` | archival asset versions whose verified asset record is marked mature |
+
+The mute does not cover archival asset transfers; use the two asset
+filters for them. Neither setting refuses lifecycle work, so the peer can
+still clean up what it sent: an Undo, a deletion or retraction, an
+asset's withdrawal, an annotation's withdrawal, a share revocation, a
+share that grants access without carrying a post, and an update of an
+asset's access or safety flags are applied as before.
+
+**How a refusal shows.** The decision is taken once the content is
+known: at your inbox for a plaintext delivery, and after decryption,
+before anything is applied, for an encrypted one. The reason is
+`peer_muted` for the mute and `content_filtered` for a filter; neither
+names the setting or the content.
+
+- Refused at your inbox: answered `403` with that reason, or the batch
+  entry rejected with it. Nothing is stored, and a
+  `federation.activity.rejected` audit row records the reason. The
+  sender marks its delivery `failed` and does not retry it.
+- Refused after decryption: your Inbox list shows the row `rejected`
+  with that reason. The sender saw the delivery accepted, as for any
+  activity your instance refuses after receipt.
+
+**Clearing does not replay.** Turning the mute or a filter off affects
+only what arrives afterwards. What was refused stays refused; the
+sender's operator can requeue a failed delivery once you tell them.
+
+**Block wins.** Deliveries from a blocked or paused peer are refused at
+your inbox as `peer_disabled` whatever its inbound settings, an activity
+admitted before a block is not applied, and blocking or unblocking leaves
+the inbound settings as they were.
+
+**Not the same as presentation preferences.** These settings decide
+what your instance accepts from a peer. They do not change how your
+users see content already received.
+
+Each real change writes one `federation.peer.inbound_policy_changed`
+audit row; a PATCH that leaves both as they were writes none.
 
 ## Find out why traffic was refused
 
@@ -202,6 +269,7 @@ look for:
 |---|---|
 | `federation.peer.enabled_changed` | `peer_id`, `previous_enabled`, `current_enabled`, `note`, `note_truncated` |
 | `federation.peer.blocked_changed` | `peer_id`, `instance_url`, `previous_blocked`, `current_blocked`, `previous_enabled`, `current_enabled`, `retired_outbox` (a block only), `note`, `note_truncated` |
+| `federation.peer.inbound_policy_changed` | `peer_id`, `instance_url`, `previous_muted`, `current_muted`, `previous_filters`, `current_filters`, `note`, `note_truncated` |
 | `federation.activity.rejected` | `peer_id`, `reason`, `correlation_id` (the activity URI when known) |
 | `federation.outbox.requeued` | `outbox_id`, `peer_id`, `activity_id`, `prior_last_error` |
 | `federation.peer.cascade_cancelled` | `peer_id`, `cancelled_count` |
@@ -331,9 +399,8 @@ table above.)
 
 ## What is still open
 
-These parts of #73 are not covered by the controls above:
+This part of #73 is not covered by the controls above:
 
-- per-peer mute, and content filters;
 - abuse report intake and reporting.
 
 Cross-version release testing of these controls is tracked separately
@@ -378,4 +445,13 @@ This runbook describes the code and tests at the time of writing:
   `audit/peer_block_test.go`: the block rules per package;
   `peers-block.test.ts` and `outbox-requeue-blocked.test.ts`: the
   pages.
+- `app/internal/federation/inbox/peer_moderation.go`: the inbound mute
+  and filters decision (`classifyInbound`, `inboundPolicyRefusal`);
+  `peer_moderation_internal_test.go` and `peer_moderation_test.go`, with
+  `peer/inbound_policy_test.go` and `audit/peer_inbound_policy_test.go`;
+  `peers-inbound-policy.test.ts`: the page;
+  `twostack/moderation_policy_gate_test.go`:
+  `TestTwoStack_ModerationInboundPolicy` (single and batched snapshot
+  shares refused at receipt, a grant and its revoke applied, an
+  encrypted comment refused after decryption, no replay on clear).
 - `app/api/openapi.yaml`: the admin endpoints listed here.

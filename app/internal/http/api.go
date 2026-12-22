@@ -1258,6 +1258,12 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		}
 		auditRec.PeerEnabledChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.Previous.Enabled, c.Current.Enabled, c.Note)
 	})
+	// #73: one audit event per real inbound policy change (mute or
+	// content filters), in its transaction.
+	s.peers.SetPolicyChangeAudit(func(ctx context.Context, tx pgx.Tx, c peer.PolicyChange) {
+		auditRec.PeerInboundPolicyChangedInTx(ctx, audit.New(tx), c.ActorUserRef, c.PeerID.String(), c.InstanceURL,
+			c.Previous.Muted, c.Current.Muted, c.Previous.Filters, c.Current.Filters, c.Note)
+	})
 	s.peersAdmin = peer.NewAdminHandler(s.peers)
 
 	// Federation instance identity (Phase 1.22.B-b). Singleton
@@ -2130,6 +2136,8 @@ func (a inboxPeerLookupAdapter) ByKeyID(ctx context.Context, keyID string) (inbo
 		Enabled:           p.Enabled,
 		Connected:         p.Status == federation.PeerStatusConnected,
 		Blocked:           p.Blocked,
+		InboundMuted:      p.InboundMuted,
+		InboundFilters:    p.InboundFilters,
 		Capabilities:      capabilityTokens(p.Capabilities),
 	}, nil
 }
@@ -2653,6 +2661,8 @@ func inboxDispatchPeerLookup(reg *peer.Registry) func(ctx context.Context, peerI
 			Enabled:           p.Enabled,
 			Connected:         p.Status == federation.PeerStatusConnected,
 			Blocked:           p.Blocked,
+			InboundMuted:      p.InboundMuted,
+			InboundFilters:    p.InboundFilters,
 			Capabilities:      capabilityTokens(p.Capabilities),
 		}, nil
 	}

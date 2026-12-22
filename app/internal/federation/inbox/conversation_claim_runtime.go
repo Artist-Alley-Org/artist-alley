@@ -233,6 +233,11 @@ func (d *Dispatcher) decideClaim(ctx context.Context, c claimToDispatch) Dispatc
 		status, _ := MemberReason(err)
 		return reject(status, "the stored claim's members are not valid for this receiver")
 	}
+	// #73: the inbound policy for the claim's peer, as for a primary row,
+	// before its receiver applies it.
+	if status := inboundPolicyRefusal(peer, env); status != "" {
+		return reject(status, policyMessage(status))
+	}
 	// The receiver's encryption policy gate reads a local object a row
 	// names; a conversation activity names none (it is stored with no
 	// object reference), so there is nothing for it to check here.

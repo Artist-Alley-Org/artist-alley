@@ -19,7 +19,7 @@ WHERE id = $1
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 `
 
 type AppendPeerNoteParams struct {
@@ -52,6 +52,8 @@ func (q *Queries) AppendPeerNote(ctx context.Context, arg AppendPeerNoteParams) 
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }
@@ -65,7 +67,7 @@ WHERE id = $1 AND status = 'pending_outbound' AND NOT blocked
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 `
 
 type CompleteOutboundHandshakeParams struct {
@@ -102,6 +104,8 @@ func (q *Queries) CompleteOutboundHandshake(ctx context.Context, arg CompleteOut
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }
@@ -124,7 +128,7 @@ const getPeerByID = `-- name: GetPeerByID :one
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE id = $1
 `
@@ -153,6 +157,8 @@ func (q *Queries) GetPeerByID(ctx context.Context, id pgtype.UUID) (FederationPe
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }
@@ -161,7 +167,7 @@ const getPeerByInstanceURL = `-- name: GetPeerByInstanceURL :one
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE instance_url = $1
 `
@@ -193,6 +199,8 @@ func (q *Queries) GetPeerByInstanceURL(ctx context.Context, instanceUrl string) 
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }
@@ -213,7 +221,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 `
 
 type InsertPeerParams struct {
@@ -268,6 +276,8 @@ func (q *Queries) InsertPeer(ctx context.Context, arg InsertPeerParams) (Federat
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }
@@ -276,7 +286,7 @@ const listEnabledPeers = `-- name: ListEnabledPeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE enabled = TRUE AND status = 'connected'
 ORDER BY instance_url
@@ -316,6 +326,8 @@ func (q *Queries) ListEnabledPeers(ctx context.Context) ([]FederationPeer, error
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
 			&i.Blocked,
+			&i.InboundMuted,
+			&i.InboundFilters,
 		); err != nil {
 			return nil, err
 		}
@@ -331,7 +343,7 @@ const listPeers = `-- name: ListPeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 ORDER BY handshake_at DESC, id DESC
 LIMIT $1
@@ -368,6 +380,8 @@ func (q *Queries) ListPeers(ctx context.Context, limit int32) ([]FederationPeer,
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
 			&i.Blocked,
+			&i.InboundMuted,
+			&i.InboundFilters,
 		); err != nil {
 			return nil, err
 		}
@@ -421,7 +435,7 @@ const listPendingInboundPeers = `-- name: ListPendingInboundPeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE status = 'pending_inbound'
 ORDER BY handshake_at DESC, id DESC
@@ -458,6 +472,8 @@ func (q *Queries) ListPendingInboundPeers(ctx context.Context) ([]FederationPeer
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
 			&i.Blocked,
+			&i.InboundMuted,
+			&i.InboundFilters,
 		); err != nil {
 			return nil, err
 		}
@@ -473,7 +489,7 @@ const listVisiblePeers = `-- name: ListVisiblePeers :many
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE enabled = TRUE AND status = 'connected' AND share_in_visible_list = TRUE
 ORDER BY instance_url
@@ -511,6 +527,8 @@ func (q *Queries) ListVisiblePeers(ctx context.Context) ([]FederationPeer, error
 			&i.Capabilities,
 			&i.CapabilitiesNegotiatedAt,
 			&i.Blocked,
+			&i.InboundMuted,
+			&i.InboundFilters,
 		); err != nil {
 			return nil, err
 		}
@@ -523,23 +541,33 @@ func (q *Queries) ListVisiblePeers(ctx context.Context) ([]FederationPeer, error
 }
 
 const lockPeerControl = `-- name: LockPeerControl :one
-SELECT enabled, blocked, instance_url FROM federation_peers WHERE id = $1 FOR UPDATE
+SELECT enabled, blocked, instance_url, inbound_muted, inbound_filters FROM federation_peers WHERE id = $1 FOR UPDATE
 `
 
 type LockPeerControlRow struct {
-	Enabled     bool
-	Blocked     bool
-	InstanceUrl string
+	Enabled        bool
+	Blocked        bool
+	InstanceUrl    string
+	InboundMuted   bool
+	InboundFilters []string
 }
 
 // #73: the peer's control state (enabled and blocked) and its URL,
 // row-locked for the admin PATCH or DELETE that may change it, so the
 // audited previous state is exact when requests race and a blocked peer
 // is refused against its committed state.
+// #73: and its inbound policy (inbound_muted, inbound_filters), so the
+// audited previous policy is exact too.
 func (q *Queries) LockPeerControl(ctx context.Context, id pgtype.UUID) (LockPeerControlRow, error) {
 	row := q.db.QueryRow(ctx, lockPeerControl, id)
 	var i LockPeerControlRow
-	err := row.Scan(&i.Enabled, &i.Blocked, &i.InstanceUrl)
+	err := row.Scan(
+		&i.Enabled,
+		&i.Blocked,
+		&i.InstanceUrl,
+		&i.InboundMuted,
+		&i.InboundFilters,
+	)
 	return i, err
 }
 
@@ -674,7 +702,7 @@ WHERE id = $1 AND NOT blocked
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 `
 
 type SetPeerStatusParams struct {
@@ -709,6 +737,8 @@ func (q *Queries) SetPeerStatus(ctx context.Context, arg SetPeerStatusParams) (F
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }
@@ -737,12 +767,14 @@ SET display_name          = COALESCE($2::TEXT,       display_name),
     notes                 = COALESCE($6::TEXT,               notes),
     share_in_visible_list = COALESCE($7::BOOLEAN, share_in_visible_list),
     blocked               = COALESCE($8::BOOLEAN,          blocked),
+    inbound_muted         = COALESCE($9::BOOLEAN,    inbound_muted),
+    inbound_filters       = COALESCE($10::TEXT[],   inbound_filters),
     updated_at            = NOW()
 WHERE id = $1
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 `
 
 type UpdatePeerParams struct {
@@ -754,10 +786,13 @@ type UpdatePeerParams struct {
 	Notes              *string
 	ShareInVisibleList *bool
 	Blocked            *bool
+	InboundMuted       *bool
+	InboundFilters     []string
 }
 
 // Admin edit: change display_name / trust_tier / encryption_policy
-// / enabled / notes / blocked. Does NOT change instance_url or
+// / enabled / notes / blocked / inbound_muted / inbound_filters. Does
+// NOT change instance_url or
 // instance_public_key — those require defederate+repair (the
 // public_key change in particular signals re-handshake).
 func (q *Queries) UpdatePeer(ctx context.Context, arg UpdatePeerParams) (FederationPeer, error) {
@@ -770,6 +805,8 @@ func (q *Queries) UpdatePeer(ctx context.Context, arg UpdatePeerParams) (Federat
 		arg.Notes,
 		arg.ShareInVisibleList,
 		arg.Blocked,
+		arg.InboundMuted,
+		arg.InboundFilters,
 	)
 	var i FederationPeer
 	err := row.Scan(
@@ -791,6 +828,8 @@ func (q *Queries) UpdatePeer(ctx context.Context, arg UpdatePeerParams) (Federat
 		&i.Capabilities,
 		&i.CapabilitiesNegotiatedAt,
 		&i.Blocked,
+		&i.InboundMuted,
+		&i.InboundFilters,
 	)
 	return i, err
 }

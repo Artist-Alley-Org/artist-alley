@@ -902,6 +902,10 @@ type FederationPeer struct {
 	CapabilitiesNegotiatedAt pgtype.Timestamptz
 	// An administrator's persistent block of this peer (#73), distinct from pause. A blocked peer is always disabled (federation_peers_blocked_disabled_check); while blocked it cannot be resumed, defederated, re-offered, accepted or renegotiated, and its inbound handshake is refused. Unblocking leaves the peer disabled until it is resumed.
 	Blocked bool
+	// An administrator's inbound social mute of this peer (#73): new or edited incoming post snapshots and revisions, comments and revisions, Likes and new or revised annotations are refused (peer_muted). Withdrawals, transport, handshakes, stored content and outward traffic are unaffected. Distinct from blocked and enabled.
+	InboundMuted bool
+	// An administrator's inbound content filters for this peer (#73), from a closed catalogue: post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions. Incoming material of a named kind is refused (content_filtered); withdrawals and stored content are unaffected.
+	InboundFilters []string
 }
 
 type FederationPeerSuggestion struct {

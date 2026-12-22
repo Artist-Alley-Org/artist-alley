@@ -3553,6 +3553,17 @@ paths:
         both blocks and resumes is refused with 400. Repeating a block or
         an unblock changes nothing. Each real pause, resume, block or
         unblock records one audit event.
+
+        `inbound_muted` and `inbound_filters` set this instance's inbound
+        policy for the peer (#73): a mute refuses new or edited incoming
+        social material (`peer_muted`), and each filter refuses one kind
+        of incoming material (`content_filtered`). `inbound_filters`
+        replaces the whole list; an empty list clears it, and a value
+        outside the catalogue is refused with 400. Withdrawals, transport,
+        handshakes, stored content and outward traffic are unaffected,
+        and clearing either replays nothing. A block still wins over
+        both. Each real policy change records one
+        `federation.peer.inbound_policy_changed` audit event.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -26300,6 +26311,8 @@ components:
         - encryption_policy
         - enabled
         - blocked
+        - inbound_muted
+        - inbound_filters
         - status
         - handshake_at
         - handshake_by_user_ref
@@ -26334,6 +26347,22 @@ components:
             cannot be resumed, removed, re-offered, accepted or
             renegotiated, and its inbound handshakes and activities are
             refused.
+        inbound_muted:
+          type: boolean
+          description: |
+            This instance refuses new or edited incoming social material
+            from the peer (#73): post snapshots and revisions, comments
+            and their revisions, Likes, and new or revised annotations
+            (`peer_muted`). Withdrawals, transport, handshakes, stored
+            content and outward traffic are unaffected.
+        inbound_filters:
+          type: array
+          description: |
+            The kinds of incoming material this instance refuses from the
+            peer (#73, `content_filtered`), in catalogue order.
+            `mature_asset_versions` refuses only asset versions whose
+            verified asset member declares mature.
+          items: { $ref: "#/components/schemas/FederationInboundFilter" }
         status:
           type: string
           enum: [pending_outbound, pending_inbound, connected]
@@ -26730,6 +26759,16 @@ components:
         enabled: { type: boolean, default: true }
         notes: { type: string }
 
+    FederationInboundFilter:
+      type: string
+      description: |
+        One kind of incoming material an administrator can filter for a
+        peer (#73): `post_snapshots` (a post's snapshot on a share or a
+        revision), `comments` (a comment and its edits), `reactions`
+        (Likes), `annotations` (new or revised annotations),
+        `asset_versions` (archival asset versions) and
+        `mature_asset_versions` (only those declared mature).
+      enum: [post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions]
     FederationPeerUpdate:
       type: object
       description: |
@@ -26751,6 +26790,15 @@ components:
             true blocks the peer and pauses it; false unblocks it and
             leaves it paused (#73). Cannot be true together with
             `enabled: true`.
+        inbound_muted:
+          type: boolean
+          description: Mute (true) or unmute (false) the peer's incoming social material (#73).
+        inbound_filters:
+          type: array
+          description: |
+            The complete new list of filtered incoming kinds (#73); an
+            empty list clears it. Duplicates are kept once.
+          items: { $ref: "#/components/schemas/FederationInboundFilter" }
         notes: { type: string }
         share_in_visible_list:
           type: boolean

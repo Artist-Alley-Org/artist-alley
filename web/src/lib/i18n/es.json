@@ -481,7 +481,25 @@
       "block_error": "No se guardó.",
       "resume_blocked_help": "Bloqueado: desbloquea este par antes de reanudarlo",
       "renegotiate_blocked_help": "Bloqueado: desbloquea y reanuda este par antes de volver a negociar.",
-      "requeue_blocked_help": "El par de esta fila está bloqueado: desbloquéalo y reanúdalo, y después vuelve a ponerla en cola."
+      "requeue_blocked_help": "El par de esta fila está bloqueado: desbloquéalo y reanúdalo, y después vuelve a ponerla en cola.",
+      "incoming": "Entrante",
+      "incoming_action_help": "Elige qué acepta esta instancia de este par: silenciar su actividad social o rechazar tipos de contenido",
+      "muted_badge": "entrante silenciado",
+      "filtered_badge": "entrante filtrado",
+      "incoming_title": "Entrante de {name}",
+      "incoming_intro": "Estos ajustes rechazan el material nuevo que {name} envía a esta instancia. No pausan ni bloquean el par, no detienen lo que esta instancia le envía y no ocultan nada ya recibido. Las acciones de deshacer, las eliminaciones, las retiradas y las revocaciones de comparticiones del par se siguen aplicando, y un bloqueo sigue rechazándolo todo. Quitar un ajuste no recupera lo que se rechazó.",
+      "incoming_mute_label": "Silenciar la actividad social entrante",
+      "incoming_mute_help": "Rechaza publicaciones compartidas nuevas y revisadas, comentarios y sus ediciones, me gusta y anotaciones nuevas y revisadas de este par. Las transferencias de recursos de archivo no se ven afectadas.",
+      "incoming_filters_label": "Rechazar estos tipos de contenido entrante",
+      "incoming_filter_post_snapshots": "Publicaciones compartidas y sus revisiones",
+      "incoming_filter_comments": "Comentarios y sus ediciones",
+      "incoming_filter_reactions": "Me gusta",
+      "incoming_filter_annotations": "Anotaciones nuevas y revisadas",
+      "incoming_filter_asset_versions": "Versiones de recursos (transferencias de archivo)",
+      "incoming_filter_mature_asset_versions": "Versiones de recursos marcadas como para adultos",
+      "incoming_note_label": "Motivo (opcional)",
+      "incoming_note_help": "Se guarda como la nota de este par, y sus primeros 500 caracteres se registran con este cambio en el registro de auditoría. Déjala en blanco para conservar la nota actual.",
+      "incoming_error": "No se guardó."
     }
   },
   "collection_fields": {

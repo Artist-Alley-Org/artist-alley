@@ -263,6 +263,10 @@ type staticPeerLookup struct {
 	// capabilities is the stored negotiated intersection (#1571 tests
 	// set share-lifecycle-1); nil for every older test.
 	capabilities []string
+	// inboundMuted and inboundFilters are the peer's inbound policy (#73);
+	// neither for every older test.
+	inboundMuted   bool
+	inboundFilters []string
 }
 
 func (l *staticPeerLookup) ByKeyID(_ context.Context, keyID string) (inbox.PeerInfo, error) {
@@ -277,6 +281,8 @@ func (l *staticPeerLookup) ByKeyID(_ context.Context, keyID string) (inbox.PeerI
 		Connected:         l.connected,
 		Blocked:           l.blocked,
 		Capabilities:      l.capabilities,
+		InboundMuted:      l.inboundMuted,
+		InboundFilters:    l.inboundFilters,
 	}, nil
 }
 

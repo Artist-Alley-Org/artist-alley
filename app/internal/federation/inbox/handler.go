@@ -123,6 +123,10 @@ type PeerInfo struct {
 	// Enabled, so it is refused as peer_disabled on the wire; Blocked
 	// only gives the refusal its own local reason.
 	Blocked bool
+	// InboundMuted and InboundFilters are this instance's inbound policy
+	// for the peer (#73, peer_moderation.go), read from its committed row.
+	InboundMuted   bool
+	InboundFilters []string
 	// Capabilities is the stored, negotiated capability intersection
 	// with the peer (§11, §16): which profiles are in effect.
 	Capabilities []string
@@ -579,6 +583,13 @@ func (h *Handler) PostInbox(w http.ResponseWriter, r *http.Request) {
 		// An identical repeat of an admitted sealed post record: the
 		// usual replay receipt, nothing stored.
 		w.WriteHeader(http.StatusOK)
+		return
+	}
+	// #73: the inbound policy for the peer, once the material is known
+	// (peer_moderation.go). A refusal stores nothing and is terminal.
+	if rej := receiptPolicyRejection(peer, env, sealed); rej != nil {
+		h.auditReject(ctx, peer.ID, rej.status, activityURI, rej.message)
+		writeRejection(w, r, h.logger, *rej)
 		return
 	}
 	// #1608: a new dependent conversation delivery reserves a slot of the

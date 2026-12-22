@@ -40,6 +40,10 @@
     enabled: boolean;
     // #73: an administrator's block; a blocked peer is never enabled.
     blocked: boolean;
+    // #73: the inbound policy: a social mute and content filters, in
+    // catalogue order. Absent from an older server: read as neither.
+    inbound_muted?: boolean;
+    inbound_filters?: InboundFilter[];
     status: 'pending_outbound' | 'pending_inbound' | 'connected';
     handshake_at: string;
     handshake_by_user_ref: number;
@@ -49,6 +53,23 @@
     created_at: string;
     updated_at: string;
   }
+
+  // #73: the closed catalogue of inbound content filters, in its order.
+  type InboundFilter =
+    | 'post_snapshots'
+    | 'comments'
+    | 'reactions'
+    | 'annotations'
+    | 'asset_versions'
+    | 'mature_asset_versions';
+  const INBOUND_FILTERS: InboundFilter[] = [
+    'post_snapshots',
+    'comments',
+    'reactions',
+    'annotations',
+    'asset_versions',
+    'mature_asset_versions',
+  ];
 
   interface PeerSuggestion {
     id: string;
@@ -365,6 +386,85 @@
       blockError = t('common.error_generic');
     } finally {
       blockBusy = false;
+    }
+  }
+
+  // #73: the inbound policy for one peer: a mute of its incoming social
+  // activity and filters by kind, set in one PATCH with an optional note,
+  // the returned row shown in place. Lifecycle work (Undo, deletion,
+  // withdrawal, share revocation) is never refused, and a block still
+  // refuses everything; the dialog says so. The answer counts only when it
+  // is the peer asked for, with exactly the policy sent.
+  let policyFor = $state<Peer | null>(null);
+  let policyMuted = $state(false);
+  let policyFilters = $state<InboundFilter[]>([]);
+  let policyNote = $state('');
+  let policyBusy = $state(false);
+  let policyError = $state<string | null>(null);
+
+  function openPolicyDialog(p: Peer): void {
+    policyFor = p;
+    policyMuted = p.inbound_muted ?? false;
+    policyFilters = INBOUND_FILTERS.filter((f) => (p.inbound_filters ?? []).includes(f));
+    policyNote = '';
+    policyError = null;
+    policyBusy = false;
+  }
+
+  function closePolicyDialog(): void {
+    if (policyBusy) return;
+    policyFor = null;
+    policyNote = '';
+    policyError = null;
+  }
+
+  function togglePolicyFilter(f: InboundFilter, on: boolean): void {
+    const set = new Set(policyFilters);
+    if (on) set.add(f);
+    else set.delete(f);
+    policyFilters = INBOUND_FILTERS.filter((x) => set.has(x));
+  }
+
+  async function confirmPolicy(): Promise<void> {
+    if (!policyFor || policyBusy) return;
+    const p = policyFor;
+    policyBusy = true;
+    policyError = null;
+    const body: { inbound_muted: boolean; inbound_filters: InboundFilter[]; notes?: string } = {
+      inbound_muted: policyMuted,
+      inbound_filters: [...policyFilters],
+    };
+    const note = policyNote.trim();
+    if (note) body.notes = note;
+    try {
+      const r = await api.PATCH('/admin/federation/peers/{id}', {
+        params: { path: { id: p.id } },
+        body,
+      });
+      if (r.error) {
+        const detail = (r.error as { error?: string } | undefined)?.error ?? t('common.error_generic');
+        policyError = `${t('admin.federation.incoming_error')} ${detail}`;
+        return;
+      }
+      const updated = updatedPeer(r.data, p.id, {});
+      const got = updated?.inbound_filters;
+      if (
+        !updated ||
+        updated.inbound_muted !== body.inbound_muted ||
+        !Array.isArray(got) ||
+        got.length !== body.inbound_filters.length ||
+        got.some((f, i) => f !== body.inbound_filters[i])
+      ) {
+        policyError = t('common.error_generic');
+        return;
+      }
+      peers = peers.map((x) => (x.id === updated.id ? updated : x));
+      policyFor = null;
+      policyNote = '';
+    } catch {
+      policyError = t('common.error_generic');
+    } finally {
+      policyBusy = false;
     }
   }
 
@@ -760,6 +860,19 @@
                   class="ml-1 rounded bg-danger/15 px-1.5 py-0.5 text-[10px] font-medium text-danger"
                 >{t('admin.federation.blocked_badge')}</span>
               {/if}
+              {#if p.inbound_muted}
+                <span
+                  data-testid="peer-muted-badge"
+                  class="ml-1 rounded bg-warning/20 px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                >{t('admin.federation.muted_badge')}</span>
+              {/if}
+              {#if (p.inbound_filters ?? []).length > 0}
+                <span
+                  data-testid="peer-filtered-badge"
+                  class="ml-1 rounded bg-warning/20 px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                  title={(p.inbound_filters ?? []).map((f) => t(`admin.federation.incoming_filter_${f}`)).join(', ')}
+                >{t('admin.federation.filtered_badge')}</span>
+              {/if}
             </td>
             <td class="px-3 py-2">
               <select
@@ -831,6 +944,14 @@
                       : p.enabled ? t('admin.federation.renegotiate_help') : t('admin.federation.renegotiate_disabled_help')}
                   >{renegotiating === p.id ? t('common.loading') : t('admin.federation.renegotiate')}</button>
                 {/if}
+                <button
+                  type="button"
+                  data-testid="peer-inbound-policy"
+                  aria-haspopup="dialog"
+                  class="rounded-md border border-border bg-surface px-2 py-0.5 text-xs hover:bg-state-hover"
+                  title={t('admin.federation.incoming_action_help')}
+                  onclick={() => openPolicyDialog(p)}
+                >{t('admin.federation.incoming')}</button>
                 <button
                   type="button"
                   data-testid="peer-block"
@@ -1120,5 +1241,85 @@
       class="rounded bg-danger px-4 py-2 text-sm text-white hover:bg-danger-strong disabled:opacity-50"
       disabled={blockBusy}
     >{blockBusy ? t('common.saving') : blockFor?.blocked ? t('admin.federation.unblock') : t('admin.federation.block')}</button>
+  {/snippet}
+</Modal>
+
+<!-- #73: the inbound policy dialog: the mute and the filters, with an
+     optional note, sent in one PATCH (see confirmPolicy). -->
+<Modal
+  title={policyFor ? t('admin.federation.incoming_title', { name: policyFor.display_name }) : ''}
+  open={policyFor !== null}
+  onclose={closePolicyDialog}
+>
+  {#if policyFor}
+    <form
+      id="peer-policy-form"
+      class="space-y-3 text-sm"
+      data-testid="peer-policy-dialog"
+      onsubmit={(e) => { e.preventDefault(); void confirmPolicy(); }}
+    >
+      <p class="text-fg">{t('admin.federation.incoming_intro', { name: policyFor.display_name })}</p>
+      <p class="font-mono text-xs text-fg-muted">{policyFor.instance_url}</p>
+      <label class="flex items-start gap-2">
+        <input
+          type="checkbox"
+          class="mt-0.5"
+          data-testid="peer-policy-mute"
+          bind:checked={policyMuted}
+          disabled={policyBusy}
+        />
+        <span>
+          <span class="block font-medium">{t('admin.federation.incoming_mute_label')}</span>
+          <span class="block text-xs text-fg-muted">{t('admin.federation.incoming_mute_help')}</span>
+        </span>
+      </label>
+      <fieldset class="space-y-1">
+        <legend class="mb-1 text-xs font-medium text-fg-muted">{t('admin.federation.incoming_filters_label')}</legend>
+        {#each INBOUND_FILTERS as f (f)}
+          <label class="flex items-center gap-2">
+            <input
+              type="checkbox"
+              data-testid={`peer-policy-filter-${f}`}
+              checked={policyFilters.includes(f)}
+              disabled={policyBusy}
+              onchange={(e) => togglePolicyFilter(f, (e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>{t(`admin.federation.incoming_filter_${f}`)}</span>
+          </label>
+        {/each}
+      </fieldset>
+      <label class="block">
+        <span class="mb-1 block text-xs font-medium text-fg-muted">{t('admin.federation.incoming_note_label')}</span>
+        <textarea
+          bind:value={policyNote}
+          rows="2"
+          data-testid="peer-policy-note"
+          disabled={policyBusy}
+          placeholder={t('common.optional_note_placeholder')}
+          class="w-full rounded-md border border-border bg-surface px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+        ></textarea>
+        <span class="mt-1 block text-xs text-fg-muted">{t('admin.federation.incoming_note_help')}</span>
+      </label>
+      {#if policyError}
+        <p role="alert" data-testid="peer-policy-error" class="rounded border border-danger/40 bg-danger/10 px-2 py-1 text-xs text-danger">
+          {policyError}
+        </p>
+      {/if}
+    </form>
+  {/if}
+  {#snippet footer()}
+    <button
+      type="button"
+      class="rounded border border-border px-4 py-2 text-sm hover:bg-bg-soft disabled:opacity-50"
+      disabled={policyBusy}
+      onclick={closePolicyDialog}
+    >{t('common.cancel')}</button>
+    <button
+      type="submit"
+      form="peer-policy-form"
+      data-testid="peer-policy-confirm"
+      class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent-strong disabled:opacity-50"
+      disabled={policyBusy}
+    >{policyBusy ? t('common.saving') : t('common.save')}</button>
   {/snippet}
 </Modal>

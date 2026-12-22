@@ -5,7 +5,7 @@
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 ORDER BY handshake_at DESC, id DESC
 LIMIT $1;
@@ -17,7 +17,7 @@ LIMIT $1;
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE status = 'pending_inbound'
 ORDER BY handshake_at DESC, id DESC;
@@ -28,7 +28,7 @@ ORDER BY handshake_at DESC, id DESC;
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE id = $1;
 
@@ -41,7 +41,7 @@ WHERE id = $1;
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE instance_url = $1;
 
@@ -55,7 +55,7 @@ WHERE instance_url = $1;
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE enabled = TRUE AND status = 'connected'
 ORDER BY instance_url;
@@ -84,11 +84,12 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked;
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters;
 
 -- name: UpdatePeer :one
 -- Admin edit: change display_name / trust_tier / encryption_policy
--- / enabled / notes / blocked. Does NOT change instance_url or
+-- / enabled / notes / blocked / inbound_muted / inbound_filters. Does
+-- NOT change instance_url or
 -- instance_public_key — those require defederate+repair (the
 -- public_key change in particular signals re-handshake).
 UPDATE federation_peers
@@ -99,19 +100,23 @@ SET display_name          = COALESCE(sqlc.narg('display_name')::TEXT,       disp
     notes                 = COALESCE(sqlc.narg('notes')::TEXT,               notes),
     share_in_visible_list = COALESCE(sqlc.narg('share_in_visible_list')::BOOLEAN, share_in_visible_list),
     blocked               = COALESCE(sqlc.narg('blocked')::BOOLEAN,          blocked),
+    inbound_muted         = COALESCE(sqlc.narg('inbound_muted')::BOOLEAN,    inbound_muted),
+    inbound_filters       = COALESCE(sqlc.narg('inbound_filters')::TEXT[],   inbound_filters),
     updated_at            = NOW()
 WHERE id = $1
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked;
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters;
 
 -- name: LockPeerControl :one
 -- #73: the peer's control state (enabled and blocked) and its URL,
 -- row-locked for the admin PATCH or DELETE that may change it, so the
 -- audited previous state is exact when requests race and a blocked peer
 -- is refused against its committed state.
-SELECT enabled, blocked, instance_url FROM federation_peers WHERE id = $1 FOR UPDATE;
+-- #73: and its inbound policy (inbound_muted, inbound_filters), so the
+-- audited previous policy is exact too.
+SELECT enabled, blocked, instance_url, inbound_muted, inbound_filters FROM federation_peers WHERE id = $1 FOR UPDATE;
 
 -- name: RetireQueuedOutboxForBlockedPeer :execrows
 -- #73: in the transaction that blocks the peer, after its row lock (the
@@ -200,7 +205,7 @@ WHERE id = $1 AND status = 'pending_outbound' AND NOT blocked
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked;
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters;
 
 -- name: SetPeerStatus :one
 -- Internal handshake state transition: pending_outbound →
@@ -215,7 +220,7 @@ WHERE id = $1 AND NOT blocked
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked;
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters;
 
 -- name: AppendPeerNote :one
 -- Internal: append a timestamped line to the notes column so
@@ -228,7 +233,7 @@ WHERE id = $1
 RETURNING id, instance_url, display_name, instance_public_key,
           trust_tier, encryption_policy, enabled, status,
           handshake_at, handshake_by_user_ref, last_seen_at,
-          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked;
+          notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters;
 
 -- name: DeletePeer :exec
 -- Defederation. Per ADR 0043 §"Trust model" the receiving side
@@ -255,7 +260,7 @@ WHERE instance_url = $1;
 SELECT id, instance_url, display_name, instance_public_key,
        trust_tier, encryption_policy, enabled, status,
        handshake_at, handshake_by_user_ref, last_seen_at,
-       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked
+       notes, share_in_visible_list, created_at, updated_at, capabilities, capabilities_negotiated_at, blocked, inbound_muted, inbound_filters
 FROM federation_peers
 WHERE enabled = TRUE AND status = 'connected' AND share_in_visible_list = TRUE
 ORDER BY instance_url;

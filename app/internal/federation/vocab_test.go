@@ -268,6 +268,7 @@ func TestInboxStatusValid_AllSentinelsRegistered(t *testing.T) {
 		federation.InboxStatusMetadataInvalid,
 		federation.InboxStatusFixityMismatch,
 		federation.InboxStatusInvalidMember,
+		federation.InboxStatusPeerMuted, federation.InboxStatusContentFiltered,
 	}
 	for _, s := range sentinels {
 		if _, ok := federation.KnownInboxStatuses[s]; !ok {
@@ -277,6 +278,35 @@ func TestInboxStatusValid_AllSentinelsRegistered(t *testing.T) {
 	if len(federation.KnownInboxStatuses) != len(sentinels) {
 		t.Errorf("count drift: KnownInboxStatuses=%d sentinels=%d",
 			len(federation.KnownInboxStatuses), len(sentinels))
+	}
+}
+
+// #73: the inbound filter catalogue is closed, ordered, and canonicalized
+// without duplicates; a value outside it is refused.
+func TestInboundFilter_Catalogue(t *testing.T) {
+	want := []federation.InboundFilter{"post_snapshots", "comments", "reactions", "annotations", "asset_versions", "mature_asset_versions"}
+	if len(federation.KnownInboundFilters) != len(want) {
+		t.Fatalf("KnownInboundFilters = %v, want %v", federation.KnownInboundFilters, want)
+	}
+	for i, f := range want {
+		if federation.KnownInboundFilters[i] != f || !f.Valid() {
+			t.Errorf("filter %d: %q (valid %v), want %q", i, federation.KnownInboundFilters[i], f.Valid(), f)
+		}
+	}
+	for _, bad := range []federation.InboundFilter{"", "Comments", "likes", "mature"} {
+		if bad.Valid() {
+			t.Errorf("%q is valid", bad)
+		}
+	}
+	got, err := federation.CanonicalInboundFilters([]string{"mature_asset_versions", "comments", "post_snapshots", "comments"})
+	if err != nil || len(got) != 3 || got[0] != "post_snapshots" || got[1] != "comments" || got[2] != "mature_asset_versions" {
+		t.Errorf("canonical = %v, %v", got, err)
+	}
+	if got, err := federation.CanonicalInboundFilters(nil); err != nil || got == nil || len(got) != 0 {
+		t.Errorf("canonical of none = %#v, %v; want an empty, non-nil list", got, err)
+	}
+	if _, err := federation.CanonicalInboundFilters([]string{"comments", "likes"}); err != federation.ErrInboundFilterInvalid {
+		t.Errorf("invalid: err = %v", err)
 	}
 }
 

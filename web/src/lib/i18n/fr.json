@@ -298,7 +298,25 @@
       "block_error": "Non enregistré.",
       "resume_blocked_help": "Bloqué : débloquez ce pair avant de le reprendre",
       "renegotiate_blocked_help": "Bloqué : débloquez et reprenez ce pair avant de négocier à nouveau.",
-      "requeue_blocked_help": "Le pair de cette ligne est bloqué : débloquez-le et reprenez-le, puis remettez-la en file."
+      "requeue_blocked_help": "Le pair de cette ligne est bloqué : débloquez-le et reprenez-le, puis remettez-la en file.",
+      "incoming": "Entrant",
+      "incoming_action_help": "Choisissez ce que cette instance accepte de ce pair : mettre en sourdine son activité sociale ou refuser des types de contenu",
+      "muted_badge": "entrant en sourdine",
+      "filtered_badge": "entrant filtré",
+      "incoming_title": "Entrant de {name}",
+      "incoming_intro": "Ces réglages refusent les nouveaux contenus que {name} envoie à cette instance. Ils ne mettent pas le pair en pause et ne le bloquent pas, n'arrêtent pas ce que cette instance lui envoie et ne masquent rien de ce qui a déjà été reçu. Les annulations, suppressions, retraits et révocations de partage du pair sont toujours appliqués, et un blocage refuse toujours tout. Retirer un réglage ne fait pas revenir ce qui a été refusé.",
+      "incoming_mute_label": "Mettre en sourdine l'activité sociale entrante",
+      "incoming_mute_help": "Refuse les publications partagées nouvelles et révisées, les commentaires et leurs modifications, les mentions J'aime et les annotations nouvelles et révisées de ce pair. Les transferts de ressources d'archive ne sont pas concernés.",
+      "incoming_filters_label": "Refuser ces types de contenu entrant",
+      "incoming_filter_post_snapshots": "Publications partagées et leurs révisions",
+      "incoming_filter_comments": "Commentaires et leurs modifications",
+      "incoming_filter_reactions": "Mentions J'aime",
+      "incoming_filter_annotations": "Annotations nouvelles et révisées",
+      "incoming_filter_asset_versions": "Versions de ressources (transferts d'archive)",
+      "incoming_filter_mature_asset_versions": "Versions de ressources marquées pour adultes",
+      "incoming_note_label": "Motif (facultatif)",
+      "incoming_note_help": "Enregistré comme note de ce pair ; ses 500 premiers caractères sont consignés avec ce changement dans le journal d'audit. Laissez-le vide pour conserver la note actuelle.",
+      "incoming_error": "Non enregistré."
     }
   },
   "collection_fields": {
