@@ -21,6 +21,7 @@ import { testIds, tid } from '../../helpers/testids';
 
 const R = testIds.received;
 const DETAIL_ROUTE = '**/api/v1/federation/received-assets/*';
+const LIKE_STATE_ROUTE = '**/api/v1/federation/received-assets/*/like';
 const PUBLISHED = '2026-11-23T10:00:00.123456789Z';
 
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(1577_000 + n).padStart(12, '0')}`;
@@ -90,7 +91,17 @@ function detail(id: string, opts: { version?: number; available?: boolean; curre
 
 type Answer = { status: number; json: object };
 
-/** Answer the detail GET for each id from `answers`; every other id is a 404. */
+/**
+ * Answer the detail GET for each id from `answers`; every other id is a 404.
+ *
+ * A shown record's page then reads the caller's own Like state (#1608,
+ * GET .../{id}/like). For an id whose detail answer here is a 200, that
+ * read is answered as the real server answers an account with no Like,
+ * `{ liked: false }`, so the page does not take the server's 404 for a
+ * synthetic id as the record going away and read it again. Any other
+ * request on that path (another id, or a POST or DELETE) is not answered
+ * here and reaches the server as before.
+ */
 async function serve(page: Page, answers: Record<string, Answer>): Promise<string[]> {
   const asked: string[] = [];
   await page.route(DETAIL_ROUTE, async (route: Route) => {
@@ -98,6 +109,15 @@ async function serve(page: Page, answers: Record<string, Answer>): Promise<strin
     asked.push(id);
     const a = answers[id] ?? { status: 404, json: { error: 'received asset not found' } };
     await route.fulfill({ status: a.status, json: a.json });
+  });
+  await page.route(LIKE_STATE_ROUTE, async (route: Route) => {
+    const parts = new URL(route.request().url()).pathname.split('/');
+    const id = parts[parts.length - 2] ?? '';
+    if (route.request().method() === 'GET' && answers[id]?.status === 200) {
+      await route.fulfill({ status: 200, json: { liked: false } });
+      return;
+    }
+    await route.fallback();
   });
   return asked;
 }
