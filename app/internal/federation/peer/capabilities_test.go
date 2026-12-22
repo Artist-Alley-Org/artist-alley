@@ -323,25 +323,29 @@ func TestCapDerivedTransfer1_NotAdvertised(t *testing.T) {
 
 // TestConversation1_Advertised pins the private review candidate's exact
 // normal capability set: conversation-1 (#1608), the exact
-// federation.ProfileConversation1, once with a dispatch purpose, and the
-// two archive profiles of #1574 after it. derived-transfer-1 and
-// asset-metadata-1 stay unadvertised.
+// federation.ProfileConversation1, once with a dispatch purpose, the two
+// archive profiles of #1574 after it, and asset-metadata-1 (#1577), the
+// exact federation.ProfileAssetMetadata1, once after them with a dispatch
+// purpose. derived-transfer-1 stays unadvertised.
 func TestConversation1_Advertised(t *testing.T) {
 	if CapConversation1 != "conversation-1" || string(CapConversation1) != federation.ProfileConversation1 {
 		t.Fatalf("token drifted: %q", CapConversation1)
 	}
+	if CapAssetMetadata1 != "asset-metadata-1" || string(CapAssetMetadata1) != federation.ProfileAssetMetadata1 {
+		t.Fatalf("token drifted: %q", CapAssetMetadata1)
+	}
 	want := CapabilitySet{CapE2EEncrypted, CapNaClBox, CapX25519, CapEd25519EnvelopeSig, CapHTTP2BatchedInbox, CapShareLifecycle1, CapConversation1,
-		CapArchival1, CapOriginalTransfer1}
+		CapArchival1, CapOriginalTransfer1, CapAssetMetadata1}
 	if !slices.Equal(KnownCapabilities, want) {
 		t.Fatalf("KnownCapabilities = %v, want %v", KnownCapabilities, want)
 	}
-	if purposeOf(CapConversation1) == "" {
-		t.Error("conversation-1 has no dispatch purpose")
-	}
-	for _, c := range []PeerCapability{CapDerivedTransfer1, PeerCapability(federation.ProfileAssetMetadata1)} {
-		if KnownCapabilities.Has(c) || purposeOf(c) != "" {
-			t.Errorf("%s is advertised or dispatched; it stays out of the normal set", c)
+	for _, c := range []PeerCapability{CapConversation1, CapAssetMetadata1} {
+		if purposeOf(c) == "" {
+			t.Errorf("%s has no dispatch purpose", c)
 		}
+	}
+	if KnownCapabilities.Has(CapDerivedTransfer1) || purposeOf(CapDerivedTransfer1) != "" {
+		t.Errorf("%s is advertised or dispatched; it stays out of the normal set", CapDerivedTransfer1)
 	}
 }
 

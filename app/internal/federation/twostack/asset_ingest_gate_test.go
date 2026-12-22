@@ -11,9 +11,13 @@
 //   - No test-only advertisement: archival-1 and original-transfer-1 are
 //     in the normal capability set (#1574), and the real handshake
 //     negotiates them.
-//   - THE ANNOUNCEMENT. The test builds the envelope from A's real asset
-//     and hands it to B's receiver core directly; A's own sender (#1574)
-//     is switched off for this gate (senderOffOnA). Everything it relies on is production: the pairing, A's
+//   - THE ANNOUNCEMENT. The test builds the envelope from A's real asset,
+//     names A's admin as its actor, signs it with that actor's key as
+//     A's sender would (#1526: the receiver needs the actor signature
+//     once asset-metadata-1 is negotiated), round-trips it through the
+//     wire encoding, and hands it to B's receiver core directly; A's own
+//     sender (#1574) is switched off for this gate (senderOffOnA).
+//     Everything it relies on is production: the pairing, A's
 //     admin share API and #1573 policy, A's outbox delivering aa:Share to
 //     B's inbox, B's inbound grant record, the casfetch client with B's
 //     identity, and B's database and storage.
@@ -38,6 +42,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
 func TestTwoStack_AssetIngest(t *testing.T) {
@@ -63,6 +68,24 @@ func TestTwoStack_AssetIngest(t *testing.T) {
 		Fetcher: g.recordClient(grants), Audit: audit.NewRecorder(g.b.pool, g.logger), Logger: g.logger,
 	})
 	assetURI := func(o original) string { return g.a.url + "/assets/" + o.asset.String() }
+	// The announcing actor is A's admin, under the actor URI A serves for
+	// it, and its key is the one A's own sender signs with.
+	var username, actorPub string
+	if err := g.a.pool.QueryRow(ctx, `SELECT username FROM "user" WHERE ref = $1`, g.a.admin).Scan(&username); err != nil || username == "" {
+		t.Fatalf("A's admin: %q %v", username, err)
+	}
+	actor := g.a.url + "/users/" + username
+	km, err := users.NewHandler(g.a.pool, g.logger, nil).EnsureActorKeyMaterial(ctx, g.a.admin, g.a.url, username)
+	if err != nil {
+		t.Fatalf("A's actor key material: %v", err)
+	}
+	actorPEM, err := km.DecryptSigningPrivateKey()
+	if err != nil {
+		t.Fatalf("A's actor key: %v", err)
+	}
+	if err := g.a.pool.QueryRow(ctx, `SELECT signing_public_key_pem FROM "user" WHERE ref = $1`, g.a.admin).Scan(&actorPub); err != nil || actorPub == "" {
+		t.Fatalf("A's actor public key: %v", err)
+	}
 	announce := func(o original) *federation.Envelope {
 		t.Helper()
 		size := len(o.body)
@@ -79,12 +102,27 @@ func TestTwoStack_AssetIngest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &federation.Envelope{
+		env := &federation.Envelope{
 			Context: federation.ContextV1, Type: federation.ActivityAAAssetVersion,
-			ID: g.a.url + "/activities/" + uuid.NewString(), Actor: g.a.url + "/users/admin",
+			ID: g.a.url + "/activities/" + uuid.NewString(), Actor: actor,
 			Published: time.Now().UTC(), Object: assetURI(o),
 			Extra: map[string]json.RawMessage{federation.MemberArchivalAsset: raw},
 		}
+		if err := env.Sign(actorPEM, actor+"#main-key"); err != nil {
+			t.Fatalf("setup: sign: %v", err)
+		}
+		body, err := env.Marshal()
+		if err != nil {
+			t.Fatalf("setup: marshal: %v", err)
+		}
+		wire, err := federation.Unmarshal(body)
+		if err != nil {
+			t.Fatalf("setup: the signed announcement does not decode: %v", err)
+		}
+		if err := wire.Verify([]byte(actorPub)); err != nil {
+			t.Fatalf("setup: the decoded announcement does not verify under A's actor key: %v", err)
+		}
+		return wire
 	}
 	receive := func(e *federation.Envelope) (assetingest.Outcome, error) {
 		return ingest.Receive(ctx, assetingest.Announcement{PeerID: g.peerAonB, Envelope: e, Signer: g.signerB})

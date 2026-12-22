@@ -94,7 +94,8 @@ const (
 // the stored intersection as well. Published builds before this change do
 // not advertise it, and a pairing with one never holds it; a pairing made
 // before both sides advertised it gains it only by negotiating again
-// (§16.2). asset-metadata-1 and derived-transfer-1 stay unadvertised.
+// (§16.2). asset-metadata-1 is advertised beside it (CapAssetMetadata1);
+// derived-transfer-1 stays unadvertised.
 const CapArchival1 PeerCapability = "archival-1"
 
 // CapOriginalTransfer1 is the original-transfer-1 profile token
@@ -120,6 +121,19 @@ const CapOriginalTransfer1 PeerCapability = "original-transfer-1"
 // and no receiver fetches one yet, so it stays out of KnownCapabilities
 // and has no dispatch purpose (TestCapDerivedTransfer1_NotAdvertised).
 const CapDerivedTransfer1 PeerCapability = "derived-transfer-1"
+
+// CapAssetMetadata1 is the asset-metadata-1 profile token, exactly
+// federation.ProfileAssetMetadata1 (docs/spec/federation/v1.md §18; #1577):
+// the four-claim descriptive snapshot (title, description, rights,
+// requiredStatement) on an asset Update. It is in effect with a peer only
+// when the stored intersection holds it, archival-1 and
+// original-transfer-1, and the sender and receiver recheck all three
+// (§18.1) as before; it grants nothing by itself. Advertised in this
+// private candidate (#1577); published builds before this change do not
+// advertise it, and a pairing with one never holds it. A pairing made
+// before both sides advertised it gains it only by negotiating again
+// (§16.2).
+const CapAssetMetadata1 = PeerCapability(federation.ProfileAssetMetadata1)
 
 // CapShareLifecycle1 is the share-lifecycle-1 profile token
 // (docs/spec/federation/v1.md §16.6; #1571): aa:Share, aa:Unshare and
@@ -189,9 +203,12 @@ var KnownCapabilities = CapabilitySet{
 	CapShareLifecycle1,
 	CapConversation1,
 	// #1574: the peer-wide archive profiles, advertised together (§17.9,
-	// ADR 0109). derived-transfer-1 and asset-metadata-1 stay out.
+	// ADR 0109). derived-transfer-1 stays out.
 	CapArchival1,
 	CapOriginalTransfer1,
+	// #1577: the four-claim descriptive snapshot, in effect only with
+	// archival-1 and original-transfer-1 (§18.1).
+	CapAssetMetadata1,
 }
 
 // purposeOf maps a known Capability to a short human-readable
@@ -224,6 +241,8 @@ func purposeOf(c PeerCapability) string {
 		return "archival-1 members on peer-wide, unsealed asset-state announcements, validated and applied with original-transfer-1 also negotiated (§17.9, #1574)"
 	case CapOriginalTransfer1:
 		return "signed original-file fetch under a grant carrying aa:originalTransfer, decided per request by the origin (§7.5.7, §8.5, #1573)"
+	case CapAssetMetadata1:
+		return "the four-claim aa:metadata snapshot on an asset Update, sent and applied only with archival-1 and original-transfer-1 also negotiated (§18, #1577)"
 	default:
 		return ""
 	}

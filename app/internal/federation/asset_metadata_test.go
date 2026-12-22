@@ -867,14 +867,24 @@ func TestAssetMetadata_WholeEnvelopeDuplicateKeepsItsLegacyReason(t *testing.T) 
 	}
 }
 
-func TestAssetMetadata_NotAdvertisedAndNeverSent(t *testing.T) {
-	// asset-metadata-1 stays out of the normal set; archival-1 and
-	// original-transfer-1, which it needs, are advertised since #1574
-	// (peer.TestCapArchival1_Advertised), so it is the metadata profile
-	// alone that keeps the member from being sent.
-	for _, c := range peer.KnownCapabilities {
-		if string(c) == federation.ProfileAssetMetadata1 {
-			t.Errorf("KnownCapabilities advertises %s", c)
+func TestAssetMetadata_AdvertisedWithItsPrerequisites_FlagsOnlyStillSendsNone(t *testing.T) {
+	// The private candidate advertises asset-metadata-1 (#1577) once, with
+	// both profiles it needs (§18.1), archival-1 and original-transfer-1,
+	// once each (#1574): a pairing of two candidate builds negotiates all
+	// three. Advertising it changes no activity: a flags-only asset Update,
+	// even with every profile in effect, still assembles no aa:metadata.
+	for _, tok := range []string{federation.ProfileAssetMetadata1, federation.ProfileArchival1, federation.ProfileOriginalTransfer1} {
+		n := 0
+		for _, c := range peer.KnownCapabilities {
+			if string(c) == tok {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("KnownCapabilities holds %s %d times, want once: %v", tok, n, peer.KnownCapabilities)
+		}
+		if !peer.Intersect(peer.KnownCapabilities, peer.KnownCapabilities).Has(peer.PeerCapability(tok)) {
+			t.Errorf("two candidate builds do not negotiate %s", tok)
 		}
 	}
 	all := func(string) bool { return true }

@@ -35,7 +35,6 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/identity"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
@@ -77,12 +76,9 @@ func (g *assetInboxGate) body(env *federation.Envelope) []byte {
 }
 
 func TestTwoStack_MetadataInbox(t *testing.T) {
-	// TEST-ONLY ADVERTISEMENT of asset-metadata-1, before newCASGate pairs
-	// the instances; archival-1 and original-transfer-1 are in the normal
-	// set (#1574).
-	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
-	peer.KnownCapabilities = append(peer.KnownCapabilities, peer.PeerCapability(federation.ProfileAssetMetadata1))
-	t.Cleanup(func() { peer.KnownCapabilities = prev })
+	// Normal negotiation: asset-metadata-1 (#1577), archival-1 and
+	// original-transfer-1 (#1574) are all in the normal set, and newCASGate
+	// pairs the instances with nothing appended for the test.
 	cg := newCASGate(t)
 	for _, side := range []struct{ in, other *instance }{{cg.a, cg.b}, {cg.b, cg.a}} {
 		if !slices.Contains(cg.capabilities(side.in, side.other), federation.ProfileAssetMetadata1) {

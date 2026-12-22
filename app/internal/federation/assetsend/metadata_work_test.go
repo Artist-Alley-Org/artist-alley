@@ -101,12 +101,14 @@ func (f *fx) enqueue(a asset) uuid.UUID {
 }
 
 // updatesTo are the asset's metadata Updates, oldest first, as (peer of
-// their share, activity id, published).
+// their share, activity id, published, the captured title and
+// description; a nil description is a null claim).
 type sentUpdate struct {
-	peer      uuid.UUID
-	id        uuid.UUID
-	published time.Time
-	title     string
+	peer        uuid.UUID
+	id          uuid.UUID
+	published   time.Time
+	title       string
+	description *string
 }
 
 func (f *fx) metadataUpdates(a asset) []sentUpdate {
@@ -133,6 +135,7 @@ func (f *fx) metadataUpdates(a asset) []sentUpdate {
 		if c.Snapshot.Title != nil {
 			u.title = *c.Snapshot.Title
 		}
+		u.description = c.Snapshot.Description
 		out = append(out, u)
 	}
 	return out
@@ -458,6 +461,160 @@ func TestMetadataWork_ALaterChangeStartsFromTheFirstPeer(t *testing.T) {
 		} else if err != nil || !bytes.Contains(metadata, []byte(`"title":null`)) {
 			t.Fatalf("the later Update: %s %v", metadata, err)
 		}
+	}
+}
+
+// A source change committed while a processor holds the asset is not lost
+// or doubled. A committed edit of the description queues the first
+// obligation through its 00100 trigger, and the first processor holds the
+// asset row (peers) for it; a committed clear of the description, whose
+// trigger queues the second obligation, waits on that row, and a second
+// processor finds nothing to spend. Released, the edit's page records the
+// description it read; the clear then commits, and draining sends each
+// peer exactly one later Update, with its own id and time, that clears
+// the claim.
+func TestMetadataWork_AConcurrentClearIsSentOnceAfterTheEdit(t *testing.T) {
+	f := newFx(t)
+	f.withMetadataProfile(t)
+	f.clearWork(t)
+	a, _ := f.eligible("Title", "First description", "", "")
+	peers := f.sharedWith(a, 1) // 2 peers
+	f.dropFixtureWork()
+	f.exec(`UPDATE assets SET description = 'Edited description' WHERE id = $1`, a.id)
+	if l := f.ledger(); len(l) != 1 || l[0].kind != "asset" || l[0].asset == nil || *l[0].asset != a.id || l[0].peerCursor != nil {
+		t.Fatalf("the edit queued %+v", l)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// The clear runs on its own connection, so its wait is observable.
+	// Its release is deferred before the goroutines' drain below, so on
+	// any return both goroutines are let go and joined before the
+	// connection goes back to the pool.
+	conn, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	var pid int32
+	if err := conn.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	inside, release := make(chan struct{}), make(chan struct{})
+	var once, releaseOnce sync.Once
+	letGo := func() { releaseOnce.Do(func() { close(release) }) }
+	done, cleared := make(chan error, 1), make(chan error, 1)
+	var wg sync.WaitGroup
+	// Runs before cancel: the held processor is let go, then both
+	// goroutines are awaited.
+	defer func() {
+		letGo()
+		wg.Wait()
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := f.processor(func(context.Context, int64) string {
+			once.Do(func() {
+				close(inside)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			})
+			return "owner"
+		}).RunOnce(ctx, 2)
+		done <- err
+	}()
+	select {
+	case <-inside:
+	case err := <-done:
+		t.Fatalf("the first processor finished before holding the asset: %v", err)
+	case <-ctx.Done():
+		t.Fatal("the first processor never reached its first peer")
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := conn.Exec(ctx, `UPDATE assets SET description = '' WHERE id = $1`, a.id)
+		cleared <- err
+	}()
+	for {
+		var waiting string
+		if err := f.pool.QueryRow(ctx, `SELECT coalesce(wait_event_type, '') FROM pg_stat_activity WHERE pid = $1`, pid).Scan(&waiting); err != nil {
+			t.Fatalf("the clear's backend: %v", err)
+		}
+		if waiting == "Lock" {
+			break
+		}
+		select {
+		case err := <-cleared:
+			t.Fatalf("the clear committed while the first processor held the asset: %v", err)
+		case <-ctx.Done():
+			t.Fatal("the clear never waited on the asset row")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	worked, err := f.processor(nil).RunOnce(ctx, 2)
+	if err != nil || worked {
+		letGo()
+		t.Fatalf("the second processor: worked %v, %v", worked, err)
+	}
+	if l := f.ledger(); len(l) != 1 {
+		t.Fatalf("the clear queued work before it committed: %+v", l)
+	}
+	letGo()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the first processor never finished after its release")
+	}
+	select {
+	case err := <-cleared:
+		if err != nil {
+			t.Fatalf("the clear: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the clear never committed")
+	}
+	if l := f.ledger(); len(l) != 2 || l[1].kind != "asset" || l[1].asset == nil || *l[1].asset != a.id || l[1].peerCursor != nil {
+		t.Fatalf("ledger after the clear %+v", l)
+	}
+	for f.runWork(2) {
+	}
+
+	all := f.metadataUpdates(a)
+	if len(all) != 4 {
+		t.Fatalf("%d Updates, want 2 for the edit and 2 for the clear", len(all))
+	}
+	ids := map[uuid.UUID]bool{}
+	perPeer := map[uuid.UUID][]sentUpdate{}
+	for _, u := range all {
+		if ids[u.id] {
+			t.Fatalf("activity %s recorded twice", u.id)
+		}
+		ids[u.id] = true
+		perPeer[u.peer] = append(perPeer[u.peer], u)
+	}
+	for _, p := range peers {
+		us := perPeer[p]
+		if len(us) != 2 {
+			t.Fatalf("peer %s: %d Updates, want 2: %+v", p, len(us), us)
+		}
+		edit, later := us[0], us[1]
+		if edit.title != "Title" || edit.description == nil || *edit.description != "Edited description" {
+			t.Fatalf("peer %s: the edit's Update %+v", p, edit)
+		}
+		if later.id == edit.id || !later.published.After(edit.published) || later.title != "Title" || later.description != nil {
+			t.Fatalf("peer %s: the clear's Update %+v after %+v", p, later, edit)
+		}
+	}
+	if l := f.ledger(); len(l) != 0 {
+		t.Fatalf("ledger after draining %+v", l)
 	}
 }
 

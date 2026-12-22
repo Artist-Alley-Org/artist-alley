@@ -388,29 +388,31 @@ func TestTwoStack_RenegotiatePeer(t *testing.T) {
 	}
 }
 
-// TestTwoStack_RenegotiatePeer_ArchivalProfiles (#1574, spec v1 §16.2,
-// ADR 0109): the normal set of this private candidate adds archival-1 and
-// original-transfer-1. A pairing made while both instances advertised the
-// set before them holds neither. That earlier set is the harness's
-// controlled old negotiated set (this process's KnownCapabilities without
-// the two tokens), not the published v0.11.1 binary, whose image
-// rehearsal is #1582. Both instances then advertise the two, and the
-// pairing still gains neither by itself, even while a new grant flows. An
-// operator negotiates again (Admin, Federation, Peers, "Negotiate again":
-// B's POST /admin/federation/peers/{id}/renegotiate), and both sides then
-// hold each token exactly once and no optional asset profile, on the same
+// TestTwoStack_RenegotiatePeer_ArchivalProfiles (#1574, #1577, spec v1
+// §16.2, ADR 0109): the normal set of this private candidate adds
+// archival-1, original-transfer-1 and asset-metadata-1. A pairing made
+// while both instances advertised the set before them holds none of the
+// three. That earlier set is the harness's controlled old negotiated set
+// (this process's KnownCapabilities without the three tokens), not the
+// published v0.11.1 binary, whose image rehearsal is #1582. Both instances
+// then advertise the three, and the pairing still gains none by itself,
+// even while a new grant flows. An operator negotiates again (Admin,
+// Federation, Peers, "Negotiate again": B's POST
+// /admin/federation/peers/{id}/renegotiate), and both sides then hold each
+// of the three exactly once and never derived-transfer-1, on the same
 // rows (id, key, status, enablement), with every grant and dependent row
 // kept.
 func TestTwoStack_RenegotiatePeer_ArchivalProfiles(t *testing.T) {
 	prod := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
 	var older peer.CapabilitySet
+	opted := []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1, peer.CapAssetMetadata1}
 	for _, c := range prod {
-		if c != peer.CapArchival1 && c != peer.CapOriginalTransfer1 {
+		if !slices.Contains(opted, c) {
 			older = append(older, c)
 		}
 	}
-	if len(older) != len(prod)-2 {
-		t.Fatalf("archival-1 and original-transfer-1 are not each in the normal set once: %v", prod)
+	if len(older) != len(prod)-len(opted) {
+		t.Fatalf("archival-1, original-transfer-1 and asset-metadata-1 are not each in the normal set once: %v", prod)
 	}
 	peer.KnownCapabilities = older
 	t.Cleanup(func() { peer.KnownCapabilities = prod })
@@ -468,15 +470,13 @@ func TestTwoStack_RenegotiatePeer_ArchivalProfiles(t *testing.T) {
 		if !slices.Equal(now.caps, full) || !now.negotiatedAt.After(s.before.negotiatedAt) {
 			t.Errorf("%s stored %v at %v, want %v", s.in.name, now.caps, now.negotiatedAt, full)
 		}
-		for _, tok := range []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1} {
+		for _, tok := range opted {
 			if n := countOf(now.caps, string(tok)); n != 1 {
 				t.Errorf("%s holds %s %d times: %v", s.in.name, tok, n, now.caps)
 			}
 		}
-		for _, tok := range []string{federation.ProfileAssetMetadata1, string(peer.CapDerivedTransfer1)} {
-			if countOf(now.caps, tok) != 0 {
-				t.Errorf("%s holds the optional %s: %v", s.in.name, tok, now.caps)
-			}
+		if countOf(now.caps, string(peer.CapDerivedTransfer1)) != 0 {
+			t.Errorf("%s holds the optional %s: %v", s.in.name, peer.CapDerivedTransfer1, now.caps)
 		}
 		if d := dependents(t, s.in, s.before.id, s.otherURL); !maps.Equal(d, deps[s.in.name]) {
 			t.Errorf("%s's dependent rows changed:\n before %v\n after  %v", s.in.name, deps[s.in.name], d)
