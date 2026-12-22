@@ -7,6 +7,8 @@ where applicable, otherwise note "no-spec-impact."
 
 ## [Unreleased]
 
+## [v0.12.0] - Sharing between studios
+
 ### Added
 
 - **Paired instances can keep each other's shared work (#1574, #72, #1571, #1583).** v0.12.0

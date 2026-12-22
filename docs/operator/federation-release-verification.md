@@ -28,8 +28,8 @@ in [Upgrading federation peers](federation-upgrade.md).
    servers, each on its own database (`AA_DB_NAME_A`, `AA_DB_NAME_B`,
    created and migrated by the script) and storage root, over TLS,
    paired through the real handshake and driven through the real APIs.
-   CI's required check "Integration tests (full compose stack)" runs the
-   same script.
+   The hosted CI check "Integration tests (full compose stack)" runs
+   the same script.
    - A twostack test skips when `AA_DB_PASSWORD` is unset. A skip is not
      a pass: the script sets it, and the run must report the package as
      passed.
