@@ -178,18 +178,21 @@ func (r *SigningKeyResolver) resolve(ctx context.Context, peer inbox.PeerInfo, a
 //   - the document repeats no member name anywhere, so no last-wins decode
 //     can pick between two lists, and the member parses
 //     (federation.ParseEncryptionPublicKeys); an absent member is no list;
-//   - the history switch reads the JSON value true;
-//   - one list token is allocated;
 //   - the caller's context is still live when the list is returned.
 //
-// A failed switch read, a failed allocation or a cancelled context only
-// drops the list. The context is checked before the switch read (no
-// optional database work starts for a cancelled request), after it (a
-// cancellation already seen allocates no token) and once more before a
-// validated list is returned, so a cancellation that lands while the token
-// query completes still drops the list; that token stays an unused value
-// of the sequence. Nothing here re-pins, refetches, rotates or writes the
-// ledger; the list is applied later, by the caller, after stage 10b.
+// The list carries a token, and may then be recorded in the ledger, only
+// when the history switch reads the JSON value true and one token is
+// allocated. Otherwise (the switch off, which is the default, or a failed
+// switch read or allocation) it is returned with token 0: it is never
+// recorded, and serves only first-contact key adoption (ADR 0105 O4,
+// key_document_adoption.go). A cancelled context drops the list. The
+// context is checked before the switch read (no optional database work
+// starts for a cancelled request), after it (a cancellation already seen
+// allocates no token) and once more before a validated list is returned,
+// so a cancellation that lands while the token query completes still drops
+// the list; that token stays an unused value of the sequence. Nothing here
+// re-pins, refetches, rotates, adopts or writes the ledger; the list is
+// applied later, by the caller, after stage 10b.
 func (r *SigningKeyResolver) SigningKeyWithList(ctx context.Context, peer inbox.PeerInfo, actorURI string) (inbox.VerifiedActorKey, *inbox.PendingKeyList, error) {
 	var doc *fetchedDocument
 	key, err := r.resolve(ctx, peer, actorURI, func(d fetchedDocument) { doc = &d })
@@ -224,12 +227,16 @@ func (r *SigningKeyResolver) captureList(ctx context.Context, peer inbox.PeerInf
 	if ctx.Err() != nil {
 		return nil
 	}
-	sw, err := r.q.GetKeyHistorySwitch(ctx, KeyHistorySwitchKey)
-	if err != nil || !historyEnabled(sw) || ctx.Err() != nil {
-		return nil
+	var token int64
+	if sw, err := r.q.GetKeyHistorySwitch(ctx, KeyHistorySwitchKey); err == nil && historyEnabled(sw) {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if t, err := r.q.AllocateKeyListToken(ctx); err == nil {
+			token = t
+		}
 	}
-	token, err := r.q.AllocateKeyListToken(ctx)
-	if err != nil {
+	if ctx.Err() != nil {
 		return nil
 	}
 	p := &inbox.PendingKeyList{
@@ -246,7 +253,7 @@ func (r *SigningKeyResolver) captureList(ctx context.Context, peer inbox.PeerInf
 	for i, e := range entries {
 		p.Entries[i] = federation.EncryptionPublicKeyEntry{PublicKey: bytes.Clone(e.PublicKey), Version: e.Version}
 	}
-	if !validKeyListApplication(KeyListApplication{ActorURI: p.ActorURI, Capture: p.Capture, Token: p.Token, Entries: p.Entries}) {
+	if !validKeyListCapture(KeyListApplication{ActorURI: p.ActorURI, Capture: p.Capture, Token: p.Token, Entries: p.Entries}) {
 		return nil
 	}
 	if ctx.Err() != nil {

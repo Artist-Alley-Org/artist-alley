@@ -171,6 +171,10 @@ type Handler struct {
 	// SetKeyListApplier; nil keeps stage 10b signing-only.
 	keyLists        KeyListApplier
 	keyListConflict KeyListConflictAudit
+	// keyAdopt adopts a first-contact document's current encryption key
+	// for an actor that has none (ADR 0105 O4, v0.12.0). Set with
+	// SetKeyAdopter; nil adopts nothing.
+	keyAdopt KeyAdopter
 	// sealed opens a sealed conversation-1 post record at receipt
 	// (#1608, sealed_post_receipt.go). Set with SetSealedPostOpener; nil
 	// stores every sealed envelope as before, for dispatch to open.

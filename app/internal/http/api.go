@@ -1681,9 +1681,14 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.inboxHandler.SetActorKeyResolver(actorKeys)
 	// #1581 (ADR 0105 milestone 4, S4): a first-contact key list the
 	// resolver captures for an inbox request is applied by the remote list
-	// writer right after stage 10b. Inert while the history switch is off
-	// (no list is captured). CAS keeps calling SigningKey.
+	// writer right after stage 10b. The ledger stays inert while the
+	// history switch is off (such a list has no token and is never
+	// recorded). CAS keeps calling SigningKey.
 	s.inboxHandler.SetKeyListApplier(inboxKeyListApplierFor(remoteHandler), inboxKeyListConflictAuditFor(auditRec))
+	// ADR 0105 O4 (v0.12.0): the same list then gives an actor with no
+	// current encryption key the document's current key, so two freshly
+	// paired instances can seal to each other (key_document_adoption.go).
+	s.inboxHandler.SetKeyAdopter(inboxKeyAdopterFor(remoteHandler, auditRec))
 	// #72 origin: serves originals only under the #1573 decision, with
 	// the same peer lookup and actor-key pinning as the inbox.
 	s.casHandler = cas.NewHandler(cas.Deps{
@@ -2748,6 +2753,23 @@ func inboxKeyListApplierFor(h *remote.Handler) inbox.KeyListApplier {
 			CommitErrorClass: res.CommitErrorClass,
 			ConflictVersion:  res.ConflictVersion,
 		}, err
+	}
+}
+
+// inboxKeyAdopterFor adapts the remote first-contact key adoption (ADR
+// 0105 O4) to the inbox, so inbox does not import remote. An adopted key
+// is audited as the inline path audits a first advertisement
+// (federation.remote_actor.key_updated, previous version 0).
+func inboxKeyAdopterFor(h *remote.Handler, rec *audit.Recorder) inbox.KeyAdopter {
+	return func(ctx context.Context, p inbox.PendingKeyList) (bool, error) {
+		if len(p.Entries) == 0 {
+			return false, nil
+		}
+		adopted, err := h.AdoptDocumentKey(ctx, p.ActorURI, p.Capture, p.Entries[0])
+		if adopted && rec != nil {
+			rec.FederationRemoteActorKeyUpdated(ctx, p.ActorURI, p.Capture.PeerID.String(), 0, p.Entries[0].Version)
+		}
+		return adopted, err
 	}
 }
 

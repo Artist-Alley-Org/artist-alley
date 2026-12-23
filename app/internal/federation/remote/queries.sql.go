@@ -11,6 +11,50 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const adoptRemoteActorEncryptionKey = `-- name: AdoptRemoteActorEncryptionKey :execrows
+UPDATE federation_remote_actors
+   SET encryption_public_key            = $1,
+       encryption_public_key_version    = $2,
+       encryption_public_key_updated_at = NOW()
+ WHERE actor_uri = $3
+   AND encryption_public_key IS NULL
+   AND peer_id = $4
+   AND key_lifetime = $5
+   AND signing_public_key = $6
+`
+
+type AdoptRemoteActorEncryptionKeyParams struct {
+	EncryptionPublicKey        []byte
+	EncryptionPublicKeyVersion *int32
+	ActorUri                   string
+	PeerID                     pgtype.UUID
+	KeyLifetime                int64
+	SigningPublicKey           []byte
+}
+
+// First-contact key adoption (ADR 0105 O4 for v0.12.0, bootstrap only):
+// gives an actor with NO current encryption key the current key of the
+// actor document fetched at its first contact, and only while the row
+// still holds the pin, lifetime and peer that document was captured
+// under. One statement: a concurrent SetEncryptionKey holding the row
+// lock is waited for and the WHERE is re-evaluated against its result,
+// so an existing current key is never replaced, advanced or rolled back.
+// 0 rows: the actor has a key already, or the binding moved.
+func (q *Queries) AdoptRemoteActorEncryptionKey(ctx context.Context, arg AdoptRemoteActorEncryptionKeyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, adoptRemoteActorEncryptionKey,
+		arg.EncryptionPublicKey,
+		arg.EncryptionPublicKeyVersion,
+		arg.ActorUri,
+		arg.PeerID,
+		arg.KeyLifetime,
+		arg.SigningPublicKey,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const allocateKeyListToken = `-- name: AllocateKeyListToken :one
 
 SELECT nextval('public.federation_remote_encryption_key_list_token_seq'::regclass)::bigint AS token

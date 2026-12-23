@@ -15,16 +15,8 @@ services:
       - "${NGINX_HTTP_PORT:-8080}:80"
     volumes:
       - ./infra/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
-    networks:
-      default:
-        aliases:
-          # Inside the docker bridge network, dialing
-          # http://studio-a.local resolves to dev's nginx — used
-          # by the dogfood profile so studio-b (when running) can
-          # federate with dev under a canonical hostname. The
-          # host browser still uses localhost:8080 / :5173; this
-          # alias is container-internal only.
-          - studio-a.local
+    # studio-a's federation origin is nginx-a (dogfood profile), not this
+    # plain-http front: the v0.12.0 handshake accepts only https peers.
     depends_on:
       - app
     restart: unless-stopped
@@ -337,6 +329,26 @@ services:
       timeout: 3s
       retries: 24
       start_period: 5s
+    restart: unless-stopped
+
+  # studio-a's https canonical origin for the dogfood pair (#1592): the
+  # handshake accepts only https peer origins, so studio-a federates as
+  # https://studio-a.local:8443 through this proxy onto the same `app`.
+  # No published port: app-b dials it over Docker DNS, and the runner and
+  # the browser keep the plain-http `nginx` / `app` fronts.
+  nginx-a:
+    image: nginx:1.27-alpine
+    profiles: ["dogfood"]
+    volumes:
+      - ./infra/docker/dogfood/nginx/studio-a.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./infra/docker/dogfood/certs:/etc/nginx/certs:ro
+    networks:
+      default:
+        aliases:
+          # Container-internal DNS for studio-a's federation origin.
+          - studio-a.local
+    depends_on:
+      - app
     restart: unless-stopped
 
   nginx-b:

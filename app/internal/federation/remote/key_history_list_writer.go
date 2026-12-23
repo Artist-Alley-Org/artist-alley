@@ -145,8 +145,16 @@ type KeyListResult struct {
 // validKeyListApplication checks the shape the parser and the capture
 // promise, so a caller's mistake never reaches the ledger.
 func validKeyListApplication(l KeyListApplication) bool {
+	return l.Token >= 1 && validKeyListCapture(l)
+}
+
+// validKeyListCapture is validKeyListApplication without the token: the
+// shape every captured list has, whether or not it may be recorded (a
+// list captured with the history switch off has token 0 and serves only
+// first-contact key adoption, key_document_adoption.go).
+func validKeyListCapture(l KeyListApplication) bool {
 	c := l.Capture
-	if l.ActorURI == "" || l.Token < 1 || len(c.SigningKey) != ed25519.PublicKeySize || c.Lifetime < 1 || c.ReceivedAt.IsZero() {
+	if l.ActorURI == "" || l.Token < 0 || len(c.SigningKey) != ed25519.PublicKeySize || c.Lifetime < 1 || c.ReceivedAt.IsZero() {
 		return false
 	}
 	if len(l.Entries) == 0 || len(l.Entries) > federation.MaxEncryptionPublicKeys {
