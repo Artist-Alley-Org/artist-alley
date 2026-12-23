@@ -36,10 +36,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/pixeldims"
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	storagefs "github.com/mscrnt/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/pixeldims"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	storagefs "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
 )
 
 // verifyFieldTypes is the typed coverage the acceptance requires: text,
@@ -441,8 +441,16 @@ func TestVerify_ExtraImportRowFails(t *testing.T) {
 func TestVerify_ComputedRowsAreInformationalNotFailures(t *testing.T) {
 	f := newVerifyFixture(t)
 	ctx := context.Background()
-	if err := pixeldims.Record(ctx, f.pool, uuid.UUID(f.assetID(1).Bytes), 640, 480); err != nil {
-		t.Fatalf("pixeldims.Record: %v", err)
+	// The rows pixeldims.Record writes, planted directly: the seeder's
+	// assets carry no bytes (file_hash NULL), and Record writes only for
+	// the bytes an asset shows (#1596). Same codes, same provenance.
+	if _, err := f.pool.Exec(ctx, `
+		INSERT INTO asset_field_value (asset_id, field_id, value_num, set_by)
+		SELECT $1, fd.id, v.num, $4
+		  FROM (VALUES ($2::TEXT, 640::DOUBLE PRECISION), ($3::TEXT, 480::DOUBLE PRECISION)) AS v(code, num)
+		  JOIN field_definition fd ON fd.code = v.code`,
+		f.assetID(1), pixeldims.Width, pixeldims.Height, pixeldims.SetBy); err != nil {
+		t.Fatalf("plant computed dimensions: %v", err)
 	}
 	// A computed row on one of the fixture's own fields, absent from
 	// the second asset's profile entry, for the general rule.
@@ -638,13 +646,11 @@ func TestVerify_CollapsedAssetIsDiagnosedAndStillFails(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		c := context.Background()
-		_, _ = f.pool.Exec(c, `UPDATE assets SET file_hash = NULL WHERE file_hash = $1`, up.Hash)
+		_, _ = f.pool.Exec(c, `DELETE FROM assets WHERE file_hash = $1`, up.Hash) // releases its version pins (#1596)
 		_, _ = f.pool.Exec(c, `DELETE FROM storage_pins WHERE object_hash = $1`, up.Hash)
 		_, _ = f.pool.Exec(c, `DELETE FROM storage_objects WHERE hash = $1`, up.Hash)
 	})
-	if _, err := f.pool.Exec(ctx, `UPDATE assets SET file_hash = $1 WHERE id = $2`, up.Hash, parseUUID(sibling.ID)); err != nil {
-		t.Fatal(err)
-	}
+	attachBytes(t, f.pool, sibling.ID, up.Hash)
 	// The collapsed entry: same owner, same bytes, no row.
 	collapsed := manifestAsset{
 		ID: uuid.New().String(), AssetType: "image", Title: "collapsed",
@@ -857,5 +863,22 @@ func TestTypedMismatch_ComparesOnlyTheTypedColumn(t *testing.T) {
 	if d := typedMismatch("multi_select", SeedInsertAssetFieldValueParams{ValueOptions: opts},
 		verifyValueRow{options: []string{"b", "a"}}); d == "" {
 		t.Error("reordered options not reported: the seeder writes the manifest's order")
+	}
+}
+
+// attachBytes gives an asset that has none its first bytes the way the
+// schema allows since #1596: a version 1 whose original they are, then
+// the asset moves to it. A direct UPDATE of file_hash is refused.
+func attachBytes(t *testing.T, pool *pgxpool.Pool, assetID, hash string) {
+	t.Helper()
+	ctx := context.Background()
+	v := uuid.New()
+	if _, err := pool.Exec(ctx, `SELECT asset_version_create($1, $2, 1, NULL, 'ingest', $3, 'png', NULL, NULL, NULL)`,
+		parseUUID(assetID), v, hash); err != nil {
+		t.Fatalf("attach bytes: version: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE assets SET file_hash = $1, current_version_id = $2 WHERE id = $3`,
+		hash, v, parseUUID(assetID)); err != nil {
+		t.Fatalf("attach bytes: %v", err)
 	}
 }

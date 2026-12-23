@@ -10,10 +10,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/auth/totp"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth/totp"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // seedNativePasswordUser creates a user with a bcrypt-hashed

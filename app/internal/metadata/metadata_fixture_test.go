@@ -54,10 +54,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // capVocabExtend is the SHIPPED vocabulary-extension capability

@@ -15,6 +15,7 @@ supersedes: []
 related: 
   - "0016"
   - "0018"
+  - "0107"
 tags:
   - monetization
   - ai
@@ -24,6 +25,15 @@ tags:
 excerpt: >-
   ADR 0016 establishes the legal license direction (AGPL + commercial dual-license). This ADR specifies the runtime monetization model: the tier shape, the .lic file format, the enforcement architecture, and what we explicitly are not doing.
 ---
+
+> **Status note (2026-12-06):** Licensing stays offline: there is still no
+> phone-home or revocation check, and a default install still sends no
+> automatic update or usage request to any service the project operates.
+> [ADR 0107](/adr/0107-opt-in-update-check-and-install-count/) (proposed)
+> records the only exceptions for automatic update and usage traffic. They are
+> two separate admin choices, each off by default and each held off by its own
+> environment lock: an update check that sends only the release version
+> (#1518), and a planned install count (#1519).
 
 > **Status note (2026-10-07):** As of v0.11.0 the tiers below are the planned
 > design, and none is offered: no Pro or Enterprise license is sold, and there

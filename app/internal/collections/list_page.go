@@ -11,8 +11,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/featured"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/featured"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // ListCollectionsPageGated is the collection browse query with the

@@ -23,11 +23,11 @@ import (
 	"golang.org/x/image/font/sfnt"
 	"golang.org/x/image/math/fixed"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // FontResult — what the worker writes back to jobs.result.
@@ -117,11 +117,11 @@ func (h *FontHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMess
 		return nil, &jobs.TerminalError{Err: fmt.Errorf("preview.font: extension %q is not a supported font format", p.FileExtension)}
 	}
 
-	h.markProcessing(ctx, p.AssetID)
+	h.markProcessing(ctx, job, p)
 
 	data, err := h.loadSource(ctx, p.FileHash)
 	if err != nil {
-		h.markFailed(ctx, p.AssetID, err.Error())
+		h.markFailed(ctx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 
@@ -156,12 +156,12 @@ func (h *FontHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMess
 		result.Variants = append(result.Variants, "raster")
 	}
 
-	if err := h.persistMetadata(ctx, p.AssetID, meta); err != nil {
+	if err := h.persistMetadata(ctx, p.AssetID, p.FileHash, meta); err != nil {
 		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.persist_meta_failed",
 			slog.String("err", err.Error()))
 	}
 
-	h.markReady(ctx, p.AssetID)
+	h.markReady(ctx, job, p)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -310,40 +310,26 @@ func (h *FontHandler) fanCardToLadder(ctx context.Context, assetID uuid.UUID, ha
 	})
 }
 
-func (h *FontHandler) persistMetadata(ctx context.Context, id uuid.UUID, meta FontMetadata) error {
-	payload, err := json.Marshal(map[string]any{"font": meta})
+func (h *FontHandler) persistMetadata(ctx context.Context, id uuid.UUID, hash string, meta FontMetadata) error {
+	payload, err := json.Marshal(map[string]any{assets.MetadataNamespaceFont: meta})
 	if err != nil {
 		return err
 	}
 	return assets.New(h.Pool).MergeAssetMetadata(ctx, assets.MergeAssetMetadataParams{
 		ID:       pgtype.UUID{Bytes: id, Valid: true},
 		Metadata: payload,
+		FileHash: hash,
 	})
 }
 
-func (h *FontHandler) markProcessing(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *FontHandler) markProcessing(ctx context.Context, job *jobs.Claim, p FontPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "font", job, p, stateProcessing, "")
 }
-func (h *FontHandler) markReady(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *FontHandler) markReady(ctx context.Context, job *jobs.Claim, p FontPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "font", job, p, stateReady, "")
 }
-func (h *FontHandler) markFailed(ctx context.Context, id uuid.UUID, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.font.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *FontHandler) markFailed(ctx context.Context, job *jobs.Claim, p FontPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "font", job, p, stateFailed, msg)
 }
 
 func isFontExt(ext string) bool {

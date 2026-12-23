@@ -177,6 +177,25 @@ BEGIN
         )::TEXT
     );
 
+    -- #196: the asset's IIIF manifests (canvas size, navPlace, metadata
+    -- pairs) are built from these rows. Drop both cached variants.
+    PERFORM pg_notify(
+        'cache_invalidate',
+        json_build_object(
+            'domain', 'iiif.presentation',
+            'key',    'asset::' || target_asset::TEXT || '::anon',
+            'op',     'upsert'
+        )::TEXT
+    );
+    PERFORM pg_notify(
+        'cache_invalidate',
+        json_build_object(
+            'domain', 'iiif.presentation',
+            'key',    'asset::' || target_asset::TEXT || '::auth',
+            'op',     'upsert'
+        )::TEXT
+    );
+
     IF (TG_OP = 'DELETE') THEN RETURN OLD; ELSE RETURN NEW; END IF;
 END;
 $$;
@@ -281,6 +300,83 @@ $_$;
 --
 
 COMMENT ON FUNCTION public.asset_mirror_write(p_asset uuid, p_column text, p_value text) IS 'Writes the column a mirrored field declares, returning the persisted value and the row''s new updated_at. Returns no row when the asset is absent or soft-deleted, which the caller reports as 404.';
+
+
+--
+-- Name: asset_preservation_events_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_preservation_events_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        -- A run snapshot is taken from a run that exists (the FK checks
+        -- sweep_run_ref), never asserted on its own.
+        IF NEW.sweep_run_id IS DISTINCT FROM NEW.sweep_run_ref THEN
+            RAISE EXCEPTION 'asset_preservation_events: sweep_run_id must name an existing run (#1598)'
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        -- The one allowed change: the run row is gone and its ON DELETE
+        -- SET NULL clears the live reference. Everything else, the
+        -- snapshot included, stays as recorded.
+        IF OLD.sweep_run_ref IS NOT NULL AND NEW.sweep_run_ref IS NULL
+           AND (to_jsonb(NEW) - 'sweep_run_ref') = (to_jsonb(OLD) - 'sweep_run_ref')
+           AND NOT EXISTS (SELECT 1 FROM public.storage_sweep_runs WHERE id = OLD.sweep_run_ref) THEN
+            RETURN NEW;
+        END IF;
+        RAISE EXCEPTION 'asset_preservation_events is append-only (#1598)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    -- A DELETE is allowed only as its asset goes (the cascade runs after
+    -- the asset row is gone).
+    IF EXISTS (SELECT 1 FROM public.assets WHERE id = OLD.asset_id) THEN
+        RAISE EXCEPTION 'asset_preservation_events is append-only (#1598)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+
+--
+-- Name: asset_preservation_events_format_identification_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_preservation_events_format_identification_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- A row without its identification or PUID is left to
+    -- asset_preservation_events_kind_check, which refuses it as the check
+    -- violation every malformed event is.
+    IF NEW.event_type <> 'format-identification' OR NEW.format_identification_id IS NULL OR NEW.puid IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.storage_format_identifications fi
+                    WHERE fi.id = NEW.format_identification_id AND fi.outcome = 'identified'
+                      AND fi.object_hash = NEW.object_hash AND fi.puid = NEW.puid
+                      AND fi.observed_size_bytes = NEW.observed_size_bytes
+                      AND fi.observed_generation = NEW.observed_generation
+                      AND fi.observed_at = NEW.occurred_at
+                      AND fi.tool = NEW.agent_name AND fi.tool_version IS NOT DISTINCT FROM NEW.agent_version) THEN
+        RAISE EXCEPTION 'asset_preservation_events: format-identification event does not match identification % (#1594)', NEW.format_identification_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.assets a
+                    WHERE a.id = NEW.asset_id AND a.origin_server_id IS NULL
+                      AND (a.file_hash = NEW.object_hash
+                           OR EXISTS (SELECT 1 FROM public.asset_versions v
+                                       WHERE v.asset_id = a.id AND v.original_hash = NEW.object_hash))) THEN
+        RAISE EXCEPTION 'asset_preservation_events: asset % has no local original % (#1594)', NEW.asset_id, NEW.object_hash
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
 
 
 --
@@ -521,6 +617,725 @@ COMMENT ON FUNCTION public.asset_view_kind(asset_type bigint, file_extension tex
 
 
 --
+-- Name: asset_version_pin(text, uuid, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_pin(p_hash text, p_version uuid, p_size bigint) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_size bigint;
+BEGIN
+    SELECT size_bytes INTO v_size FROM public.storage_objects WHERE hash = p_hash FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'asset version %: storage object % does not exist (#1596)', p_version, p_hash
+            USING ERRCODE = 'foreign_key_violation';
+    END IF;
+    IF p_size IS NOT NULL AND v_size <> p_size THEN
+        RAISE EXCEPTION 'asset version %: storage object % is % bytes, not % (#1596)', p_version, p_hash, v_size, p_size
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    UPDATE public.storage_objects SET gc_eligible_at = NULL WHERE hash = p_hash;
+    INSERT INTO public.storage_pins (object_hash, pin_subject_type, pin_subject_id)
+    VALUES (p_hash, 'asset_version', p_version::text)
+    ON CONFLICT (object_hash, pin_subject_type, pin_subject_id) DO NOTHING;
+END;
+$$;
+
+
+--
+-- Name: asset_version_create(uuid, uuid, bigint, uuid, text, text, text, text, text, bigint); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_create(p_asset uuid, p_version uuid, p_number bigint, p_predecessor uuid, p_origin text,
+                                            p_hash text, p_extension text, p_basename text, p_basename_source text,
+                                            p_by bigint) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_size bigint;
+    v_type text;
+BEGIN
+    SELECT size_bytes, content_type INTO v_size, v_type FROM public.storage_objects WHERE hash = p_hash FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'asset %: storage object % does not exist (#1596)', p_asset, p_hash
+            USING ERRCODE = 'foreign_key_violation';
+    END IF;
+    INSERT INTO public.asset_versions (id, asset_id, number, predecessor_id, origin, created_by_user_ref,
+                                       original_hash, original_size_bytes, original_media_type, original_extension,
+                                       original_basename, original_basename_source)
+    VALUES (p_version, p_asset, p_number, p_predecessor, p_origin, p_by,
+            p_hash, v_size, v_type, p_extension, p_basename, COALESCE(p_basename_source, 'unknown'));
+END;
+$$;
+
+
+--
+-- Name: asset_versions_insert_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_insert_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    prev record;
+BEGIN
+    IF NEW.sealed_xid IS NOT NULL OR NEW.sealed_at IS NOT NULL OR NEW.announced_at IS NOT NULL THEN
+        RAISE EXCEPTION 'asset version %: a version is created as a draft (#1596)', NEW.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.assets WHERE id = NEW.asset_id AND origin_server_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'asset %: remote assets are versioned by their origin, not here (#1596)', NEW.asset_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    -- Serialise chain growth per asset.
+    PERFORM 1 FROM public.assets WHERE id = NEW.asset_id FOR UPDATE;
+    IF NEW.number = 1 THEN
+        IF EXISTS (SELECT 1 FROM public.asset_versions WHERE asset_id = NEW.asset_id) THEN
+            RAISE EXCEPTION 'asset %: already has a version 1 (#1596)', NEW.asset_id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    SELECT number, original_hash INTO prev FROM public.asset_versions
+     WHERE id = NEW.predecessor_id AND asset_id = NEW.asset_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'asset version %: predecessor % is not a version of asset % (#1596)', NEW.id, NEW.predecessor_id, NEW.asset_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF prev.number <> NEW.number - 1
+       OR EXISTS (SELECT 1 FROM public.asset_versions WHERE asset_id = NEW.asset_id AND number > prev.number) THEN
+        RAISE EXCEPTION 'asset version %: number % must follow the asset''s latest version (#1596)', NEW.id, NEW.number
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.origin = 'rendition' AND NEW.original_hash <> prev.original_hash THEN
+        RAISE EXCEPTION 'asset version %: a rendition keeps its predecessor''s original (#1596)', NEW.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: asset_versions_after_insert(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_after_insert() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.asset_version_pin(NEW.original_hash, NEW.id, NEW.original_size_bytes);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: asset_version_require_pinned(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_require_pinned(p_version uuid) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_hash text;
+BEGIN
+    SELECT h.hash INTO v_hash
+      FROM public.asset_versions v
+      CROSS JOIN LATERAL (SELECT v.original_hash AS hash
+                          UNION
+                          SELECT f.object_hash FROM public.asset_version_files f WHERE f.version_id = v.id) h
+     WHERE v.id = p_version
+       AND NOT EXISTS (SELECT 1 FROM public.storage_pins p
+                        WHERE p.object_hash = h.hash AND p.pin_subject_type = 'asset_version'
+                          AND p.pin_subject_id = v.id::text)
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'asset version %: storage object % is not pinned to it (#1596)', p_version, v_hash
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+END;
+$$;
+
+
+--
+-- Name: asset_versions_update_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_update_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (to_jsonb(NEW) - 'sealed_xid' - 'sealed_at' - 'announced_at')
+       IS DISTINCT FROM (to_jsonb(OLD) - 'sealed_xid' - 'sealed_at' - 'announced_at') THEN
+        RAISE EXCEPTION 'asset version %: a version is immutable (#1596)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.sealed_xid IS DISTINCT FROM OLD.sealed_xid
+       AND (OLD.sealed_xid IS NOT NULL OR NEW.sealed_xid IS DISTINCT FROM pg_current_xact_id()) THEN
+        RAISE EXCEPTION 'asset version %: only the sealing transaction may claim it, once (#1596)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.sealed_at IS DISTINCT FROM OLD.sealed_at THEN
+        IF OLD.sealed_at IS NOT NULL OR NEW.sealed_at IS NULL OR NEW.sealed_xid IS DISTINCT FROM pg_current_xact_id() THEN
+            RAISE EXCEPTION 'asset version %: only the transaction that claimed it may seal it, once (#1596)', OLD.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM public.asset_version_files WHERE version_id = OLD.id AND role = 'original') THEN
+            RAISE EXCEPTION 'asset version %: a sealed file set includes its original (#1596)', OLD.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        -- Only the latest version is sealed (#1575), checked under the
+        -- asset row lock version creation takes (see the file header).
+        PERFORM 1 FROM public.assets WHERE id = OLD.asset_id FOR UPDATE;
+        IF EXISTS (SELECT 1 FROM public.asset_versions WHERE asset_id = OLD.asset_id AND number > OLD.number) THEN
+            RAISE EXCEPTION 'asset version %: a later version exists; only the latest version is sealed (#1575)', OLD.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+    END IF;
+    IF NEW.announced_at IS DISTINCT FROM OLD.announced_at AND (OLD.announced_at IS NOT NULL OR NEW.sealed_at IS NULL) THEN
+        RAISE EXCEPTION 'asset version %: only a sealed version is announced, once (#1596)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: asset_versions_delete_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_delete_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.assets WHERE id = OLD.asset_id) THEN
+        RAISE EXCEPTION 'asset version %: versions are removed only with their asset (#1596)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+
+--
+-- Name: asset_version_release_pins(text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_release_pins(p_version_ids text[]) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_grace interval := COALESCE(NULLIF(current_setting('aa.storage_gc_grace', true), '')::interval, interval '24 hours');
+    v_hashes text[];
+BEGIN
+    -- The order every pin writer uses: lock the object rows first (in
+    -- hash order, so concurrent releases cannot deadlock), then change
+    -- the pin rows, then decide GC in a separate statement. A transaction
+    -- pinning one of these objects holds its lock until it commits; the
+    -- final UPDATE then runs with a fresh snapshot and sees that pin. A
+    -- single UPDATE ... NOT EXISTS would re-check the row after waiting,
+    -- but with its old snapshot, and schedule a just-pinned object.
+    SELECT array_agg(DISTINCT object_hash ORDER BY object_hash) INTO v_hashes
+      FROM public.storage_pins
+     WHERE pin_subject_type = 'asset_version' AND pin_subject_id = ANY (p_version_ids);
+    IF v_hashes IS NULL THEN
+        RETURN;
+    END IF;
+    PERFORM 1 FROM public.storage_objects WHERE hash = ANY (v_hashes) ORDER BY hash FOR UPDATE;
+    DELETE FROM public.storage_pins
+     WHERE pin_subject_type = 'asset_version' AND pin_subject_id = ANY (p_version_ids);
+    UPDATE public.storage_objects o
+       SET gc_eligible_at = now() + v_grace
+     WHERE o.hash = ANY (v_hashes)
+       AND NOT EXISTS (SELECT 1 FROM public.storage_pins p WHERE p.object_hash = o.hash);
+END;
+$$;
+
+
+--
+-- Name: asset_versions_after_delete(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_after_delete() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.asset_version_release_pins(ARRAY[OLD.id::text]);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: asset_versions_after_truncate(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_after_truncate() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.asset_version_release_pins(ARRAY(
+        SELECT p.pin_subject_id FROM public.storage_pins p
+         WHERE p.pin_subject_type = 'asset_version'
+           AND NOT EXISTS (SELECT 1 FROM public.asset_versions v WHERE v.id::text = p.pin_subject_id)));
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: asset_versions_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_versions_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM public.storage_pins WHERE pin_subject_type = 'asset_version' AND pin_subject_id = OLD.id::text)
+           AND NOT EXISTS (SELECT 1 FROM public.asset_versions WHERE id = OLD.id) THEN
+            RAISE EXCEPTION 'asset version %: removed with its pins still in place (#1596)', OLD.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NULL;
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.asset_versions WHERE id = NEW.id AND sealed_xid IS NOT NULL AND sealed_at IS NULL) THEN
+        RAISE EXCEPTION 'asset version %: claimed for sealing but not sealed in the same transaction (#1596)', NEW.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    PERFORM public.asset_version_require_pinned(NEW.id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: asset_version_files_write_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_files_write_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v record;
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'asset version file: a file set is immutable (#1596)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        IF EXISTS (SELECT 1 FROM public.asset_versions WHERE id = OLD.version_id) THEN
+            RAISE EXCEPTION 'asset version %: a file set is immutable (#1596)', OLD.version_id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN OLD;
+    END IF;
+    SELECT sealed_xid, sealed_at, original_hash, original_size_bytes INTO v
+      FROM public.asset_versions WHERE id = NEW.version_id FOR UPDATE;
+    IF v.sealed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'asset version %: sealed; its file set cannot change (#1596)', NEW.version_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF v.sealed_xid IS DISTINCT FROM pg_current_xact_id() THEN
+        RAISE EXCEPTION 'asset version %: files are written only by asset_version_seal() in the sealing transaction (#1596)', NEW.version_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.role = 'original' THEN
+        IF NEW.object_hash <> v.original_hash OR NEW.size_bytes <> v.original_size_bytes THEN
+            RAISE EXCEPTION 'asset version %: the original file is the version''s own original (#1596)', NEW.version_id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+    ELSE
+        PERFORM public.asset_version_copy_check(NEW.version_id, NEW.role, NEW.object_hash, NEW.size_bytes,
+                                                NEW.derived_from_hash, NEW.derived_variant_key);
+    END IF;
+    PERFORM public.asset_version_pin(NEW.object_hash, NEW.version_id, NEW.size_bytes);
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: asset_version_copy_check(uuid, text, text, bigint, text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_copy_check(p_version uuid, p_role text, p_hash text, p_size bigint,
+                                                p_from text, p_key text) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v record;
+    o record;
+BEGIN
+    SELECT asset_id, number, original_hash INTO v FROM public.asset_versions WHERE id = p_version;
+    IF p_role NOT IN ('preview', 'access') THEN
+        RAISE EXCEPTION 'asset version %: % is not an access role (#1596)', p_version, p_role
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF p_from IS DISTINCT FROM v.original_hash OR p_key IS NULL THEN
+        RAISE EXCEPTION 'asset version %: an access copy is a named derivative of the version''s own original (#1596)', p_version
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    SELECT so.size_bytes AS object_size, sv.fixity_status, sv.content_sha256, sv.content_size_bytes INTO o
+      FROM public.storage_objects so
+      LEFT JOIN public.storage_variants sv ON sv.object_hash = so.hash AND sv.variant_key = 'original'
+     WHERE so.hash = p_hash;
+    IF NOT FOUND OR o.object_size <> p_size OR o.fixity_status IS DISTINCT FROM 'verified'
+       OR o.content_sha256 IS DISTINCT FROM p_hash OR o.content_size_bytes IS DISTINCT FROM p_size THEN
+        RAISE EXCEPTION 'asset version %: access copy % is not a verified object of its own (#1596)', p_version, p_hash
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.storage_variant_digest_history
+                    WHERE object_hash = v.original_hash AND variant_key = p_key
+                      AND content_sha256 = p_hash AND content_size_bytes = p_size) THEN
+        RAISE EXCEPTION 'asset version %: access copy % has no recorded provenance as variant % of this original (#1596)', p_version, p_hash, p_key
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.storage_pins
+                    WHERE object_hash = p_hash AND pin_subject_type = 'version_promote')
+       AND NOT EXISTS (SELECT 1 FROM public.asset_version_files f
+                         JOIN public.asset_versions pv ON pv.id = f.version_id
+                        WHERE pv.asset_id = v.asset_id AND pv.number < v.number AND pv.sealed_at IS NOT NULL
+                          AND f.role = p_role AND f.object_hash = p_hash) THEN
+        RAISE EXCEPTION 'asset version %: access copy % is neither a held promotion nor carried forward from an earlier version (#1596)', p_version, p_hash
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+END;
+$$;
+
+
+--
+-- Name: asset_access_candidate_key(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_access_candidate_key(p_key text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT p_key ~ '^[a-z0-9][a-z0-9_-]{0,63}$'
+       AND p_key <> ALL (ARRAY['original', 'poster', 'cover', 'embedded-preview', 'iso']);
+$$;
+
+
+--
+-- Name: asset_version_files_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_files_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.asset_version_require_pinned(NEW.version_id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: storage_pins_version_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_pins_version_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF OLD.pin_subject_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        PERFORM public.asset_version_require_pinned(OLD.pin_subject_id::uuid);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: storage_pins_after_truncate(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_pins_after_truncate() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.asset_versions) THEN
+        RAISE EXCEPTION 'storage_pins: cannot be truncated while asset versions exist (#1596)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: asset_version_seal(uuid, jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_seal(p_version uuid, p_access jsonb DEFAULT '[]'::jsonb) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_asset uuid;
+    v record;
+    e jsonb;
+BEGIN
+    -- The asset row first (the order version creation uses), then the
+    -- version row.
+    SELECT asset_id INTO v_asset FROM public.asset_versions WHERE id = p_version;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'asset version % does not exist (#1596)', p_version USING ERRCODE = 'no_data_found';
+    END IF;
+    PERFORM 1 FROM public.assets WHERE id = v_asset FOR UPDATE;
+    SELECT id, number, sealed_at, original_hash, original_size_bytes, original_media_type INTO v
+      FROM public.asset_versions WHERE id = p_version FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'asset version % does not exist (#1596)', p_version USING ERRCODE = 'no_data_found';
+    END IF;
+    IF v.sealed_at IS NOT NULL THEN
+        RAISE EXCEPTION 'asset version %: already sealed (#1596)', p_version USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.asset_versions WHERE asset_id = v_asset AND number > v.number) THEN
+        RAISE EXCEPTION 'asset version %: a later version exists; only the latest version is sealed (#1575)', p_version
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.storage_variants
+                    WHERE object_hash = v.original_hash AND variant_key = 'original' AND fixity_status = 'verified'
+                      AND content_sha256 = v.original_hash AND content_size_bytes = v.original_size_bytes) THEN
+        RAISE EXCEPTION 'asset version %: the original''s stored bytes are not verified (#1596)', p_version
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF p_access IS NOT NULL AND jsonb_typeof(p_access) <> 'array' THEN
+        RAISE EXCEPTION 'asset version %: access entries are an array (#1596)', p_version
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    UPDATE public.asset_versions SET sealed_xid = pg_current_xact_id() WHERE id = p_version;
+    INSERT INTO public.asset_version_files (version_id, role, object_hash, size_bytes, media_type)
+    VALUES (p_version, 'original', v.original_hash, v.original_size_bytes, v.original_media_type);
+    FOR e IN SELECT * FROM jsonb_array_elements(COALESCE(p_access, '[]'::jsonb)) LOOP
+        INSERT INTO public.asset_version_files (version_id, role, object_hash, size_bytes, media_type, derived_from_hash, derived_variant_key)
+        VALUES (p_version, e->>'role', e->>'object_hash', (e->>'size_bytes')::bigint, e->>'media_type',
+                e->>'derived_from_hash', e->>'derived_variant_key');
+    END LOOP;
+    UPDATE public.asset_versions SET sealed_at = now() WHERE id = p_version;
+END;
+$$;
+
+
+--
+-- Name: asset_version_reconcile_enqueue(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.asset_version_reconcile_enqueue(p_hash text) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    k text;
+    running uuid;
+    i int := 0;
+BEGIN
+    IF p_hash IS NULL THEN
+        RETURN;
+    END IF;
+    k := 'version-reconcile:' || p_hash;
+    LOOP
+        SELECT id INTO running FROM public.jobs
+         WHERE type = 'asset.version_reconcile' AND idempotency_key = k AND status = 'running'
+         LIMIT 1;
+        EXIT WHEN running IS NULL OR i >= 8;
+        k := k || ':after:' || running::text;
+        i := i + 1;
+    END LOOP;
+    INSERT INTO public.jobs (type, payload, priority, idempotency_key)
+    VALUES ('asset.version_reconcile', jsonb_build_object('object_hash', p_hash), 200, k)
+    ON CONFLICT (type, idempotency_key)
+       WHERE ((idempotency_key IS NOT NULL) AND (status = ANY (ARRAY['pending'::text, 'running'::text])))
+    DO NOTHING;
+END;
+$$;
+
+
+--
+-- Name: storage_variants_recorded(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_variants_recorded() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.variant_key = 'original' OR NEW.fixity_status <> 'verified' OR NEW.content_sha256 IS NULL
+       OR NOT public.asset_access_candidate_key(NEW.variant_key) THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.fixity_status = 'verified' AND OLD.content_sha256 IS NOT DISTINCT FROM NEW.content_sha256
+       AND OLD.generation = NEW.generation THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.storage_variant_digest_history (object_hash, variant_key, generation, content_sha256, content_size_bytes)
+    VALUES (NEW.object_hash, NEW.variant_key, NEW.generation, NEW.content_sha256, NEW.content_size_bytes)
+    ON CONFLICT (object_hash, variant_key, generation) DO NOTHING;
+    IF NOT EXISTS (SELECT 1 FROM public.jobs
+                    WHERE type LIKE 'preview.%' AND status IN ('pending', 'running')
+                      AND payload->>'file_hash' = NEW.object_hash) THEN
+        PERFORM public.asset_version_reconcile_enqueue(NEW.object_hash);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: storage_variant_digest_history_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_variant_digest_history_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        RAISE EXCEPTION 'storage variant digest history is immutable (#1596)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.storage_variants
+                    WHERE object_hash = NEW.object_hash AND variant_key = NEW.variant_key AND generation = NEW.generation
+                      AND fixity_status = 'verified' AND content_sha256 = NEW.content_sha256
+                      AND content_size_bytes = NEW.content_size_bytes) THEN
+        RAISE EXCEPTION 'storage variant digest history: %/% generation % is not a verified variant row with that digest (#1596)',
+            NEW.object_hash, NEW.variant_key, NEW.generation
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: assets_version_assign(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.assets_version_assign() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.current_version_id IS NOT NULL THEN
+        RAISE EXCEPTION 'asset %: current_version_id is set by the version machinery (#1596)', NEW.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.origin_server_id IS NULL AND NEW.file_hash IS NOT NULL THEN
+        NEW.current_version_id := gen_random_uuid();
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: assets_version_one(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.assets_version_one() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.current_version_id IS NOT NULL THEN
+        PERFORM public.asset_version_create(NEW.id, NEW.current_version_id, 1, NULL, 'ingest', NEW.file_hash, NEW.file_extension,
+                                            NEW.original_basename, NEW.original_basename_source, NEW.owner_user_ref);
+        IF NEW.processing_status IN ('ready', 'failed') THEN
+            PERFORM public.asset_version_reconcile_enqueue(NEW.file_hash);
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: assets_version_terminal(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.assets_version_terminal() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.origin_server_id IS NULL AND NEW.file_hash IS NOT NULL AND NEW.processing_status IN ('ready', 'failed') THEN
+        PERFORM public.asset_version_reconcile_enqueue(NEW.file_hash);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: assets_version_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.assets_version_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    nv record;
+    old_number bigint;
+BEGIN
+    IF NEW.file_hash IS NOT DISTINCT FROM OLD.file_hash
+       AND NEW.current_version_id IS NOT DISTINCT FROM OLD.current_version_id
+       AND NEW.origin_server_id IS NOT DISTINCT FROM OLD.origin_server_id THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.origin_server_id IS NOT NULL THEN
+        IF NEW.current_version_id IS NOT NULL OR OLD.current_version_id IS NOT NULL THEN
+            RAISE EXCEPTION 'asset %: a versioned local asset cannot become remote (#1596)', NEW.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.current_version_id IS NULL THEN
+        RAISE EXCEPTION 'asset %: file_hash is changed only by creating a new version (#1596)', NEW.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    SELECT number, original_hash INTO nv FROM public.asset_versions WHERE id = NEW.current_version_id AND asset_id = NEW.id;
+    IF NOT FOUND OR nv.original_hash IS DISTINCT FROM NEW.file_hash THEN
+        RAISE EXCEPTION 'asset %: file_hash is changed only by creating a new version (#1596)', NEW.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF OLD.current_version_id IS NOT NULL THEN
+        SELECT number INTO old_number FROM public.asset_versions WHERE id = OLD.current_version_id;
+        IF nv.number <= old_number THEN
+            RAISE EXCEPTION 'asset %: the current version only moves forward (#1596)', NEW.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: assets_version_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.assets_version_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    a record;
+BEGIN
+    SELECT id, file_hash, origin_server_id, current_version_id INTO a FROM public.assets WHERE id = NEW.id;
+    IF NOT FOUND OR a.origin_server_id IS NOT NULL THEN
+        RETURN NULL;
+    END IF;
+    IF (a.file_hash IS NULL) <> (a.current_version_id IS NULL) THEN
+        RAISE EXCEPTION 'asset %: a local asset has a current version exactly when it has bytes (#1596)', a.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF a.current_version_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.asset_versions WHERE id = a.current_version_id AND asset_id = a.id AND original_hash = a.file_hash) THEN
+        RAISE EXCEPTION 'asset %: its bytes are not its current version''s original (#1596)', a.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: assets_ai_provenance_sync(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -572,6 +1387,24 @@ BEGIN
         PERFORM public.recompute_post_mature(r.post_id);
     END LOOP;
     RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: assets_original_basename_write_once(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.assets_original_basename_write_once() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.original_basename IS DISTINCT FROM OLD.original_basename
+       OR NEW.original_basename_source IS DISTINCT FROM OLD.original_basename_source THEN
+        RAISE EXCEPTION 'assets.original_basename and original_basename_source are write-once (#1595)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
 END;
 $$;
 
@@ -649,6 +1482,34 @@ $$;
 
 
 --
+-- Name: federation_asset_annotation_changes_append_only(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_asset_annotation_changes_append_only() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'remote annotation change %: the lifecycle ledger is append-only (#1578)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
+-- Name: federation_asset_annotations_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_asset_annotations_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'remote annotation %: a received annotation is immutable (#1578)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
 -- Name: federation_dispatch_notify(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -658,6 +1519,20 @@ CREATE FUNCTION public.federation_dispatch_notify() RETURNS trigger
 BEGIN
     PERFORM pg_notify('federation_dispatch_pending', NEW.id::text);
     RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_dispatch_work_schedule(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_dispatch_work_schedule() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO public.federation_dispatch_work (activity_id, activity_created_at) VALUES (NEW.id, NEW.created_at);
+    RETURN NULL;
 END;
 $$;
 
@@ -677,6 +1552,197 @@ $$;
 
 
 --
+-- Name: federation_metadata_asset_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_metadata_asset_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', NEW.id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_metadata_definition_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_metadata_definition_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    seeded CONSTANT uuid[] := ARRAY['56d71791-189d-429c-b7e4-e837baf91ddb', '6c3e25be-83ed-4762-b636-a1e37cdbb74c']::uuid[];
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF NOT (OLD.id = ANY (seeded) OR OLD.mirrors_column IS NOT NULL
+                OR NEW.id = ANY (seeded) OR NEW.mirrors_column IS NOT NULL) THEN
+            RETURN NULL;
+        END IF;
+        IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.code IS NOT DISTINCT FROM NEW.code
+           AND OLD.status IS NOT DISTINCT FROM NEW.status AND OLD.type IS NOT DISTINCT FROM NEW.type
+           AND OLD.subject_kind IS NOT DISTINCT FROM NEW.subject_kind
+           AND OLD.mirrors_column IS NOT DISTINCT FROM NEW.mirrors_column
+           AND OLD.read_capability IS NOT DISTINCT FROM NEW.read_capability
+           AND OLD.applies_to IS NOT DISTINCT FROM NEW.applies_to THEN
+            RETURN NULL;
+        END IF;
+    ELSIF TG_OP = 'INSERT' THEN
+        IF NOT (NEW.id = ANY (seeded) OR NEW.mirrors_column IS NOT NULL) THEN
+            RETURN NULL;
+        END IF;
+    ELSIF NOT (OLD.id = ANY (seeded) OR OLD.mirrors_column IS NOT NULL) THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.federation_metadata_work (kind) VALUES ('all');
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_metadata_peer_eligible(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_metadata_peer_eligible() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    -- asset-metadata-1, archival-1 and original-transfer-1, as stored.
+    now_eligible boolean := NEW.enabled AND NEW.status = 'connected'
+        AND NEW.capabilities ? 'asset-metadata-1' AND NEW.capabilities ? 'archival-1'
+        AND NEW.capabilities ? 'original-transfer-1';
+BEGIN
+    IF NOT now_eligible THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        IF OLD.enabled AND OLD.status = 'connected'
+           AND OLD.capabilities ? 'asset-metadata-1' AND OLD.capabilities ? 'archival-1'
+           AND OLD.capabilities ? 'original-transfer-1' THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    INSERT INTO public.federation_metadata_work (kind) VALUES ('all');
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_metadata_share_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_metadata_share_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.object_kind = 'asset' THEN
+            INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', NEW.object_id);
+        END IF;
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        IF OLD.object_kind = 'asset' THEN
+            INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', OLD.object_id);
+        END IF;
+        RETURN NULL;
+    END IF;
+    IF OLD.object_kind IS NOT DISTINCT FROM NEW.object_kind
+       AND OLD.object_id IS NOT DISTINCT FROM NEW.object_id
+       AND OLD.peer_id IS NOT DISTINCT FROM NEW.peer_id AND OLD.target_user_url IS NOT DISTINCT FROM NEW.target_user_url
+       AND OLD.scope IS NOT DISTINCT FROM NEW.scope AND OLD.allow_original IS NOT DISTINCT FROM NEW.allow_original
+       AND OLD.revoked_at IS NOT DISTINCT FROM NEW.revoked_at AND OLD.expires_at IS NOT DISTINCT FROM NEW.expires_at
+       AND OLD.granted_activity_id IS NOT DISTINCT FROM NEW.granted_activity_id THEN
+        RETURN NULL;
+    END IF;
+    IF OLD.object_kind = 'asset' THEN
+        INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', OLD.object_id);
+    END IF;
+    IF NEW.object_kind = 'asset' AND NOT (OLD.object_kind = 'asset' AND OLD.object_id = NEW.object_id) THEN
+        INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', NEW.object_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_metadata_value_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_metadata_value_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    -- The seeded rights_uri and required_statement fields (migration 00097).
+    seeded CONSTANT uuid[] := ARRAY['56d71791-189d-429c-b7e4-e837baf91ddb', '6c3e25be-83ed-4762-b636-a1e37cdbb74c']::uuid[];
+    old_seeded boolean := FALSE;
+    new_seeded boolean := FALSE;
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        old_seeded := OLD.field_id = ANY (seeded);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        new_seeded := NEW.field_id = ANY (seeded);
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.asset_id = NEW.asset_id AND OLD.field_id = NEW.field_id
+       AND OLD.value_text IS NOT DISTINCT FROM NEW.value_text THEN
+        RETURN NULL;
+    END IF;
+    IF old_seeded THEN
+        -- A value deleted with its definition: the definition queues one
+        -- 'all' row in this transaction, so the cascade adds none per value.
+        IF TG_OP = 'DELETE' AND NOT EXISTS (SELECT 1 FROM public.field_definition WHERE id = OLD.field_id) THEN
+            RETURN NULL;
+        END IF;
+        INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', OLD.asset_id);
+        IF TG_OP = 'UPDATE' AND OLD.asset_id = NEW.asset_id THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+    IF new_seeded THEN
+        INSERT INTO public.federation_metadata_work (kind, asset_id) VALUES ('asset', NEW.asset_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_origin_provenance_work_decided(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_provenance_work_decided() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF OLD.state <> 'pending' THEN
+        RAISE EXCEPTION 'origin provenance work %: a decided row never changes (#1577)', OLD.transfer_event_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_origin_transfer_events_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_transfer_events_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'origin transfer event %: an event is immutable (#1577)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
 -- Name: federation_outbox_dispatch_notify(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -686,6 +1752,482 @@ CREATE FUNCTION public.federation_outbox_dispatch_notify() RETURNS trigger
 BEGIN
     PERFORM pg_notify('federation_outbox_pending', NEW.id::text);
     RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_release_pins(p_record_ids text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- Release the pins of removed records, scheduling every object left
+-- without a pin for GC (storage.Service.RemovePin semantics; the same
+-- lock order as asset_version_release_pins).
+CREATE FUNCTION public.federation_received_asset_release_pins(p_record_ids text[]) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    v_grace interval := COALESCE(NULLIF(current_setting('aa.storage_gc_grace', true), '')::interval, interval '24 hours');
+    v_hashes text[];
+BEGIN
+    SELECT array_agg(DISTINCT object_hash ORDER BY object_hash) INTO v_hashes
+      FROM public.storage_pins
+     WHERE pin_subject_type = 'federation_received_asset' AND pin_subject_id = ANY (p_record_ids);
+    IF v_hashes IS NULL THEN
+        RETURN;
+    END IF;
+    PERFORM 1 FROM public.storage_objects WHERE hash = ANY (v_hashes) ORDER BY hash FOR UPDATE;
+    DELETE FROM public.storage_pins
+     WHERE pin_subject_type = 'federation_received_asset' AND pin_subject_id = ANY (p_record_ids);
+    UPDATE public.storage_objects o
+       SET gc_eligible_at = now() + v_grace
+     WHERE o.hash = ANY (v_hashes)
+       AND NOT EXISTS (SELECT 1 FROM public.storage_pins p WHERE p.object_hash = o.hash);
+END;
+$$;
+
+
+--
+-- Name: federation_received_assets_after_delete(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_assets_after_delete() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.federation_received_asset_release_pins(ARRAY[OLD.id::text]);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_received_assets_after_truncate(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- TRUNCATE fires no row triggers: release every record pin whose record
+-- no longer exists.
+CREATE FUNCTION public.federation_received_assets_after_truncate() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.federation_received_asset_release_pins(ARRAY(
+        SELECT p.pin_subject_id FROM public.storage_pins p
+         WHERE p.pin_subject_type = 'federation_received_asset'
+           AND NOT EXISTS (SELECT 1 FROM public.federation_received_assets r WHERE r.id::text = p.pin_subject_id)));
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_require_consistent(p_record uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- The commit-time invariant of one record: a complete or superseded
+-- record has at least one original and every original verified, pinned
+-- under it at its size and identified, and a superseded one has its
+-- successor; a pending, rejected or withdrawn record holds no pin and no
+-- verified file. A record that no longer exists is not checked.
+CREATE FUNCTION public.federation_received_asset_require_consistent(p_record uuid) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    r record;
+BEGIN
+    SELECT id, state INTO r FROM public.federation_received_assets WHERE id = p_record;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    IF r.state = ANY (ARRAY['complete'::text, 'superseded'::text]) THEN
+        IF NOT EXISTS (SELECT 1 FROM public.federation_received_asset_files WHERE received_asset_id = r.id AND role = 'original') THEN
+            RAISE EXCEPTION 'received asset %: % without an original file (#1574)', r.id, r.state
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM public.federation_received_asset_files f
+             WHERE f.received_asset_id = r.id AND f.role = 'original'
+               AND (f.state <> 'verified' OR NOT EXISTS (
+                    SELECT 1 FROM public.storage_pins p
+                      JOIN public.storage_objects o ON o.hash = p.object_hash
+                     WHERE p.pin_subject_type = 'federation_received_asset' AND p.pin_subject_id = r.id::text
+                       AND p.object_hash = f.object_hash AND o.size_bytes = f.size_bytes))) THEN
+            RAISE EXCEPTION 'received asset %: % with an original that is not verified and pinned (#1574)', r.id, r.state
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF EXISTS (SELECT 1 FROM public.federation_received_asset_files f
+                    WHERE f.received_asset_id = r.id AND f.role = 'original' AND f.detected_media_type IS NULL) THEN
+            RAISE EXCEPTION 'received asset %: % with an original that was not identified (#1574)', r.id, r.state
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM public.federation_received_asset_files f
+             WHERE f.received_asset_id = r.id AND f.role = 'access' AND f.state = 'verified'
+               AND NOT EXISTS (
+                    SELECT 1 FROM public.storage_pins p
+                      JOIN public.storage_objects o ON o.hash = p.object_hash
+                     WHERE p.pin_subject_type = 'federation_received_asset' AND p.pin_subject_id = r.id::text
+                       AND p.object_hash = f.object_hash AND o.size_bytes = f.size_bytes)) THEN
+            RAISE EXCEPTION 'received asset %: % with a verified access copy that is not pinned (#1597)', r.id, r.state
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF r.state = 'superseded' AND NOT EXISTS (
+            SELECT 1 FROM public.federation_received_assets s
+             WHERE s.predecessor_id = r.id AND s.state = ANY (ARRAY['complete'::text, 'superseded'::text, 'withdrawn'::text])) THEN
+            RAISE EXCEPTION 'received asset %: superseded without a successor (#1575)', r.id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN;
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.storage_pins WHERE pin_subject_type = 'federation_received_asset' AND pin_subject_id = r.id::text)
+       OR EXISTS (SELECT 1 FROM public.federation_received_asset_files WHERE received_asset_id = r.id AND state = 'verified') THEN
+        RAISE EXCEPTION 'received asset %: % but holding a pin or a verified file (#1574)', r.id, r.state
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+END;
+$$;
+
+
+--
+-- Name: federation_received_assets_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- Deferred, on the record.
+CREATE FUNCTION public.federation_received_assets_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.federation_received_asset_require_consistent(NEW.id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: storage_pins_received_asset_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- Deferred, on a record pin: a pin is added only by the completing
+-- transaction and removed only with its record. A pin that does not
+-- name an existing record is refused.
+CREATE FUNCTION public.storage_pins_received_asset_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP IN ('INSERT', 'UPDATE') AND NEW.pin_subject_type = 'federation_received_asset' THEN
+        IF NEW.pin_subject_id !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+           OR NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = NEW.pin_subject_id::uuid) THEN
+            RAISE EXCEPTION 'storage pin %: a federation_received_asset pin names an existing record (#1574)', NEW.pin_subject_id
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        PERFORM public.federation_received_asset_require_consistent(NEW.pin_subject_id::uuid);
+    END IF;
+    IF TG_OP IN ('UPDATE', 'DELETE') AND OLD.pin_subject_type = 'federation_received_asset'
+       AND OLD.pin_subject_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        PERFORM public.federation_received_asset_require_consistent(OLD.pin_subject_id::uuid);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_received_assets_chain_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- The predecessor link names the same peer's record of the same asset, a
+-- lower version number, with the version id the record must follow, and
+-- no version this instance holds of the asset lies between the two.
+CREATE FUNCTION public.federation_received_assets_chain_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    p record;
+BEGIN
+    IF NEW.predecessor_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    SELECT peer_id, origin_asset_uri, version_number, version_uri INTO p
+      FROM public.federation_received_assets WHERE id = NEW.predecessor_id;
+    IF NOT FOUND OR p.peer_id <> NEW.peer_id OR p.origin_asset_uri <> NEW.origin_asset_uri
+       OR p.version_number >= NEW.version_number OR p.version_uri IS DISTINCT FROM NEW.predecessor_version_uri THEN
+        RAISE EXCEPTION 'received asset %: % is not an earlier version of the same asset from the same peer (#1575)', NEW.id, NEW.predecessor_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.federation_received_assets r
+                WHERE r.peer_id = NEW.peer_id AND r.origin_asset_uri = NEW.origin_asset_uri AND r.state <> 'rejected'
+                  AND r.version_number > p.version_number AND r.version_number < NEW.version_number) THEN
+        RAISE EXCEPTION 'received asset %: a version held between it and its predecessor % is passed over (#1575)', NEW.id, NEW.predecessor_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_received_assets_update_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- A complete record is final: its claims, file set and grant are never
+-- rewritten, and it never goes back to pending or rejected. It is
+-- withdrawn (00091) or superseded by its verified successor (00092);
+-- superseded is final except for a withdrawal. A record is linked to its
+-- predecessor once, as it completes.
+CREATE FUNCTION public.federation_received_assets_update_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF OLD.state = 'withdrawn' THEN
+        RAISE EXCEPTION 'received asset %: a withdrawn record is not changed (#1575)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF OLD.state = 'rejected' THEN
+        RAISE EXCEPTION 'received asset %: a rejected record is not changed (#1574)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF OLD.state = 'superseded' AND (NEW.state <> 'withdrawn'
+       OR NEW.completed_at IS DISTINCT FROM OLD.completed_at
+       OR NEW.authorizing_grant_id IS DISTINCT FROM OLD.authorizing_grant_id
+       OR NEW.attempts <> OLD.attempts
+       OR NEW.superseded_at IS DISTINCT FROM OLD.superseded_at) THEN
+        RAISE EXCEPTION 'received asset %: a superseded version is kept as it is, only withdrawn (#1575)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF OLD.state = 'complete' AND (NEW.state <> ALL (ARRAY['withdrawn'::text, 'superseded'::text])
+       OR NEW.completed_at IS DISTINCT FROM OLD.completed_at
+       OR NEW.authorizing_grant_id IS DISTINCT FROM OLD.authorizing_grant_id
+       OR NEW.attempts <> OLD.attempts) THEN
+        RAISE EXCEPTION 'received asset %: a complete record is not changed, only withdrawn or superseded (#1574, #1575)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.predecessor_id IS DISTINCT FROM OLD.predecessor_id
+       AND NOT (OLD.state = 'pending' AND NEW.state = 'complete' AND OLD.predecessor_id IS NULL) THEN
+        RAISE EXCEPTION 'received asset %: a record is linked to its predecessor once, as it completes (#1575)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.superseded_at IS DISTINCT FROM OLD.superseded_at
+       AND NOT (OLD.state = 'complete' AND NEW.state = 'superseded') THEN
+        RAISE EXCEPTION 'received asset %: superseded_at is set only as a complete version is superseded (#1575)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF NEW.peer_id <> OLD.peer_id OR NEW.activity_uri <> OLD.activity_uri OR NEW.actor_uri <> OLD.actor_uri
+       OR NEW.origin_asset_uri <> OLD.origin_asset_uri OR NEW.origin_asset_id <> OLD.origin_asset_id
+       OR NEW.version_uri <> OLD.version_uri OR NEW.version_number <> OLD.version_number
+       OR NEW.file_set_sha256 <> OLD.file_set_sha256 OR NEW.record <> OLD.record
+       OR NEW.sensitivity <> OLD.sensitivity OR NEW.signer_key_id <> OLD.signer_key_id
+       OR NEW.signer_actor_uri IS DISTINCT FROM OLD.signer_actor_uri OR NEW.received_at <> OLD.received_at
+       OR NEW.created_xid <> OLD.created_xid
+       OR NEW.predecessor_version_uri IS DISTINCT FROM OLD.predecessor_version_uri THEN
+        RAISE EXCEPTION 'received asset %: only its state, reason, attempts and commit are updated (#1574)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_remote_actors_key_lifetime_on_insert(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_remote_actors_key_lifetime_on_insert() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- Always a new lifetime: a supplied value is overwritten.
+    NEW.key_lifetime := nextval('public.federation_remote_actor_key_lifetime_seq'::regclass);
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_remote_actors_key_lifetime_on_update(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_remote_actors_key_lifetime_on_update() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.peer_id IS DISTINCT FROM OLD.peer_id
+       OR NEW.signing_public_key IS DISTINCT FROM OLD.signing_public_key THEN
+        NEW.key_lifetime := nextval('public.federation_remote_actor_key_lifetime_seq'::regclass);
+    ELSE
+        -- Anything else, including an attempt to set key_lifetime,
+        -- keeps the current lifetime.
+        NEW.key_lifetime := OLD.key_lifetime;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_files_write_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- The file set is the record's claim and is never edited: its rows are
+-- written only by the transaction that created the record (created_xid),
+-- and removed only as the record goes (the FK cascade runs after the
+-- record row is gone; a TRUNCATE fires no row trigger).
+CREATE FUNCTION public.federation_received_asset_files_write_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets
+                        WHERE id = NEW.received_asset_id AND created_xid = pg_current_xact_id()) THEN
+            RAISE EXCEPTION 'received asset file %/%: the file set is written only by the transaction that created its record (#1574)', NEW.received_asset_id, NEW."position"
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF NEW.role = 'access' AND (NEW.state <> 'not_transferred' OR NEW.access_failure_reason IS NOT NULL OR NEW.verified_at IS NOT NULL) THEN
+            RAISE EXCEPTION 'received asset file %/%: an access copy is written as an unattempted claim (#1597)', NEW.received_asset_id, NEW."position"
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id) THEN
+        RAISE EXCEPTION 'received asset file %/%: the file set is removed only with its record (#1574)', OLD.received_asset_id, OLD."position"
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_metadata_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_metadata_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'received asset metadata %: a snapshot is immutable (#1577)', OLD.revision_id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_provenance_file_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_provenance_file_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.content_hash IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.federation_received_asset_files f
+         WHERE f.received_asset_id = NEW.received_asset_id AND f.object_hash = NEW.content_hash
+           AND (NEW.file_position IS NULL OR f."position" = NEW.file_position)) THEN
+        RAISE EXCEPTION 'received asset provenance: the content is not that file of record % (#1577)', NEW.received_asset_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_provenance_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_provenance_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'received asset provenance %: a peer claim is immutable (#1577)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_revisions_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_revisions_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'received asset revision %: a revision is immutable (#1575)', OLD.id
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_files_commit_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_files_commit_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM public.federation_received_asset_require_consistent(NEW.received_asset_id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_files_update_check(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+-- The file set is written with its record and changes only by an original
+-- being verified while the record is pending (and, 00108, measured in the
+-- same update), by an original or a verified access copy being withdrawn
+-- with its record (keeping when it was verified, identified and
+-- measured), or (00104) by an access copy of the asset's current complete
+-- version recording a failure or being verified, once.
+CREATE FUNCTION public.federation_received_asset_files_update_check() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.received_asset_id <> OLD.received_asset_id OR NEW."position" <> OLD."position" OR NEW.role <> OLD.role
+       OR NEW.object_hash <> OLD.object_hash OR NEW.size_bytes <> OLD.size_bytes OR NEW.checksums <> OLD.checksums
+       OR NEW.declared_media_type <> OLD.declared_media_type
+       OR NEW.declared_original_filename IS DISTINCT FROM OLD.declared_original_filename THEN
+        RAISE EXCEPTION 'received asset file %/%: the file set is not rewritten (#1574)', OLD.received_asset_id, OLD."position"
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF OLD.state = 'pending' AND NEW.state = 'verified' THEN
+        IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'pending') THEN
+            RAISE EXCEPTION 'received asset file %/%: its record is not pending (#1574)', OLD.received_asset_id, OLD."position"
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.state = ANY (ARRAY['pending'::text, 'verified'::text]) AND NEW.state = 'withdrawn'
+       AND NEW.verified_at IS NOT DISTINCT FROM OLD.verified_at
+       AND NEW.detected_media_type IS NOT DISTINCT FROM OLD.detected_media_type
+       AND NEW.detected_by IS NOT DISTINCT FROM OLD.detected_by
+       AND NEW.pixel_width IS NOT DISTINCT FROM OLD.pixel_width
+       AND NEW.pixel_height IS NOT DISTINCT FROM OLD.pixel_height
+       AND NEW.geometry_by IS NOT DISTINCT FROM OLD.geometry_by
+       AND NEW.display_validated_by IS NOT DISTINCT FROM OLD.display_validated_by THEN
+        IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'withdrawn') THEN
+            RAISE EXCEPTION 'received asset file %/%: its record is not withdrawn (#1575)', OLD.received_asset_id, OLD."position"
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.role = 'access' AND OLD.state = 'not_transferred'
+       AND NEW.detected_media_type IS NULL AND NEW.detected_by IS NULL
+       AND NEW.pixel_width IS NULL AND NEW.pixel_height IS NULL AND NEW.geometry_by IS NULL
+       AND NEW.display_validated_by IS NULL
+       AND ((NEW.state = 'not_transferred' AND NEW.access_failure_reason IS NOT NULL AND NEW.verified_at IS NULL)
+            OR (NEW.state = 'verified' AND NEW.access_failure_reason IS NULL AND NEW.verified_at IS NOT NULL)) THEN
+        IF NOT EXISTS (SELECT 1 FROM public.federation_received_assets WHERE id = OLD.received_asset_id AND state = 'complete') THEN
+            RAISE EXCEPTION 'received asset file %/%: an access copy is recorded only for the current complete version (#1597)', OLD.received_asset_id, OLD."position"
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'received asset file %/%: only a pending original is updated, to verified, an original or verified access copy withdrawn with its record, or an unverified access copy of the current version recorded (#1574, #1575, #1597)', OLD.received_asset_id, OLD."position"
+        USING ERRCODE = 'integrity_constraint_violation';
 END;
 $$;
 
@@ -1150,6 +2692,167 @@ $$;
 
 
 --
+-- Name: storage_format_identification_puids_valid(text[]); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identification_puids_valid(p text[]) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $_$
+    SELECT coalesce(bool_and(x ~ '^(x-)?fmt/[0-9]{1,6}$'), true) AND cardinality(p) <= 32
+           AND cardinality(p) = (SELECT count(DISTINCT x) FROM unnest(p) AS x)
+      FROM unnest(p) AS x;
+$_$;
+
+
+--
+-- Name: storage_format_identifications_guard(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identifications_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM 1
+           FROM public.storage_variants sv
+           JOIN public.storage_objects so ON so.hash = sv.object_hash
+          WHERE sv.object_hash = NEW.object_hash AND sv.variant_key = 'original'
+            AND sv.fixity_status = 'verified' AND sv.content_sha256 = NEW.object_hash
+            AND sv.generation = NEW.observed_generation
+            AND (NEW.observed_size_bytes IS NULL
+                 OR (sv.content_size_bytes = NEW.observed_size_bytes AND so.size_bytes = NEW.observed_size_bytes))
+            FOR SHARE OF sv, so;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'storage_format_identifications: % is not a verified original with that generation and observed size (#1594)', NEW.object_hash
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM public.assets a
+                        WHERE a.origin_server_id IS NULL
+                          AND (a.file_hash = NEW.object_hash
+                               OR EXISTS (SELECT 1 FROM public.asset_versions v
+                                           WHERE v.asset_id = a.id AND v.original_hash = NEW.object_hash))) THEN
+            RAISE EXCEPTION 'storage_format_identifications: % is not the original of a local asset (#1594)', NEW.object_hash
+                USING ERRCODE = 'integrity_constraint_violation';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'storage_format_identifications is append-only (#1594)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    -- A DELETE only as its object goes (the cascade runs after the
+    -- object row is gone).
+    IF EXISTS (SELECT 1 FROM public.storage_objects WHERE hash = OLD.object_hash) THEN
+        RAISE EXCEPTION 'storage_format_identifications is append-only (#1594)'
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+
+--
+-- Name: storage_format_identify_enqueue(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identify_enqueue(p_hash text) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    k text;
+    j record;
+    inserted uuid;
+    i int := 0;
+BEGIN
+    IF p_hash IS NULL THEN
+        RETURN;
+    END IF;
+    k := 'format-identify:' || p_hash;
+    LOOP
+        i := i + 1;
+        IF i > 1000 THEN
+            RAISE EXCEPTION 'format identification of %: the request could not be queued (#1594)', p_hash
+                USING ERRCODE = 'lock_not_available';
+        END IF;
+        SELECT id, status, attempts, max_attempts INTO j FROM public.jobs
+         WHERE type = 'storage.format_identify' AND idempotency_key = k AND status IN ('pending', 'running');
+        IF FOUND THEN
+            IF j.status = 'pending' AND j.attempts < j.max_attempts THEN
+                PERFORM 1 FROM public.jobs
+                 WHERE id = j.id AND status = 'pending' AND attempts < max_attempts
+                   FOR KEY SHARE;
+                IF FOUND THEN
+                    RETURN;
+                END IF;
+                CONTINUE;
+            END IF;
+            k := k || ':after:' || j.id::text;
+            CONTINUE;
+        END IF;
+        INSERT INTO public.jobs (type, payload, priority, max_attempts, idempotency_key)
+        VALUES ('storage.format_identify', jsonb_build_object('object_hash', p_hash), 200, 3, k)
+        ON CONFLICT (type, idempotency_key)
+           WHERE ((idempotency_key IS NOT NULL) AND (status = ANY (ARRAY['pending'::text, 'running'::text])))
+        DO NOTHING
+        RETURNING id INTO inserted;
+        IF inserted IS NOT NULL THEN
+            RETURN;
+        END IF;
+    END LOOP;
+END;
+$$;
+
+
+--
+-- Name: storage_format_identify_on_original(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identify_on_original() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.variant_key <> 'original' OR NEW.fixity_status <> 'verified' OR NEW.content_sha256 IS DISTINCT FROM NEW.object_hash THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.fixity_status = 'verified' AND OLD.content_sha256 IS NOT DISTINCT FROM NEW.content_sha256
+       AND OLD.generation = NEW.generation THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('storage-format-identify:' || NEW.object_hash, 0));
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR EXISTS (SELECT 1 FROM public.asset_versions v JOIN public.assets a ON a.id = v.asset_id
+                   WHERE v.original_hash = NEW.object_hash AND a.origin_server_id IS NULL) THEN
+        PERFORM public.storage_format_identify_enqueue(NEW.object_hash);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: storage_format_identify_on_version(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.storage_format_identify_on_version() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM public.assets a WHERE a.id = NEW.asset_id AND a.origin_server_id IS NULL) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtextextended('storage-format-identify:' || NEW.original_hash, 0));
+    IF current_setting('transaction_isolation') <> 'read committed'
+       OR EXISTS (SELECT 1 FROM public.storage_variants sv
+                   WHERE sv.object_hash = NEW.original_hash AND sv.variant_key = 'original'
+                     AND sv.fixity_status = 'verified' AND sv.content_sha256 = NEW.original_hash) THEN
+        PERFORM public.storage_format_identify_enqueue(NEW.original_hash);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: team_closure_rebuild(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1292,7 +2995,7 @@ CREATE TABLE public.activities (
     source text DEFAULT 'local'::text NOT NULL,
     published_at timestamp with time zone DEFAULT now() NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT activities_activity_type_check CHECK ((activity_type = ANY (ARRAY['Create'::text, 'Update'::text, 'Delete'::text, 'Follow'::text, 'Accept'::text, 'Reject'::text, 'Undo'::text, 'Like'::text, 'Announce'::text, 'Block'::text, 'Add'::text, 'Remove'::text, 'aa:Share'::text, 'aa:Unshare'::text, 'aa:RevokeShare'::text, 'aa:Approve'::text, 'aa:RequestChanges'::text, 'aa:MarkReviewed'::text, 'aa:Annotation'::text, 'aa:WorkflowTransition'::text, 'aa:AssetVersion'::text, 'aa:Subscribe'::text, 'aa:Mention'::text]))),
+    CONSTRAINT activities_activity_type_check CHECK ((activity_type = ANY (ARRAY['Create'::text, 'Update'::text, 'Delete'::text, 'Follow'::text, 'Accept'::text, 'Reject'::text, 'Undo'::text, 'Like'::text, 'Announce'::text, 'Block'::text, 'Add'::text, 'Remove'::text, 'aa:Share'::text, 'aa:Unshare'::text, 'aa:RevokeShare'::text, 'aa:Approve'::text, 'aa:RequestChanges'::text, 'aa:MarkReviewed'::text, 'aa:Annotation'::text, 'aa:WorkflowTransition'::text, 'aa:AssetVersion'::text, 'aa:Subscribe'::text, 'aa:Mention'::text, 'aa:Provenance'::text]))),
     CONSTRAINT activities_object_kind_check CHECK (((object_kind IS NULL) OR (object_kind = ANY (ARRAY['post'::text, 'comment'::text, 'asset'::text, 'user'::text, 'collection'::text, 'workspace'::text, 'brand_kit'::text, 'message'::text, 'activity'::text])))),
     CONSTRAINT activities_source_check CHECK (((source = 'local'::text) OR (source ~~ 'https://%'::text)))
 );
@@ -1441,6 +3144,127 @@ CREATE TABLE public.asset_field_value_history (
 
 
 --
+-- Name: asset_preservation_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.asset_preservation_events (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    asset_id uuid NOT NULL,
+    source text DEFAULT 'local'::text NOT NULL,
+    event_type text DEFAULT 'fixity-check'::text NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    outcome text NOT NULL,
+    outcome_reason text NOT NULL,
+    algorithm text,
+    object_hash text NOT NULL,
+    variant_key text NOT NULL,
+    observed_generation bigint NOT NULL,
+    observed_sha256 text,
+    observed_size_bytes bigint,
+    recorded_sha256 text,
+    fixity_status text NOT NULL,
+    sweep_run_id uuid,
+    sweep_run_ref uuid,
+    agent_name text NOT NULL,
+    agent_version text,
+    format_identification_id uuid,
+    puid text,
+    CONSTRAINT asset_preservation_events_pkey PRIMARY KEY (id),
+    CONSTRAINT asset_preservation_events_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT asset_preservation_events_sweep_run_ref_fkey FOREIGN KEY (sweep_run_ref) REFERENCES public.storage_sweep_runs(id) ON DELETE SET NULL,
+    -- #1594 (migration 00106): the identification a format-identification event records.
+    CONSTRAINT asset_preservation_events_format_identification_fkey FOREIGN KEY (format_identification_id) REFERENCES public.storage_format_identifications(id),
+    -- Only this instance's own events: fixity checks and, since 00106, format identifications.
+    CONSTRAINT asset_preservation_events_source_check CHECK (source = 'local'::text),
+    CONSTRAINT asset_preservation_events_event_type_check CHECK (event_type = ANY (ARRAY['fixity-check'::text, 'format-identification'::text])),
+    -- Each fixity-check reason is bound to its outcome and to the evidence it claims.
+    CONSTRAINT asset_preservation_events_outcome_check
+        CHECK (event_type <> 'fixity-check'::text OR CASE outcome_reason
+                   WHEN 'digest_match' THEN outcome = 'success'::text AND recorded_sha256 IS NOT NULL
+                        AND observed_sha256 IS NOT NULL AND observed_sha256 = recorded_sha256
+                        AND fixity_status = 'verified'::text
+                   WHEN 'no_recorded_digest' THEN outcome = 'warning'::text AND recorded_sha256 IS NULL
+                        AND observed_sha256 IS NOT NULL AND fixity_status = 'unverifiable'::text
+                   WHEN 'checksum_mismatch' THEN outcome = 'failure'::text AND observed_sha256 IS NOT NULL
+                        AND ((variant_key = 'original'::text AND observed_sha256 <> object_hash)
+                             OR (recorded_sha256 IS NOT NULL AND observed_sha256 <> recorded_sha256))
+                   WHEN 'size_mismatch' THEN outcome = 'failure'::text AND observed_sha256 IS NOT NULL
+                   WHEN 'missing_object' THEN outcome = 'failure'::text AND observed_sha256 IS NULL AND fixity_status = 'missing'::text
+                   WHEN 'read_error' THEN outcome = 'failure'::text AND observed_sha256 IS NULL
+                   ELSE false
+               END),
+    CONSTRAINT asset_preservation_events_algorithm_check
+        CHECK (algorithm IS NULL OR algorithm = 'sha256'::text),
+    -- A digest is reported with its algorithm and size, or not at all.
+    CONSTRAINT asset_preservation_events_observed_check
+        CHECK (((observed_sha256 IS NULL) = (algorithm IS NULL)) AND ((observed_sha256 IS NULL) = (observed_size_bytes IS NULL))),
+    CONSTRAINT asset_preservation_events_hash_check
+        CHECK (object_hash ~ '^[0-9a-f]{64}$'::text
+               AND (observed_sha256 IS NULL OR observed_sha256 ~ '^[0-9a-f]{64}$'::text)
+               AND (recorded_sha256 IS NULL OR recorded_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT asset_preservation_events_variant_key_check
+        CHECK (length(variant_key) >= 1 AND length(variant_key) <= 256),
+    CONSTRAINT asset_preservation_events_sizes_check
+        CHECK (observed_generation >= 0 AND (observed_size_bytes IS NULL OR observed_size_bytes >= 0)),
+    CONSTRAINT asset_preservation_events_fixity_status_check
+        CHECK (fixity_status = ANY (ARRAY['verified'::text, 'unverifiable'::text, 'mismatch'::text, 'missing'::text])),
+    -- The live reference, while it exists, is the snapshot.
+    CONSTRAINT asset_preservation_events_sweep_run_check
+        CHECK (sweep_run_ref IS NULL OR sweep_run_ref = sweep_run_id),
+    CONSTRAINT asset_preservation_events_agent_check
+        CHECK (length(agent_name) >= 1 AND length(agent_name) <= 128 AND (agent_version IS NULL OR length(agent_version) <= 64)),
+    -- Each type's own columns (00106).
+    CONSTRAINT asset_preservation_events_kind_check
+        CHECK ((event_type = 'fixity-check'::text AND format_identification_id IS NULL AND puid IS NULL)
+               OR (event_type = 'format-identification'::text AND format_identification_id IS NOT NULL
+                   AND puid IS NOT NULL AND puid ~ '^(x-)?fmt/[0-9]{1,6}$'::text AND outcome = 'success'::text
+                   AND outcome_reason = 'unique_byte_match'::text AND variant_key = 'original'::text
+                   AND algorithm IS NOT NULL AND algorithm = 'sha256'::text
+                   AND observed_sha256 IS NOT NULL AND observed_sha256 = object_hash AND recorded_sha256 IS NULL
+                   AND fixity_status = 'verified'::text AND sweep_run_id IS NULL AND sweep_run_ref IS NULL))
+);
+
+
+--
+-- Name: TABLE asset_preservation_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.asset_preservation_events IS 'An asset''s preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Local fixity-check events, and local format-identification events for a verified identification of the asset''s original (#1594), each type with its own constraints. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.';
+
+
+--
+-- Name: asset_preservation_events_sweep_item_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX asset_preservation_events_sweep_item_key
+    ON public.asset_preservation_events USING btree (sweep_run_id, asset_id, object_hash, variant_key, observed_generation, outcome_reason)
+    WHERE (sweep_run_id IS NOT NULL);
+
+
+--
+-- Name: asset_preservation_events_asset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX asset_preservation_events_asset_idx
+    ON public.asset_preservation_events USING btree (asset_id, occurred_at DESC);
+
+
+--
+-- Name: asset_preservation_events_format_identification_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX asset_preservation_events_format_identification_key ON public.asset_preservation_events USING btree (asset_id, format_identification_id) WHERE (event_type = 'format-identification'::text);
+
+
+--
+-- Name: asset_preservation_events_sweep_run_ref_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX asset_preservation_events_sweep_run_ref_idx
+    ON public.asset_preservation_events USING btree (sweep_run_ref) WHERE (sweep_run_ref IS NOT NULL);
+
+
+--
 -- Name: asset_subtitle_tracks; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1540,6 +3364,117 @@ CREATE TABLE public.asset_visual_embedding (
 
 
 --
+-- Name: asset_version_files; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.asset_version_files (
+    version_id uuid NOT NULL,
+    role text NOT NULL,
+    object_hash text NOT NULL,
+    size_bytes bigint NOT NULL,
+    media_type text NOT NULL,
+    derived_from_hash text,
+    derived_variant_key text,
+    CONSTRAINT asset_version_files_pkey PRIMARY KEY (version_id, role),
+    CONSTRAINT asset_version_files_version_id_fkey FOREIGN KEY (version_id) REFERENCES public.asset_versions(id) ON DELETE CASCADE,
+    CONSTRAINT asset_version_files_object_hash_fkey FOREIGN KEY (object_hash) REFERENCES public.storage_objects(hash) ON DELETE RESTRICT,
+    CONSTRAINT asset_version_files_role_check CHECK (role = ANY (ARRAY['original'::text, 'preview'::text, 'access'::text])),
+    CONSTRAINT asset_version_files_derived_check
+        CHECK ((role = 'original'::text) = ((derived_from_hash IS NULL) AND (derived_variant_key IS NULL))),
+    CONSTRAINT asset_version_files_hash_check
+        CHECK ((object_hash ~ '^[0-9a-f]{64}$'::text) AND ((derived_from_hash IS NULL) OR (derived_from_hash ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT asset_version_files_size_check CHECK ((size_bytes >= 0) AND (length(media_type) >= 1)),
+    CONSTRAINT asset_version_files_variant_key_check
+        CHECK ((derived_variant_key IS NULL) OR ((length(derived_variant_key) >= 1) AND (length(derived_variant_key) <= 256)))
+);
+
+
+--
+-- Name: TABLE asset_version_files; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.asset_version_files IS 'The sealed file set of an asset version (#1596): written only by asset_version_seal() in the transaction that claimed the version, and never changed afterwards.';
+
+
+--
+-- Name: asset_version_files_object_hash_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX asset_version_files_object_hash_idx ON public.asset_version_files USING btree (object_hash);
+
+
+--
+-- Name: asset_versions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.asset_versions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    asset_id uuid NOT NULL,
+    number bigint NOT NULL,
+    predecessor_id uuid,
+    origin text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    created_by_user_ref bigint,
+    original_hash text NOT NULL,
+    original_size_bytes bigint NOT NULL,
+    original_media_type text NOT NULL,
+    original_extension text,
+    original_basename text,
+    original_basename_source text DEFAULT 'unknown'::text NOT NULL,
+    sealed_xid xid8,
+    sealed_at timestamp with time zone,
+    announced_at timestamp with time zone,
+    CONSTRAINT asset_versions_pkey PRIMARY KEY (id),
+    CONSTRAINT asset_versions_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT asset_versions_asset_number_key UNIQUE (asset_id, number),
+    CONSTRAINT asset_versions_asset_id_id_key UNIQUE (asset_id, id),
+    CONSTRAINT asset_versions_predecessor_fkey FOREIGN KEY (asset_id, predecessor_id) REFERENCES public.asset_versions(asset_id, id),
+    CONSTRAINT asset_versions_original_hash_fkey FOREIGN KEY (original_hash) REFERENCES public.storage_objects(hash) ON DELETE RESTRICT,
+    CONSTRAINT asset_versions_number_check CHECK (number >= 1),
+    CONSTRAINT asset_versions_chain_check CHECK (((number = 1) = (predecessor_id IS NULL)) AND (predecessor_id IS DISTINCT FROM id)),
+    CONSTRAINT asset_versions_origin_check
+        CHECK (origin = ANY (ARRAY['ingest'::text, 'replacement'::text, 'rendition'::text, 'backfill_current'::text])),
+    CONSTRAINT asset_versions_origin_number_check
+        CHECK ((origin <> ALL (ARRAY['replacement'::text, 'rendition'::text])) OR (number > 1)),
+    CONSTRAINT asset_versions_original_check
+        CHECK ((original_hash ~ '^[0-9a-f]{64}$'::text) AND (original_size_bytes >= 0) AND (length(original_media_type) >= 1)),
+    CONSTRAINT asset_versions_original_basename_known_check
+        CHECK ((original_basename IS NULL) = (original_basename_source = 'unknown'::text)),
+    CONSTRAINT asset_versions_original_basename_source_check
+        CHECK (original_basename_source = ANY (ARRAY['upload_request'::text, 'client_reported'::text, 'unknown'::text])),
+    CONSTRAINT asset_versions_original_basename_safe_check
+        CHECK ((original_basename IS NULL) OR ((octet_length(original_basename) >= 1) AND (octet_length(original_basename) <= 255)
+               AND (original_basename <> ALL (ARRAY['.'::text, '..'::text])) AND (strpos(original_basename, '/'::text) = 0)
+               AND (strpos(original_basename, '\'::text) = 0)
+               AND (original_basename !~ '[\x01-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]'::text))),
+    CONSTRAINT asset_versions_seal_check CHECK ((sealed_at IS NULL) OR (sealed_xid IS NOT NULL)),
+    CONSTRAINT asset_versions_announced_check CHECK ((announced_at IS NULL) OR (sealed_at IS NOT NULL))
+);
+
+
+--
+-- Name: TABLE asset_versions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.asset_versions IS 'Immutable, numbered, predecessor-linked versions of a LOCAL asset (#1596). A version is a draft until asset_version_seal() fixes its file set; nothing is announced to peers yet. origin backfill_current is a snapshot of the bytes present when migration 00084 ran, not an ingest record.';
+
+
+--
+-- Name: asset_versions_one_successor; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX asset_versions_one_successor
+    ON public.asset_versions USING btree (predecessor_id) WHERE (predecessor_id IS NOT NULL);
+
+
+--
+-- Name: asset_versions_original_hash_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX asset_versions_original_hash_idx ON public.asset_versions USING btree (original_hash);
+
+
+--
 -- Name: assets; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1575,11 +3510,24 @@ CREATE TABLE public.assets (
     deleted_by_user_ref bigint,
     mature boolean DEFAULT false NOT NULL,
     ai_provenance text,
+    original_basename text,
+    original_basename_source text DEFAULT 'unknown'::text NOT NULL,
+    current_version_id uuid,
     CONSTRAINT assets_ai_provenance_check CHECK (((ai_provenance IS NULL) OR (ai_provenance = ANY (ARRAY['none'::text, 'assisted'::text, 'generated'::text])))),
+    CONSTRAINT assets_original_basename_known_check CHECK (((original_basename IS NULL) = (original_basename_source = 'unknown'::text))),
+    CONSTRAINT assets_original_basename_safe_check CHECK (((original_basename IS NULL) OR ((octet_length(original_basename) >= 1) AND (octet_length(original_basename) <= 255) AND (original_basename <> ALL (ARRAY['.'::text, '..'::text])) AND (strpos(original_basename, '/'::text) = 0) AND (strpos(original_basename, '\'::text) = 0) AND (original_basename !~ '[\x01-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]'::text)))),
+    CONSTRAINT assets_original_basename_source_check CHECK ((original_basename_source = ANY (ARRAY['upload_request'::text, 'client_reported'::text, 'unknown'::text]))),
     CONSTRAINT assets_processing_status_check CHECK ((processing_status = ANY (ARRAY['pending'::text, 'processing'::text, 'ready'::text, 'failed'::text]))),
     CONSTRAINT assets_sensitivity_check CHECK ((sensitivity = ANY (ARRAY['public'::text, 'team'::text, 'restricted'::text, 'embargo'::text]))),
     CONSTRAINT assets_status_check CHECK ((status = ANY (ARRAY['draft'::text, 'active'::text, 'archived'::text])))
 );
+
+
+--
+-- Name: COLUMN assets.current_version_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.assets.current_version_id IS 'The version whose original is this asset''s file (#1596). Set only by the version machinery; a local asset has one exactly when it has bytes.';
 
 
 --
@@ -1601,6 +3549,20 @@ COMMENT ON COLUMN public.assets.page_count IS 'For paginated assets (PDF today; 
 --
 
 COMMENT ON COLUMN public.assets.ai_provenance IS 'The MAKER''S DECLARATION about generative-AI involvement in this work (#1167, ADR 0094). Three declared values — `none` (the maker declares no generative AI was involved), `assisted` (AI used in part: upscaling, inpainting, an AI-generated texture on hand-made geometry), `generated` (substantially AI-generated) — plus NULL, which means UNDECLARED: nobody was asked. ⚠️ NULL IS NOT `none`. The column is nullable and unbackfilled precisely so the rows predating the feature do not assert a disclaimer their makers never made; a reader that renders NULL as "no AI" is lying on the artist''s behalf. ⚠️ A DECLARATION IS NOT A PERMISSION (ADR 0094 §4): this is orthogonal to `sensitivity` and to `mature`; it is a FILTER a viewer may apply to their own feed and never a GATE that withholds the work from others, and nothing derived from the asset — search text, facets, suggest, thumbhash, embeddings, counts, covers — is withheld on account of it. That property is what keeps this column cheap and it holds only while nothing gates on it. Extraction may one day CORROBORATE `generated`/`assisted` from `Iptc4xmpExt:DigitalSourceType` on an UNDECLARED work, and may NEVER establish `none`: the IPTC vocabulary has no term meaning "no AI", so absence of an AI term is not evidence of absence (ADR 0094 §3). Does not federate yet — the v1 envelope rejects unknown top-level fields; the wire mapping is pre-decided in ADR 0094 §6.';
+
+
+--
+-- Name: COLUMN assets.original_basename; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.assets.original_basename IS 'The base name the upload request carried (#1595): untrusted, never a path, never an attestation of a name on a user''s disk. Write-once. NULL exactly when original_basename_source is unknown.';
+
+
+--
+-- Name: COLUMN assets.original_basename_source; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.assets.original_basename_source IS 'Where original_basename came from (#1595): upload_request (the upload request itself, via its receipt), client_reported (backfilled from editable metadata.original_filename), unknown. Write-once.';
 
 
 --
@@ -2026,6 +3988,32 @@ COMMENT ON COLUMN public.featured_items.band_id IS 'Which surface this placement
 
 
 --
+-- Name: federation_cas_fetch_leases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_cas_fetch_leases (
+    peer_id uuid NOT NULL,
+    asset_id uuid NOT NULL,
+    object_hash text NOT NULL,
+    signer text NOT NULL,
+    lease_id uuid NOT NULL,
+    owner text NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_cas_fetch_leases_pkey PRIMARY KEY (peer_id, asset_id, object_hash, signer),
+    CONSTRAINT federation_cas_fetch_leases_hash_check CHECK ((object_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_cas_fetch_leases_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_cas_fetch_leases; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_cas_fetch_leases IS 'One in-progress original-file download per (peer, origin asset, hash, signer) across all workers (#72). Never keyed by hash alone. Taken in a short transaction, renewed by heartbeat, released on commit or failure, taken over after expires_at.';
+
+
+--
 -- Name: federation_directories; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2106,6 +4094,126 @@ COMMENT ON TABLE public.federation_dispatch_state IS 'Single-row cursor for the 
 
 
 --
+-- Name: federation_dispatch_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_dispatch_work (
+    activity_id uuid NOT NULL,
+    activity_created_at timestamp with time zone NOT NULL
+);
+
+
+--
+-- Name: TABLE federation_dispatch_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_dispatch_work IS 'Local activities still to be dispatched to the federation outbox (#1577): one row per local activity, written by a trigger in the activity''s own transaction and deleted by the dispatcher in the transaction that writes its outbox rows (or records its skip). activity_created_at only orders pending rows; membership alone decides what is pending. Holds UUID references and that time only.';
+
+
+--
+-- Name: federation_inbound_grants; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbound_grants (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    grantor_actor_uri text NOT NULL,
+    object_kind text NOT NULL,
+    object_uri text NOT NULL,
+    target_user_uri text,
+    recipient_user_ref bigint,
+    scope text NOT NULL,
+    allow_original boolean DEFAULT false NOT NULL,
+    expires_at timestamp with time zone,
+    supersedes_activity_uri text,
+    state text NOT NULL,
+    end_reason text,
+    ended_by_activity_uri text,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    ended_at timestamp with time zone,
+    allow_access_copies boolean DEFAULT false NOT NULL,
+    CONSTRAINT federation_inbound_grants_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_inbound_grants_activity_key UNIQUE (peer_id, grant_activity_uri),
+    CONSTRAINT federation_inbound_grants_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbound_grants_recipient_user_ref_fkey FOREIGN KEY (recipient_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE,
+    CONSTRAINT federation_inbound_grants_object_kind_check CHECK ((object_kind = ANY (ARRAY['asset'::text, 'post'::text, 'collection'::text, 'workspace'::text, 'brand_kit'::text, 'user'::text]))),
+    CONSTRAINT federation_inbound_grants_scope_check CHECK ((scope = ANY (ARRAY['view'::text, 'comment'::text, 'annotate'::text, 'remix'::text]))),
+    CONSTRAINT federation_inbound_grants_allow_access_copies_kind_check CHECK (((NOT allow_access_copies) OR (object_kind = ANY (ARRAY['asset'::text, 'collection'::text])))),
+    CONSTRAINT federation_inbound_grants_allow_original_kind_check CHECK (((NOT allow_original) OR (object_kind = ANY (ARRAY['asset'::text, 'collection'::text])))),
+    CONSTRAINT federation_inbound_grants_state_check CHECK ((state = ANY (ARRAY['live'::text, 'ended'::text]))),
+    CONSTRAINT federation_inbound_grants_end_reason_check CHECK ((end_reason = ANY (ARRAY['revoked'::text, 'superseded'::text, 'ambiguous_supersede'::text, 'recipient_unbound'::text, 'tombstoned_on_arrival'::text, 'expired_on_arrival'::text]))),
+    CONSTRAINT federation_inbound_grants_state_reason_check CHECK ((((state = 'live'::text) AND (end_reason IS NULL) AND (ended_at IS NULL)) OR ((state = 'ended'::text) AND (end_reason IS NOT NULL) AND (ended_at IS NOT NULL)))),
+    CONSTRAINT federation_inbound_grants_unbound_check CHECK (((recipient_user_ref IS NULL) OR (target_user_uri IS NOT NULL)))
+);
+
+
+--
+-- Name: TABLE federation_inbound_grants; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbound_grants IS 'Grants a paired peer gave this instance (#1571), one row per applied aa:Share under share-lifecycle-1. Live or ended; ordered only by the signed aa:supersedes / aa:revokes references. Tuple (peer, grantor, object, recipient) has at most one live grant. Read on every authorisation (no positive cache), with expiry by this database clock and the peer enabled and connected. Ending a grant stops new access; it recalls nothing already delivered.';
+
+
+--
+-- Name: COLUMN federation_inbound_grants.recipient_user_ref; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_inbound_grants.recipient_user_ref IS 'The local user the grant is for, bound once at apply time from target_user_uri to the immutable user ref. NULL with target_user_uri NULL: any local user (peer-wide). NULL with target_user_uri set: the name did not resolve, so the grant is ended (recipient_unbound) and never activates.';
+
+
+--
+-- Name: COLUMN federation_inbound_grants.allow_access_copies; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_inbound_grants.allow_access_copies IS 'The peer''s grant carries the access-copy grant (aa:accessTransfer, #1597, spec v1 §16.7): the receiver may fetch the access copies of the granted asset''s sealed versions, or of each member asset of a granted collection, while the grant is live. Independent of scope and of allow_original. Default false; only asset and collection grants may carry it.';
+
+
+--
+-- Name: federation_inbound_memberships; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbound_memberships (
+    peer_id uuid NOT NULL,
+    container_uri text NOT NULL,
+    member_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbound_memberships_pkey PRIMARY KEY (peer_id, container_uri, member_uri),
+    CONSTRAINT federation_inbound_memberships_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_inbound_memberships; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbound_memberships IS 'Origin assets a peer''s container (collection) holds, as that peer announced them (#1571 schema; written only by authenticated membership ingest, #1574). Empty until then: a container grant authorises a file only through a recorded membership.';
+
+
+--
+-- Name: federation_inbound_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbound_tombstones (
+    peer_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    kind text NOT NULL,
+    by_activity_uri text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbound_tombstones_pkey PRIMARY KEY (peer_id, grant_activity_uri),
+    CONSTRAINT federation_inbound_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbound_tombstones_kind_check CHECK ((kind = ANY (ARRAY['revoked'::text, 'superseded'::text])))
+);
+
+
+--
+-- Name: TABLE federation_inbound_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbound_tombstones IS 'An aa:Share a peer revoked (aa:revokes) or superseded (aa:supersedes) before it arrived here (#1571). The grant is stored ended when it arrives, so a reordered delivery never grants.';
+
+
+--
 -- Name: federation_inbox; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2131,7 +4239,10 @@ CREATE TABLE public.federation_inbox (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     was_encrypted boolean DEFAULT false NOT NULL,
     decrypted_with_key_version integer,
-    CONSTRAINT federation_inbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'rejected'::text, 'failed'::text])))
+    verified_key_lifetime bigint,
+    verified_signing_key bytea,
+    CONSTRAINT federation_inbox_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'rejected'::text, 'failed'::text]))),
+    CONSTRAINT federation_inbox_verified_actor_key_check CHECK ((((verified_key_lifetime IS NULL) AND (verified_signing_key IS NULL)) OR ((verified_key_lifetime IS NOT NULL) AND (verified_signing_key IS NOT NULL) AND (verified_key_lifetime >= 1) AND (octet_length(verified_signing_key) = 32))))
 );
 
 
@@ -2157,6 +4268,271 @@ COMMENT ON COLUMN public.federation_inbox.decrypted_with_key_version IS 'Phase 1
 
 
 --
+-- Name: COLUMN federation_inbox.verified_key_lifetime; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_inbox.verified_key_lifetime IS 'Lifetime (federation_remote_actors.key_lifetime) of the actor row whose pinned key verified this envelope at stage 10b (#1581, ADR 0105, proposed). NULL with verified_signing_key when nothing was captured.';
+
+
+--
+-- Name: COLUMN federation_inbox.verified_signing_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_inbox.verified_signing_key IS 'Pinned Ed25519 public key (32 octets) that verified this envelope at stage 10b, read with verified_key_lifetime from the same actor row (#1581, ADR 0105, proposed). NULL with verified_key_lifetime when nothing was captured.';
+
+
+--
+-- Name: federation_inbox_conversation_claims; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_conversation_claims (
+    inbox_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    envelope_json jsonb NOT NULL,
+    http_sig_key text NOT NULL,
+    verified_key_lifetime bigint NOT NULL,
+    verified_signing_key bytea NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    status text DEFAULT 'pending'::text NOT NULL,
+    reject_reason text,
+    dispatch_attempts integer DEFAULT 0 NOT NULL,
+    last_attempt_at timestamp with time zone,
+    last_error text DEFAULT ''::text NOT NULL,
+    processed_at timestamp with time zone,
+    wait_reason text,
+    waiting_for text,
+    wait_not_before timestamp with time zone,
+    wait_expires_at timestamp with time zone,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbox_conversation_claims_pkey PRIMARY KEY (inbox_id, grant_activity_uri),
+    CONSTRAINT federation_inbox_conversation_claims_receipt_fkey FOREIGN KEY (inbox_id, grant_activity_uri) REFERENCES public.federation_inbox_conversation_receipts(inbox_id, grant_activity_uri) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_conversation_claims_envelope_check CHECK (((jsonb_typeof(envelope_json) = 'object'::text) AND ((COALESCE(((jsonb_typeof((envelope_json -> 'aa:audience'::text)) = 'string'::text) AND ((envelope_json ->> 'aa:audience'::text) = grant_activity_uri)), false) AND (NOT (envelope_json ? 'encryption'::text)) AND (NOT (envelope_json ? 'encrypted'::text))) OR (COALESCE((jsonb_typeof((envelope_json -> 'encryption'::text)) = 'object'::text), false) AND (NOT (envelope_json ? 'aa:audience'::text)) AND (NOT (envelope_json ? 'encrypted'::text)))))),
+    CONSTRAINT federation_inbox_conversation_claims_verified_key_check CHECK (((verified_key_lifetime >= 1) AND (octet_length(verified_signing_key) = 32))),
+    CONSTRAINT federation_inbox_conversation_claims_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'processed'::text, 'rejected'::text, 'failed'::text]))),
+    CONSTRAINT federation_inbox_conversation_claims_outcome_check CHECK ((((status = 'processed'::text) = (processed_at IS NOT NULL)) AND ((reject_reason IS NULL) OR (status = 'rejected'::text)) AND (dispatch_attempts >= 0))),
+    CONSTRAINT federation_inbox_conversation_claims_wait_check CHECK ((((wait_reason IS NULL) = (waiting_for IS NULL)) AND ((wait_reason IS NULL) = (wait_not_before IS NULL)) AND ((wait_reason IS NULL) = (wait_expires_at IS NULL)) AND ((wait_reason IS NULL) OR ((status = 'pending'::text) AND (wait_reason = ANY (ARRAY['awaiting_grant'::text, 'awaiting_post'::text, 'awaiting_parent'::text, 'awaiting_original'::text])) AND (wait_not_before <= wait_expires_at) AND (wait_expires_at > received_at) AND (wait_expires_at <= (received_at + '24:00:00'::interval))))))
+);
+
+
+--
+-- Name: federation_inbox_conversation_claims_pending_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbox_conversation_claims_pending_idx ON public.federation_inbox_conversation_claims USING btree (received_at) WHERE (status = 'pending'::text);
+
+
+--
+-- Name: federation_inbox_conversation_claims_waiting_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbox_conversation_claims_waiting_idx ON public.federation_inbox_conversation_claims USING btree (waiting_for) WHERE (wait_reason IS NOT NULL);
+
+
+--
+-- Name: federation_inbox_conversation_claims_wait_grant_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbox_conversation_claims_wait_grant_idx ON public.federation_inbox_conversation_claims USING btree (grant_activity_uri) WHERE (wait_reason IS NOT NULL);
+
+
+--
+-- Name: TABLE federation_inbox_conversation_claims; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_conversation_claims IS 'conversation-1 receiver (#1608, spec v1 §16.8 Repeated id): a second authenticated claim of a stored conversation activity under one more exact grant, stored at receipt and applied by the dispatcher, owned by that delivery''s receipt (00125), with its own verified envelope as received (plaintext, or sealed to the account its receipt names), dispatch outcome and bounded wait. The first claim stays the inbox row.';
+
+
+--
+-- Name: federation_inbox_conversation_identities; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_conversation_identities (
+    inbox_id uuid NOT NULL,
+    kind text NOT NULL,
+    logical_digest text NOT NULL,
+    first_grant_activity_uri text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbox_conversation_identities_pkey PRIMARY KEY (inbox_id),
+    CONSTRAINT federation_inbox_conversation_identities_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_conversation_identities_kind_check CHECK ((kind = ANY (ARRAY['comment'::text, 'comment_edit'::text, 'comment_retraction'::text, 'like'::text, 'like_undo'::text]))),
+    CONSTRAINT federation_inbox_conversation_identities_digest_check CHECK ((logical_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_inbox_conversation_identities_grant_check CHECK ((first_grant_activity_uri ~ '^https://'::text))
+);
+
+
+--
+-- Name: TABLE federation_inbox_conversation_identities; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_conversation_identities IS 'conversation-1 receiver (#1608, spec v1 §16.8): the authenticated logical identity of a stored sealed conversation comment (its logical digest and the grant of its first delivery), written once with the inbox row. It keeps no recipient and no content and outlives the account the first delivery was sealed to, so a claim of another named grant is compared with it.';
+
+
+--
+-- Name: federation_inbox_conversation_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_conversation_receipts (
+    inbox_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    logical_digest text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    recipient_user_ref bigint,
+    CONSTRAINT federation_inbox_conversation_receipts_pkey PRIMARY KEY (inbox_id, grant_activity_uri),
+    CONSTRAINT federation_inbox_conversation_receipts_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_conversation_receipts_grant_check CHECK ((grant_activity_uri ~ '^https://'::text)),
+    CONSTRAINT federation_inbox_conversation_receipts_digest_check CHECK ((logical_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_inbox_conversation_receipts_recipient_user_ref_fkey FOREIGN KEY (recipient_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_inbox_conversation_receipts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_conversation_receipts IS 'conversation-1 receiver (#1608, spec v1 §16.8): the authenticated receipt of a stored conversation activity under one exact grant (its aa:audience), with its logical digest and, for a sealed delivery, the local account it was opened for (NULL: plaintext), written once with the inbox row or with a secondary claim and read by the repeated-id comparison. No content is kept here.';
+
+
+--
+-- Name: federation_inbox_sealed_post_evidence; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_inbox_sealed_post_evidence (
+    inbox_id uuid NOT NULL,
+    kind text NOT NULL,
+    logical_digest text NOT NULL,
+    audience_activity_uri text,
+    recipient_user_ref bigint NOT NULL,
+    share_has_snapshot boolean,
+    snapshot_author_uri text,
+    share_scope text,
+    share_target_user_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_inbox_sealed_post_evidence_pkey PRIMARY KEY (inbox_id),
+    CONSTRAINT federation_inbox_sealed_post_evidence_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_sealed_post_evidence_recipient_user_ref_fkey FOREIGN KEY (recipient_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE,
+    CONSTRAINT federation_inbox_sealed_post_evidence_kind_check CHECK ((kind = ANY (ARRAY['share'::text, 'revision'::text, 'retraction'::text, 'comment'::text, 'comment_edit'::text, 'comment_retraction'::text, 'like'::text, 'like_undo'::text]))),
+    CONSTRAINT federation_inbox_sealed_post_evidence_digest_check CHECK ((logical_digest ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_inbox_sealed_post_evidence_shape_check CHECK ((((kind = 'share'::text) AND (audience_activity_uri IS NULL) AND (share_has_snapshot IS NOT NULL) AND (share_has_snapshot = (snapshot_author_uri IS NOT NULL)) AND (share_scope IS NOT NULL)) OR ((kind <> 'share'::text) AND (audience_activity_uri IS NOT NULL) AND (share_has_snapshot IS NULL) AND (snapshot_author_uri IS NULL) AND (share_scope IS NULL) AND (share_target_user_uri IS NULL))))
+);
+
+
+--
+-- Name: TABLE federation_inbox_sealed_post_evidence; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_inbox_sealed_post_evidence IS 'conversation-1 receiver (#1608, spec v1 §16.8): the derived facts of a sealed aa:Share of a post, revision or retraction of a post, opened and admitted at receipt: its logical digest, audience, the local account it was opened for and, for a share, its snapshot author and route. The inbox row keeps the sealed envelope as received; no content is kept here.';
+
+
+--
+-- Name: federation_metadata_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_metadata_work (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    asset_id uuid,
+    asset_cursor uuid,
+    peer_cursor uuid,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT federation_metadata_work_kind_check CHECK ((kind = ANY (ARRAY['asset'::text, 'all'::text]))),
+    CONSTRAINT federation_metadata_work_shape_check CHECK ((((kind = 'asset'::text) AND (asset_id IS NOT NULL) AND (asset_cursor IS NULL)) OR ((kind = 'all'::text) AND (asset_id IS NULL) AND (peer_cursor IS NULL))))
+);
+
+
+--
+-- Name: TABLE federation_metadata_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_metadata_work IS 'Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): ''asset'' rows (send asset_id''s current metadata to its peers, from peer_cursor on) and ''all'' rows (add an ''asset'' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.';
+
+
+--
+-- Name: federation_origin_provenance_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_origin_provenance_work (
+    transfer_event_id uuid NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_reason text,
+    activity_id uuid,
+    reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp with time zone,
+    CONSTRAINT federation_origin_provenance_work_pkey PRIMARY KEY (transfer_event_id),
+    CONSTRAINT federation_origin_provenance_work_event_fkey FOREIGN KEY (transfer_event_id) REFERENCES public.federation_origin_transfer_events(id) ON DELETE CASCADE,
+    CONSTRAINT federation_origin_provenance_work_activity_key UNIQUE (activity_id),
+    CONSTRAINT federation_origin_provenance_work_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'recorded'::text, 'declined'::text]))),
+    CONSTRAINT federation_origin_provenance_work_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT federation_origin_provenance_work_decision_check CHECK (CASE state
+        WHEN 'pending'::text THEN ((decided_at IS NULL) AND (activity_id IS NULL) AND (reason IS NULL))
+        WHEN 'recorded'::text THEN ((decided_at IS NOT NULL) AND (activity_id IS NOT NULL) AND (reason IS NULL))
+        ELSE ((decided_at IS NOT NULL) AND (activity_id IS NULL) AND (reason IS NOT NULL) AND (reason <> ''::text))
+    END)
+);
+
+
+--
+-- Name: TABLE federation_origin_provenance_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_origin_provenance_work IS 'archival-1 origin (#1577, spec v1 §17.4, ADR 0101): the obligation to send one aa:Provenance for one origin transfer event, inserted with the event; pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send: the live peer, share, asset and announcement are checked again.';
+
+
+--
+-- Name: federation_origin_transfer_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_origin_transfer_events (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    event_type text DEFAULT 'transfer'::text NOT NULL,
+    asset_id uuid NOT NULL,
+    owner_user_ref bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    share_id uuid NOT NULL,
+    signer_key_id text NOT NULL,
+    requester_actor_uri text,
+    byte_class text NOT NULL,
+    object_hash text NOT NULL,
+    size_bytes bigint NOT NULL,
+    bytes_sent bigint NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    completed_at timestamp with time zone NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_origin_transfer_events_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_origin_transfer_events_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_origin_transfer_events_event_type_check CHECK ((event_type = 'transfer'::text)),
+    CONSTRAINT federation_origin_transfer_events_byte_class_check CHECK ((byte_class = 'original'::text)),
+    CONSTRAINT federation_origin_transfer_events_hash_check CHECK ((object_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_origin_transfer_events_size_check CHECK (((size_bytes >= 0) AND (bytes_sent = size_bytes))),
+    CONSTRAINT federation_origin_transfer_events_signer_check CHECK (((signer_key_id <> ''::text) AND ((requester_actor_uri IS NULL) OR (requester_actor_uri <> ''::text)))),
+    CONSTRAINT federation_origin_transfer_events_time_check CHECK ((completed_at >= started_at))
+);
+
+
+--
+-- Name: federation_origin_provenance_work_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_origin_provenance_work_due_idx ON public.federation_origin_provenance_work USING btree (next_attempt_at, transfer_event_id) WHERE (state = 'pending'::text);
+
+
+--
+-- Name: federation_origin_transfer_events_asset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_origin_transfer_events_asset_idx ON public.federation_origin_transfer_events USING btree (asset_id, completed_at);
+
+
+--
+-- Name: TABLE federation_origin_transfer_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_origin_transfer_events IS 'archival-1 origin (#1577, spec v1 §17.4, ADR 0101): one immutable row per completed signed GET of the original file route, written after the whole body was copied: the asset (the row goes with it), snapshots of its owner, the peer and the share the CAS decision allowed (no foreign key: history, not a live permission), the signer, the validated hash and size, and the bytes written. This instance''s own transfer record, not proof of receipt or fixity; nothing sends it yet.';
+
+
+--
 -- Name: federation_outbox; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2177,6 +4553,7 @@ CREATE TABLE public.federation_outbox (
     was_encrypted boolean DEFAULT false NOT NULL,
     sensitivity text,
     refused_reason text,
+    conversation_share_id uuid,
     CONSTRAINT federation_outbox_status_check CHECK ((status = ANY (ARRAY['queued'::text, 'sent'::text, 'failed'::text, 'cancelled'::text, 'refused'::text])))
 );
 
@@ -2193,6 +4570,13 @@ COMMENT ON TABLE public.federation_outbox IS 'Per-recipient outbound queue. Deri
 --
 
 COMMENT ON COLUMN public.federation_outbox.was_encrypted IS 'Phase 1.22.I-e: TRUE when the dispatcher took the encryption branch for this row (peer.Capabilities.SupportsE2E + recipient key cached). FALSE for the legacy 1.22.D plaintext path. The wire envelope is the source of truth; this column is an observability mirror for scenario 09 + the admin federation surface.';
+
+
+--
+-- Name: COLUMN federation_outbox.conversation_share_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_outbox.conversation_share_id IS 'conversation-1 sender (#1608, spec v1 §16.8): the exact share a conversation row is queued under, with its route (federation_conversation_deliveries.outbox_id). NULL for every other row, which keeps the one-row dedup per (activity, peer[, target_user_url]).';
 
 
 --
@@ -2232,7 +4616,12 @@ CREATE TABLE public.federation_peers (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     capabilities jsonb DEFAULT '[]'::jsonb NOT NULL,
     capabilities_negotiated_at timestamp with time zone,
+    blocked boolean DEFAULT false NOT NULL,
+    inbound_muted boolean DEFAULT false NOT NULL,
+    inbound_filters text[] DEFAULT '{}'::text[] NOT NULL,
+    CONSTRAINT federation_peers_blocked_disabled_check CHECK ((NOT (blocked AND enabled))),
     CONSTRAINT federation_peers_encryption_policy_check CHECK ((encryption_policy = ANY (ARRAY['plaintext'::text, 'e2e-encrypted'::text]))),
+    CONSTRAINT federation_peers_inbound_filters_check CHECK ((inbound_filters <@ ARRAY['post_snapshots'::text, 'comments'::text, 'reactions'::text, 'annotations'::text, 'asset_versions'::text, 'mature_asset_versions'::text])),
     CONSTRAINT federation_peers_status_check CHECK ((status = ANY (ARRAY['pending_outbound'::text, 'pending_inbound'::text, 'connected'::text]))),
     CONSTRAINT federation_peers_trust_tier_check CHECK ((trust_tier = ANY (ARRAY['connected'::text, 'directory-listed'::text, 'auto-sync'::text])))
 );
@@ -2253,6 +4642,1423 @@ COMMENT ON COLUMN public.federation_peers.capabilities_negotiated_at IS 'When th
 
 
 --
+-- Name: COLUMN federation_peers.blocked; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_peers.blocked IS 'An administrator''s persistent block of this peer (#73), distinct from pause. A blocked peer is always disabled (federation_peers_blocked_disabled_check); while blocked it cannot be resumed, defederated, re-offered, accepted or renegotiated, and its inbound handshake is refused. Unblocking leaves the peer disabled until it is resumed.';
+
+
+--
+-- Name: COLUMN federation_peers.inbound_muted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_peers.inbound_muted IS 'An administrator''s inbound social mute of this peer (#73): new or edited incoming post snapshots and revisions, comments and revisions, Likes and new or revised annotations are refused (peer_muted). Withdrawals, transport, handshakes, stored content and outward traffic are unaffected. Distinct from blocked and enabled.';
+
+
+--
+-- Name: COLUMN federation_peers.inbound_filters; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_peers.inbound_filters IS 'An administrator''s inbound content filters for this peer (#73), from a closed catalogue: post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions. Incoming material of a named kind is refused (content_filtered); withdrawals and stored content are unaffected.';
+
+
+--
+-- Name: federation_received_assets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_assets (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    origin_asset_uri text NOT NULL,
+    origin_asset_id uuid NOT NULL,
+    version_uri text NOT NULL,
+    version_number bigint NOT NULL,
+    file_set_sha256 text NOT NULL,
+    record jsonb NOT NULL,
+    sensitivity text NOT NULL,
+    signer_key_id text NOT NULL,
+    signer_actor_uri text,
+    state text DEFAULT 'pending'::text NOT NULL,
+    reason text,
+    attempts integer DEFAULT 0 NOT NULL,
+    authorizing_grant_id uuid,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    created_xid xid8 DEFAULT pg_current_xact_id() NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    withdrawn_at timestamp with time zone,
+    predecessor_version_uri text,
+    predecessor_id uuid,
+    superseded_at timestamp with time zone,
+    CONSTRAINT federation_received_assets_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_assets_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_assets_predecessor_fkey FOREIGN KEY (predecessor_id) REFERENCES public.federation_received_assets(id),
+    CONSTRAINT federation_received_assets_state_check CHECK (state = ANY (ARRAY['pending'::text, 'complete'::text, 'superseded'::text, 'rejected'::text, 'withdrawn'::text])),
+    -- complete: no reason, a commit time and the grant; superseded
+    -- (00092): the same and when it was replaced; rejected: a reason;
+    -- withdrawn (00091): reason withdrawn and its time; pending: possibly
+    -- the last transient reason.
+    CONSTRAINT federation_received_assets_state_shape_check CHECK (CASE state
+        WHEN 'complete' THEN reason IS NULL AND completed_at IS NOT NULL AND authorizing_grant_id IS NOT NULL AND withdrawn_at IS NULL AND superseded_at IS NULL
+        WHEN 'superseded' THEN reason IS NULL AND completed_at IS NOT NULL AND authorizing_grant_id IS NOT NULL AND withdrawn_at IS NULL AND superseded_at IS NOT NULL
+        WHEN 'rejected' THEN reason IS NOT NULL AND completed_at IS NULL AND authorizing_grant_id IS NULL AND withdrawn_at IS NULL AND superseded_at IS NULL
+        WHEN 'withdrawn' THEN reason = 'withdrawn'::text AND withdrawn_at IS NOT NULL
+        ELSE completed_at IS NULL AND authorizing_grant_id IS NULL AND withdrawn_at IS NULL AND superseded_at IS NULL
+    END),
+    -- 00092: a record links a predecessor only if it was bound as a
+    -- successor, and a successor that holds its bytes is linked.
+    CONSTRAINT federation_received_assets_chain_check CHECK (
+        (predecessor_id IS NULL OR predecessor_version_uri IS NOT NULL)
+        AND (predecessor_version_uri IS NULL OR version_number > 1)
+        AND (state <> ALL (ARRAY['complete'::text, 'superseded'::text]) OR predecessor_version_uri IS NULL OR predecessor_id IS NOT NULL)),
+    CONSTRAINT federation_received_assets_reason_check CHECK (reason IS NULL OR reason = ANY (ARRAY[
+        'no_inbound_grant'::text, 'fixity_mismatch'::text, 'length_mismatch'::text, 'origin_refused'::text,
+        'revoked_during_fetch'::text, 'too_large'::text, 'sensitivity_refused'::text, 'version_conflict'::text,
+        'version_unsupported'::text, 'redirect_refused'::text, 'class_not_available'::text, 'foreign_origin'::text,
+        'foreign_signer'::text, 'invalid_request'::text, 'http_status'::text, 'timeout'::text,
+        'transport_error'::text, 'lease_lost'::text, 'storage_error'::text, 'peer_unavailable'::text,
+        'profile_not_negotiated'::text, 'archival_invalid'::text, 'awaiting_grant'::text, 'withdrawn'::text,
+        'awaiting_predecessor'::text, 'predecessor_missing'::text, 'version_stale'::text])),
+    CONSTRAINT federation_received_assets_sensitivity_check CHECK (sensitivity = ANY (ARRAY['public'::text, 'team'::text, 'restricted'::text, 'embargo'::text])),
+    -- Only public and team records are ever held (§7.5.7.4: v1 has no
+    -- encrypted file transport).
+    CONSTRAINT federation_received_assets_held_tier_check CHECK (state = 'rejected'::text OR sensitivity = ANY (ARRAY['public'::text, 'team'::text])),
+    CONSTRAINT federation_received_assets_version_number_check CHECK (version_number >= 1 AND version_number <= 9007199254740991),
+    CONSTRAINT federation_received_assets_file_set_check CHECK (file_set_sha256 ~ '^[0-9a-f]{64}$'::text),
+    CONSTRAINT federation_received_assets_attempts_check CHECK (attempts >= 0),
+    CONSTRAINT federation_received_assets_record_check CHECK (jsonb_typeof(record) = 'object'::text),
+    CONSTRAINT federation_received_assets_activity_key UNIQUE (peer_id, activity_uri)
+);
+
+
+--
+-- Name: federation_received_assets_version_key; Type: INDEX; Schema: public; Owner: -
+--
+
+-- 00092: one record per version number and per version id of an asset
+-- (a rejected one never blocks a later announcement); one current
+-- version, one first version, one successor per version.
+CREATE UNIQUE INDEX federation_received_assets_version_key
+    ON public.federation_received_assets USING btree (peer_id, origin_asset_uri, version_number)
+    WHERE (state <> 'rejected'::text);
+
+
+--
+-- Name: federation_received_assets_version_uri_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_received_assets_version_uri_key
+    ON public.federation_received_assets USING btree (peer_id, origin_asset_uri, version_uri)
+    WHERE (state <> 'rejected'::text);
+
+
+--
+-- Name: federation_received_assets_current_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_received_assets_current_key
+    ON public.federation_received_assets USING btree (peer_id, origin_asset_uri)
+    WHERE (state = 'complete'::text);
+
+
+--
+-- Name: federation_received_assets_first_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_received_assets_first_key
+    ON public.federation_received_assets USING btree (peer_id, origin_asset_uri)
+    WHERE (state <> 'rejected'::text AND predecessor_version_uri IS NULL);
+
+
+--
+-- Name: federation_received_assets_successor_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_received_assets_successor_key
+    ON public.federation_received_assets USING btree (predecessor_id)
+    WHERE (predecessor_id IS NOT NULL);
+
+
+--
+-- Name: federation_received_assets_peer_asset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_assets_peer_asset_idx
+    ON public.federation_received_assets USING btree (peer_id, origin_asset_uri, received_at DESC);
+
+
+--
+-- Name: federation_received_assets_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_assets_due_idx
+    ON public.federation_received_assets USING btree (next_attempt_at, id)
+    WHERE (state = 'pending'::text);
+
+
+--
+-- Name: TABLE federation_received_assets; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_assets IS 'An aa:asset record a paired peer announced under archival-1 (#1574, spec v1 §17.2, §17.6), one row per announcing activity. complete = every original fetched under a live inbound grant, verified here and pinned under this record in one transaction; pending and rejected hold no pin. Held, not shown: no assets row, no reader yet. record and declared_* values are the sender''s untrusted claims.';
+
+
+--
+-- Name: COLUMN federation_received_assets.next_attempt_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_assets.next_attempt_at IS 'When a pending record may be started (#1574): now() when bound, a lease ahead while an attempt runs, a capped backoff ahead after a transient failure. assetingest.Worker claims due pending records with FOR UPDATE SKIP LOCKED.';
+
+
+--
+-- Name: COLUMN federation_received_assets.predecessor_version_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_assets.predecessor_version_uri IS 'The version id this record must follow (#1575, spec v1 §17.2.1): set when it was bound as the successor of a version this instance had accepted of the asset; NULL for the first version received of it.';
+
+
+--
+-- Name: COLUMN federation_received_assets.predecessor_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_assets.predecessor_id IS 'The record of that predecessor, linked once, as this record completes and the predecessor becomes superseded (#1575).';
+
+
+--
+-- Name: COLUMN federation_received_assets.superseded_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_assets.superseded_at IS 'When a verified successor replaced this complete version (#1575). A superseded record keeps its originals verified and pinned.';
+
+
+--
+-- Name: federation_received_asset_files; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_files (
+    received_asset_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    role text NOT NULL,
+    object_hash text NOT NULL,
+    size_bytes bigint NOT NULL,
+    checksums jsonb NOT NULL,
+    declared_media_type text NOT NULL,
+    declared_original_filename text,
+    state text DEFAULT 'pending'::text NOT NULL,
+    verified_at timestamp with time zone,
+    detected_media_type text,
+    detected_by text,
+    access_failure_reason text,
+    pixel_width integer,
+    pixel_height integer,
+    geometry_by text,
+    display_validated_by text,
+    CONSTRAINT federation_received_asset_files_pkey PRIMARY KEY (received_asset_id, "position"),
+    CONSTRAINT federation_received_asset_files_received_asset_id_fkey FOREIGN KEY (received_asset_id) REFERENCES public.federation_received_assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_files_position_check CHECK ("position" >= 0 AND "position" < 256),
+    CONSTRAINT federation_received_asset_files_role_check CHECK (role = ANY (ARRAY['original'::text, 'preservation'::text, 'access'::text])),
+    CONSTRAINT federation_received_asset_files_hash_check CHECK (object_hash ~ '^[0-9a-f]{64}$'::text),
+    CONSTRAINT federation_received_asset_files_size_check CHECK (size_bytes >= 0 AND size_bytes <= 9007199254740991),
+    CONSTRAINT federation_received_asset_files_checksums_check CHECK (jsonb_typeof(checksums) = 'array'::text),
+    CONSTRAINT federation_received_asset_files_media_type_check CHECK (octet_length(declared_media_type) >= 3 AND octet_length(declared_media_type) <= 255),
+    CONSTRAINT federation_received_asset_files_filename_check CHECK (declared_original_filename IS NULL OR (
+        octet_length(declared_original_filename) >= 1 AND octet_length(declared_original_filename) <= 255
+        AND declared_original_filename <> ALL (ARRAY['.'::text, '..'::text])
+        AND strpos(declared_original_filename, '/'::text) = 0 AND strpos(declared_original_filename, '\'::text) = 0
+        AND declared_original_filename !~ '[\x01-\x1f\x7f]'::text)),
+    CONSTRAINT federation_received_asset_files_state_check CHECK (state = ANY (ARRAY['pending'::text, 'verified'::text, 'not_transferred'::text, 'withdrawn'::text])),
+    -- Originals are fetched and verified (and withdrawn with their record,
+    -- 00091); an access copy is a claim until received and verified, and
+    -- withdrawn with its record (00104); preservation entries are claims
+    -- only.
+    CONSTRAINT federation_received_asset_files_role_state_check CHECK (CASE role
+        WHEN 'original' THEN state = ANY (ARRAY['pending'::text, 'verified'::text, 'withdrawn'::text])
+        WHEN 'access' THEN state = ANY (ARRAY['not_transferred'::text, 'verified'::text, 'withdrawn'::text])
+        ELSE state = 'not_transferred'::text
+    END),
+    CONSTRAINT federation_received_asset_files_verified_check CHECK (CASE state
+        WHEN 'verified' THEN verified_at IS NOT NULL
+        WHEN 'withdrawn' THEN TRUE
+        ELSE verified_at IS NULL
+    END),
+    CONSTRAINT federation_received_asset_files_detected_check CHECK (
+        ((detected_media_type IS NULL) = (detected_by IS NULL))
+        AND (detected_media_type IS NULL OR (role = 'original'::text AND state = ANY (ARRAY['verified'::text, 'withdrawn'::text])
+             AND octet_length(detected_media_type) >= 3 AND octet_length(detected_media_type) <= 255
+             AND octet_length(detected_by) >= 1 AND octet_length(detected_by) <= 128))),
+    CONSTRAINT federation_received_asset_files_access_reason_check CHECK (
+        access_failure_reason IS NULL OR (role = 'access'::text AND state = 'not_transferred'::text AND access_failure_reason = ANY (ARRAY[
+        'invalid_request'::text, 'peer_unavailable'::text, 'profile_not_negotiated'::text, 'foreign_origin'::text,
+        'foreign_signer'::text, 'class_not_available'::text, 'sensitivity_refused'::text, 'too_large'::text,
+        'no_inbound_grant'::text, 'origin_refused'::text, 'redirect_refused'::text, 'http_status'::text,
+        'length_mismatch'::text, 'fixity_mismatch'::text, 'timeout'::text, 'transport_error'::text,
+        'revoked_during_fetch'::text, 'lease_lost'::text, 'storage_error'::text]))),
+    -- A withdrawn access row was verified, and keeps when.
+    CONSTRAINT federation_received_asset_files_access_withdrawn_check CHECK (
+        role <> 'access'::text OR state <> 'withdrawn'::text OR verified_at IS NOT NULL),
+    -- The receiver's measured geometry of a verified original (00108):
+    -- all or nothing, bounded, kept on withdrawal.
+    CONSTRAINT federation_received_asset_files_geometry_check CHECK (
+        ((pixel_width IS NULL) = (pixel_height IS NULL)) AND ((pixel_width IS NULL) = (geometry_by IS NULL))
+        AND (pixel_width IS NULL OR (role = 'original'::text AND state = ANY (ARRAY['verified'::text, 'withdrawn'::text])
+             AND pixel_width >= 1 AND pixel_width <= 65535 AND pixel_height >= 1 AND pixel_height <= 65535
+             AND octet_length(geometry_by) >= 1 AND octet_length(geometry_by) <= 128))),
+    -- The receiver's display validation of a verified original (00109):
+    -- only on a measured JPEG, bounded, kept on withdrawal.
+    CONSTRAINT federation_received_asset_files_display_check CHECK (
+        display_validated_by IS NULL OR (role = 'original'::text AND state = ANY (ARRAY['verified'::text, 'withdrawn'::text])
+             AND detected_media_type IS NOT DISTINCT FROM 'image/jpeg'::text AND pixel_width IS NOT NULL
+             AND octet_length(display_validated_by) >= 1 AND octet_length(display_validated_by) <= 128))
+);
+
+
+--
+-- Name: COLUMN federation_received_asset_files.detected_media_type; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.detected_media_type IS 'The receiver''s own identification of a verified original''s bytes (#1574), written when the record completes; declared_media_type is the sender''s claim.';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.detected_by; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.detected_by IS 'The tool that produced detected_media_type (#1574).';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.pixel_width; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.pixel_width IS 'The receiver''s measurement of a verified original''s displayed width in pixels (#1575, ADR 0104): the header''s width, swapped with its height for an EXIF orientation of 5 to 8. Set with its verification, never changed; NULL when not measured.';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.pixel_height; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.pixel_height IS 'The receiver''s measurement of a verified original''s displayed height in pixels (#1575, ADR 0104). Set with pixel_width, never changed; NULL when not measured.';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.geometry_by; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.geometry_by IS 'The measurement that produced pixel_width and pixel_height (#1575).';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.display_validated_by; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.display_validated_by IS 'The receiver''s display validation of a verified original (#1575, ADR 0104): the validation that decoded the whole image, here, to exactly pixel_width by pixel_height. Set with its verification, never changed; NULL when not validated, which says nothing else about the original.';
+
+
+--
+-- Name: COLUMN federation_received_asset_files.access_failure_reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_asset_files.access_failure_reason IS 'Why the last attempt to receive this access copy failed (#1597, spec v1 §16.7): a bounded transfer reason, only on a not_transferred access row. NULL: unattempted (every row written before 00104), or not an access row.';
+
+
+--
+-- Name: federation_received_access_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_access_work (
+    received_asset_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    claim_token uuid,
+    claim_expires_at timestamp with time zone,
+    last_reason text,
+    admitted_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_access_work_attempts_check CHECK (((attempts >= 0) AND (attempts <= 100))),
+    CONSTRAINT federation_received_access_work_claim_check CHECK (((claim_token IS NULL) = (claim_expires_at IS NULL))),
+    CONSTRAINT federation_received_access_work_last_reason_check CHECK (((last_reason IS NULL) OR (last_reason = ANY (ARRAY['timeout'::text, 'transport_error'::text, 'http_status'::text, 'lease_lost'::text]))))
+);
+
+
+--
+-- Name: TABLE federation_received_access_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_access_work IS 'Admitted, undecided access-copy work (#1597, spec v1 §16.7): one row per access entry being fetched, bounded in number, with its due time, attempts and claim. The file row (federation_received_asset_files) is the candidate and the outcome; this row only schedules it and is deleted when the work is decided or stale.';
+
+
+--
+-- Name: COLUMN federation_received_access_work.claim_token; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_access_work.claim_token IS 'The current claim (#1597): set with claim_expires_at when a worker takes the row; every write that decides the work requires this token, unexpired.';
+
+
+--
+-- Name: COLUMN federation_received_access_work.last_reason; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_access_work.last_reason IS 'The last transient failure that rescheduled the row (#1597): timeout, transport_error, http_status (429/5xx) or lease_lost.';
+
+
+--
+
+
+--
+-- Name: federation_received_access_work federation_received_access_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_access_work
+    ADD CONSTRAINT federation_received_access_work_pkey PRIMARY KEY (received_asset_id, "position");
+
+
+--
+
+
+--
+-- Name: federation_received_access_work_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_access_work_due_idx ON public.federation_received_access_work USING btree (next_attempt_at, received_asset_id, "position");
+
+
+--
+-- Name: federation_received_asset_files_access_unattempted_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_asset_files_access_unattempted_idx ON public.federation_received_asset_files USING btree (received_asset_id, "position") WHERE ((role = 'access'::text) AND (state = 'not_transferred'::text) AND (access_failure_reason IS NULL));
+
+
+--
+
+
+--
+-- Name: federation_received_access_work federation_received_access_work_file_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_access_work
+    ADD CONSTRAINT federation_received_access_work_file_fkey FOREIGN KEY (received_asset_id, "position") REFERENCES public.federation_received_asset_files(received_asset_id, "position") ON DELETE CASCADE;
+
+
+--
+-- Name: federation_conversation_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_conversation_deliveries (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    share_id uuid NOT NULL,
+    audience_activity_uri text NOT NULL,
+    parent_activity_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    outbox_id uuid,
+    CONSTRAINT federation_conversation_deliveries_pkey PRIMARY KEY (activity_id, peer_id, share_id),
+    CONSTRAINT federation_conversation_deliveries_outbox_id_key UNIQUE (outbox_id),
+    CONSTRAINT federation_conversation_deliveries_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_outbox_id_fkey FOREIGN KEY (outbox_id) REFERENCES public.federation_outbox(id) ON DELETE SET NULL,
+    CONSTRAINT federation_conversation_deliveries_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_share_id_fkey FOREIGN KEY (share_id) REFERENCES public.federation_shares(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_deliveries_audience_check CHECK ((audience_activity_uri ~ '^https://'::text))
+);
+
+
+--
+-- Name: TABLE federation_conversation_deliveries; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_conversation_deliveries IS 'conversation-1 sender (#1608, spec v1 §16.8): the exact share, and its aa:Share id (aa:audience), one queued conversation activity is sent under to one peer.';
+
+
+--
+-- Name: COLUMN federation_conversation_deliveries.outbox_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_conversation_deliveries.outbox_id IS 'conversation-1 sender (#1608): the one outbox row this route belongs to. NULL only for a route 00124 could not link to a row; the delivery worker then reads it by activity and peer, as before.';
+
+
+--
+-- Name: federation_conversation_snapshot_deliveries; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_conversation_snapshot_deliveries (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    share_id uuid NOT NULL,
+    audience_activity_uri text NOT NULL,
+    post_id uuid NOT NULL,
+    author_user_ref bigint NOT NULL,
+    carried_snapshot boolean NOT NULL,
+    unconfirmed_attempts integer DEFAULT 0 NOT NULL,
+    first_projected_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_projected_at timestamp with time zone DEFAULT now() NOT NULL,
+    delivered_at timestamp with time zone,
+    CONSTRAINT federation_conversation_snapshot_deliveries_pkey PRIMARY KEY (activity_id, peer_id),
+    CONSTRAINT federation_conversation_snapshot_deliveries_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_snapshot_deliveries_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_snapshot_deliveries_audience_check CHECK ((audience_activity_uri ~ '^https://'::text)),
+    CONSTRAINT federation_conversation_snapshot_deliveries_attempts_check CHECK ((unconfirmed_attempts >= 0)),
+    CONSTRAINT federation_conversation_snapshot_deliveries_shape_check CHECK ((carried_snapshot OR ((delivered_at IS NULL) AND (unconfirmed_attempts = 0))))
+);
+
+
+--
+-- Name: federation_conversation_snapshot_deliveries_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_conversation_snapshot_deliveries_post_idx ON public.federation_conversation_snapshot_deliveries USING btree (post_id, author_user_ref);
+
+
+--
+-- Name: TABLE federation_conversation_snapshot_deliveries; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_conversation_snapshot_deliveries IS 'conversation-1 sender (#1608, spec v1 §16.8): one outbox delivery (activity, peer) of a bootstrap aa:Share of a post or a revision of it, with its association (share, aa:Share id), post and author. carried_snapshot: the first attempt carried aa:post (fixed for the delivery). delivered_at: an acknowledged attempt carried it; unconfirmed_attempts: attempts that carried it whose storage is unknown. Deleting or unpublishing the post retracts it under exactly the associations that carried one.';
+
+
+--
+-- Name: federation_received_posts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_posts (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    object_uri text NOT NULL,
+    author_actor_uri text NOT NULL,
+    title text NOT NULL,
+    description text NOT NULL,
+    sensitivity text NOT NULL,
+    comments_enabled boolean NOT NULL,
+    published_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
+    logical_digest text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    version_published_seconds bigint,
+    version_published_nanos integer,
+    version_activity_uri text,
+    retracted_at timestamp with time zone,
+    retracted_activity_uri text,
+    CONSTRAINT federation_received_posts_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_posts_grant_key UNIQUE (peer_id, grant_activity_uri),
+    CONSTRAINT federation_received_posts_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_posts_sensitivity_check CHECK ((sensitivity = ANY (ARRAY['public'::text, 'team'::text]))),
+    CONSTRAINT federation_received_posts_dates_check CHECK ((updated_at >= published_at)),
+    CONSTRAINT federation_received_posts_version_check CHECK ((((version_published_seconds IS NULL) = (version_activity_uri IS NULL)) AND ((version_published_nanos IS NULL) = (version_activity_uri IS NULL)))),
+    CONSTRAINT federation_received_posts_version_nanos_check CHECK (((version_published_nanos >= 0) AND (version_published_nanos <= 999999999))),
+    CONSTRAINT federation_received_posts_retracted_check CHECK (((retracted_at IS NULL) = (retracted_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_posts_object_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_posts_object_idx ON public.federation_received_posts USING btree (peer_id, object_uri);
+
+
+--
+-- Name: federation_received_posts_recent_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_posts_recent_idx ON public.federation_received_posts USING btree (received_at DESC, id);
+
+
+--
+-- Name: TABLE federation_received_posts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_posts IS 'conversation-1 receiver (#1608, spec v1 §16.8): a peer''s aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender''s untrusted claims.';
+
+
+--
+-- Name: COLUMN federation_received_posts.version_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_posts.version_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.';
+
+
+--
+-- Name: COLUMN federation_received_posts.retracted_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_posts.retracted_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the author''s Delete of the post that retracted this record, at retracted_at. The title and description are cleared and the record and its conversation are no longer read; a retraction is final for this grant association.';
+
+
+--
+-- Name: federation_received_post_comments; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_comments (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    received_post_id uuid,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    content text NOT NULL,
+    parent_activity_uri text,
+    published_at timestamp with time zone NOT NULL,
+    logical_digest text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    published_seconds bigint,
+    published_nanos integer,
+    revision_published_seconds bigint,
+    revision_published_nanos integer,
+    revision_activity_uri text,
+    deleted_at timestamp with time zone,
+    deleted_activity_uri text,
+    CONSTRAINT federation_received_post_comments_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_post_comments_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_received_post_comments_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE SET NULL,
+    CONSTRAINT federation_received_post_comments_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_post_comments_parent_check CHECK (((parent_activity_uri IS NULL) OR (parent_activity_uri <> activity_uri))),
+    CONSTRAINT federation_received_post_comments_published_check CHECK (((published_seconds IS NULL) = (published_nanos IS NULL))),
+    CONSTRAINT federation_received_post_comments_published_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos <= 999999999))),
+    CONSTRAINT federation_received_post_comments_revision_check CHECK ((((revision_published_seconds IS NULL) = (revision_activity_uri IS NULL)) AND ((revision_published_nanos IS NULL) = (revision_activity_uri IS NULL)))),
+    CONSTRAINT federation_received_post_comments_revision_nanos_check CHECK (((revision_published_nanos >= 0) AND (revision_published_nanos <= 999999999))),
+    CONSTRAINT federation_received_post_comments_deleted_check CHECK (((deleted_at IS NULL) = (deleted_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_post_comments_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_post_comments_post_idx ON public.federation_received_post_comments USING btree (received_post_id, published_at);
+
+
+--
+-- Name: TABLE federation_received_post_comments; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_comments IS 'conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.';
+
+
+--
+-- Name: COLUMN federation_received_post_comments.published_nanos; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_post_comments.published_nanos IS 'conversation-1 (#1608, spec v1 §16.8): with published_seconds, the Create''s signed published time to the nanosecond, the comment''s initial version in the edit order. NULL on a row stored before it, ordered by published_at to the microsecond.';
+
+
+--
+-- Name: COLUMN federation_received_post_comments.revision_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_post_comments.revision_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the Update whose text the comment shows, with its signed published time to the nanosecond in revision_published_seconds and revision_published_nanos. A later Update applies only when its (published, id) is greater. NULL until the first edit.';
+
+
+--
+-- Name: COLUMN federation_received_post_comments.deleted_activity_uri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_received_post_comments.deleted_activity_uri IS 'conversation-1 (#1608, spec v1 §16.8): the sender''s Delete that removed the comment, at deleted_at. The text is cleared and the comment is no longer read; a deletion is final.';
+
+
+--
+-- Name: federation_received_post_comment_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_comment_tombstones (
+    peer_id uuid NOT NULL,
+    original_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    delete_activity_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_post_comment_tombstones_pkey PRIMARY KEY (peer_id, original_activity_uri, actor_uri, grant_activity_uri),
+    CONSTRAINT federation_received_post_comment_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_received_post_comment_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_comment_tombstones IS 'conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a comment that arrived before the Create it names, for that peer, actor, original id and grant. A matching Create arriving later is stored deleted; an Update waiting for it is dropped.';
+
+
+--
+-- Name: federation_received_post_likes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_likes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    actor_user_ref bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    object_uri text NOT NULL,
+    author_uri text NOT NULL,
+    like_activity_uri text NOT NULL,
+    liked_at timestamp with time zone DEFAULT now() NOT NULL,
+    withdrawn_at timestamp with time zone,
+    undo_activity_uri text,
+    CONSTRAINT federation_received_post_likes_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_post_likes_like_activity_uri_key UNIQUE (like_activity_uri),
+    CONSTRAINT federation_received_post_likes_actor_user_ref_fkey FOREIGN KEY (actor_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE,
+    CONSTRAINT federation_received_post_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_post_likes_withdrawn_check CHECK (((withdrawn_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_post_likes_active_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_received_post_likes_active_key ON public.federation_received_post_likes USING btree (actor_user_ref, peer_id, object_uri) WHERE (withdrawn_at IS NULL);
+
+
+--
+-- Name: TABLE federation_received_post_likes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_likes IS '#1608: a local user''s Like of a received post, by the peer and the post''s URI there (never a snapshot id), with the Like''s activity id and author kept for its Undo. At most one not withdrawn per user, peer and post. The user''s own state only: never a count or the owner''s ledger.';
+
+
+--
+-- Name: federation_received_asset_likes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_likes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    actor_user_ref bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    origin_asset_uri text NOT NULL,
+    recipient_uri text NOT NULL,
+    like_activity_uri text NOT NULL,
+    liked_at timestamp with time zone DEFAULT now() NOT NULL,
+    withdrawn_at timestamp with time zone,
+    undo_activity_uri text,
+    CONSTRAINT federation_received_asset_likes_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_asset_likes_like_activity_uri_key UNIQUE (like_activity_uri),
+    CONSTRAINT federation_received_asset_likes_actor_user_ref_fkey FOREIGN KEY (actor_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_likes_withdrawn_check CHECK (((withdrawn_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_asset_likes_active_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_received_asset_likes_active_key ON public.federation_received_asset_likes USING btree (actor_user_ref, peer_id, origin_asset_uri) WHERE (withdrawn_at IS NULL);
+
+
+--
+-- Name: TABLE federation_received_asset_likes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_likes IS '#1608: a local user''s Like of a received asset, by the peer and the asset''s URI on its origin (never a received record id), with the Like''s activity id and recipient kept for its Undo. At most one not withdrawn per user, peer and asset. The user''s own state only: never a count or the owner''s ledger.';
+
+
+--
+-- Name: federation_received_post_retractions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_post_retractions (
+    peer_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    object_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    delete_activity_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_post_retractions_pkey PRIMARY KEY (peer_id, grant_activity_uri, object_uri, actor_uri),
+    CONSTRAINT federation_received_post_retractions_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_received_post_retractions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_post_retractions IS 'conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a post that arrived before its grant had a received post, for that peer, grant, post and signing actor. A snapshot arriving later under that grant from that author is stored retracted; one from another author is not affected.';
+
+
+--
+-- Name: federation_received_conversation_likes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_likes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    received_post_id uuid,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    logical_digest text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    undone_at timestamp with time zone,
+    undo_activity_uri text,
+    CONSTRAINT federation_received_conversation_likes_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_conversation_likes_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_received_conversation_likes_post_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE SET NULL,
+    CONSTRAINT federation_received_conversation_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_likes_undone_check CHECK (((undone_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_conversation_likes_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conversation_likes_post_idx ON public.federation_received_conversation_likes USING btree (received_post_id) WHERE (undone_at IS NULL);
+
+
+--
+-- Name: federation_received_conv_likes_post_ref_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conv_likes_post_ref_idx ON public.federation_received_conversation_likes USING btree (received_post_id);
+
+
+--
+-- Name: TABLE federation_received_conversation_likes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_likes IS 'conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users'' Likes of a received post (federation_received_post_likes) and from Likes of local objects.';
+
+
+--
+-- Name: federation_received_conversation_like_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_like_tombstones (
+    peer_id uuid NOT NULL,
+    original_activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    undo_activity_uri text NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_conversation_like_tombstones_pkey PRIMARY KEY (peer_id, original_activity_uri, actor_uri, grant_activity_uri),
+    CONSTRAINT federation_received_conversation_like_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE
+);
+
+
+--
+-- Name: TABLE federation_received_conversation_like_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_like_tombstones IS 'conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.';
+
+
+--
+-- Name: federation_conversation_waits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_conversation_waits (
+    inbox_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    reason text NOT NULL,
+    waiting_for text NOT NULL,
+    grant_activity_uri text NOT NULL,
+    not_before timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_conversation_waits_pkey PRIMARY KEY (inbox_id),
+    CONSTRAINT federation_conversation_waits_inbox_id_fkey FOREIGN KEY (inbox_id) REFERENCES public.federation_inbox(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_waits_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_conversation_waits_reason_check CHECK ((reason = ANY (ARRAY['awaiting_grant'::text, 'awaiting_post'::text, 'awaiting_parent'::text, 'awaiting_original'::text])))
+);
+
+
+--
+-- Name: federation_conversation_waits_dependency_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_conversation_waits_dependency_idx ON public.federation_conversation_waits USING btree (peer_id, waiting_for);
+
+
+--
+-- Name: federation_conversation_waits_grant_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_conversation_waits_grant_idx ON public.federation_conversation_waits USING btree (peer_id, grant_activity_uri);
+
+
+--
+-- Name: TABLE federation_conversation_waits; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_conversation_waits IS 'conversation-1 receiver (#1608, spec v1 §16.8): a stored, admitted conversation activity waiting for its exact in-profile dependency (awaiting_grant, awaiting_post, awaiting_parent), bounded by expires_at (24 hours from receipt). The inbox dispatcher skips its inbox row until not_before, without counting an attempt.';
+
+
+--
+-- Name: federation_inbound_grants_successor_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbound_grants_successor_idx ON public.federation_inbound_grants USING btree (peer_id, supersedes_activity_uri) WHERE (supersedes_activity_uri IS NOT NULL);
+
+
+--
+-- Name: federation_received_comment_associations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_comment_associations (
+    comment_id uuid NOT NULL,
+    received_post_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    content text NOT NULL,
+    revision_published_seconds bigint,
+    revision_published_nanos integer,
+    revision_activity_uri text,
+    deleted_at timestamp with time zone,
+    deleted_activity_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_comment_associations_pkey PRIMARY KEY (comment_id, received_post_id),
+    CONSTRAINT federation_received_comment_associations_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES public.federation_received_post_comments(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_comment_associations_received_post_id_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_comment_associations_deleted_check CHECK (((deleted_at IS NULL) = (deleted_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_comment_assoc_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_comment_assoc_post_idx ON public.federation_received_comment_associations USING btree (received_post_id, grant_activity_uri);
+
+
+--
+-- Name: TABLE federation_received_comment_associations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_comment_associations IS 'conversation-1 receiver (#1608, spec v1 §16.8): a received comment associated with the received post (one grant''s record) it was applied under, with what that grant shows: the latest edit admitted under it and its retraction.';
+
+
+--
+-- Name: federation_received_conversation_notifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_notifications (
+    comment_id uuid NOT NULL,
+    user_ref bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_conversation_notifications_pkey PRIMARY KEY (comment_id, user_ref),
+    CONSTRAINT federation_received_conversation_notifications_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES public.federation_received_post_comments(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_notifications_user_ref_fkey FOREIGN KEY (user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE
+);
+
+
+--
+-- Name: federation_received_conversation_notifications_user_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conversation_notifications_user_idx ON public.federation_received_conversation_notifications USING btree (user_ref);
+
+
+--
+-- Name: TABLE federation_received_conversation_notifications; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_notifications IS 'conversation-1 receiver (#1608, ADR 0108): a local user was considered for the in-app notice of one received conversation comment, recorded with the association that applied it (also when muted), so the notice is written at most once per logical comment and user. Identities only: no text, title, actor, origin or grant.';
+
+
+--
+-- Name: federation_received_conversation_like_associations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_conversation_like_associations (
+    like_id uuid NOT NULL,
+    received_post_id uuid NOT NULL,
+    grant_activity_uri text NOT NULL,
+    undone_at timestamp with time zone,
+    undo_activity_uri text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_conversation_like_associations_pkey PRIMARY KEY (like_id, received_post_id),
+    CONSTRAINT federation_received_conversation_like_associations_like_id_fkey FOREIGN KEY (like_id) REFERENCES public.federation_received_conversation_likes(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conv_like_assoc_post_id_fkey FOREIGN KEY (received_post_id) REFERENCES public.federation_received_posts(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_conversation_like_associations_undone_check CHECK (((undone_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: federation_received_conv_like_assoc_post_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_conv_like_assoc_post_idx ON public.federation_received_conversation_like_associations USING btree (received_post_id, grant_activity_uri);
+
+
+--
+-- Name: TABLE federation_received_conversation_like_associations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_conversation_like_associations IS 'conversation-1 receiver (#1608, spec v1 §16.8): a received conversation Like associated with the received post (one grant''s record) it was applied under, and that grant''s Undo.';
+
+
+--
+-- Name: federation_received_asset_metadata; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_metadata (
+    revision_id uuid NOT NULL,
+    profile_token text NOT NULL,
+    snapshot jsonb NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    published_text text NOT NULL,
+    origin_signer_key_id text NOT NULL,
+    origin_signature_algorithm text NOT NULL,
+    origin_signature_value text NOT NULL,
+    recipient_signer_key_id text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_asset_metadata_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos <= 999999999))),
+    CONSTRAINT federation_received_asset_metadata_profile_check CHECK ((profile_token = 'asset-metadata-1'::text)),
+    CONSTRAINT federation_received_asset_metadata_signers_check CHECK (((origin_signer_key_id <> ''::text) AND (origin_signature_algorithm <> ''::text) AND (origin_signature_value <> ''::text) AND (recipient_signer_key_id <> ''::text))),
+    CONSTRAINT federation_received_asset_metadata_snapshot_check CHECK (((jsonb_typeof(snapshot) = 'object'::text) AND (snapshot ?& ARRAY['title'::text, 'description'::text, 'rights'::text, 'requiredStatement'::text]) AND ((snapshot - ARRAY['title'::text, 'description'::text, 'rights'::text, 'requiredStatement'::text]) = '{}'::jsonb) AND (jsonb_typeof((snapshot -> 'title'::text)) = ANY (ARRAY['string'::text, 'null'::text])) AND (jsonb_typeof((snapshot -> 'description'::text)) = ANY (ARRAY['string'::text, 'null'::text])) AND (jsonb_typeof((snapshot -> 'rights'::text)) = ANY (ARRAY['string'::text, 'null'::text])) AND (jsonb_typeof((snapshot -> 'requiredStatement'::text)) = ANY (ARRAY['object'::text, 'null'::text]))))
+);
+
+
+--
+-- Name: TABLE federation_received_asset_metadata; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_metadata IS 'The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance''s recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.';
+
+
+--
+-- Name: federation_received_asset_provenance; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_provenance (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    published timestamp with time zone NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    origin_asset_uri text NOT NULL,
+    received_asset_id uuid NOT NULL,
+    version_uri text,
+    content_hash text,
+    file_position integer,
+    event_id text NOT NULL,
+    event_type text NOT NULL,
+    event_date_time timestamp with time zone NOT NULL,
+    outcome text NOT NULL,
+    event jsonb NOT NULL,
+    grant_id uuid NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_asset_provenance_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_asset_provenance_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_received_asset_provenance_event_key UNIQUE (peer_id, event_id),
+    CONSTRAINT federation_received_asset_provenance_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_provenance_received_asset_id_fkey FOREIGN KEY (received_asset_id) REFERENCES public.federation_received_assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_provenance_file_fkey FOREIGN KEY (received_asset_id, file_position) REFERENCES public.federation_received_asset_files(received_asset_id, "position") ON DELETE CASCADE,
+    CONSTRAINT federation_received_asset_provenance_event_type_check CHECK ((event_type = ANY (ARRAY['ingestion'::text, 'fixity-check'::text, 'format-identification'::text, 'virus-check'::text, 'migration'::text, 'replication'::text, 'transfer'::text, 'deaccession'::text]))),
+    CONSTRAINT federation_received_asset_provenance_outcome_check CHECK ((outcome = ANY (ARRAY['success'::text, 'failure'::text, 'warning'::text]))),
+    CONSTRAINT federation_received_asset_provenance_content_check CHECK ((((file_position IS NULL) OR (content_hash IS NOT NULL)) AND ((content_hash IS NULL) OR (content_hash ~ '^[0-9a-f]{64}$'::text)))),
+    CONSTRAINT federation_received_asset_provenance_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos <= 999999999))),
+    CONSTRAINT federation_received_asset_provenance_event_check CHECK ((jsonb_typeof(event) = 'object'::text))
+);
+
+
+--
+-- Name: federation_received_asset_provenance_record_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_asset_provenance_record_idx ON public.federation_received_asset_provenance USING btree (received_asset_id);
+
+
+--
+-- Name: TABLE federation_received_asset_provenance; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_provenance IS 'archival-1 receiver (#1577, spec v1 §17.4, ADR 0101): a preservation event a peer sent about an asset received from it, kept as that peer''s claim, associated with the exact received record and actor (and its bytes, with the file when unique), never copied into this instance''s own fixity results, ledger or history, and granting no read. Immutable; one per (peer, activity) and per (peer, event id).';
+
+
+--
+-- Name: federation_received_asset_revisions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_revisions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    origin_asset_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    activity_type text NOT NULL,
+    actor_uri text NOT NULL,
+    published timestamp with time zone NOT NULL,
+    version_uri text NOT NULL,
+    file_set_sha256 text NOT NULL,
+    mature boolean NOT NULL,
+    ai_provenance text,
+    record jsonb NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_asset_revisions_ai_check CHECK (((ai_provenance IS NULL) OR (ai_provenance = ANY (ARRAY['none'::text, 'assisted'::text, 'generated'::text])))),
+    CONSTRAINT federation_received_asset_revisions_digest_check CHECK ((file_set_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_received_asset_revisions_type_check CHECK ((activity_type = ANY (ARRAY['aa:AssetVersion'::text, 'Create'::text, 'Update'::text])))
+);
+
+
+--
+-- Name: TABLE federation_received_asset_revisions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_revisions IS 'An origin''s mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion, Create of an asset (#1574, §17.1) or flag Update, ordered by the activity''s signed published, then its URI. activity_type is the type the activity was signed as. The flags shown are the greatest row''s. Read by nothing that decides access.';
+
+
+--
+-- Name: federation_received_asset_files_hash_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_asset_files_hash_idx
+    ON public.federation_received_asset_files USING btree (object_hash);
+
+
+--
+-- Name: federation_received_asset_revisions_order_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_received_asset_revisions_order_idx ON public.federation_received_asset_revisions USING btree (peer_id, origin_asset_uri, published DESC, activity_uri DESC);
+
+
+--
+-- Name: TABLE federation_received_asset_files; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_files IS 'The file set of a received asset record (#1574, spec v1 §17.2.2). Originals are fetched and verified (state verified only on a complete record); preservation and access entries are declared claims (not_transferred, #1597). declared_* are untrusted sender claims, never a path.';
+
+
+--
+-- Name: federation_asset_annotation_changes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_asset_annotation_changes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    create_activity_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    revision bigint NOT NULL,
+    operation text NOT NULL,
+    asset_id uuid NOT NULL,
+    canvas_uri text NOT NULL,
+    asset_file_hash text NOT NULL,
+    asset_version_id uuid NOT NULL,
+    published timestamp with time zone NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    motivation text,
+    body_value text,
+    body_language text,
+    selector_value text,
+    region_x integer,
+    region_y integer,
+    region_w integer,
+    region_h integer,
+    annotation jsonb,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_asset_annotation_changes_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_asset_annotation_changes_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_asset_annotation_changes_revision_key UNIQUE (peer_id, actor_uri, create_activity_uri, asset_version_id, revision),
+    CONSTRAINT federation_asset_annotation_changes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotation_changes_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotation_changes_revision_check CHECK (((revision >= 2) AND (revision <= '9007199254740991'::bigint))),
+    CONSTRAINT federation_asset_annotation_changes_operation_check CHECK ((operation = ANY (ARRAY['revise'::text, 'withdraw'::text]))),
+    CONSTRAINT federation_asset_annotation_changes_create_check CHECK (((create_activity_uri <> activity_uri) AND (create_activity_uri ~ '^https://'::text))),
+    CONSTRAINT federation_asset_annotation_changes_file_hash_check CHECK ((asset_file_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_asset_annotation_changes_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos < 1000000000))),
+    CONSTRAINT federation_asset_annotation_changes_body_check CHECK (COALESCE(
+        CASE operation
+            WHEN 'withdraw'::text THEN ((motivation IS NULL) AND (body_value IS NULL) AND (body_language IS NULL) AND (selector_value IS NULL) AND (region_x IS NULL) AND (region_y IS NULL) AND (region_w IS NULL) AND (region_h IS NULL) AND (annotation IS NULL))
+            ELSE ((motivation = ANY (ARRAY['commenting'::text, 'highlighting'::text, 'describing'::text, 'tagging'::text])) AND (body_value <> ''::text) AND (octet_length(body_value) <= 4096) AND (jsonb_typeof(annotation) = 'object'::text)
+                AND (((selector_value IS NULL) AND (region_x IS NULL) AND (region_y IS NULL) AND (region_w IS NULL) AND (region_h IS NULL)) OR ((selector_value IS NOT NULL) AND (selector_value ~ '^xywh='::text) AND (region_x >= 0) AND (region_y >= 0) AND (region_w > 0) AND (region_h > 0))))
+        END, false))
+);
+
+
+--
+-- Name: TABLE federation_asset_annotation_changes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_asset_annotation_changes IS 'archival-1 (#1578, spec v1 §17.5 aa:annotationChange): the append-only lifecycle ledger of received canvas annotations. One row per accepted revision or withdrawal (or a withdrawal received before its create), named by the bound peer, the verified original author and the create activity id, with the asset, canvas and media binding of that create, the signed published time and, for a revision, the whole new annotation as checked. The create stays immutable; a view shows the latest accepted revision, or nothing once withdrawn.';
+
+
+--
+-- Name: federation_asset_annotations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_asset_annotations (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    asset_id uuid NOT NULL,
+    canvas_uri text NOT NULL,
+    asset_file_hash text NOT NULL,
+    asset_version_id uuid,
+    published timestamp with time zone NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    motivation text NOT NULL,
+    body_value text NOT NULL,
+    body_language text,
+    selector_value text,
+    region_x integer,
+    region_y integer,
+    region_w integer,
+    region_h integer,
+    annotation jsonb NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_asset_annotations_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_asset_annotations_activity_key UNIQUE (peer_id, activity_uri),
+    CONSTRAINT federation_asset_annotations_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotations_asset_id_fkey FOREIGN KEY (asset_id) REFERENCES public.assets(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_annotations_motivation_check CHECK ((motivation = ANY (ARRAY['commenting'::text, 'highlighting'::text, 'describing'::text, 'tagging'::text]))),
+    CONSTRAINT federation_asset_annotations_body_check CHECK (((body_value <> ''::text) AND (octet_length(body_value) <= 4096))),
+    CONSTRAINT federation_asset_annotations_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos < 1000000000))),
+    CONSTRAINT federation_asset_annotations_region_check CHECK (COALESCE((((selector_value IS NULL) AND (region_x IS NULL) AND (region_y IS NULL) AND (region_w IS NULL) AND (region_h IS NULL)) OR ((selector_value IS NOT NULL) AND (region_x IS NOT NULL) AND (region_y IS NOT NULL) AND (region_w IS NOT NULL) AND (region_h IS NOT NULL) AND (selector_value ~ '^xywh='::text) AND (region_x >= 0) AND (region_y >= 0) AND (region_w > 0) AND (region_h > 0))), false)),
+    CONSTRAINT federation_asset_annotations_file_hash_check CHECK ((asset_file_hash ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_asset_annotations_annotation_check CHECK ((jsonb_typeof(annotation) = 'object'::text))
+);
+
+
+--
+-- Name: TABLE federation_asset_annotations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_asset_annotations IS 'archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee''s W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.';
+
+
+--
+-- Name: federation_asset_announcement_claims; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_asset_announcement_claims (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    asset_id uuid NOT NULL,
+    version_number bigint NOT NULL,
+    files jsonb NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_asset_announcement_claims_pkey PRIMARY KEY (activity_id, peer_id),
+    CONSTRAINT federation_asset_announcement_claims_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_announcement_claims_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_asset_announcement_claims_version_check CHECK (version_number >= 1),
+    CONSTRAINT federation_asset_announcement_claims_files_check CHECK (jsonb_typeof(files) = 'array'::text AND jsonb_array_length(files) >= 1 AND jsonb_array_length(files) <= 256)
+);
+
+
+--
+-- Name: TABLE federation_asset_announcement_claims; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_asset_announcement_claims IS 'What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset''s withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.';
+
+
+--
+-- Name: federation_asset_annotations_asset_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_asset_annotations_asset_idx ON public.federation_asset_annotations USING btree (asset_id, received_at);
+
+
+--
+-- Name: federation_asset_announcement_claims_asset_peer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_asset_announcement_claims_asset_peer_idx ON public.federation_asset_announcement_claims USING btree (asset_id, peer_id);
+
+
+--
+-- Name: federation_received_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_tombstones (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    origin_asset_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    actor_uri text NOT NULL,
+    tombstone jsonb NOT NULL,
+    deleted text NOT NULL,
+    reason text,
+    last_version text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_tombstones_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_received_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE,
+    CONSTRAINT federation_received_tombstones_asset_key UNIQUE (peer_id, origin_asset_uri),
+    CONSTRAINT federation_received_tombstones_reason_check CHECK (reason IS NULL OR octet_length(reason) <= 4096)
+);
+
+
+--
+-- Name: TABLE federation_received_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_tombstones IS 'The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.';
+
+
+--
+-- Name: federation_transfer_events; Type: TABLE; Schema: public; Owner: -
+-- (migration 00089, #1574 slice 2: the durable transfer and fixity event
+-- ledger; no foreign keys, by design)
+--
+
+CREATE TABLE public.federation_transfer_events (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    occurred_at timestamp with time zone DEFAULT now() NOT NULL,
+    -- Snapshots: no foreign keys, by design.
+    peer_id uuid NOT NULL,
+    peer_instance_url text NOT NULL,
+    peer_display_name text,
+    received_asset_id uuid NOT NULL,
+    activity_uri text NOT NULL,
+    origin_asset_uri text NOT NULL,
+    version_uri text NOT NULL,
+    version_number bigint NOT NULL,
+    sensitivity text NOT NULL,
+    -- The file, for transfer and fixity-check events.
+    file_position integer,
+    file_role text,
+    object_hash text,
+    declared_media_type text,
+    -- What happened.
+    event_type text NOT NULL,
+    outcome text NOT NULL,
+    reason text,
+    expected_sha256 text,
+    expected_size_bytes bigint,
+    observed_basis text,
+    observed_sha256 text,
+    observed_size_bytes bigint,
+    observed_truncated boolean DEFAULT false NOT NULL,
+    mismatch_algorithm text,
+    mismatch_expected text,
+    mismatch_observed text,
+    attempt integer NOT NULL,
+    agent_name text NOT NULL,
+    agent_version text,
+    record_state_after text NOT NULL,
+    detail text,
+    CONSTRAINT federation_transfer_events_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_transfer_events_event_type_check CHECK (event_type = ANY (ARRAY['transfer'::text, 'fixity-check'::text, 'ingestion'::text, 'deaccession'::text])),
+    CONSTRAINT federation_transfer_events_outcome_check CHECK (outcome = ANY (ARRAY['success'::text, 'failure'::text, 'warning'::text])),
+    CONSTRAINT federation_transfer_events_state_check CHECK (CASE event_type
+        WHEN 'deaccession' THEN outcome = 'success'::text AND record_state_after = 'withdrawn'::text
+        ELSE record_state_after = CASE outcome
+            WHEN 'success' THEN 'complete'::text WHEN 'failure' THEN 'rejected'::text ELSE 'pending'::text END
+    END),
+    -- The same closed reason set as the record (00086, plus archival_invalid
+    -- added to both below).
+    CONSTRAINT federation_transfer_events_reason_check CHECK ((outcome = 'success'::text) = (reason IS NULL) AND (reason IS NULL OR reason = ANY (ARRAY[
+        'no_inbound_grant'::text, 'fixity_mismatch'::text, 'length_mismatch'::text, 'origin_refused'::text,
+        'revoked_during_fetch'::text, 'too_large'::text, 'sensitivity_refused'::text, 'version_conflict'::text,
+        'version_unsupported'::text, 'redirect_refused'::text, 'class_not_available'::text, 'foreign_origin'::text,
+        'foreign_signer'::text, 'invalid_request'::text, 'http_status'::text, 'timeout'::text,
+        'transport_error'::text, 'lease_lost'::text, 'storage_error'::text, 'peer_unavailable'::text,
+        'profile_not_negotiated'::text, 'archival_invalid'::text, 'awaiting_grant'::text, 'withdrawn'::text,
+        'awaiting_predecessor'::text, 'predecessor_missing'::text, 'version_stale'::text]))),
+    -- A file is named whole or not at all; transfer and fixity-check events
+    -- always name one, and its expected digest is its listed one.
+    CONSTRAINT federation_transfer_events_file_check CHECK (
+        (file_position IS NULL AND file_role IS NULL AND object_hash IS NULL AND declared_media_type IS NULL
+         AND expected_sha256 IS NULL AND expected_size_bytes IS NULL AND event_type = ANY (ARRAY['ingestion'::text, 'deaccession'::text]))
+        OR (file_position IS NOT NULL AND file_role IS NOT NULL AND object_hash IS NOT NULL
+            AND declared_media_type IS NOT NULL AND expected_sha256 IS NOT NULL AND expected_size_bytes IS NOT NULL
+            AND expected_sha256 = object_hash AND file_position >= 0 AND file_position < 256
+            AND file_role = ANY (ARRAY['original'::text, 'preservation'::text, 'access'::text])
+            AND event_type <> ALL (ARRAY['ingestion'::text, 'deaccession'::text]))),
+    -- An observation needs a file and says where it came from.
+    CONSTRAINT federation_transfer_events_observed_check CHECK (COALESCE(
+        (observed_basis IS NULL AND observed_sha256 IS NULL AND observed_size_bytes IS NULL
+         AND NOT observed_truncated AND mismatch_algorithm IS NULL)
+        OR (object_hash IS NOT NULL AND observed_basis = ANY (ARRAY['received_bytes'::text, 'stored_bytes'::text,
+            'response_header'::text, 'unavailable'::text])), false)),
+    CONSTRAINT federation_transfer_events_basis_check CHECK (CASE observed_basis
+        WHEN 'unavailable' THEN observed_sha256 IS NULL AND observed_size_bytes IS NULL AND NOT observed_truncated
+        WHEN 'response_header' THEN observed_sha256 IS NULL AND observed_size_bytes IS NOT NULL AND NOT observed_truncated
+        WHEN 'received_bytes' THEN observed_size_bytes IS NOT NULL
+        WHEN 'stored_bytes' THEN observed_size_bytes IS NOT NULL
+        ELSE true END),
+    -- Read only to one byte past the listed size: a lower bound, no digest.
+    CONSTRAINT federation_transfer_events_truncated_check CHECK (COALESCE(NOT observed_truncated
+        OR (observed_size_bytes = expected_size_bytes + 1 AND observed_sha256 IS NULL), false)),
+    -- A mismatch on an additional listed checksum (sha256 is observed_sha256).
+    CONSTRAINT federation_transfer_events_mismatch_check CHECK (COALESCE(
+        (mismatch_algorithm IS NULL AND mismatch_expected IS NULL AND mismatch_observed IS NULL)
+        OR (mismatch_algorithm = ANY (ARRAY['sha512'::text, 'md5'::text])
+            AND mismatch_expected ~ '^[0-9a-f]{32,128}$'::text AND mismatch_observed ~ '^[0-9a-f]{32,128}$'::text
+            AND mismatch_expected <> mismatch_observed AND reason = 'fixity_mismatch'::text), false)),
+    -- Each outcome and reason is bound to the evidence it claims. Every
+    -- evidence rule is COALESCEd to false: a CHECK that evaluates to NULL
+    -- passes, so a missing value must never read as evidence.
+    CONSTRAINT federation_transfer_events_evidence_check CHECK (COALESCE(CASE
+        -- A fixity check is a success or a size/checksum mismatch, nothing else.
+        WHEN event_type = 'fixity-check'::text AND outcome = 'success'::text THEN
+            observed_basis = ANY (ARRAY['received_bytes'::text, 'stored_bytes'::text])
+            AND observed_sha256 = expected_sha256 AND observed_size_bytes = expected_size_bytes
+            AND NOT observed_truncated AND mismatch_algorithm IS NULL
+        WHEN event_type = 'fixity-check'::text THEN reason = ANY (ARRAY['fixity_mismatch'::text, 'length_mismatch'::text])
+            AND observed_basis IS NOT NULL
+        WHEN reason = ANY (ARRAY['fixity_mismatch'::text, 'length_mismatch'::text]) THEN false
+        ELSE observed_basis IS NULL END, false)),
+    CONSTRAINT federation_transfer_events_fixity_check CHECK (reason IS DISTINCT FROM 'fixity_mismatch'::text
+        OR COALESCE(observed_basis = 'unavailable'::text
+        OR (observed_basis = ANY (ARRAY['received_bytes'::text, 'stored_bytes'::text])
+            AND (observed_size_bytes <> expected_size_bytes
+                 OR (observed_sha256 IS NOT NULL AND observed_sha256 <> expected_sha256)
+                 OR mismatch_algorithm IS NOT NULL)), false)),
+    CONSTRAINT federation_transfer_events_length_check CHECK (reason IS DISTINCT FROM 'length_mismatch'::text
+        OR COALESCE(observed_basis = 'unavailable'::text
+        OR (observed_size_bytes IS NOT NULL AND observed_size_bytes <> expected_size_bytes), false)),
+    CONSTRAINT federation_transfer_events_hash_check CHECK ((object_hash IS NULL OR object_hash ~ '^[0-9a-f]{64}$'::text)
+        AND (observed_sha256 IS NULL OR observed_sha256 ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT federation_transfer_events_size_check CHECK ((expected_size_bytes IS NULL OR (expected_size_bytes >= 0 AND expected_size_bytes <= 9007199254740991))
+        AND (observed_size_bytes IS NULL OR (observed_size_bytes >= 0 AND observed_size_bytes <= 9007199254740992))),
+    CONSTRAINT federation_transfer_events_attempt_check CHECK (attempt >= 0),
+    CONSTRAINT federation_transfer_events_version_number_check CHECK (version_number >= 1 AND version_number <= 9007199254740991),
+    CONSTRAINT federation_transfer_events_sensitivity_check CHECK (sensitivity = ANY (ARRAY['public'::text, 'team'::text, 'restricted'::text, 'embargo'::text])),
+    CONSTRAINT federation_transfer_events_agent_check CHECK (octet_length(agent_name) >= 1 AND octet_length(agent_name) <= 128
+        AND (agent_version IS NULL OR (octet_length(agent_version) >= 1 AND octet_length(agent_version) <= 128))),
+    CONSTRAINT federation_transfer_events_detail_check CHECK (detail IS NULL OR octet_length(detail) <= 2000)
+);
+
+COMMENT ON TABLE public.federation_transfer_events IS 'The receiver''s durable ledger of transfer and fixity events (#1574): snapshots with no foreign key, immutable, deleted only past the retention period (aa.federation_event_retention, default 365 days, at least 30).';
+COMMENT ON COLUMN public.federation_transfer_events.observed_basis IS 'Where the observation came from: received_bytes, stored_bytes, response_header (Content-Length, no byte read) or unavailable.';
+COMMENT ON COLUMN public.federation_transfer_events.observed_truncated IS 'The body was read only to one byte past its listed size: observed_size_bytes is a lower bound and there is no digest.';
+
+CREATE INDEX federation_transfer_events_occurred_idx ON public.federation_transfer_events USING btree (occurred_at DESC, id DESC);
+CREATE INDEX federation_transfer_events_peer_idx ON public.federation_transfer_events USING btree (peer_id, occurred_at DESC);
+CREATE INDEX federation_transfer_events_record_idx ON public.federation_transfer_events USING btree (received_asset_id, occurred_at DESC);
+
+-- The retention period in force: the transaction's
+-- aa.federation_event_retention, default 365 days, never under 30 days.
+CREATE FUNCTION public.federation_transfer_event_retention() RETURNS interval
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT GREATEST(
+        COALESCE(NULLIF(current_setting('aa.federation_event_retention', true), '')::interval, interval '365 days'),
+        interval '30 days')
+$$;
+
+CREATE FUNCTION public.federation_transfer_events_guard() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        RAISE EXCEPTION 'federation transfer event %: events are immutable (#1574)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF OLD.occurred_at >= now() - public.federation_transfer_event_retention() THEN
+        RAISE EXCEPTION 'federation transfer event %: kept until it is older than the retention period (%)',
+            OLD.id, public.federation_transfer_event_retention()
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER federation_transfer_events_guard_trg
+    BEFORE UPDATE OR DELETE ON public.federation_transfer_events
+    FOR EACH ROW EXECUTE FUNCTION public.federation_transfer_events_guard();
+
+
+--
 -- Name: federation_remote_actors; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2267,7 +6073,13 @@ CREATE TABLE public.federation_remote_actors (
     encryption_public_key bytea,
     encryption_public_key_version integer,
     encryption_public_key_updated_at timestamp with time zone,
-    CONSTRAINT federation_remote_actors_encryption_key_atomic CHECK ((((encryption_public_key IS NULL) AND (encryption_public_key_version IS NULL) AND (encryption_public_key_updated_at IS NULL)) OR ((encryption_public_key IS NOT NULL) AND (octet_length(encryption_public_key) = 32) AND (encryption_public_key_version IS NOT NULL) AND (encryption_public_key_version >= 1) AND (encryption_public_key_updated_at IS NOT NULL))))
+    signing_public_key bytea,
+    signing_key_id text,
+    signing_key_pinned_at timestamp with time zone,
+    key_lifetime bigint NOT NULL,
+    CONSTRAINT federation_remote_actors_encryption_key_atomic CHECK ((((encryption_public_key IS NULL) AND (encryption_public_key_version IS NULL) AND (encryption_public_key_updated_at IS NULL)) OR ((encryption_public_key IS NOT NULL) AND (octet_length(encryption_public_key) = 32) AND (encryption_public_key_version IS NOT NULL) AND (encryption_public_key_version >= 1) AND (encryption_public_key_updated_at IS NOT NULL)))),
+    CONSTRAINT federation_remote_actors_key_lifetime_check CHECK ((key_lifetime >= 1)),
+    CONSTRAINT federation_remote_actors_signing_key_atomic CHECK ((((signing_public_key IS NULL) AND (signing_key_id IS NULL) AND (signing_key_pinned_at IS NULL)) OR ((signing_public_key IS NOT NULL) AND (octet_length(signing_public_key) = 32) AND (signing_key_id IS NOT NULL) AND (signing_key_pinned_at IS NOT NULL))))
 );
 
 
@@ -2298,6 +6110,241 @@ COMMENT ON COLUMN public.federation_remote_actors.encryption_public_key_version 
 
 COMMENT ON COLUMN public.federation_remote_actors.encryption_public_key_updated_at IS 'When we last observed a key for this actor. Updated on every inbound envelope carrying the block (even when the value did not change) so an operator can see how stale our knowledge is.';
 
+--
+-- Name: COLUMN federation_remote_actors.signing_public_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_remote_actors.signing_public_key IS 'Pinned raw 32-byte Ed25519 public key of the remote actor (#1526), from its actor document. Envelopes from this actor must verify against it. Never replaced automatically.';
+
+
+--
+-- Name: COLUMN federation_remote_actors.signing_key_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_remote_actors.signing_key_id IS 'Key id the actor document published with the pinned key: <actor_uri>#main-key.';
+
+
+--
+-- Name: COLUMN federation_remote_actors.signing_key_pinned_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_remote_actors.signing_key_pinned_at IS 'When the signing key was first fetched and pinned.';
+
+
+--
+-- Name: COLUMN federation_remote_actors.key_lifetime; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_remote_actors.key_lifetime IS 'Lifetime of this actor row (#1581, ADR 0105, proposed): a new value from federation_remote_actor_key_lifetime_seq on every insert and on every change of peer_id or signing_public_key, kept on any other update. Never reused while the sequence is not reset.';
+
+
+--
+-- Name: federation_remote_actor_key_lifetime_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.federation_remote_actor_key_lifetime_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: federation_remote_actor_key_lifetime_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.federation_remote_actor_key_lifetime_seq OWNED BY public.federation_remote_actors.key_lifetime;
+
+
+--
+-- Name: federation_remote_comment_edits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_comment_edits (
+    comment_id uuid NOT NULL,
+    update_activity_uri text NOT NULL,
+    published timestamp with time zone NOT NULL,
+    applied_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE federation_remote_comment_edits; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_comment_edits IS 'The federated Update (#1572) a remote comment currently shows: its signed published time and id, the order key. An Update applies only when its (published, id) is greater. No row until the first edit, and never for a local comment.';
+
+
+--
+-- Name: federation_remote_comment_pending_edits; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_comment_pending_edits (
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    create_activity_uri text NOT NULL,
+    update_activity_uri text NOT NULL,
+    content text NOT NULL,
+    published timestamp with time zone NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE federation_remote_comment_pending_edits; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_comment_pending_edits IS 'The newest federated Update of a comment whose Create has not arrived (#1572), keyed by (peer, signed actor, Create id). The Create is stored with this content. A Delete of the comment discards it. Goes only with its peer.';
+
+
+--
+-- Name: federation_remote_comment_tombstones; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_comment_tombstones (
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    create_activity_uri text NOT NULL,
+    delete_activity_uri text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE federation_remote_comment_tombstones; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_comment_tombstones IS 'A federated Delete of a comment whose Create this instance has not received (#1572), keyed by (peer, signed actor, Create activity id). A Create with exactly that identity is processed with no comment and no notification. Another actor or peer never matches. Goes only with its peer.';
+
+
+--
+-- Name: federation_remote_encryption_key_list_token_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.federation_remote_encryption_key_list_token_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: SEQUENCE federation_remote_encryption_key_list_token_seq; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON SEQUENCE public.federation_remote_encryption_key_list_token_seq IS 'List token of an applied aa:encryptionPublicKeys list (#1581, ADR 0105): allocated explicitly with nextval, once per received and parsed list. Unique and strictly increasing in database allocation order across sessions (CACHE 1, NO CYCLE); order between lists comes only from this token. Gaps are harmless. Never reset while federation_remote_encryption_key_lists holds a row.';
+
+
+--
+-- Name: federation_remote_encryption_key_lists; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_encryption_key_lists (
+    actor_uri text NOT NULL,
+    key_lifetime bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    last_list_token bigint NOT NULL,
+    last_list_received_at timestamp with time zone NOT NULL,
+    CONSTRAINT federation_remote_encryption_key_lists_last_list_token_check CHECK ((last_list_token >= 0))
+);
+
+
+--
+-- Name: TABLE federation_remote_encryption_key_lists; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_encryption_key_lists IS 'List state of one remote actor and lifetime: the ordering token of the last applied aa:encryptionPublicKeys list (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. last_list_received_at is local receipt metadata; order comes only from the token.';
+
+
+--
+-- Name: federation_remote_encryption_key_observations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_encryption_key_observations (
+    actor_uri text NOT NULL,
+    key_lifetime bigint NOT NULL,
+    peer_id uuid NOT NULL,
+    version integer NOT NULL,
+    public_key bytea NOT NULL,
+    first_source text NOT NULL,
+    first_observed_at timestamp with time zone NOT NULL,
+    last_observed_at timestamp with time zone NOT NULL,
+    last_listed_at timestamp with time zone,
+    delisted_at timestamp with time zone,
+    CONSTRAINT federation_remote_encryption_key_observations_public_key_check CHECK ((octet_length(public_key) = 32)),
+    CONSTRAINT federation_remote_encryption_key_observations_source_check CHECK ((first_source = ANY (ARRAY['inline'::text, 'actor_document'::text]))),
+    CONSTRAINT federation_remote_encryption_key_observations_version_check CHECK ((version >= 1))
+);
+
+
+--
+-- Name: TABLE federation_remote_encryption_key_observations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_encryption_key_observations IS 'Observed versions of a remote actor''s encryption public key, one row per version within one lifetime of the actor''s pairing and signing pin (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. Timestamps are local receipt metadata, never a remote expiry.';
+
+
+--
+-- Name: federation_remote_likes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_remote_likes (
+    peer_id uuid NOT NULL,
+    actor_uri text NOT NULL,
+    activity_uri text NOT NULL,
+    target_kind text,
+    target_id uuid,
+    binding text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    undone_at timestamp with time zone,
+    undo_activity_uri text,
+    CONSTRAINT federation_remote_likes_binding_check CHECK ((binding = ANY (ARRAY['received'::text, 'backfilled'::text, 'legacy_unbound'::text, 'tombstone'::text]))),
+    CONSTRAINT federation_remote_likes_legacy_live_check CHECK (((binding <> 'legacy_unbound'::text) OR (undone_at IS NULL))),
+    CONSTRAINT federation_remote_likes_target_check CHECK (((target_kind IS NULL) = (target_id IS NULL))),
+    CONSTRAINT federation_remote_likes_target_kind_check CHECK (((target_kind IS NULL) OR (target_kind = ANY (ARRAY['post'::text, 'asset'::text, 'comment'::text])))),
+    CONSTRAINT federation_remote_likes_tombstone_check CHECK (((binding = 'tombstone'::text) = (target_kind IS NULL))),
+    CONSTRAINT federation_remote_likes_tombstone_undone_check CHECK (((binding <> 'tombstone'::text) OR (undone_at IS NOT NULL))),
+    CONSTRAINT federation_remote_likes_undo_check CHECK (((undone_at IS NULL) = (undo_activity_uri IS NULL)))
+);
+
+
+--
+-- Name: TABLE federation_remote_likes; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_remote_likes IS 'Inbound Like activities bound to (peer, signed actor, Like activity id) (#1572). The aggregate likes row for (target, peer, actor) exists while at least one record is live. An Undo of an unseen id stores a tombstone (binding tombstone, no target, undone); a later matching Like is recorded undone and creates no like and no notification. Retractions need no live share.';
+
+
+--
+-- Name: COLUMN federation_remote_likes.binding; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_remote_likes.binding IS 'received: recorded on arrival. backfilled: from a processed federation_inbox Like row (migration 00078). legacy_unbound: a like received before 00078 with no inbox evidence, bound to the synthetic urn:aa:legacy-like:<likes.id>, which no Undo can name. tombstone: an Undo whose Like has not arrived.';
+
+
+--
+-- Name: federation_share_dispatch_unsupported; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_share_dispatch_unsupported (
+    activity_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    target_user_url text,
+    reason text NOT NULL,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_share_dispatch_unsupported_reason_check CHECK ((reason = 'profile_not_negotiated'::text)),
+    CONSTRAINT federation_share_dispatch_unsupported_target_check CHECK (((target_user_url IS NULL) OR (target_user_url <> ''::text)))
+);
+
+
+--
+-- Name: TABLE federation_share_dispatch_unsupported; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_share_dispatch_unsupported IS 'Observed terminal dispatch outcome of a grant''s aa:Share (#1583): the dispatcher did not queue it because the exact addressed peer had not negotiated share-lifecycle-1. One row per aa:Share activity, with the peer and recipient (NULL = the peer as a whole) it was addressed to, written in the transaction that acknowledges the activity''s dispatch work. Lives as long as the activity and the peer. No row means no such observation (grants dispatched before 00115 included), never inferred from current peer state.';
+
 
 --
 -- Name: federation_shares; Type: TABLE; Schema: public; Owner: -
@@ -2319,9 +6366,27 @@ CREATE TABLE public.federation_shares (
     revoked_activity_id uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    allow_original boolean DEFAULT false NOT NULL,
+    allow_access_copies boolean DEFAULT false NOT NULL,
+    CONSTRAINT federation_shares_allow_access_copies_kind_check CHECK (((NOT allow_access_copies) OR (object_kind = ANY (ARRAY['asset'::text, 'collection'::text])))),
+    CONSTRAINT federation_shares_allow_original_kind_check CHECK (((NOT allow_original) OR (object_kind = ANY (ARRAY['asset'::text, 'collection'::text])))),
     CONSTRAINT federation_shares_object_kind_check CHECK ((object_kind = ANY (ARRAY['asset'::text, 'post'::text, 'collection'::text, 'workspace'::text, 'brand_kit'::text, 'user'::text]))),
     CONSTRAINT federation_shares_scope_check CHECK ((scope = ANY (ARRAY['view'::text, 'comment'::text, 'annotate'::text, 'remix'::text])))
 );
+
+
+--
+-- Name: COLUMN federation_shares.allow_original; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_shares.allow_original IS 'Explicit grant for the peer to receive the ORIGINAL bytes of the shared asset, or of each member asset of a shared collection (#1573). Independent of scope: no scope, remix included, implies it. Default false; only asset and collection shares may set it. Public and team assets only, checked at grant time and at every fetch decision; restricted, embargoed and unresolved tiers are refused even when this is true. Ends with the share (revoke, expiry). Does not recall bytes already delivered.';
+
+
+--
+-- Name: COLUMN federation_shares.allow_access_copies; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_shares.allow_access_copies IS 'Explicit grant for the peer to receive the ACCESS COPIES of the shared asset''s sealed versions, or of each member asset of a shared collection (#1597, spec v1 §7.5.7). Independent of scope and of allow_original: neither implies the other. Default false; only asset and collection shares may set it. Public and team assets only, checked at every fetch decision. Ends with the share (revoke, expiry). Does not recall bytes already delivered.';
 
 
 --
@@ -2407,6 +6472,69 @@ CREATE TABLE public.field_default_override (
 --
 
 COMMENT ON TABLE public.field_default_override IS 'Per-team override of field_definition.default_value, applied to that team''s uploads. Same document shape and same validation as the field default. Does NOT federate: a field definition travels to a peer, a team does not.';
+
+
+--
+-- Name: field_schema_import_receipt; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.field_schema_import_receipt (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    preview_id uuid NOT NULL,
+    actor_ref bigint,
+    applied_at timestamp with time zone NOT NULL,
+    format text NOT NULL,
+    document_digest text NOT NULL,
+    decisions_digest text NOT NULL,
+    decisions jsonb NOT NULL,
+    source_label text,
+    source_uri text,
+    changed integer NOT NULL,
+    CONSTRAINT field_schema_import_receipt_changed_check CHECK ((changed >= 0))
+);
+
+
+--
+-- Name: field_schema_import_receipt_item; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.field_schema_import_receipt_item (
+    receipt_id uuid NOT NULL,
+    ordinal smallint NOT NULL,
+    code text NOT NULL,
+    decision text NOT NULL,
+    outcome text NOT NULL,
+    field_id uuid,
+    incoming_field_digest text NOT NULL,
+    CONSTRAINT field_schema_import_receipt_item_ordinal_check CHECK (((ordinal >= 0) AND (ordinal <= 99))),
+    CONSTRAINT field_schema_import_receipt_item_decision_check CHECK ((decision = ANY (ARRAY['create'::text, 'use_existing'::text, 'keep_local'::text, 'skip'::text]))),
+    CONSTRAINT field_schema_import_receipt_item_outcome_check CHECK ((outcome = ANY (ARRAY['created'::text, 'matched'::text, 'kept_local'::text, 'skipped'::text])))
+);
+
+
+--
+-- Name: field_schema_import_preview; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.field_schema_import_preview (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    actor_ref bigint NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    state text NOT NULL,
+    document bytea,
+    document_digest text NOT NULL,
+    source_label text,
+    source_uri text,
+    allowed jsonb,
+    bound_state jsonb,
+    tombstone_until timestamp with time zone,
+    CONSTRAINT field_schema_import_preview_state_check CHECK ((state = ANY (ARRAY['live'::text, 'expired'::text]))),
+    CONSTRAINT field_schema_import_preview_expiry_check CHECK ((expires_at > created_at)),
+    CONSTRAINT field_schema_import_preview_payload_check CHECK ((((state = 'live'::text) AND (document IS NOT NULL) AND (allowed IS NOT NULL) AND (bound_state IS NOT NULL) AND (tombstone_until IS NULL)) OR ((state = 'expired'::text) AND (document IS NULL) AND (allowed IS NULL) AND (bound_state IS NULL) AND (tombstone_until IS NOT NULL)))),
+    CONSTRAINT field_schema_import_preview_label_check CHECK (((source_label IS NULL) OR ((char_length(source_label) >= 1) AND (char_length(source_label) <= 200)))),
+    CONSTRAINT field_schema_import_preview_uri_check CHECK (((source_uri IS NULL) OR ((octet_length(source_uri) >= 1) AND (octet_length(source_uri) <= 2048))))
+);
 
 
 --
@@ -3068,6 +7196,57 @@ CREATE TABLE public.site_text (
 
 
 --
+-- Name: storage_format_identifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.storage_format_identifications (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    object_hash text NOT NULL,
+    observed_sha256 text,
+    observed_size_bytes bigint,
+    observed_generation bigint NOT NULL,
+    tool text NOT NULL,
+    tool_version text NOT NULL,
+    fingerprint text NOT NULL,
+    signature_sha256 text NOT NULL,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    puid text,
+    format_name text,
+    format_version text,
+    mime text,
+    basis text,
+    candidate_puids text[] DEFAULT '{}'::text[] NOT NULL,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT storage_format_identifications_candidates_check CHECK (public.storage_format_identification_puids_valid(candidate_puids)),
+    CONSTRAINT storage_format_identifications_format_check CHECK ((((outcome = 'identified'::text) AND (format_name IS NOT NULL) AND (length(format_name) <= 512) AND (COALESCE(length(format_version), 0) <= 512) AND (COALESCE(length(mime), 0) <= 512) AND (length(basis) <= 512)) OR ((outcome <> 'identified'::text) AND (format_name IS NULL) AND (format_version IS NULL) AND (mime IS NULL) AND (basis IS NULL)))),
+    CONSTRAINT storage_format_identifications_identifier_check CHECK (((length(tool) >= 1) AND (length(tool) <= 64) AND (length(tool_version) >= 1) AND (length(tool_version) <= 64) AND (fingerprint ~ '^formatid-v1:[0-9a-f]{64}$'::text) AND (signature_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT storage_format_identifications_observed_check CHECK (((object_hash ~ '^[0-9a-f]{64}$'::text) AND (observed_generation >= 1) AND ((observed_sha256 IS NULL) = (observed_size_bytes IS NULL)) AND ((observed_sha256 IS NULL) OR ((observed_sha256 = object_hash) AND (observed_size_bytes >= 0))) AND ((outcome = 'failed'::text) OR (observed_sha256 IS NOT NULL)))),
+    CONSTRAINT storage_format_identifications_outcome_check CHECK (
+CASE outcome
+    WHEN 'identified'::text THEN ((reason = 'unique_byte_match'::text) AND (puid IS NOT NULL) AND (puid ~ '^(x-)?fmt/[0-9]{1,6}$'::text) AND (basis IS NOT NULL) AND (basis ~~ 'byte match%'::text) AND (cardinality(candidate_puids) = 0))
+    WHEN 'ambiguous'::text THEN ((reason = 'multiple_matches'::text) AND (puid IS NULL) AND (cardinality(candidate_puids) >= 2))
+    WHEN 'unknown'::text THEN ((puid IS NULL) AND
+    CASE reason
+        WHEN 'weak_match'::text THEN (cardinality(candidate_puids) >= 1)
+        WHEN 'no_match'::text THEN (cardinality(candidate_puids) = 0)
+        WHEN 'empty_input'::text THEN ((cardinality(candidate_puids) = 0) AND (observed_size_bytes IS NOT NULL) AND (observed_size_bytes = 0))
+        ELSE false
+    END)
+    WHEN 'failed'::text THEN ((puid IS NULL) AND (cardinality(candidate_puids) = 0) AND (reason = ANY (ARRAY['too_large'::text, 'timeout'::text, 'canceled'::text, 'resource_limit'::text, 'detector_error'::text, 'tool_error'::text, 'protocol_error'::text, 'output_overflow'::text, 'input_error'::text, 'helper_unavailable'::text, 'unsupported_platform'::text])))
+    ELSE false
+END)
+);
+
+
+--
+-- Name: TABLE storage_format_identifications; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.storage_format_identifications IS 'This instance''s format identifications of its local stored originals (#1594): append-only; one terminal result per (object, fingerprint), the first written; observed digest and size only from a complete read. The declared media type is elsewhere and unchanged.';
+
+
+--
 -- Name: storage_objects; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3083,6 +7262,33 @@ CREATE TABLE public.storage_objects (
     CONSTRAINT storage_objects_hash_check CHECK ((hash ~ '^[0-9a-f]{64}$'::text)),
     CONSTRAINT storage_objects_size_bytes_check CHECK ((size_bytes >= 0))
 );
+
+
+--
+-- Name: storage_import_intents; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.storage_import_intents (
+    lease_id uuid NOT NULL,
+    object_hash text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT storage_import_intents_pkey PRIMARY KEY (lease_id),
+    CONSTRAINT storage_import_intents_hash_check CHECK ((object_hash ~ '^[0-9a-f]{64}$'::text))
+);
+
+
+--
+-- Name: TABLE storage_import_intents; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.storage_import_intents IS 'A verified import about to Put bytes to the backend (#72). Inserted before the Put, deleted in the transaction that records object, variant and pin. A stale intent is reconciled under the per-hash import lock: the bytes are deleted only when no storage_objects row and no live intent for the hash exist.';
+
+
+--
+-- Name: storage_import_intents_hash_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX storage_import_intents_hash_idx ON public.storage_import_intents USING btree (object_hash);
 
 
 --
@@ -3136,6 +7342,37 @@ CREATE TABLE public.storage_sweep_runs (
 
 
 --
+-- Name: storage_variant_digest_history; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.storage_variant_digest_history (
+    object_hash text NOT NULL,
+    variant_key text NOT NULL,
+    generation bigint NOT NULL,
+    content_sha256 text NOT NULL,
+    content_size_bytes bigint NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT storage_variant_digest_history_pkey PRIMARY KEY (object_hash, variant_key, generation),
+    CONSTRAINT storage_variant_digest_history_check CHECK ((content_sha256 ~ '^[0-9a-f]{64}$'::text)
+        AND (content_size_bytes >= 0) AND (variant_key <> 'original'::text))
+);
+
+
+--
+-- Name: TABLE storage_variant_digest_history; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.storage_variant_digest_history IS 'Every verified digest recorded for a derived variant the access policy can choose (#1596): (object, key, generation) -> digest. Insert-only, each row mirroring a verified storage_variants row; the provenance an access copy is sealed against.';
+
+
+--
+-- Name: storage_variant_digest_history_digest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX storage_variant_digest_history_digest_idx ON public.storage_variant_digest_history USING btree (content_sha256);
+
+
+--
 -- Name: storage_variants; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3147,6 +7384,26 @@ CREATE TABLE public.storage_variants (
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    content_sha256 text,
+    content_size_bytes bigint,
+    digest_source text,
+    generation bigint DEFAULT 0 NOT NULL,
+    fixity_status text DEFAULT 'unverifiable'::text NOT NULL,
+    fixity_checked_at timestamp with time zone,
+    CONSTRAINT storage_variants_content_sha256_check CHECK (((content_sha256 IS NULL) OR (content_sha256 ~ '^[0-9a-f]{64}$'::text))),
+    CONSTRAINT storage_variants_content_size_bytes_check CHECK (((content_size_bytes IS NULL) OR (content_size_bytes >= 0))),
+    CONSTRAINT storage_variants_digest_complete_check CHECK ((((content_sha256 IS NULL) = (content_size_bytes IS NULL)) AND ((content_sha256 IS NULL) = (digest_source IS NULL)))),
+    CONSTRAINT storage_variants_digest_size_check CHECK (((content_sha256 IS NULL) OR (content_size_bytes = size_bytes))),
+    CONSTRAINT storage_variants_digest_source_check CHECK (((digest_source IS NULL) OR (digest_source = ANY (ARRAY['write'::text, 'recheck'::text])))),
+    CONSTRAINT storage_variants_fixity_digest_check CHECK (
+CASE fixity_status
+    WHEN 'verified'::text THEN (content_sha256 IS NOT NULL)
+    WHEN 'mismatch'::text THEN (content_sha256 IS NOT NULL)
+    WHEN 'unverifiable'::text THEN (content_sha256 IS NULL)
+    ELSE true
+END),
+    CONSTRAINT storage_variants_fixity_status_check CHECK ((fixity_status = ANY (ARRAY['verified'::text, 'unverifiable'::text, 'mismatch'::text, 'missing'::text]))),
+    CONSTRAINT storage_variants_generation_check CHECK ((generation >= 0)),
     CONSTRAINT storage_variants_size_bytes_check CHECK ((size_bytes >= 0))
 );
 
@@ -3244,6 +7501,48 @@ COMMENT ON COLUMN public.teams.hero_asset_id IS 'The team''s chosen hero picture
 
 
 --
+-- Name: upload_receipts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.upload_receipts (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    user_ref bigint NOT NULL,
+    file_hash text NOT NULL,
+    original_basename text,
+    original_basename_source text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    CONSTRAINT upload_receipts_pkey PRIMARY KEY (id),
+    CONSTRAINT upload_receipts_file_hash_fkey FOREIGN KEY (file_hash) REFERENCES public.storage_objects(hash) ON DELETE CASCADE,
+    CONSTRAINT upload_receipts_basename_safe_check CHECK (((original_basename IS NULL) OR ((octet_length(original_basename) >= 1) AND (octet_length(original_basename) <= 255) AND (original_basename <> ALL (ARRAY['.'::text, '..'::text])) AND (strpos(original_basename, '/'::text) = 0) AND (strpos(original_basename, '\'::text) = 0) AND (original_basename !~ '[\x01-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]'::text)))),
+    CONSTRAINT upload_receipts_expiry_check CHECK ((expires_at > created_at)),
+    CONSTRAINT upload_receipts_known_check CHECK (((original_basename IS NULL) = (original_basename_source = 'unknown'::text))),
+    CONSTRAINT upload_receipts_source_check CHECK ((original_basename_source = ANY (ARRAY['upload_request'::text, 'unknown'::text])))
+);
+
+
+--
+-- Name: TABLE upload_receipts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.upload_receipts IS 'One per successful POST /storage/objects (#1595): the uploading user, the exact hash and the base name that request carried. Consumed once by POST /assets inside its transaction (user and hash must match); expired rows are swept in bounded batches by later uploads. Never on storage_objects or storage_pins, which are shared by every upload of the same bytes.';
+
+
+--
+-- Name: upload_receipts_expires_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_receipts_expires_at_idx ON public.upload_receipts USING btree (expires_at);
+
+
+--
+-- Name: upload_receipts_file_hash_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX upload_receipts_file_hash_idx ON public.upload_receipts USING btree (file_hash);
+
+
+--
 -- Name: user; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3273,6 +7572,52 @@ CREATE TABLE public."user" (
     lockout_until timestamp with time zone,
     CONSTRAINT user_approved_check CHECK ((approved = ANY (ARRAY[(0)::bigint, (1)::bigint, (2)::bigint, (3)::bigint])))
 );
+
+
+--
+-- Name: federation_abuse_reports; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_abuse_reports (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    reporter_user_ref bigint NOT NULL,
+    target_kind text NOT NULL,
+    target_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    category text NOT NULL,
+    note text,
+    state text DEFAULT 'open'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp with time zone,
+    decided_by_user_ref bigint,
+    CONSTRAINT federation_abuse_reports_pkey PRIMARY KEY (id),
+    CONSTRAINT federation_abuse_reports_target_kind_check CHECK ((target_kind = ANY (ARRAY['received_post'::text, 'received_asset'::text]))),
+    CONSTRAINT federation_abuse_reports_category_check CHECK ((category = ANY (ARRAY['spam'::text, 'harassment'::text, 'unsafe_content'::text, 'rights_violation'::text, 'other'::text]))),
+    CONSTRAINT federation_abuse_reports_note_check CHECK (((note IS NULL) OR ((char_length(note) >= 1) AND (char_length(note) <= 1000)))),
+    CONSTRAINT federation_abuse_reports_state_check CHECK ((state = ANY (ARRAY['open'::text, 'resolved'::text, 'dismissed'::text]))),
+    CONSTRAINT federation_abuse_reports_decision_check CHECK (((state = 'open'::text) = (decided_at IS NULL)))
+);
+
+
+--
+-- Name: federation_abuse_reports_open_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_abuse_reports_open_key ON public.federation_abuse_reports USING btree (reporter_user_ref, target_kind, target_id) WHERE (state = 'open'::text);
+
+
+--
+-- Name: federation_abuse_reports_queue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_abuse_reports_queue_idx ON public.federation_abuse_reports USING btree (state, created_at DESC, id DESC);
+
+
+--
+-- Name: TABLE federation_abuse_reports; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_abuse_reports IS '#73: local abuse reports by this instance''s users about received posts and assets, for this instance''s administrators only. Never sent to the peer. The target is the local received record by id (no content copied, no foreign key so the report outlives the record); the peer is derived from the record when reported. At most one open report per reporter and record. Removed with the reporter''s account.';
 
 
 --
@@ -3833,6 +8178,14 @@ ALTER TABLE ONLY public.federation_dispatch_state
 
 
 --
+-- Name: federation_dispatch_work federation_dispatch_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_dispatch_work
+    ADD CONSTRAINT federation_dispatch_work_pkey PRIMARY KEY (activity_id);
+
+
+--
 -- Name: federation_inbox federation_inbox_activity_uri_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3846,6 +8199,14 @@ ALTER TABLE ONLY public.federation_inbox
 
 ALTER TABLE ONLY public.federation_inbox
     ADD CONSTRAINT federation_inbox_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: federation_metadata_work federation_metadata_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_metadata_work
+    ADD CONSTRAINT federation_metadata_work_pkey PRIMARY KEY (id);
 
 
 --
@@ -3889,11 +8250,91 @@ ALTER TABLE ONLY public.federation_peers
 
 
 --
+-- Name: federation_received_asset_metadata federation_received_asset_metadata_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_metadata
+    ADD CONSTRAINT federation_received_asset_metadata_pkey PRIMARY KEY (revision_id);
+
+
+--
+-- Name: federation_received_asset_revisions federation_received_asset_revisions_activity_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_revisions
+    ADD CONSTRAINT federation_received_asset_revisions_activity_key UNIQUE (peer_id, activity_uri);
+
+
+--
+-- Name: federation_received_asset_revisions federation_received_asset_revisions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_revisions
+    ADD CONSTRAINT federation_received_asset_revisions_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: federation_remote_actors federation_remote_actors_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.federation_remote_actors
     ADD CONSTRAINT federation_remote_actors_pkey PRIMARY KEY (actor_uri);
+
+
+--
+-- Name: federation_remote_comment_edits federation_remote_comment_edits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_comment_edits
+    ADD CONSTRAINT federation_remote_comment_edits_pkey PRIMARY KEY (comment_id);
+
+
+--
+-- Name: federation_remote_comment_pending_edits federation_remote_comment_pending_edits_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_comment_pending_edits
+    ADD CONSTRAINT federation_remote_comment_pending_edits_pkey PRIMARY KEY (peer_id, actor_uri, create_activity_uri);
+
+
+--
+-- Name: federation_remote_comment_tombstones federation_remote_comment_tombstones_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_comment_tombstones
+    ADD CONSTRAINT federation_remote_comment_tombstones_pkey PRIMARY KEY (peer_id, actor_uri, create_activity_uri);
+
+
+--
+-- Name: federation_remote_encryption_key_lists federation_remote_encryption_key_lists_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_lists
+    ADD CONSTRAINT federation_remote_encryption_key_lists_pkey PRIMARY KEY (actor_uri, key_lifetime);
+
+
+--
+-- Name: federation_remote_encryption_key_observations federation_remote_encryption_key_observations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_observations
+    ADD CONSTRAINT federation_remote_encryption_key_observations_pkey PRIMARY KEY (actor_uri, key_lifetime, version);
+
+
+--
+-- Name: federation_remote_likes federation_remote_likes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_likes
+    ADD CONSTRAINT federation_remote_likes_pkey PRIMARY KEY (peer_id, actor_uri, activity_uri);
+
+
+--
+-- Name: federation_share_dispatch_unsupported federation_share_dispatch_unsupported_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_dispatch_unsupported
+    ADD CONSTRAINT federation_share_dispatch_unsupported_pkey PRIMARY KEY (activity_id);
 
 
 --
@@ -4174,6 +8615,14 @@ ALTER TABLE ONLY public.sessions
 
 ALTER TABLE ONLY public.site_text
     ADD CONSTRAINT site_text_pkey PRIMARY KEY (key, language);
+
+
+--
+-- Name: storage_format_identifications storage_format_identifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.storage_format_identifications
+    ADD CONSTRAINT storage_format_identifications_pkey PRIMARY KEY (id);
 
 
 --
@@ -4977,6 +9426,34 @@ CREATE INDEX federation_directory_entries_by_url_idx ON public.federation_direct
 
 
 --
+-- Name: federation_dispatch_work_order_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_dispatch_work_order_idx ON public.federation_dispatch_work USING btree (activity_created_at, activity_id);
+
+
+--
+-- Name: federation_inbound_grants_authz_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbound_grants_authz_idx ON public.federation_inbound_grants USING btree (peer_id, object_uri) WHERE (state = 'live'::text);
+
+
+--
+-- Name: federation_inbound_grants_live_tuple_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_inbound_grants_live_tuple_idx ON public.federation_inbound_grants USING btree (peer_id, grantor_actor_uri, object_uri, COALESCE(target_user_uri, ''::text)) WHERE (state = 'live'::text);
+
+
+--
+-- Name: federation_inbound_memberships_member_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_inbound_memberships_member_idx ON public.federation_inbound_memberships USING btree (peer_id, member_uri);
+
+
+--
 -- Name: federation_inbox_by_peer_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5005,6 +9482,13 @@ CREATE INDEX federation_inbox_pending_idx ON public.federation_inbox USING btree
 
 
 --
+-- Name: federation_metadata_work_oldest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_metadata_work_oldest_idx ON public.federation_metadata_work USING btree (created_at, id);
+
+
+--
 -- Name: federation_outbox_by_peer_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5015,14 +9499,21 @@ CREATE INDEX federation_outbox_by_peer_idx ON public.federation_outbox USING btr
 -- Name: federation_outbox_dedup_broadcast_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX federation_outbox_dedup_broadcast_idx ON public.federation_outbox USING btree (activity_id, peer_id) WHERE (target_user_url IS NULL);
+CREATE UNIQUE INDEX federation_outbox_dedup_broadcast_idx ON public.federation_outbox USING btree (activity_id, peer_id) WHERE ((target_user_url IS NULL) AND (conversation_share_id IS NULL));
+
+
+--
+-- Name: federation_outbox_dedup_conversation_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_outbox_dedup_conversation_idx ON public.federation_outbox USING btree (activity_id, peer_id, conversation_share_id) WHERE (conversation_share_id IS NOT NULL);
 
 
 --
 -- Name: federation_outbox_dedup_targeted_idx; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX federation_outbox_dedup_targeted_idx ON public.federation_outbox USING btree (activity_id, peer_id, target_user_url) WHERE (target_user_url IS NOT NULL);
+CREATE UNIQUE INDEX federation_outbox_dedup_targeted_idx ON public.federation_outbox USING btree (activity_id, peer_id, target_user_url) WHERE ((target_user_url IS NOT NULL) AND (conversation_share_id IS NULL));
 
 
 --
@@ -5093,6 +9584,20 @@ CREATE INDEX federation_remote_actors_by_peer_idx ON public.federation_remote_ac
 --
 
 CREATE INDEX federation_remote_actors_missing_encryption_key_idx ON public.federation_remote_actors USING btree (peer_id) WHERE (encryption_public_key IS NULL);
+
+
+--
+-- Name: federation_remote_likes_live_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_remote_likes_live_idx ON public.federation_remote_likes USING btree (target_kind, target_id, peer_id, actor_uri) WHERE ((undone_at IS NULL) AND (target_id IS NOT NULL));
+
+
+--
+-- Name: federation_share_dispatch_unsupported_peer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_dispatch_unsupported_peer_idx ON public.federation_share_dispatch_unsupported USING btree (peer_id);
 
 
 --
@@ -5198,6 +9703,13 @@ CREATE INDEX field_definition_deprecated_replacement_idx ON public.field_definit
 --
 
 CREATE INDEX field_definition_group_idx ON public.field_definition USING btree (display_group, display_order);
+
+
+--
+-- Name: field_schema_import_receipt_applied_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX field_schema_import_receipt_applied_idx ON public.field_schema_import_receipt USING btree (applied_at DESC, id DESC);
 
 
 --
@@ -5845,6 +10357,20 @@ CREATE INDEX sessions__user_ref_idx ON public.sessions USING btree (user_ref) WH
 
 
 --
+-- Name: storage_format_identifications_object_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX storage_format_identifications_object_idx ON public.storage_format_identifications USING btree (object_hash, observed_at DESC);
+
+
+--
+-- Name: storage_format_identifications_result_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX storage_format_identifications_result_key ON public.storage_format_identifications USING btree (object_hash, fingerprint);
+
+
+--
 -- Name: storage_objects__gc_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -5863,6 +10389,13 @@ CREATE INDEX storage_pins__subject_idx ON public.storage_pins USING btree (pin_s
 --
 
 CREATE INDEX storage_sweep_findings_run_idx ON public.storage_sweep_findings USING btree (run_id, detected_at DESC);
+
+
+--
+-- Name: storage_sweep_findings_item_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX storage_sweep_findings_item_key ON public.storage_sweep_findings USING btree (run_id, object_hash, variant_key, finding);
 
 
 --
@@ -6153,6 +10686,20 @@ CREATE TRIGGER asset_field_value_search_text AFTER INSERT OR DELETE OR UPDATE ON
 
 
 --
+-- Name: asset_preservation_events asset_preservation_events_append_only_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_preservation_events_append_only_trg BEFORE INSERT OR DELETE OR UPDATE ON public.asset_preservation_events FOR EACH ROW EXECUTE FUNCTION public.asset_preservation_events_append_only();
+
+
+--
+-- Name: asset_preservation_events asset_preservation_events_format_identification_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_preservation_events_format_identification_trg BEFORE INSERT ON public.asset_preservation_events FOR EACH ROW EXECUTE FUNCTION public.asset_preservation_events_format_identification_check();
+
+
+--
 -- Name: roles asset_type_acl_sweep_after_role_delete; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -6167,6 +10714,132 @@ CREATE TRIGGER asset_type_acl_sweep_after_team_delete AFTER DELETE ON public.tea
 
 
 --
+-- Name: asset_versions asset_versions_insert_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_versions_insert_check_trg BEFORE INSERT ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.asset_versions_insert_check();
+
+
+--
+-- Name: asset_versions asset_versions_pin_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_versions_pin_trg AFTER INSERT ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.asset_versions_after_insert();
+
+
+--
+-- Name: asset_versions asset_versions_update_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_versions_update_check_trg BEFORE UPDATE ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.asset_versions_update_check();
+
+
+--
+-- Name: asset_versions asset_versions_delete_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_versions_delete_check_trg BEFORE DELETE ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.asset_versions_delete_check();
+
+
+--
+-- Name: asset_versions asset_versions_release_pins_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_versions_release_pins_trg AFTER DELETE ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.asset_versions_after_delete();
+
+
+--
+-- Name: asset_versions asset_versions_truncate_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_versions_truncate_trg AFTER TRUNCATE ON public.asset_versions FOR EACH STATEMENT EXECUTE FUNCTION public.asset_versions_after_truncate();
+
+
+--
+-- Name: asset_versions asset_versions_commit_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER asset_versions_commit_check_trg AFTER INSERT OR UPDATE OR DELETE ON public.asset_versions DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.asset_versions_commit_check();
+
+
+--
+-- Name: asset_version_files asset_version_files_write_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER asset_version_files_write_check_trg BEFORE INSERT OR UPDATE OR DELETE ON public.asset_version_files FOR EACH ROW EXECUTE FUNCTION public.asset_version_files_write_check();
+
+
+--
+-- Name: asset_version_files asset_version_files_commit_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER asset_version_files_commit_check_trg AFTER INSERT ON public.asset_version_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.asset_version_files_commit_check();
+
+
+--
+-- Name: storage_pins storage_pins_version_commit_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER storage_pins_version_commit_check_trg AFTER DELETE OR UPDATE ON public.storage_pins DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((old.pin_subject_type = 'asset_version'::text)) EXECUTE FUNCTION public.storage_pins_version_commit_check();
+
+
+--
+-- Name: storage_pins storage_pins_truncate_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_pins_truncate_trg AFTER TRUNCATE ON public.storage_pins FOR EACH STATEMENT EXECUTE FUNCTION public.storage_pins_after_truncate();
+
+
+--
+-- Name: assets assets_version_assign_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER assets_version_assign_trg BEFORE INSERT ON public.assets FOR EACH ROW EXECUTE FUNCTION public.assets_version_assign();
+
+
+--
+-- Name: assets assets_version_one_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER assets_version_one_trg AFTER INSERT ON public.assets FOR EACH ROW EXECUTE FUNCTION public.assets_version_one();
+
+
+--
+-- Name: assets assets_version_terminal_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER assets_version_terminal_trg AFTER UPDATE OF processing_status ON public.assets FOR EACH ROW EXECUTE FUNCTION public.assets_version_terminal();
+
+
+--
+-- Name: storage_variants storage_variants_recorded_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_variants_recorded_trg AFTER INSERT OR UPDATE ON public.storage_variants FOR EACH ROW EXECUTE FUNCTION public.storage_variants_recorded();
+
+
+--
+-- Name: storage_variant_digest_history storage_variant_digest_history_guard_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_variant_digest_history_guard_trg BEFORE INSERT OR UPDATE OR DELETE ON public.storage_variant_digest_history FOR EACH ROW EXECUTE FUNCTION public.storage_variant_digest_history_guard();
+
+
+--
+-- Name: assets assets_version_guard_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER assets_version_guard_trg BEFORE UPDATE OF file_hash, current_version_id, origin_server_id ON public.assets FOR EACH ROW EXECUTE FUNCTION public.assets_version_guard();
+
+
+--
+-- Name: assets assets_version_commit_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER assets_version_commit_check_trg AFTER INSERT OR UPDATE OF file_hash, current_version_id, origin_server_id ON public.assets DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.assets_version_commit_check();
+
+
+--
 -- Name: assets assets_ai_provenance_sync_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -6178,6 +10851,13 @@ CREATE TRIGGER assets_ai_provenance_sync_trg AFTER UPDATE ON public.assets FOR E
 --
 
 CREATE TRIGGER assets_mature_sync_trg AFTER UPDATE ON public.assets FOR EACH ROW EXECUTE FUNCTION public.assets_mature_sync();
+
+
+--
+-- Name: assets assets_original_basename_write_once_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER assets_original_basename_write_once_trg BEFORE UPDATE ON public.assets FOR EACH ROW EXECUTE FUNCTION public.assets_original_basename_write_once();
 
 
 --
@@ -6230,6 +10910,27 @@ CREATE TRIGGER federation_dispatch_notify_trg AFTER INSERT ON public.activities 
 
 
 --
+-- Name: activities federation_dispatch_work_schedule_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_dispatch_work_schedule_trg AFTER INSERT ON public.activities FOR EACH ROW WHEN ((new.source = 'local'::text)) EXECUTE FUNCTION public.federation_dispatch_work_schedule();
+
+
+--
+-- Name: federation_asset_annotation_changes federation_asset_annotation_changes_append_only_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_asset_annotation_changes_append_only_trg BEFORE UPDATE ON public.federation_asset_annotation_changes FOR EACH ROW EXECUTE FUNCTION public.federation_asset_annotation_changes_append_only();
+
+
+--
+-- Name: federation_asset_annotations federation_asset_annotations_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_asset_annotations_immutable_trg BEFORE UPDATE ON public.federation_asset_annotations FOR EACH ROW EXECUTE FUNCTION public.federation_asset_annotations_immutable();
+
+
+--
 -- Name: federation_inbox federation_inbox_dispatch_notify_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -6237,10 +10938,192 @@ CREATE TRIGGER federation_inbox_dispatch_notify_trg AFTER INSERT ON public.feder
 
 
 --
+-- Name: assets federation_metadata_asset_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_metadata_asset_changed AFTER UPDATE ON public.assets FOR EACH ROW WHEN ((((old.origin_server_id IS NULL) OR (new.origin_server_id IS NULL)) AND ((old.title IS DISTINCT FROM new.title) OR (old.description IS DISTINCT FROM new.description) OR (old.origin_server_id IS DISTINCT FROM new.origin_server_id) OR (old.deleted_at IS DISTINCT FROM new.deleted_at) OR (old.sensitivity IS DISTINCT FROM new.sensitivity) OR (old.owner_user_ref IS DISTINCT FROM new.owner_user_ref) OR (old.asset_type IS DISTINCT FROM new.asset_type)))) EXECUTE FUNCTION public.federation_metadata_asset_changed();
+
+
+--
+-- Name: field_definition federation_metadata_definition_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_metadata_definition_changed AFTER INSERT OR DELETE OR UPDATE ON public.field_definition FOR EACH ROW EXECUTE FUNCTION public.federation_metadata_definition_changed();
+
+
+--
+-- Name: federation_peers federation_metadata_peer_eligible; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_metadata_peer_eligible AFTER INSERT OR UPDATE ON public.federation_peers FOR EACH ROW EXECUTE FUNCTION public.federation_metadata_peer_eligible();
+
+
+--
+-- Name: federation_shares federation_metadata_share_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_metadata_share_changed AFTER INSERT OR DELETE OR UPDATE ON public.federation_shares FOR EACH ROW EXECUTE FUNCTION public.federation_metadata_share_changed();
+
+
+--
+-- Name: asset_field_value federation_metadata_value_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_metadata_value_changed AFTER INSERT OR DELETE OR UPDATE ON public.asset_field_value FOR EACH ROW EXECUTE FUNCTION public.federation_metadata_value_changed();
+
+
+--
+-- Name: federation_origin_provenance_work federation_origin_provenance_work_decided_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_provenance_work_decided_trg BEFORE UPDATE ON public.federation_origin_provenance_work FOR EACH ROW EXECUTE FUNCTION public.federation_origin_provenance_work_decided();
+
+
+--
+-- Name: federation_origin_transfer_events federation_origin_transfer_events_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_transfer_events_immutable_trg BEFORE UPDATE ON public.federation_origin_transfer_events FOR EACH ROW EXECUTE FUNCTION public.federation_origin_transfer_events_immutable();
+
+
+--
 -- Name: federation_outbox federation_outbox_dispatch_notify_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
 CREATE TRIGGER federation_outbox_dispatch_notify_trg AFTER INSERT ON public.federation_outbox FOR EACH ROW EXECUTE FUNCTION public.federation_outbox_dispatch_notify();
+
+
+--
+-- Name: federation_received_assets federation_received_assets_chain_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_assets_chain_check_trg BEFORE INSERT OR UPDATE OF predecessor_id ON public.federation_received_assets
+    FOR EACH ROW EXECUTE FUNCTION public.federation_received_assets_chain_check();
+
+
+--
+-- Name: federation_received_assets federation_received_assets_update_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_assets_update_check_trg BEFORE UPDATE ON public.federation_received_assets
+    FOR EACH ROW EXECUTE FUNCTION public.federation_received_assets_update_check();
+
+
+--
+-- Name: federation_remote_actors federation_remote_actors_key_lifetime_insert_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_remote_actors_key_lifetime_insert_trg BEFORE INSERT ON public.federation_remote_actors FOR EACH ROW EXECUTE FUNCTION public.federation_remote_actors_key_lifetime_on_insert();
+
+
+--
+-- Name: federation_remote_actors federation_remote_actors_key_lifetime_update_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_remote_actors_key_lifetime_update_trg BEFORE UPDATE ON public.federation_remote_actors FOR EACH ROW WHEN (((old.peer_id IS DISTINCT FROM new.peer_id) OR (old.signing_public_key IS DISTINCT FROM new.signing_public_key) OR (old.key_lifetime IS DISTINCT FROM new.key_lifetime))) EXECUTE FUNCTION public.federation_remote_actors_key_lifetime_on_update();
+
+
+--
+-- Name: federation_received_asset_files federation_received_asset_files_commit_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER federation_received_asset_files_commit_check_trg AFTER UPDATE ON public.federation_received_asset_files DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (((new.role = 'access'::text) AND (old.state <> 'verified'::text) AND (new.state = 'verified'::text))) EXECUTE FUNCTION public.federation_received_asset_files_commit_check();
+
+
+--
+-- Name: federation_received_asset_files federation_received_asset_files_update_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_files_update_check_trg BEFORE UPDATE ON public.federation_received_asset_files
+    FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_files_update_check();
+
+
+--
+-- Name: federation_received_asset_files federation_received_asset_files_write_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_files_write_check_trg BEFORE INSERT OR DELETE ON public.federation_received_asset_files
+    FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_files_write_check();
+
+
+--
+-- Name: federation_received_asset_metadata federation_received_asset_metadata_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_metadata_immutable_trg BEFORE UPDATE ON public.federation_received_asset_metadata FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_metadata_immutable();
+
+
+--
+-- Name: federation_received_asset_provenance federation_received_asset_provenance_file_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_provenance_file_check_trg BEFORE INSERT ON public.federation_received_asset_provenance FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_provenance_file_check();
+
+
+--
+-- Name: federation_received_asset_provenance federation_received_asset_provenance_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_provenance_immutable_trg BEFORE UPDATE ON public.federation_received_asset_provenance FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_provenance_immutable();
+
+
+--
+-- Name: federation_received_asset_revisions federation_received_asset_revisions_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_revisions_immutable_trg BEFORE UPDATE ON public.federation_received_asset_revisions FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_revisions_immutable();
+
+
+--
+-- Name: federation_received_assets federation_received_assets_commit_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER federation_received_assets_commit_check_trg AFTER INSERT OR UPDATE ON public.federation_received_assets
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.federation_received_assets_commit_check();
+
+
+--
+-- Name: storage_pins storage_pins_received_asset_insert_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER storage_pins_received_asset_insert_check_trg AFTER INSERT ON public.storage_pins
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((new.pin_subject_type = 'federation_received_asset'::text))
+    EXECUTE FUNCTION public.storage_pins_received_asset_commit_check();
+
+
+--
+-- Name: storage_pins storage_pins_received_asset_update_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER storage_pins_received_asset_update_check_trg AFTER UPDATE ON public.storage_pins
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+    WHEN (((old.pin_subject_type = 'federation_received_asset'::text) OR (new.pin_subject_type = 'federation_received_asset'::text)))
+    EXECUTE FUNCTION public.storage_pins_received_asset_commit_check();
+
+
+--
+-- Name: storage_pins storage_pins_received_asset_delete_check_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE CONSTRAINT TRIGGER storage_pins_received_asset_delete_check_trg AFTER DELETE ON public.storage_pins
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN ((old.pin_subject_type = 'federation_received_asset'::text))
+    EXECUTE FUNCTION public.storage_pins_received_asset_commit_check();
+
+
+--
+-- Name: federation_received_assets federation_received_assets_after_delete_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_assets_after_delete_trg AFTER DELETE ON public.federation_received_assets
+    FOR EACH ROW EXECUTE FUNCTION public.federation_received_assets_after_delete();
+
+
+--
+-- Name: federation_received_assets federation_received_assets_truncate_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_assets_truncate_trg AFTER TRUNCATE ON public.federation_received_assets
+    FOR EACH STATEMENT EXECUTE FUNCTION public.federation_received_assets_after_truncate();
 
 
 --
@@ -6318,6 +11201,27 @@ CREATE TRIGGER posts_search_text AFTER INSERT OR UPDATE OF title, description ON
 --
 
 CREATE TRIGGER social_sweep_after_post_delete AFTER DELETE ON public.posts FOR EACH ROW EXECUTE FUNCTION public.social_sweep_on_post_delete();
+
+
+--
+-- Name: storage_format_identifications storage_format_identifications_guard_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_format_identifications_guard_trg BEFORE INSERT OR DELETE OR UPDATE ON public.storage_format_identifications FOR EACH ROW EXECUTE FUNCTION public.storage_format_identifications_guard();
+
+
+--
+-- Name: storage_variants storage_format_identify_on_original_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_format_identify_on_original_trg AFTER INSERT OR UPDATE ON public.storage_variants FOR EACH ROW EXECUTE FUNCTION public.storage_format_identify_on_original();
+
+
+--
+-- Name: asset_versions storage_format_identify_on_version_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER storage_format_identify_on_version_trg AFTER INSERT ON public.asset_versions FOR EACH ROW EXECUTE FUNCTION public.storage_format_identify_on_version();
 
 
 --
@@ -6466,6 +11370,14 @@ ALTER TABLE ONLY public.asset_visual_embedding
 
 ALTER TABLE ONLY public.assets
     ADD CONSTRAINT assets_asset_type_fkey FOREIGN KEY (asset_type) REFERENCES public.asset_types(ref) ON DELETE RESTRICT;
+
+
+--
+-- Name: assets assets_current_version_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.assets
+    ADD CONSTRAINT assets_current_version_fkey FOREIGN KEY (id, current_version_id) REFERENCES public.asset_versions(asset_id, id) DEFERRABLE INITIALLY DEFERRED;
 
 
 --
@@ -6685,11 +11597,35 @@ ALTER TABLE ONLY public.featured_items
 
 
 --
+-- Name: federation_abuse_reports federation_abuse_reports_decided_by_user_ref_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_abuse_reports
+    ADD CONSTRAINT federation_abuse_reports_decided_by_user_ref_fkey FOREIGN KEY (decided_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
+-- Name: federation_abuse_reports federation_abuse_reports_reporter_user_ref_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_abuse_reports
+    ADD CONSTRAINT federation_abuse_reports_reporter_user_ref_fkey FOREIGN KEY (reporter_user_ref) REFERENCES public."user"(ref) ON DELETE CASCADE;
+
+
+--
 -- Name: federation_directory_entries federation_directory_entries_directory_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.federation_directory_entries
     ADD CONSTRAINT federation_directory_entries_directory_id_fkey FOREIGN KEY (directory_id) REFERENCES public.federation_directories(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_dispatch_work federation_dispatch_work_activity_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_dispatch_work
+    ADD CONSTRAINT federation_dispatch_work_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE;
 
 
 --
@@ -6733,11 +11669,107 @@ ALTER TABLE ONLY public.federation_peer_suggestions
 
 
 --
+-- Name: federation_received_asset_metadata federation_received_asset_metadata_revision_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_metadata
+    ADD CONSTRAINT federation_received_asset_metadata_revision_id_fkey FOREIGN KEY (revision_id) REFERENCES public.federation_received_asset_revisions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_received_asset_revisions federation_received_asset_revisions_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_revisions
+    ADD CONSTRAINT federation_received_asset_revisions_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
 -- Name: federation_remote_actors federation_remote_actors_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.federation_remote_actors
     ADD CONSTRAINT federation_remote_actors_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_comment_edits federation_remote_comment_edits_comment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_comment_edits
+    ADD CONSTRAINT federation_remote_comment_edits_comment_id_fkey FOREIGN KEY (comment_id) REFERENCES public.comments(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_comment_pending_edits federation_remote_comment_pending_edits_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_comment_pending_edits
+    ADD CONSTRAINT federation_remote_comment_pending_edits_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_comment_tombstones federation_remote_comment_tombstones_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_comment_tombstones
+    ADD CONSTRAINT federation_remote_comment_tombstones_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_lists federation_remote_encryption_key_lists_actor_uri_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_lists
+    ADD CONSTRAINT federation_remote_encryption_key_lists_actor_uri_fkey FOREIGN KEY (actor_uri) REFERENCES public.federation_remote_actors(actor_uri) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_lists federation_remote_encryption_key_lists_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_lists
+    ADD CONSTRAINT federation_remote_encryption_key_lists_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_observations federation_remote_encryption_key_observations_actor_uri_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_observations
+    ADD CONSTRAINT federation_remote_encryption_key_observations_actor_uri_fkey FOREIGN KEY (actor_uri) REFERENCES public.federation_remote_actors(actor_uri) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_encryption_key_observations federation_remote_encryption_key_observations_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_encryption_key_observations
+    ADD CONSTRAINT federation_remote_encryption_key_observations_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_remote_likes federation_remote_likes_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_remote_likes
+    ADD CONSTRAINT federation_remote_likes_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_dispatch_unsupported federation_share_dispatch_unsupported_activity_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_dispatch_unsupported
+    ADD CONSTRAINT federation_share_dispatch_unsupported_activity_id_fkey FOREIGN KEY (activity_id) REFERENCES public.activities(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_dispatch_unsupported federation_share_dispatch_unsupported_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_dispatch_unsupported
+    ADD CONSTRAINT federation_share_dispatch_unsupported_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
 
 
 --
@@ -7002,6 +12034,14 @@ ALTER TABLE ONLY public.sessions
 
 ALTER TABLE ONLY public.site_text
     ADD CONSTRAINT site_text_updated_by_user_ref_fkey FOREIGN KEY (updated_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
+-- Name: storage_format_identifications storage_format_identifications_object_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.storage_format_identifications
+    ADD CONSTRAINT storage_format_identifications_object_fkey FOREIGN KEY (object_hash) REFERENCES public.storage_objects(hash) ON DELETE CASCADE;
 
 
 --

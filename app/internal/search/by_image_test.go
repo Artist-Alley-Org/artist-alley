@@ -13,7 +13,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/search"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search"
 )
 
 // TestByImage_ProviderNil_501StubPreserved — with no provider wired,

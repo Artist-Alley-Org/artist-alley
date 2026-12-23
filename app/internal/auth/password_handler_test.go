@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // 1.17.D — password change + admin reset gates + policy helpers.

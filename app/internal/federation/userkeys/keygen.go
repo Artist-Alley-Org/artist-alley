@@ -61,7 +61,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
 )
 
 // Algorithm is the only algorithm token this package currently

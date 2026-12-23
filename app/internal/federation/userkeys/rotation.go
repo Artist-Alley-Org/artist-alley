@@ -81,12 +81,15 @@ import (
 )
 
 // DefaultRetentionDays is the fallback grace window when the
-// caller's sysconfig lookup yields nothing or the rotation
-// primitive runs without a sysconfig dependency (test fixtures).
-// 30 days is the ONLY default: no migration seeds
-// RetentionDaysSysconfigKey, so this constant is what a fresh install
-// uses until an admin sets the row.
-const DefaultRetentionDays = 30
+// caller's sysconfig lookup yields nothing usable (no row, an
+// unreadable or non-positive value) or the rotation primitive runs
+// without a sysconfig dependency (test fixtures). 7 days is the ONLY
+// default (ADR 0049 Decision 4; owner ruling of 2026-12-14 on ADR 0105
+// O7, #1581): no migration seeds RetentionDaysSysconfigKey, so this
+// constant is what a fresh install uses until an admin sets the row.
+// It applies to rotations from now on only: each retained key keeps
+// the retained_until stored when it was rotated.
+const DefaultRetentionDays = 7
 
 // RotationResult is the rotation primitive's typed return. The
 // HTTP handler shapes it into the OpenAPI UserKeyRotationResult

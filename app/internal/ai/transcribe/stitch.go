@@ -28,7 +28,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
 )
 
 // ChunkTranscript pairs a chunk's absolute timecode bounds with the

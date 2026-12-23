@@ -29,9 +29,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/search"
-	"github.com/mscrnt/artist-alley/app/internal/search/saved"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/saved"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // smFakeEngine records the Query it was handed.

@@ -38,8 +38,8 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // envOr is shared with schema_freshness_test.go in this package.

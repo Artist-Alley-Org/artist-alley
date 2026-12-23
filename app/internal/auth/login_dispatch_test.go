@@ -7,7 +7,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // Tests for the registry-dispatched Login path added in Phase

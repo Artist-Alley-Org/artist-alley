@@ -44,7 +44,7 @@ import (
 	"log/slog"
 	"strconv"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 // CacheDomainUserState is the cache.Registry domain for per-user

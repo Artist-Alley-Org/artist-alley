@@ -23,8 +23,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
 )
 
 func TestRecentCursor_WireShapes(t *testing.T) {

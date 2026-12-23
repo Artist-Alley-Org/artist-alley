@@ -29,7 +29,7 @@ package emit
 import (
 	"strconv"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 )
 
 // ActorContext bundles the per-call identity of the local actor.

@@ -24,8 +24,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/federation/userkeys"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/userkeys"
 )
 
 // AuditTimestampsHook is the cross-package contract for the

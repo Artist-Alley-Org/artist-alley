@@ -29,13 +29,16 @@
 //   - OutcomeFailed      — transient error; row stays pending until
 //                          attempts cap hit then terminal-fail
 //
-// # Per Q1 lock-in
+// # Applied and unsupported verbs (#1569)
 //
-// Real handlers ship for `Like` (federation/inbox/handler_like.go)
-// and `Create` mapped to comments (handler_comment.go). Every
-// other verb gets a no-op stub that records `processed` without
-// a domain write. That keeps the demo runnable end-to-end while
-// scoped per-domain follow-up phases land the rest.
+// Real handlers ship for `Like` and `Create` mapped to comments
+// (handler_social.go); registry.go is the list. A row whose verb
+// has no registered handler is rejected with
+// reject_reason=unsupported_activity: never processed, never
+// retried, envelope_json left in place for diagnosis. The receive
+// path already refuses those verbs (see Applies), so this branch
+// catches rows that were pending before an upgrade, rows an
+// operator re-queued, and a registry wired without a handler.
 
 package inbox
 
@@ -44,23 +47,32 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inboundgrants"
 )
 
 // DispatchOutcome is the typed result of a per-verb handler.
 type DispatchOutcome int
 
 const (
-	// OutcomeProcessed — handler wrote (or no-op'd) successfully;
-	// the inbox row transitions to status='processed'.
+	// OutcomeProcessed — a real domain handler applied the
+	// activity: its domain write committed, or the same effect was
+	// already present (an idempotent re-delivery, e.g. a Like the
+	// likes table already holds). The inbox row transitions to
+	// status='processed'. A handler MUST NOT return this for an
+	// activity it did not apply; that is OutcomeRejected with
+	// unsupported_activity or another §12.1 reason (#1569).
 	OutcomeProcessed DispatchOutcome = iota
 
 	// OutcomeRejected — handler refused with a typed §12.1
@@ -73,6 +85,11 @@ const (
 	// dispatch_attempts exceeds MaxAttempts; then it terminal-
 	// fails and waits for the admin re-queue button.
 	OutcomeFailed
+	// OutcomeDeferred — a conversation-1 activity waiting for its exact
+	// in-profile dependency (#1608). The row stays pending without
+	// counting an attempt; its federation_conversation_waits row bounds
+	// the wait and says when to look again.
+	OutcomeDeferred
 )
 
 // HandlerFn is the contract every per-verb handler implements.
@@ -83,17 +100,21 @@ type HandlerFn func(ctx context.Context, env *federation.Envelope, peerID uuid.U
 // nacl/box.Open. Phase 1.22.I-f; wired by boot to
 // federation/remote.Handler.GetEncryptionKey. Nil-safe: when
 // unwired, encrypted envelopes get rejected with reason
-// "sender_key_missing".
+// "sender_key_missing". The key is used only when its version
+// equals the envelope's sender_key_version; otherwise the envelope
+// is rejected with reason "sender_key_version_unavailable" (#1581).
 type SenderEncKeyFunc func(ctx context.Context, actorURI string) (pubBytes []byte, version int32, err error)
 
-// RecipientUserRefFunc returns the local user_ref for the recipient
-// actor URI in envelope.To. The dispatcher feeds that user_ref to
-// [DecryptForUser] so the receiver's retained-key set can be walked.
-// Phase 1.22.I-f; wired by boot to a function that parses the URI's
-// `/users/<username>` path segment + calls auth.FindUserByUsername.
+// RecipientUserRefFunc returns the user_ref of the one local account
+// whose stored username equals username exactly (no case folding), or
+// an error when there is none. The dispatcher passes the username that
+// the envelope's canonical recipient_key_id names (ADR 0105 O5b,
+// #1581) and feeds the user_ref to [DecryptForUser], which opens the
+// envelope with that user's key at the version the envelope names.
+// Phase 1.22.I-f; wired by boot to an exact lookup on "user".username.
 // Nil-safe: when unwired, encrypted envelopes get rejected with
 // reason "recipient_unresolvable".
-type RecipientUserRefFunc func(ctx context.Context, actorURI string) (int64, error)
+type RecipientUserRefFunc func(ctx context.Context, username string) (int64, error)
 
 // DispatcherConfig controls the worker's cadence + batch.
 type DispatcherConfig struct {
@@ -157,7 +178,7 @@ type Dispatcher struct {
 	// reason=sender_key_missing / recipient_unresolvable / etc.
 	// Plaintext rows are unaffected.
 	//
-	// rawPool is reused for the receiver-key walk (DecryptForUser
+	// rawPool is reused for the receiver-key lookup (DecryptForUser
 	// needs a *pgxpool.Pool to construct the userkeys.Queries).
 	// Test fixtures that exercise the decrypt branch MUST call
 	// SetRawPool — there's no fallback. Plaintext-only tests
@@ -171,6 +192,28 @@ type Dispatcher struct {
 	// See policy_gate.go for the gate contract; SetSensitivityLookup
 	// is the boot-wiring hook.
 	sensitivityLookup SensitivityLookup
+
+	// #1571 inbound grants: the record aa:Share / aa:Unshare apply to,
+	// and this instance's base URL for the dispatch-time member check.
+	// See handler_share.go.
+	inboundGrants *inboundgrants.Store
+	localBaseURL  func(ctx context.Context) string
+
+	// #1574: the asset receiver aa:AssetVersion is scheduled on. See
+	// handler_asset.go.
+	assetScheduler AssetScheduler
+	// conversation applies conversation-1 activities (#1608). nil refuses them.
+	conversation ConversationReceiver
+	// assetWithdrawer applies asset Deletes with aa:tombstone (#1575).
+	assetWithdrawer AssetWithdrawer
+	// assetFlagUpdater applies asset Updates with aa:asset (#1575).
+	assetFlagUpdater AssetFlagUpdater
+	// assetProvenance keeps aa:Provenance events as peer claims (#1577).
+	// See handler_provenance.go.
+	assetProvenance AssetProvenanceReceiver
+	// annotations keeps aa:Annotation on local canvases (#1578). See
+	// handler_annotation.go.
+	annotations AnnotationReceiver
 
 	// wake is signalled by the LISTEN goroutine on every
 	// federation_inbox_pending notification. Buffered=1 so the
@@ -232,8 +275,8 @@ func (d *Dispatcher) SetRawPool(p *pgxpool.Pool) { d.rawPool = p }
 // "sender_key_missing"). Phase 1.22.I-f.
 func (d *Dispatcher) SetSenderEncKey(f SenderEncKeyFunc) { d.senderEncKey = f }
 
-// SetRecipientUserRef wires the recipient-actor-URI → local
-// user_ref resolver. Call once at boot. Idempotent; passing nil
+// SetRecipientUserRef wires the exact username → local user_ref
+// resolver for the recipient key selection. Call once at boot. Idempotent; passing nil
 // disables decryption (encrypted envelopes get rejected with
 // reason "recipient_unresolvable"). Phase 1.22.I-f.
 func (d *Dispatcher) SetRecipientUserRef(f RecipientUserRefFunc) { d.recipientUserRef = f }
@@ -358,28 +401,29 @@ func drainInboxWake(ch chan struct{}) {
 // tests can drive deterministically.
 func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed int) {
 	rows, err := d.pool.ListPendingInbox(ctx, d.cfg.BatchSize)
-	if err != nil {
-		if d.logger != nil {
-			d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.list.error",
-				slog.String("err", err.Error()),
-			)
-		}
-		return 0, 0, 0
-	}
-	if len(rows) == 0 {
-		return 0, 0, 0
+	if err != nil && d.logger != nil {
+		d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.list.error",
+			slog.String("err", err.Error()),
+		)
 	}
 	for i := range rows {
 		row := rows[i]
-		switch d.dispatchOne(ctx, row) {
+		switch d.dispatchOne(ctx, row, true) {
 		case OutcomeProcessed:
 			processed++
 		case OutcomeRejected:
 			rejected++
 		case OutcomeFailed:
 			failed++
+		case OutcomeDeferred:
+			// waiting for a dependency: not a failure, not progress
 		}
 	}
+	// #1608: then a bounded batch of stored secondary conversation claims,
+	// each on its own state (conversation_claim_runtime.go), also when
+	// there is no primary work; the primary batch always goes first.
+	p, r, f := d.runConversationClaims(ctx)
+	processed, rejected, failed = processed+p, rejected+r, failed+f
 	if d.logger != nil && (processed+rejected+failed) > 0 {
 		d.logger.LogAttrs(ctx, slog.LevelInfo, "inbox.dispatcher.tick",
 			slog.Int("processed", processed),
@@ -400,16 +444,31 @@ func (d *Dispatcher) RunOnce(ctx context.Context) (processed, rejected, failed i
 // integration tests + any future test that needs the same
 // isolation guarantee.
 //
-// The row is processed as if [RunOnce] had picked it up: stage-4
-// decrypt branch, peer lookup, verb handler invocation, mark-as-
+// The row is processed as if [RunOnce] had picked it up: verb
+// lookup (unsupported → rejected), peer lookup, encryption policy
+// gate, stage-4 decrypt branch, verb handler invocation, mark-as-
 // processed / mark-as-rejected.
+//
+// #73: it takes the same dispatch claim. Its fixtures may store a row
+// under another status so a live dispatcher leaves it alone, so the row's
+// status is not required to be pending here; only a row a block retired
+// (rejected, peer_disabled) is never dispatched again, and a blocked
+// peer's row is refused, as in [RunOnce].
 func (d *Dispatcher) DispatchRow(ctx context.Context, row FederationInbox) DispatchOutcome {
-	return d.dispatchOne(ctx, row)
+	return d.dispatchOne(ctx, row, false)
 }
 
 // dispatchOne processes a single row. Returns the outcome so
 // the batch loop can tally.
-func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) DispatchOutcome {
+func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox, listed bool) DispatchOutcome {
+	// #73: claim the row and read its committed state before anything,
+	// and keep the claim until the row's outcome is written.
+	release, claimed, proceed := d.claimRow(ctx, row, listed)
+	if !proceed {
+		return claimed
+	}
+	defer release()
+
 	// Parse the captured envelope JSON. If it doesn't parse,
 	// something's deeply wrong (the inbox-side stage 8 already
 	// validated). Terminal-fail.
@@ -419,12 +478,83 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 		return OutcomeFailed
 	}
 
+	// Find handler FIRST (#1569). Apply RevokeShare → Unshare
+	// normalization per §12.5 #3 before lookup. A verb this
+	// release does not apply is rejected as unsupported before
+	// any peer, policy or decrypt work, so its reason is always
+	// unsupported_activity and never a side effect of a later stage.
+	verb := normalizeVerb(federation.ActivityType(row.ActivityType))
+	handler, ok := d.registry[verb]
+	if !ok {
+		// No real handler: this release does not apply the verb.
+		// Reject it as unsupported (#1569) — never processed, and
+		// terminal, so it is not retried. envelope_json stays on
+		// the row for diagnosis. An empty registry rejects every
+		// verb; there is no "accept anything" default.
+		if d.logger != nil {
+			d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.unsupported_activity",
+				slog.String("activity_type", row.ActivityType),
+				slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
+			)
+		}
+		if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(federation.InboxStatusUnsupportedActivity)),
+			LastError:    UnsupportedActivityMessage(row.ActivityType),
+		}); err != nil {
+			d.markFailed(ctx, row, "mark unsupported: "+err.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
+	}
+
 	// Resolve peer (for handler context).
 	peerID := uuid.UUID(row.PeerID.Bytes)
 	peer, err := d.lookupPeer(ctx, peerID)
 	if err != nil {
 		d.markFailed(ctx, row, "peer lookup: "+err.Error())
 		return OutcomeFailed
+	}
+
+	// #73: a peer blocked after the claim (its block skipped this claimed
+	// row): the row is still not applied, refused as peer_disabled with the
+	// local reason, before any decryption or receiver call. Only a block
+	// does this: a paused peer's admitted rows are applied as before.
+	if peer.Blocked {
+		return d.rejectBlocked(ctx, row)
+	}
+
+	// §16.3: an archival-only verb (federation.ArchivalGated) stored while
+	// the peer had archival-1 is refused with profile_not_negotiated once
+	// its CURRENT stored intersection lacks the profile: terminal, before
+	// any decryption, scheduling, fetch or receiver call.
+	if federation.ArchivalGated(verb) && !slices.Contains(peer.Capabilities, federation.ProfileArchival1) {
+		if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(federation.InboxStatusProfileNotNegotiated)),
+			LastError:    row.ActivityType + " is an archival-1 activity; the peer no longer has archival-1",
+		}); err != nil {
+			d.markFailed(ctx, row, "mark profile not negotiated: "+err.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
+	}
+
+	// A profile-gated verb (#1571: aa:Share / aa:Unshare need
+	// share-lifecycle-1) is unsupported for a peer whose CURRENT stored
+	// intersection lacks the profile, even if a row was stored while it
+	// had it: never applied, terminal. So is an archival-only verb whose
+	// peer has archival-1 but not original-transfer-1.
+	if !profileAllows(verb, peer.Capabilities) {
+		if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(federation.InboxStatusUnsupportedActivity)),
+			LastError:    UnsupportedActivityMessage(row.ActivityType),
+		}); err != nil {
+			d.markFailed(ctx, row, "mark unsupported: "+err.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
 	}
 
 	// Phase 1.22.I-h stage 3.5: receiver-side encryption policy
@@ -450,52 +580,81 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	}
 
 	// Phase 1.22.I-f stage 4: per-recipient decryption. When the
-	// envelope arrived encrypted, unwrap + open against the
-	// recipient's current key (or walk the retained-key set if
-	// the sender used an older recipient-key version during a
-	// rotation grace window). Restoration of env.Extra makes the
+	// envelope arrived encrypted, unwrap + open it with the
+	// recipient's key at the version the envelope names: the
+	// current key, or a retained key still inside its grace window
+	// after a rotation (#1581). Restoration of env.Extra makes the
 	// rest of the pipeline (verb dispatch, handler, MarkInbox*)
 	// indifferent to whether this envelope started encrypted.
 	var wasEncrypted bool
 	var decryptedWithKeyVersion *int32
+	var openedFor int64
 	if env.Encryption != nil {
 		wasEncrypted = true
-		decryptedVer, ok := d.tryDecryptInbound(ctx, row, env, peerID)
+		decryptedVer, recipientRef, ok := d.tryDecryptInbound(ctx, row, env, peerID)
 		if !ok {
 			return OutcomeRejected
 		}
 		decryptedWithKeyVersion = &decryptedVer
-	}
-
-	// Find handler. Apply RevokeShare → Unshare normalization
-	// per §12.5 #3 before lookup.
-	verb := federation.ActivityType(row.ActivityType)
-	if verb == federation.ActivityAARevokeShare {
-		verb = federation.ActivityAAUnshare
-	}
-	handler, ok := d.registry[verb]
-	if !ok {
-		// No handler registered — treat as processed (the row
-		// landed durably; no domain write needed for verbs we
-		// don't yet implement). Future per-domain phases
-		// register their handlers.
-		if d.logger != nil {
-			d.logger.LogAttrs(ctx, slog.LevelDebug, "inbox.dispatcher.no_handler",
-				slog.String("activity_type", row.ActivityType),
-				slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
-			)
-		}
-		_, _ = d.pool.MarkInboxProcessed(ctx, MarkInboxProcessedParams{
-			ID:                      row.ID,
-			CorrelationActivityID:   pgtype.UUID{}, // no correlation row
-			WasEncrypted:            wasEncrypted,
-			DecryptedWithKeyVersion: decryptedWithKeyVersion,
-		})
-		return OutcomeProcessed
+		openedFor = recipientRef
 	}
 
 	// Invoke the handler.
-	outcome, reason, correlationID, err := handler(ctx, env, peerID, peer.InstanceURL, row)
+	// #1580: the members against the activity's v1 schema, after
+	// decryption so a sealed payload is checked like a plaintext one
+	// (the handler stage 10a saw only its clear members). A refusal
+	// marks the row rejected and applies nothing.
+	applies := func(t federation.ActivityType) bool {
+		_, ok := d.registry[normalizeVerb(t)]
+		return ok && profileAllows(t, peer.Capabilities)
+	}
+	if err := federation.ValidateMembers(env, MemberContext(peer.Capabilities, applies, d.localOrigin(ctx))); err != nil {
+		status, _ := MemberReason(err)
+		if _, merr := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(status)),
+			LastError:    err.Error(),
+		}); merr != nil {
+			d.markFailed(ctx, row, "mark member rejection: "+merr.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
+	}
+
+	// #73: the inbound policy for the peer, on the validated material
+	// after any decryption and before any handler applies it
+	// (peer_moderation.go). The peer's committed state is read by the
+	// lookup above; the refusal is terminal and nothing is applied.
+	if status := inboundPolicyRefusal(peer, env); status != "" {
+		if _, merr := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+			ID:           row.ID,
+			RejectReason: ptrTo(string(status)),
+			LastError:    policyMessage(status),
+		}); merr != nil {
+			d.markFailed(ctx, row, "mark policy refusal: "+merr.Error())
+			return OutcomeFailed
+		}
+		return OutcomeRejected
+	}
+
+	// #1608: a successful authenticated open is passed on explicitly. The
+	// handler's row says it arrived sealed (the column itself is written
+	// only when the row is marked processed), and a sealed conversation
+	// post record is decided against the evidence its receipt stored
+	// (sealedPostAtDispatch) before any handler applies it.
+	var (
+		outcome       DispatchOutcome
+		reason        federation.InboxStatus
+		correlationID uuid.UUID
+	)
+	decided := false
+	if wasEncrypted {
+		row.WasEncrypted = true
+		decided, outcome, reason, err = d.sealedPostAtDispatch(ctx, row, env, peerID, openedFor)
+	}
+	if !decided {
+		outcome, reason, correlationID, err = handler(ctx, env, peerID, peer.InstanceURL, row)
+	}
 	switch outcome {
 	case OutcomeProcessed:
 		corr := pgtype.UUID{}
@@ -526,6 +685,15 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 		})
 		return OutcomeRejected
 
+	case OutcomeDeferred:
+		// The handler recorded the wait; only the row's note changes.
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		_, _ = d.pool.db.Exec(ctx, `UPDATE federation_inbox SET last_error = $2, last_attempt_at = now(), updated_at = now()
+			 WHERE id = $1 AND status = 'pending'`, row.ID, msg)
+		return OutcomeDeferred
 	default: // OutcomeFailed
 		errMsg := ""
 		if err != nil {
@@ -544,18 +712,54 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox) Dispa
 	}
 }
 
+// encryptionKeyIDSuffix is the fragment the reference sender appends to
+// an actor URI to name that actor's encryption key (outbox delivery:
+// sender_key_id = env.Actor + "#encryption-key", recipient_key_id =
+// the target user's actor URI + "#encryption-key").
+const encryptionKeyIDSuffix = "#encryption-key"
+
+// localActorPath is the path an actor document is served at below this
+// instance's base URL: <base>/users/<username> (http/actor_document.go).
+const localActorPath = "/users/"
+
+// localRecipientUsername returns the username a recipient key id names
+// when, and only when, the id is literally this instance's canonical
+// encryption key id for that username (ADR 0105 O5b, #1581): base (the
+// configured base URL with its trailing slashes trimmed, as the actor
+// document is generated), then "/users/", then the username, then
+// "#encryption-key". The username must be a valid actor segment, the
+// same check the actor document applies, so it holds no slash, query,
+// fragment or percent-escape. Nothing in the id is normalized: case,
+// port, path and every other byte must already be exactly right.
+func localRecipientUsername(base, keyID string) (string, bool) {
+	prefix := base + localActorPath
+	if base == "" || len(keyID) <= len(prefix)+len(encryptionKeyIDSuffix) ||
+		!strings.HasPrefix(keyID, prefix) || !strings.HasSuffix(keyID, encryptionKeyIDSuffix) {
+		return "", false
+	}
+	username := keyID[len(prefix) : len(keyID)-len(encryptionKeyIDSuffix)]
+	if !ValidActorSegment(username) {
+		return "", false
+	}
+	return username, true
+}
+
 // tryDecryptInbound runs the stage-4 decrypt branch. On success,
 // repopulates env.Extra with the decrypted JSON object + returns
-// (decryptedWithKeyVersion, true). On failure, marks the row
-// rejected with reject_reason=decrypt_failed + fires the
-// federation.inbox.decrypt_failed audit + returns (0, false).
+// (decryptedWithKeyVersion, the recipient account ref it was opened
+// for, true). On failure, marks the row rejected with
+// reject_reason=decrypt_failed + fires the
+// federation.inbox.decrypt_failed audit + returns (0, 0, false).
 //
 // # Why this method, not a sequence inlined in dispatchOne
 //
-// Encrypted-envelope handling has three distinct failure modes
-// (recipient unresolvable, sender key missing, no key opened) and
-// each maps to a different audit `reason` string + the same
-// reject row. Pulling the orchestration out keeps dispatchOne's
+// Encrypted-envelope handling has distinct failure modes
+// (recipient key id mismatch, recipient unresolvable, sender key id
+// mismatch, sender key missing,
+// sender key version unavailable, recipient key version unavailable,
+// no key opened)
+// and each maps to a different
+// audit `reason` string + the same reject row. Pulling the orchestration out keeps dispatchOne's
 // control flow readable.
 //
 // # Why decryption happens AFTER the peer lookup
@@ -579,102 +783,46 @@ func (d *Dispatcher) tryDecryptInbound(
 	row FederationInbox,
 	env *federation.Envelope,
 	peerID uuid.UUID,
-) (decryptedWithKeyVersion int32, ok bool) {
+) (decryptedWithKeyVersion int32, recipientRef int64, ok bool) {
 	block := env.Encryption
 
-	// Pre-flight: the dispatcher must be wired with both
-	// resolvers. Boot wires both in production; an encrypted
-	// envelope landing on a dispatcher that hasn't been wired is
-	// either misconfiguration OR a test-fixture omission. Reject
-	// loudly so the operator notices.
-	if d.recipientUserRef == nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"dispatcher missing recipient user-ref resolver")
-		return 0, false
-	}
-	if d.senderEncKey == nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"sender_key_missing", 0,
-			"dispatcher missing sender enc-key lookup")
-		return 0, false
-	}
-	if d.rawPool == nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"dispatcher missing raw pool for receiver-key walk")
-		return 0, false
-	}
-
-	// 1. Resolve the recipient's local user_ref. The outbox seals
-	// against ONE recipient per emission (see delivery.go's
-	// per-peer loop) so envelope.To has exactly one entry by the
-	// time the inbox sees it; fall back to env.Actor's host's
-	// users-tree only if needed.
-	recipientURI := firstRecipientURI(env)
-	if recipientURI == "" {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"envelope.to is empty")
-		return 0, false
-	}
-	recipientRef, err := d.recipientUserRef(ctx, recipientURI)
-	if err != nil {
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			"recipient_unresolvable", 0,
-			"recipient resolver: "+err.Error())
-		return 0, false
-	}
-
-	// 2. Resolve the sender's encryption public key. Cache hit
-	// via the I-c remote-actor cache is the common case.
-	senderPub, _, err := d.senderEncKey(ctx, env.Actor)
-	if err != nil || len(senderPub) == 0 {
-		reason := "sender_key_missing"
-		errStr := "sender key lookup failed"
-		if err != nil {
-			errStr = "sender key lookup: " + err.Error()
+	// Steps 1 to 4 (the recipient key, the sender key id and version, the
+	// open with exactly the declared recipient key version, and the
+	// logical members) are the shared authenticated open (sealedOpener,
+	// decrypt.go), which writes nothing. Each refusal is applied here as
+	// before: a decrypt_failed row and audit with the same reason, key
+	// version and row text, or invalid_member for a sealed payload that
+	// repeats a member name.
+	opened, fail := sealedOpener{
+		recipientUserRef: d.recipientUserRef,
+		senderEncKey:     d.senderEncKey,
+		rawPool:          d.rawPool,
+		localBaseURL:     d.localBaseURL,
+	}.open(ctx, env)
+	if fail != nil {
+		if fail.invalidMember {
+			_, _ = d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+				ID:           row.ID,
+				RejectReason: ptrTo(string(federation.InboxStatusInvalidMember)),
+				LastError:    fail.lastErr,
+			})
+			return 0, 0, false
+		}
+		if fail.logErr != nil && d.logger != nil {
+			d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.recipient_key_lookup",
+				slog.String("activity_id", env.ID),
+				slog.String("err", fail.logErr.Error()),
+			)
 		}
 		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			reason, 0, errStr)
-		return 0, false
+			fail.reason, fail.keyVersion, fail.lastErr)
+		return 0, 0, false
 	}
 
-	// 3. Walk the recipient's retained keys + try each one.
-	result, err := DecryptForUser(ctx, d.rawPool, recipientRef,
-		senderPub, []byte(block.Nonce), []byte(block.Ciphertext))
-	if err != nil {
-		reason := "no_key_worked"
-		switch {
-		case errors.Is(err, ErrNoReceiverKey):
-			reason = "no_keys_walked"
-		case errors.Is(err, ErrSenderKeyMissing):
-			reason = "sender_key_missing"
-		case errors.Is(err, federation.ErrEncryptionDecryptFailed):
-			reason = "no_key_worked"
-		}
-		d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-			reason, block.RecipientKeyVersion,
-			"decrypt: "+err.Error())
-		return 0, false
-	}
-
-	// 4. Restore env.Extra from the plaintext payload so every
-	// downstream verb handler sees the same view it would on a
-	// plaintext envelope. Outbox sealed json.Marshal(env.Extra)
-	// (delivery.go §5); receiver Unmarshal-into-Extra is the
-	// inverse. Empty/null plaintext maps to an empty Extra so
-	// handlers that don't read Extra keep working.
-	var restored map[string]json.RawMessage
-	if len(result.Plaintext) > 0 && string(result.Plaintext) != "null" {
-		if err := json.Unmarshal(result.Plaintext, &restored); err != nil {
-			d.markRejectedDecryptFailed(ctx, row, env, peerID, block,
-				"no_key_worked", block.RecipientKeyVersion,
-				"plaintext re-parse: "+err.Error())
-			return 0, false
-		}
-	}
-	env.Extra = restored
+	// Restore env.Extra from the opened payload so every downstream verb
+	// handler sees the same view it would on a plaintext envelope; only an
+	// authenticated open installs members.
+	env.Extra = opened.extra
 	env.Encryption = nil // handlers don't need to re-check
 
 	// 5. Audit happy-path.
@@ -685,12 +833,12 @@ func (d *Dispatcher) tryDecryptInbound(
 			string(env.Type),
 			env.ID,
 			block.SenderKeyVersion,
-			result.DecryptedWithKeyVersion,
-			result.AttemptCount,
+			opened.keyVersion,
+			opened.attempts,
 		)
 	}
 
-	return result.DecryptedWithKeyVersion, true
+	return opened.keyVersion, opened.recipientRef, true
 }
 
 // markRejectedDecryptFailed transitions the inbox row to
@@ -784,23 +932,118 @@ func (d *Dispatcher) markRejectedEncryptionRequired(
 	}
 }
 
-// firstRecipientURI returns env.To[0] when populated, falling
-// back to the first CC entry when To is empty. The outbox sealer
-// targets a single recipient per emission so this always picks
-// the right user; the CC fallback covers a defensive case where
-// a peer rewrites To→CC mid-delivery.
-func firstRecipientURI(env *federation.Envelope) string {
-	for _, u := range env.To {
-		if u != "" {
-			return u
+// blockedReason is the local last_error of a stored row of a blocked peer
+// that was never applied (the block's own retirement writes the same).
+const blockedReason = "peer blocked: an activity admitted before the block was not applied"
+
+// claimRow is the dispatch boundary of a persistent block (#73). It begins
+// a transaction that holds the row's dispatch lock (LockInboxDispatch) and
+// reads, after taking it, the row's committed status and its peer's block
+// (GetInboxDispatchState). The transaction holds no row lock and writes
+// nothing; release ends it, after the row's outcome is written.
+//
+//   - Lock held elsewhere (another dispatcher, or a block retiring the
+//     row): deferred, nothing written; a later tick reads it again.
+//   - The row is no longer pending (a block retired it, or another
+//     dispatcher settled it): deferred, nothing written, so a retired row
+//     is never applied nor rejected twice, also when it was listed before
+//     the block. For a row not listed by RunOnce (listed false, the
+//     DispatchRow test path) only a row a block retired (rejected,
+//     peer_disabled) counts as settled.
+//   - Its peer is blocked: rejected once, with the local blocked reason.
+//   - Otherwise the dispatch begins (proceed). A block that commits while
+//     it runs skips this row: its dispatch already began, and it finishes.
+func (d *Dispatcher) claimRow(ctx context.Context, row FederationInbox, listed bool) (release func(), outcome DispatchOutcome, proceed bool) {
+	settled := func(st GetInboxDispatchStateRow) bool {
+		if listed {
+			return st.Status != "pending"
 		}
+		return st.Status == "rejected" && st.RejectReason != nil && *st.RejectReason == string(federation.InboxStatusPeerDisabled)
 	}
-	for _, u := range env.CC {
-		if u != "" {
-			return u
+	beginner, ok := d.pool.db.(interface {
+		Begin(ctx context.Context) (pgx.Tx, error)
+	})
+	if !ok {
+		// Not a pool (a caller's transaction): no claim to take, but the
+		// committed state is still read.
+		st, err := d.pool.GetInboxDispatchState(ctx, row.ID)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return nil, OutcomeDeferred, false
+		case err != nil:
+			return nil, OutcomeFailed, false
+		case settled(st):
+			return nil, OutcomeDeferred, false
+		case st.Blocked:
+			return nil, d.rejectBlocked(ctx, row), false
 		}
+		return func() {}, 0, true
 	}
-	return ""
+	tx, err := beginner.Begin(ctx)
+	if err != nil {
+		d.logClaimRow(ctx, row, "begin", err)
+		return nil, OutcomeFailed, false
+	}
+	release = func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }
+	q := d.pool.WithTx(tx)
+	held, err := q.LockInboxDispatch(ctx, row.ID)
+	if err != nil {
+		release()
+		d.logClaimRow(ctx, row, "lock", err)
+		return nil, OutcomeFailed, false
+	}
+	if !held {
+		release()
+		return nil, OutcomeDeferred, false
+	}
+	st, err := q.GetInboxDispatchState(ctx, row.ID)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		release()
+		return nil, OutcomeDeferred, false
+	case err != nil:
+		release()
+		d.logClaimRow(ctx, row, "read", err)
+		return nil, OutcomeFailed, false
+	case settled(st):
+		release()
+		return nil, OutcomeDeferred, false
+	case st.Blocked:
+		out := d.rejectBlocked(ctx, row)
+		release()
+		return nil, out, false
+	}
+	return release, 0, true
+}
+
+// rejectBlocked records a pending row of a blocked peer as rejected,
+// peer_disabled with the local blocked reason, never applied (#73).
+func (d *Dispatcher) rejectBlocked(ctx context.Context, row FederationInbox) DispatchOutcome {
+	if _, err := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
+		ID:           row.ID,
+		RejectReason: ptrTo(string(federation.InboxStatusPeerDisabled)),
+		LastError:    blockedReason,
+	}); err != nil {
+		d.markFailed(ctx, row, "mark peer blocked: "+err.Error())
+		return OutcomeFailed
+	}
+	if d.logger != nil {
+		d.logger.LogAttrs(ctx, slog.LevelInfo, "inbox.dispatcher.peer_blocked",
+			slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
+			slog.String("peer_id", uuid.UUID(row.PeerID.Bytes).String()),
+		)
+	}
+	return OutcomeRejected
+}
+
+func (d *Dispatcher) logClaimRow(ctx context.Context, row FederationInbox, stage string, err error) {
+	if d.logger != nil {
+		d.logger.LogAttrs(ctx, slog.LevelWarn, "inbox.dispatcher.claim.error",
+			slog.String("inbox_id", uuid.UUID(row.ID.Bytes).String()),
+			slog.String("stage", stage),
+			slog.String("err", err.Error()),
+		)
+	}
 }
 
 func (d *Dispatcher) markFailed(ctx context.Context, row FederationInbox, msg string) {

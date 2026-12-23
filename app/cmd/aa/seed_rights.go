@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
 )
 
 // `aa seed-rights ...` drafts or checks the file-complete rights ledger

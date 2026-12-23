@@ -135,6 +135,12 @@ type Canvas struct {
 	Height int              `json:"height,omitempty"`
 	Width  int              `json:"width,omitempty"`
 	Items  []AnnotationPage `json:"items,omitempty"`
+	// Annotations are the canvas's commentary pages (Presentation 3.0
+	// §3.4 annotations), apart from its painting page in Items: on an
+	// authenticated asset manifest, the federated annotations received
+	// on this canvas (#1578, annotation_pages.go). Absent otherwise, so
+	// the manifest keeps its shape.
+	Annotations []CommentaryPage `json:"annotations,omitempty"`
 }
 
 // AnnotationPage wraps the canvas's content annotations. In the
@@ -236,6 +242,10 @@ type SeeAlso struct {
 // row the builder consumes. Kept narrow so tests don't need to
 // spin up the full sqlc-generated struct.
 type EntityRef struct {
+	// media is the asset's backing original as LoadAsset read it with the
+	// row (#1578): never serialized, and the identity the federated
+	// annotation projection is bound to (annotation_pages.go).
+	media          assetMedia
 	ID             uuid.UUID
 	Kind           EntityType
 	Title          string
@@ -247,12 +257,14 @@ type EntityRef struct {
 	UpdatedAt      time.Time
 	PageCount      *int
 	FileExtension  string
-	// Width / Height are the source-image dimensions. Populated by
-	// the loader when the metadata pipeline has an image_width /
-	// image_height field value; zero otherwise (builder falls back
-	// to defaultCanvasWidth × defaultCanvasHeight). Required by
-	// IIIF Presentation 3.0 §5.7 — Mirador's OpenSeadragon
-	// integration crashes without them.
+	// Width / Height are the recorded pixel dimensions (#196): the
+	// computed pixel_width / pixel_height field values the preview
+	// pipeline writes (asset/pixeldims.Record), i.e. the EXIF-rotated
+	// image the Image API serves, not raw EXIF. Set by Loader.LoadAsset
+	// only as a valid pair; zero otherwise, and the builder falls back
+	// to defaultCanvasWidth × defaultCanvasHeight. IIIF Presentation
+	// 3.0 §5.7 requires a canvas size; Mirador's OpenSeadragon
+	// integration crashes without one.
 	Width     int
 	Height    int
 	Latitude  *float64
@@ -285,4 +297,15 @@ type EntityRef struct {
 	// placeholders. Zero value false is the fail-closed default; the
 	// single-entity loaders never set it and never consult it.
 	MemberReadable bool
+}
+
+// assetMedia is the backing original a manifest shows, read with its asset
+// row (#1578): the file hash and current version
+// (assets.current_version_id), and whether the canvas size passed the
+// caller's computed-field read gate (dimsAdmitted, set with Width and
+// Height only then).
+type assetMedia struct {
+	hash         string
+	version      uuid.UUID
+	dimsAdmitted bool
 }

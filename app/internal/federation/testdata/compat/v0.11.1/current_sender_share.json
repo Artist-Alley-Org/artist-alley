@@ -1,0 +1,22 @@
+{
+  "description": "What this release sends to a v0.11.1 peer for the same local aa:Share payload: nothing. Since #1571 aa:Share and aa:Unshare are sent only to a peer whose stored intersection holds share-lifecycle-1, which no v0.11.1 peer negotiates; the delivery worker refuses with profile_not_negotiated and the resolver skips that recipient before a row is queued.",
+  "activity_type": "aa:Share",
+  "object_kind": "post",
+  "local_payload": {
+    "share_id": "3a2b1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d",
+    "object_kind": "post",
+    "object_id": "6f1c2b8e-2d4a-4c1e-9b7a-0c3d5e7f9a11",
+    "object_uri": "https://studio-a.example/posts/6f1c2b8e-2d4a-4c1e-9b7a-0c3d5e7f9a11",
+    "scope": "view",
+    "peer_url": "https://studio-b.example",
+    "target_user_url": "https://studio-b.example/users/bob",
+    "expires_at": "2026-12-31T23:59:59Z",
+    "notes": "operator-only note",
+    "notes_private": true
+  },
+  "sent": false,
+  "v0_11_1_receiver": {
+    "reads": [],
+    "applies": false
+  }
+}

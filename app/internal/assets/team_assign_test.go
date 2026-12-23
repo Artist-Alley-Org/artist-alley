@@ -52,8 +52,8 @@ import (
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // taCreate drives the real POST /assets as `userRef`, optionally naming

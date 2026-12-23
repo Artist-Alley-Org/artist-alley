@@ -15,11 +15,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/collections"
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/collections"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // DefaultLimit is the /search page size when the caller doesn't

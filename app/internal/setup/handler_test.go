@@ -19,13 +19,13 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/openapi/strictservershim"
-	"github.com/mscrnt/artist-alley/app/internal/setup"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi/strictservershim"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/setup"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 const testScrambleKey = "setup-test-scramble-key"

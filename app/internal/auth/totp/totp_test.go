@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth/totp"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth/totp"
 )
 
 // TestRFC6238_KnownVectors pins three of the RFC 6238 Appendix B

@@ -32,9 +32,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/requests"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/requests"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 func TestSubmit_CreatesPendingRow_AuditFires(t *testing.T) {

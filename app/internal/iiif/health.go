@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/iiif/presentation"
-	"github.com/mscrnt/artist-alley/app/internal/observability/healthhandler"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif/presentation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/observability/healthhandler"
 )
 
 // HealthCounter aggregates observability signals across every IIIF

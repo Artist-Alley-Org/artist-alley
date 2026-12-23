@@ -4,8 +4,8 @@
 package search
 
 import (
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // withheldHit is the #899 placeholder for a search hit whose asset

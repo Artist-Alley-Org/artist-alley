@@ -22,14 +22,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // VideoResult — what the worker writes back to jobs.result for the
@@ -203,19 +201,19 @@ func (h *VideoHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessing(jobCtx, p.AssetID)
+	h.markProcessing(jobCtx, job, p)
 	enc := h.detectEncoder(jobCtx)
 
 	work, cleanup, err := h.stage(jobCtx, p.FileHash)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 	defer cleanup()
 
 	probe, err := h.probe(jobCtx, work.sourcePath)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 
@@ -267,7 +265,7 @@ func (h *VideoHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 		result.Variants = append(result.Variants, "sprites")
 	}
 
-	h.markReady(jobCtx, p.AssetID)
+	h.markReady(jobCtx, job, p)
 	result.DurationS = probe.DurationS
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
@@ -549,7 +547,7 @@ func writeTimelinePoster(ctx context.Context, in timelinePosterInput) (bool, err
 		slog.Float64("mean_luma", pick.luma),
 		slog.Int("tries", pick.tries))
 
-	if err := putVariantFile(ctx, in.Pool, in.Storage, in.Hash, "poster", pick.path, "image/jpeg"); err != nil {
+	if err := putVariantFile(ctx, in.Storage, in.Hash, "poster", pick.path, "image/jpeg"); err != nil {
 		return false, err
 	}
 
@@ -1150,31 +1148,24 @@ func (h *VideoHandler) ffprobeBin() string {
 }
 
 func (h *VideoHandler) uploadFile(ctx context.Context, hash, key, path, contentType string) error {
-	return putVariantFile(ctx, h.Pool, h.Storage, hash, key, path, contentType)
+	return putVariantFile(ctx, h.Storage, hash, key, path, contentType)
 }
 
 // putVariantFile streams a generated file onto the storage backend under
 // a variant key and records the row that makes it servable. The
 // handler-free form so preview.gif can hand the same closure to the
 // shared poster + sprite writers.
-func putVariantFile(ctx context.Context, pool *pgxpool.Pool, st *storage.Service, hash, key, path, contentType string) error {
+func putVariantFile(ctx context.Context, st *storage.Service, hash, key, path, contentType string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", key, err)
 	}
 	defer f.Close()
-	if _, err := st.Backend.Put(ctx, hash, key, f); err != nil {
+	// #1597: the file streams to the backend through the digest; a failed
+	// row record after the bytes landed is tolerated, as before (the row
+	// then says unverifiable).
+	if _, err := st.PutVariant(ctx, hash, key, f, contentType); err != nil && !errors.Is(err, storage.ErrVariantNotRecorded) {
 		return fmt.Errorf("backend put %s: %w", key, err)
-	}
-	info, err := f.Stat()
-	if err == nil {
-		_ = storage.New(pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-			ObjectHash:  hash,
-			VariantKey:  key,
-			SizeBytes:   info.Size(),
-			ContentType: contentType,
-			Metadata:    []byte("{}"),
-		})
 	}
 	return nil
 }
@@ -1188,29 +1179,14 @@ func runFFmpeg(cmd *exec.Cmd) error {
 	return nil
 }
 
-func (h *VideoHandler) markProcessing(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.video.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *VideoHandler) markProcessing(ctx context.Context, job *jobs.Claim, p VideoPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "video", job, p, stateProcessing, "")
 }
-func (h *VideoHandler) markReady(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.video.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *VideoHandler) markReady(ctx context.Context, job *jobs.Claim, p VideoPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "video", job, p, stateReady, "")
 }
-func (h *VideoHandler) markFailed(ctx context.Context, id uuid.UUID, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.video.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *VideoHandler) markFailed(ctx context.Context, job *jobs.Claim, p VideoPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "video", job, p, stateFailed, msg)
 }
 
 // isVideoExt reports whether preview.video can decode ext.

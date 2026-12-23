@@ -247,16 +247,15 @@ func (b *Builder) stubManifest(entity EntityRef) *Manifest {
 }
 
 // defaultCanvasWidth / defaultCanvasHeight are the placeholder
-// dimensions emitted when the loader hasn't populated real ones.
-// IIIF Presentation 3.0 §5.7 requires Canvas to carry BOTH width
-// and height (or a duration) for viewers to compute layout;
-// Mirador's OpenSeadragon integration crashes with a `null` deref
-// when either is missing. Real dimensions come from the extractor
-// pipeline (asset_field_value rows for image_width/image_height),
-// but the loader doesn't populate EntityRef.Width/Height yet —
-// that's a follow-up (tracked as part of the metadata / asset
-// dimensions read-through). Defaults are chosen to make the aspect
-// ratio close to landscape 4:3 which viewers handle gracefully.
+// dimensions emitted when the loader has no real ones. IIIF
+// Presentation 3.0 §5.7 requires Canvas to carry BOTH width and
+// height (or a duration) for viewers to compute layout; Mirador's
+// OpenSeadragon integration crashes with a `null` deref when either
+// is missing. Real dimensions are the computed pixel_width /
+// pixel_height field values (#196, see Loader.loadPixelDims); the
+// placeholder is used only when the asset has no valid recorded pair
+// (never previewed, preview predates #757, or a malformed value).
+// Landscape 4:3, which viewers handle gracefully.
 const (
 	defaultCanvasWidth  = 1200
 	defaultCanvasHeight = 900
@@ -267,7 +266,7 @@ const (
 // never proxies tiles.
 func (b *Builder) canvasFor(entity EntityRef) Canvas {
 	base := b.canvasIDBase(entity)
-	canvasID := base + "/canvas/1"
+	canvasID := base + canvasSuffix
 	imageID := b.imageAPIURL(entity) + "/full/max/0/default.jpg"
 	infoID := b.imageAPIURL(entity) + "/info.json"
 	w, h := defaultCanvasWidth, defaultCanvasHeight
@@ -408,6 +407,17 @@ func (b *Builder) remoteImageBase(entity EntityRef) string  { return entity.Remo
 // builders. Every manifest ID / homepage / seeAlso in the entire
 // package routes through these so a sysconfig SiteBaseURL change
 // takes effect on the next request.
+// canvasSuffix names an asset manifest's one canvas (canvasFor).
+const canvasSuffix = "/canvas/1"
+
+// AssetCanvasURI is the canonical canvas URI of a LOCAL asset's manifest on
+// siteBaseURL, exactly as canvasFor names it: the one IIIF canvas a
+// federated aa:annotation may target on this instance (#1578, spec v1
+// §17.5). A pure naming function: it never reads or fetches anything.
+func AssetCanvasURI(siteBaseURL string, id uuid.UUID) string {
+	return (&Builder{Config: BuilderConfig{SiteBaseURL: siteBaseURL}}).assetManifestURL(id) + canvasSuffix
+}
+
 func (b *Builder) assetManifestURL(id uuid.UUID) string {
 	return strings.TrimRight(b.Config.SiteBaseURL, "/") + "/iiif/3/asset/" + id.String() + "/manifest.json"
 }

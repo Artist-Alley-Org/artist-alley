@@ -6,8 +6,8 @@ package search
 import (
 	"net/http"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/dsl"
-	"github.com/mscrnt/artist-alley/app/internal/search/facet"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/dsl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/facet"
 )
 
 // foldDSL compiles a `dsl=` parameter into the two things a

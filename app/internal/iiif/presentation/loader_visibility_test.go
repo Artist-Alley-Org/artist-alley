@@ -50,9 +50,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 const (
@@ -282,20 +282,33 @@ func TestIIIFAssetManifest_AnonymousRowPlane(t *testing.T) {
 	}
 }
 
-// TestIIIFAssetManifest_AuthenticatedNotNarrowed is the counterweight:
-// the authenticated EntityAsset predicate is soft-delete only, so a
-// signed-in caller still reaches a draft or restricted asset's
-// manifest. Tightening the anonymous path must not tighten theirs.
-func TestIIIFAssetManifest_AuthenticatedNotNarrowed(t *testing.T) {
+// TestIIIFAssetManifest_AuthenticatedFollowsTheFieldPlane is the
+// counterweight to the anonymous test above. The authenticated
+// EntityAsset predicate is soft-delete only, so a signed-in caller still
+// reaches a draft, archived or processing asset's manifest: tightening
+// the anonymous path must not tighten theirs (#451). What a manifest
+// carries (title, metadata, canvas) is the asset's COLUMNS, though, and
+// those follow visibility.FieldsReadable (#1577), the rule
+// GET /assets/{id} applies: a stranger gets 404 for a restricted asset
+// they cannot open, and its owner still gets it.
+func TestIIIFAssetManifest_AuthenticatedFollowsTheFieldPlane(t *testing.T) {
 	pool := iiifPool(t)
 	f := seedIIIF(t, pool)
 	r := iiifRouter(t, pool, &auth.Identity{UserRef: iiifStranger, AuthMethod: "session"})
+	owner := iiifRouter(t, pool, &auth.Identity{UserRef: iiifOwner, AuthMethod: "session"})
 
-	for _, label := range []string{"public", "draft", "archived", "processing", "restricted"} {
+	for _, label := range []string{"public", "draft", "archived", "processing"} {
 		if code, _ := getManifest(t, r, assetManifestPath(f.assets[label])); code != http.StatusOK {
-			t.Errorf("authenticated IIIF manifest for %q: status=%d, want 200 — "+
+			t.Errorf("authenticated IIIF manifest for %q: status=%d, want 200: "+
 				"signing in must never remove access (#451)", label, code)
 		}
+	}
+	if code, body := getManifest(t, r, assetManifestPath(f.assets["restricted"])); code != http.StatusNotFound {
+		t.Errorf("a stranger's IIIF manifest for a restricted asset: status=%d label=%v, want 404: "+
+			"its columns are withheld from a caller who cannot open it (#1577)", code, body["label"])
+	}
+	if code, _ := getManifest(t, owner, assetManifestPath(f.assets["restricted"])); code != http.StatusOK {
+		t.Errorf("the owner's IIIF manifest for their restricted asset: status=%d, want 200: over-narrowed", code)
 	}
 	if code, _ := getManifest(t, r, assetManifestPath(f.assets["soft-deleted"])); code != http.StatusNotFound {
 		t.Errorf("authenticated IIIF manifest for a soft-deleted asset: status=%d, want 404", code)

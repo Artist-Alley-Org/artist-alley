@@ -168,3 +168,7 @@ If you find yourself wanting to "log this remote action to audit"
 for a federation activity, that's the existing
 `federation.inbox.*` and `federation.outbox.*` event family —
 add a new event in that namespace, don't reach across systems.
+
+For reading the encryption key rotation and `federation.inbox.decrypt_failed`
+events as an operator, see
+[Federation encryption key rotation](../operator/federation-key-rotation.md).

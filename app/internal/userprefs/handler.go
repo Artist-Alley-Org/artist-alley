@@ -31,9 +31,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // cacheDomainByUser is the cache-registry domain string for the
@@ -129,20 +129,9 @@ func (h *Handler) loadPreferences(ctx context.Context, ref int64) (Preferences, 
 			return hit, nil
 		}
 	}
-	q := New(h.pool)
-	row, err := q.GetUserPreferences(ctx, ref)
-	var prefs Preferences
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		// First-visit case — synthesize the zero-value prefs.
-		prefs = Preferences{NotificationChannels: NotificationChannels{}}
-	case err != nil:
+	prefs, err := readPreferences(ctx, h.pool, ref)
+	if err != nil {
 		return Preferences{}, err
-	default:
-		prefs, err = UnmarshalPreferencesRow(row.NotificationChannels, row.DefaultViews, row.EmailCadence, row.FeedFilters, row.BrowseRail, row.MatureContent)
-		if err != nil {
-			return Preferences{}, err
-		}
 	}
 	if h.byUser != nil {
 		// Best-effort populate. The LRU's Add never fails — but using
@@ -151,6 +140,36 @@ func (h *Handler) loadPreferences(ctx context.Context, ref int64) (Preferences, 
 		h.byUser.Add(userKey(ref), prefs)
 	}
 	return prefs, nil
+}
+
+// readPreferences reads ref's stored Preferences through db: the
+// zero-value prefs when the user has none (every event then takes its
+// system default), else the parsed row (an explicit empty channel list
+// stays a mute).
+func readPreferences(ctx context.Context, db DBTX, ref int64) (Preferences, error) {
+	row, err := New(db).GetUserPreferences(ctx, ref)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// First-visit case: synthesize the zero-value prefs.
+		return Preferences{NotificationChannels: NotificationChannels{}}, nil
+	case err != nil:
+		return Preferences{}, err
+	}
+	return UnmarshalPreferencesRow(row.NotificationChannels, row.DefaultViews, row.EmailCadence, row.FeedFilters, row.BrowseRail, row.MatureContent)
+}
+
+// ChannelsInTx resolves the channels ref wants event delivered through as
+// ChannelsFor does, from the stored row read inside tx (no cache and no
+// other connection), for a writer that decides inside a transaction which
+// already holds locks (#1608, the received conversation notice): an absent
+// row or key takes SystemDefaultChannels(event), and an explicit empty
+// list is a mute.
+func ChannelsInTx(ctx context.Context, tx pgx.Tx, ref int64, event string) ([]string, error) {
+	prefs, err := readPreferences(ctx, tx, ref)
+	if err != nil {
+		return nil, err
+	}
+	return prefs.ChannelsFor(event), nil
 }
 
 // PatchAccountPreferences — PATCH /account/preferences

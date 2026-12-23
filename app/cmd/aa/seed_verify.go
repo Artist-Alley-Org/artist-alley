@@ -14,10 +14,10 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	"github.com/mscrnt/artist-alley/app/internal/logging"
-	"github.com/mscrnt/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/logging"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
 )
 
 // `aa seed-verify ...` is the read-only counterpart of `aa seed` (#1319):

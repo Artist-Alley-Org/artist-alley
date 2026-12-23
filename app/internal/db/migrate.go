@@ -14,7 +14,7 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
 )
 
 //go:embed migrations/*.sql

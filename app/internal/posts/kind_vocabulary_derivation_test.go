@@ -40,7 +40,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/viewkind"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/viewkind"
 )
 
 // kvdInputs is the drive: every known extension, the edges, and NULL,

@@ -11,7 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 // AdminAuditor is the seam for audit-logging the abuse-review page

@@ -20,11 +20,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	mcpadmin "github.com/mscrnt/artist-alley/app/internal/ai/mcp_admin"
-	mcpregistry "github.com/mscrnt/artist-alley/app/internal/ai/mcp_registry"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	mcpadmin "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_admin"
+	mcpregistry "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_registry"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // ---------------------------------------------------------------------------

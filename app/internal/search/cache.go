@@ -15,7 +15,7 @@ import (
 
 	"github.com/google/uuid"
 
-	appcache "github.com/mscrnt/artist-alley/app/internal/cache"
+	appcache "github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 // CacheDomain is the domain name the QueryResultCache registers

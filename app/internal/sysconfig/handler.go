@@ -29,14 +29,14 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/email"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // Capability codes. Stable strings; seeded by migration 00001.
@@ -105,6 +105,17 @@ type Handler struct {
 	// correct-but-uncached — the cache is a performance property here,
 	// not a correctness one, so a fixture needs no registry.
 	BrowseViews BrowseViewsReader
+
+	// UpdateCheckLocked mirrors config.Config.UpdateCheckLocked
+	// (AA_UPDATE_CHECK, #1518): the environment locks the release update
+	// check off whatever the stored consent says. Defaults to false.
+	UpdateCheckLocked bool
+
+	// UpdateCheck supplies the release rules the update-check endpoints
+	// need from package updatecheck, which imports this package and so
+	// cannot be imported by it. nil functions fail closed: no notice and
+	// no dismissal.
+	UpdateCheck UpdateCheckRules
 }
 
 // SetBrowseViewsReader wires the cached browse-view read

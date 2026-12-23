@@ -41,7 +41,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/inbox"
 )
 
 // cacheDomainRemoteEncryptionKey is the cache.Registry domain
@@ -90,6 +91,12 @@ var (
 	// inbox dispatcher can log it as "malformed inbound key"
 	// rather than as a generic write failure.
 	ErrEncryptionKeyMalformed = errors.New("remote: encryption public key must be exactly 32 bytes")
+
+	// ErrEncryptionKeyVersionConflict: the inbound key carries the
+	// version already stored for this actor but different bytes.
+	// The stored pair is kept. The message is fixed and never
+	// includes key bytes, so callers can log it as is.
+	ErrEncryptionKeyVersionConflict = errors.New("remote: encryption public key differs from the stored key at the same version")
 )
 
 // Handler owns the read + write surface for remote-actor
@@ -109,6 +116,10 @@ type Handler struct {
 	q      *Queries
 
 	encryptionKeys *cache.Cache[RemoteEncryptionKey]
+
+	// wrapTx, when set, wraps SetEncryptionKey's transaction. It is a test
+	// seam for deterministic fault injection and is nil in production.
+	wrapTx func(pgx.Tx) pgx.Tx
 }
 
 // NewHandler wires the package.
@@ -191,84 +202,170 @@ func (h *Handler) GetEncryptionKey(ctx context.Context, actorURI string) (Remote
 // inbox dispatcher does the display-info upsert (which creates
 // the row) before this runs.
 //
+// The stored version only moves forward (#1581). Inline
+// advertisements can arrive out of order, so the write decision is
+// made from the actor row itself, read under a row lock in the same
+// transaction as the write, never from the LRU. Concurrent writers
+// for one actor therefore decide one after another, each against the
+// latest committed version.
+//
 // Returns:
 //
-//   - changed=true       when this was a real key change (different
-//     bytes OR different version OR first-time set).
+//   - changed=true       on a first-time set or a higher version.
+//     The row is written and prevVersion is the
+//     version it replaced (0 on a first-time set).
 //     Caller emits federation.remote_actor.key_updated.
 //   - changed=false      when the inbound (key, version) match the
-//     cached value exactly — refresh-only. The
-//     DB row's updated_at still moves forward
-//     per the column's docs.
-//   - ErrEncryptionKeyMalformed when len(key) != 32 at the in-process
-//     boundary, even before reaching the DB.
+//     stored pair exactly: refresh-only. The DB
+//     row's updated_at still moves forward per the
+//     column's docs.
+//   - changed=false      when the inbound version is lower than the
+//     stored one (a late delivery). Nothing is
+//     written; prevVersion is the stored version.
+//   - ErrEncryptionKeyVersionConflict when the inbound version equals
+//     the stored one but the bytes differ. Nothing
+//     is written; prevVersion is the stored version.
+//   - ErrEncryptionKeyMalformed when len(key) != 32 or version < 1 at
+//     the in-process boundary, before reaching the DB.
 //   - ErrNoActor         when no row matched actor_uri (UpsertRemoteActor
 //     wasn't called).
 //
-// On success the cache entry is Invalidated (broadcast across
-// peers) so the next read picks up the fresh value.
-func (h *Handler) SetEncryptionKey(ctx context.Context, actorURI string, key []byte, version int32) (changed bool, prevVersion int32, err error) {
+// After a successful commit the cache entry is Invalidated (broadcast
+// across peers) so the next read picks up the fresh value; only the
+// branches that run the current-key statement invalidate, as before.
+//
+// obs is the envelope's stored stage 10b capture, or nil. With a capture
+// the inline observation writer (#1581, ADR 0105 proposed; see
+// key_history_writer.go) runs inside a savepoint of this transaction,
+// after the current-key decision and before the current-key write, and
+// reports in ledger. It never changes the current-key decision, the return
+// values above or the cache. The lower-version and conflict branches
+// commit only when the ledger ran; otherwise they end before commit, as
+// before. If the ledger's savepoint cannot be created or rolled back, the
+// error is returned (ledger.Outcome savepoint_failed or rollback_failed)
+// and nothing is written, committed or invalidated. ledger.Commit makes
+// the commit outcome explicit, including an unknown one; a failed commit
+// returns the underlying error (joined with ErrEncryptionKeyVersionConflict
+// when the current key was refused) and invalidates nothing.
+func (h *Handler) SetEncryptionKey(ctx context.Context, actorURI string, key []byte, version int32, obs *inbox.VerifiedKeySnapshot) (changed bool, prevVersion int32, ledger LedgerResult, err error) {
 	if len(key) != 32 {
-		return false, 0, ErrEncryptionKeyMalformed
+		return false, 0, ledger, ErrEncryptionKeyMalformed
 	}
 	if version < 1 {
-		return false, 0, ErrEncryptionKeyMalformed
+		return false, 0, ledger, ErrEncryptionKeyMalformed
 	}
 
-	// Read previous state for change detection. ErrNoActor +
-	// ErrNoEncryptionKey both mean "no prior key" — that's a
-	// first-time set, which is a change. Any other error bubbles.
-	var (
-		prevKey [32]byte
-		hadPrev bool
-	)
-	prev, prevErr := h.GetEncryptionKey(ctx, actorURI)
-	switch {
-	case prevErr == nil:
-		hadPrev = true
-		prevKey = prev.Key
-		prevVersion = prev.Version
-	case errors.Is(prevErr, ErrNoActor):
-		// Don't preflight a non-existent actor — the UPDATE will
-		// return 0 rowcount and we surface ErrNoActor. Keep going.
-	case errors.Is(prevErr, ErrNoEncryptionKey):
-		// First-time key set.
-	default:
-		return false, 0, prevErr
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return false, 0, ledger, err
+	}
+	if h.wrapTx != nil {
+		tx = h.wrapTx(tx)
+	}
+	// No-op once the transaction has committed.
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := h.q.WithTx(tx)
+
+	stored, err := q.LockRemoteActorEncryptionKey(ctx, actorURI)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, ledger, ErrNoActor
+	}
+	if err != nil {
+		return false, 0, ledger, err
 	}
 
-	rowCount, err := h.q.SetRemoteActorEncryptionKey(ctx, SetRemoteActorEncryptionKeyParams{
+	// The current-key decision, exactly as before: write (first set,
+	// higher version or same-pair refresh), drop a lower version, or
+	// refuse a same-version conflict. effective is the current version
+	// after this decision.
+	var refusal error
+	write := true
+	effective := version
+	// NULL key columns mean a first-time set, which is a change.
+	hadPrev := stored.EncryptionPublicKey != nil
+	if hadPrev {
+		// The atomic CHECK keeps the stored pair well formed; pin
+		// the shape at the boundary as GetEncryptionKey does.
+		if len(stored.EncryptionPublicKey) != 32 || stored.EncryptionPublicKeyVersion == nil {
+			return false, 0, ledger, ErrEncryptionKeyMalformed
+		}
+		prevVersion = *stored.EncryptionPublicKeyVersion
+		switch {
+		case version < prevVersion:
+			write, effective = false, prevVersion
+		case version == prevVersion &&
+			// Constant-time on the 32-byte key bytes (no information
+			// leak via timing on which byte differed).
+			subtle.ConstantTimeCompare(stored.EncryptionPublicKey, key) != 1:
+			write, effective, refusal = false, prevVersion, ErrEncryptionKeyVersionConflict
+		}
+	}
+
+	if obs != nil {
+		if ledger, err = recordObservation(ctx, tx, actorURI, key, version, effective, stored, obs); err != nil {
+			// The savepoint could not be created or rolled back: write,
+			// commit and invalidate nothing; the deferred rollback ends
+			// the transaction (on a dead connection pgx closes it).
+			return false, 0, ledger, err
+		}
+	}
+
+	if !write {
+		if !ledger.Ran {
+			// As before: nothing to write, the transaction ends here.
+			return false, prevVersion, ledger, refusal
+		}
+		// Only the ledger wrote: commit it.
+		cerr := tx.Commit(ctx)
+		ledger.Commit = classifyCommit(cerr)
+		if cerr != nil {
+			ledger.CommitErrorClass = ledgerErrorClass(cerr)
+			if refusal != nil {
+				// Keep the refused current key distinguishable from the
+				// failed commit of the ledger's work.
+				return false, 0, ledger, errors.Join(refusal, cerr)
+			}
+			return false, 0, ledger, cerr
+		}
+		return false, prevVersion, ledger, refusal
+	}
+
+	rowCount, err := q.SetRemoteActorEncryptionKey(ctx, SetRemoteActorEncryptionKeyParams{
 		ActorUri:                   actorURI,
 		EncryptionPublicKey:        key,
 		EncryptionPublicKeyVersion: &version,
 	})
 	if err != nil {
-		return false, 0, err
+		return false, 0, ledger, err
 	}
 	if rowCount == 0 {
-		return false, 0, ErrNoActor
+		return false, 0, ledger, ErrNoActor
+	}
+	cerr := tx.Commit(ctx)
+	if obs != nil {
+		ledger.Commit = classifyCommit(cerr)
+		if cerr != nil {
+			ledger.CommitErrorClass = ledgerErrorClass(cerr)
+		}
+	}
+	if cerr != nil {
+		// Rolled back or unknown: invalidate nothing.
+		return false, 0, ledger, cerr
 	}
 
 	if h.encryptionKeys != nil {
 		// Invalidate broadcasts across peers; the next read on any
 		// node sees the fresh value. We don't pre-populate the cache
-		// with the new value here because (a) the read after a write
-		// is rare, and (b) seeding the cache pre-commit would race
-		// readers into stale snapshots if the caller's wrapping tx
-		// rolls back (we don't take a tx here today but defensive).
+		// with the new value here because the read after a write is
+		// rare, and invalidating only after the commit means no
+		// reader can cache a value that was rolled back.
 		_ = h.encryptionKeys.Invalidate(ctx, actorURI)
 	}
 
-	// Change detection — constant-time on the 32-byte key bytes
-	// (no information leak via timing on which byte differed).
-	if hadPrev {
-		sameKey := subtle.ConstantTimeCompare(prevKey[:], key) == 1
-		sameVersion := prevVersion == version
-		if sameKey && sameVersion {
-			return false, prevVersion, nil
-		}
+	if hadPrev && version == prevVersion {
+		return false, prevVersion, ledger, nil
 	}
-	return true, prevVersion, nil
+	return true, prevVersion, ledger, nil
 }
 
 // CountMissingEncryptionKey returns the number of remote-actor

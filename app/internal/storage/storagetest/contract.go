@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // RunBackendContract exercises a Backend through every method in the

@@ -22,13 +22,13 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/openapi/strictservershim"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	storagefs "github.com/mscrnt/artist-alley/app/internal/storage/fs"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi/strictservershim"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	storagefs "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // TestAssetLifecycle_HappyPath exercises the whole asset entity flow:
@@ -56,7 +56,7 @@ func TestAssetLifecycle_HappyPath(t *testing.T) {
 
 	const userRef int64 = 424343
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	storageH := storage.NewHandler(svc, logger)
+	storageH := storage.NewHandler(svc, logger, nil) // no by-hash reads here: a nil gate refuses them
 	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
 
 	router := chi.NewRouter()
@@ -286,7 +286,7 @@ func TestCreateAssetWithoutFile(t *testing.T) {
 
 	const userRef int64 = 424344
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	storageH := storage.NewHandler(svc, logger)
+	storageH := storage.NewHandler(svc, logger, nil) // no by-hash reads here: a nil gate refuses them
 	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
 	router := chi.NewRouter()
 	router.Use(func(next http.Handler) http.Handler {
@@ -339,7 +339,7 @@ func TestCreateAssetInputValidation(t *testing.T) {
 	svc.TempDir = t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	storageH := storage.NewHandler(svc, logger)
+	storageH := storage.NewHandler(svc, logger, nil) // no by-hash reads here: a nil gate refuses them
 	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
 	router := chi.NewRouter()
 	router.Use(func(next http.Handler) http.Handler {
@@ -533,6 +533,11 @@ func openPool(t *testing.T, pwd string) *pgxpool.Pool {
 		pool.Close()
 		t.Fatalf("ping: %v", err)
 	}
+	// Closed when the test ends (registered first, so it runs after the
+	// test's own row cleanups). Without it every fixture kept its
+	// connections until the package exited, and enough fixtures ran the
+	// server out of connections (#1596's reconcile tests tipped it).
+	t.Cleanup(pool.Close)
 	return pool
 }
 

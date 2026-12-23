@@ -48,6 +48,440 @@ excerpt: >-
 > the inbound check against the share list, and the custom review and
 > workflow activities.
 
+> **Status correction (2026-11-17, #1525):** the note above overstated one
+> item. Until #1525 the production outbox never looked up an object's
+> sensitivity: every outbound activity was treated as public, so a post
+> carrying a restricted or embargoed asset could reach a peer without
+> encryption support as an unencrypted envelope over HTTPS. Boot also told
+> the outbox this instance could never encrypt. Since #1525 a post takes the
+> strictest tier among its attached assets (an asset keeps its own tier).
+> Restricted and embargoed material is sent only encrypted, to a peer that
+> negotiated encryption and whose key is available, and is otherwise refused
+> and recorded. A tier that cannot be determined is handled the same way.
+> The tier is checked again just before each delivery is sent and the
+> stricter of the two is used; a change made after something was delivered
+> does not recall it. Public and team material is unchanged. On the receiving side the
+> plaintext check now covers posts as well as assets; collections,
+> workspaces, brand kits and users have no sensitivity tier and are not
+> checked. The requirements in this ADR are unchanged.
+
+> **Status update (2026-11-17, #1526):** per-actor envelope signatures, listed
+> above as not implemented, now ship. Every envelope is signed with its
+> actor's Ed25519 key and every received envelope is verified against the
+> sending actor's key, which is fetched once from that peer's actor document
+> (served at the actor URI to paired peers only) and pinned. Instance HTTP
+> signatures still authenticate the peer. A peer on an earlier release stays
+> paired but is refused until it upgrades. Key rotation is not implemented
+> (#1581). The requirements in this ADR are unchanged.
+
+## Amendment 2026-11-17 (#1524): the fourth share scope is `remix`; `edit` is reserved and refused
+
+**What this ADR said.** The *Opt-in sharing model* section below lists
+the `aa:Share` scopes as `view` / `comment` / `annotate` / `edit`, and the
+*Database schema additions* sketch constrains `federation_shares.scope`
+to the same four. Neither text defines `edit`.
+
+**What was decided after it, and shipped.** The 1.22.C share design
+review (`docs/proposals/1.22.C-shares-design.md`, the "Scope ladder"
+decision) settled the ladder as `view < comment < annotate < remix`
+before any code shipped, defined `remix` as reusing the shared assets in
+the recipient's own objects on the recipient's own instance with the
+original never modified, and reserved a fifth scope `edit` for
+cross-instance editing of the original "if that ever becomes a real
+ask". The implementation (the `federation.ShareScope` catalogue, the
+`federation_shares.scope` constraint, the admin API) has used `remix`
+from the start. The normative spec (`docs/spec/federation/v1.md`
+§7.5.1) kept `edit` until erratum E7 of the same date as this amendment.
+
+**Decision.** The v1 ladder is `view < comment < annotate < remix`, as
+the spec now states:
+
+- `remix` lets the recipient reuse the shared material in its own
+  objects on its own instance. It never authorises changing the
+  original.
+- Editing the original (its content, metadata, workflow state or, for a
+  collection, membership) is not a v1 share scope. It stays with local
+  users of the instance that holds the original. A share check refuses
+  an activity that would modify the original under every share, `remix`
+  included (`shares.ActivityRequiredScope` maps `Update`, `Delete`,
+  `aa:WorkflowTransition`, `Add` and `Remove` to the reserved `edit`,
+  which no grant can hold). Before this amendment the 1.22.C mapping put
+  `aa:WorkflowTransition`, `Add` and `Remove` at `remix` and `Update` /
+  `Delete` at `view`; that check has no production caller yet (spec
+  implementation status D4), so the change alters no running behaviour.
+- `edit` stays reserved for a possible future scope. Until a later
+  decision defines it, an `edit` scope is refused, never stored and never
+  treated as `remix`.
+
+**Why.** The ADR's word `edit` was undefined; read literally it suggests
+the very capability (changing another instance's original) the share
+review decided against for v1. Renaming `remix` to `edit` would have made
+the deployed value mean something its name contradicts, and treating the
+two as synonyms would let a future real `edit` scope collide with an
+existing meaning. Keeping both words, each with one meaning, is the only
+shape that leaves room for that future scope.
+
+**Compatibility.** The `@context` identifier is unchanged and
+negotiates nothing. This corrects the contract to the values every
+deployed instance already sends; it does not change any instance's
+behaviour on the wire. An independent implementation that followed the
+earlier `edit` wording has never interoperated with the reference on
+this field; spec §7.5.1 says how it should map its values. The rest of
+this ADR, the 2026-10-23 status note, and the corrections PR #1521 made
+to the spec and to ADR 0049 are unchanged.
+
+## Amendment 2026-11-17 (#1513): negotiated profiles and the archival-1 asset contract
+
+**What this ADR said.** The *Serialization* decision rejects unknown
+fields and sends every vocabulary addition through a `protocol/v2`
+bump. The ADR names `aa:Asset` with "technical metadata" and CAS-native
+bytes, but never fixes the fields an asset carries.
+
+**Decision.** Keep strict unknown-field rejection, and add one
+extension path: an optional **profile**, named by a frozen token such as
+`archival-1` and exchanged in the existing pairing capability list.
+Between two peers that both advertised a profile, its members are part
+of the contract; everywhere else they are unknown fields. A changed
+profile is a new token, never a quiet addition. Advertising a profile
+claims that both sending and receiving enforce it, so a token is not
+advertised before both do (the #1526 lesson).
+
+`archival-1` (spec §17) is the first profile:
+
+- an asset is a **record** plus a **file set**: each file a role
+  (`original`, `preservation`, `access`), a `cas://` SHA-256 URI, a
+  checksum list with SHA-256 required (MD5 only as legacy extra), size,
+  declared media type, an optional PRONOM identification with its tool,
+  and an optional untrusted original base name. Only files whose
+  SHA-256 the sender holds are listed, so no unhashed preview is ever
+  presented as fixity-checked;
+- versions are immutable and predecessor-linked, as in OCFL; changed
+  bytes always make a new version;
+- `Delete` of an asset carries a tombstone (identity, last version,
+  checksums) and is a deaccession, not a silent 404; it never promises
+  that bytes already transferred are recalled;
+- the receiver re-hashes every received file before it is visible and
+  rejects a mismatch with `fixity_mismatch`;
+- preservation events travel as PREMIS events in the new profile-gated
+  `aa:Provenance` (ADR 0101), and annotations as W3C Web Annotations on
+  IIIF canvases.
+
+**Who the protocol is for.** This also settles the audience question
+the ArchivePub overview left open: v1 is Artist Alley to Artist Alley.
+The specification is open and an independent implementation is
+welcome, but nothing in v1 claims interoperability with ActivityPub
+servers.
+
+**Why a profile and not `protocol/v2`.** Every archival field would
+otherwise force a version bump on everyone who has built against v1.
+A negotiated profile keeps v1 stable for peers that never adopt it and
+keeps the drift protection: nothing is accepted that both sides did not
+agree to.
+
+**Compatibility.** Nothing changes on the wire today: the profile is
+specified, not implemented, and the reference implementation does not
+advertise it. When it ships, existing pairings need to negotiate again
+(today a re-pair) before assets travel under it, and a sender refuses
+an asset transfer to a peer without the profile rather than sending it
+unverifiable. The rest of this ADR is unchanged.
+
+## Amendment 2026-11-17 (#1592): one handshake endpoint, and only a valid answer is success
+
+**What this ADR said.** The *HTTP endpoints* list named the handshake
+endpoint `POST /federation/peers/handshake` with no base, while the
+OpenAPI contract and the router serve it under `/api/v1`. The reference
+client posted to the root path, which no build serves, and treated any
+answer below 400 as success. A build that serves the web app answers an
+unknown root path with its HTML page and status 200, so pairing by URL
+reported success while the peer recorded nothing. The receiving side
+verified the signature over a re-encoding that dropped
+`supported_capabilities`, so no current envelope verified either.
+
+**Decision.** The handshake endpoint is
+`POST {instance URL}/api/v1/federation/peers/handshake`, with no root
+alias; the endpoint list above is corrected. The receiver verifies the
+signature over the canonical form of the envelope exactly as received,
+and refuses any member handshake/v1 does not define, signed or not.
+Instance URLs are https origins only (no userinfo, path, query or
+fragment), normalised before any lookup. A sender counts only an exact
+`200` `application/json` `HandshakeAccepted` answer, with a status that
+fits the envelope, as success, reads the answer within a small bound
+and does not follow redirects. Accepting sends the confirm before the
+local record goes connected. Repeated offers and confirms, and crossing
+offers, converge without a second record, and a key that differs from
+the one on record is refused. Spec v1 §11.1 and §11.2 state the
+contract.
+
+**Compatibility.** Pairing by URL did not work against any earlier
+release, so no deployed pairing depends on the old path. Pairings made
+by direct registration are unchanged. An earlier release cannot pair
+by URL with a current one in either direction; both sides need this
+fix. The rest of this ADR is unchanged.
+
+## Amendment 2026-11-17 (#72): original files move by a signed, per-asset fetch
+
+**What this ADR said.** *Content-addressed federation* resolves a
+`cas://` URI by checking local storage first and otherwise fetching
+`{origin}/assets/{hash}/bytes`; a local hit needs no transfer and so,
+implicitly, no permission.
+
+**Decision.**
+
+- **The origin endpoint is `GET` / `HEAD
+  /federation/assets/{asset_id}/files/original/{sha256}?size=N`** at the
+  root, beside the inbox, never the local `/assets/...` or
+  `/storage/objects` routes. The request is HTTP-signed by the peer's
+  instance key or one of its actors' keys, and the signature covers the
+  asset, class, hash and size. Every request is decided by the #1573
+  policy from the origin's own records; every asset-level refusal is the
+  same `403 not_available`, so the endpoint reveals no asset's
+  existence. `access` and `preview` are refused until #1597.
+- **Two authorities, on every use.** The receiver checks its own record
+  of grants it holds AND asks the origin with a signed `HEAD`, for the
+  same caller, before it fetches and before it reuses bytes it already
+  holds. A local hit is no longer a free pass: identical bytes grant
+  nothing.
+- **Safe receiving.** No redirects, connect / idle / overall deadlines,
+  fixity checked while streaming (at most `size + 1` bytes read), both
+  authorities checked again after the download, then a crash-safe
+  import: an intent row before the backend `Put`, and one transaction for
+  object, variant, an ingest pin (never an asset pin) and the lease
+  release, which re-checks the lease and the receiver's current peer
+  record. Both authorities are asked once more after the `Put` and
+  before that transaction (and after the verification read when bytes
+  already held are reused); the download and the import have separate
+  time budgets. Since #1571 the receiver's database-backed inbound grant
+  is checked inside that same recording transaction too, with the grant
+  row held until the commit. A live import holds a per-hash session lock from before its
+  intent until its commit, however slow the `Put`; the reconciler only
+  takes that lock when no import of the hash is alive, and only then
+  removes bytes no row needs.
+- **One download per (peer, asset, hash, signer).** A database lease
+  across workers, kept alive from acquisition until the import commits
+  (a failed renewal records nothing), and an in-process claim within
+  one. Callers that waited do not inherit the result: each checks both
+  authorities, re-verifies the bytes and gets its own ingest pin.
+- **A real two-instance gate.** `internal/federation/twostack` runs two
+  production servers on two databases and two storage roots, paired by
+  the real handshake. The test scripts create the second database; the
+  gate fails, never skips, without it.
+
+**What is not live.** Ingest (#1574) is what turns received bytes into a
+visible asset, and nothing calls the receiving client in production
+until it lands. The receiver's inbound grant record exists since #1571
+(see that amendment). The profile `original-transfer-1` stays
+unadvertised until #1574, so no two production instances transfer files
+yet. The rest of this ADR is unchanged.
+
+## Amendment 2026-11-17 (#1573): original files need their own grant, and a hash is not a permission
+
+**What this ADR said.** The *Content-addressed federation* section has
+the receiver fetch `{origin}/assets/{hash}/bytes`, and *Consequences*
+asks the handler whether the peer holds a grant "to this hash". The
+*Opt-in sharing model* has the recipient of an `aa:Unshare` "purge any
+locally cached copies", and nothing separates what a share lets a peer
+do with an object from which of its files the peer may receive.
+
+**Decision.**
+
+- **A scope is not a file permission.** The scope ladder (`view` <
+  `comment` < `annotate` < `remix`) says what a peer may do with a
+  shared object. It never implies the original file, `remix` included.
+  Spec v1 §7.5.7 names three byte classes: preview, access derivative
+  and original.
+- **The original needs an explicit grant on the origin's row.**
+  `federation_shares.allow_original` (migration 00075) is off unless the
+  grantor sets it, only on asset and collection shares, and refused at
+  grant time for restricted and embargoed assets. Nothing on the wire
+  sets it; the origin's record is the only authority. The admin share
+  page now has a grant form that shows the asset's tier and its local
+  copyright notice and credit fields next to the toggle. Those are the
+  owner's free text, shown as context, not an ArchivePub `rights` URI or
+  `requiredStatement`; nothing is derived from them, and they grant
+  nothing.
+- **The origin decides each fetch from its own records**
+  (`shares.Registry.CanPeerFetchOriginal`): peer state, negotiated
+  profile, actor on the peer's origin, the asset's own hash and stored
+  size, this instance being the asset's origin, the tier, and a live
+  share with the grant whose grantor owns the asset now. Never by hash
+  alone, never by scope alone. Spec §8.5 is rewritten: the fetch names
+  the asset.
+- **Revocation does not recall.** Revoking or expiring a share stops new
+  access, including new original transfers. Files already delivered,
+  viewed or kept stay where they are; the "purges any locally cached
+  copies" wording above describes a hope, not a guarantee this protocol
+  can make.
+- **Derivatives wait for per-variant hashes.** No derivative transfer
+  between instances is defined until each variant has a verified hash
+  and the origin has an explicit list of derivative keys it may serve
+  (#1597). IIIF serves derivatives only; it now drops any variant keyed
+  as the original from its catalogue.
+
+**What is not live.** No file moves between instances yet. The signed
+per-asset fetch is #72; the receiver's record of a grant is #1571;
+ingest is #1574. The profile `original-transfer-1` is reserved (spec
+§16.5) and not advertised until those work end to end, so every fetch
+decision answers that the profile is not negotiated. `aa:Share` carries
+the same members as before; peers on an earlier release see no change.
+The rest of this ADR is unchanged.
+
+## Amendment 2026-11-17 (#1580): each activity carries exactly its defined members
+
+**What this ADR said.** The *Serialization* decision rejects unknown
+fields. The reference implementation did not: the parser kept every
+member it did not know, the receiver read two undefined display hints,
+the per-activity definitions the spec pointed at never existed, and the
+sender copied an activity's whole local payload into the envelope, so
+an `aa:Share` carried the granting operator's private notes and local
+ids to the peer.
+
+**Decision.**
+
+- **One member contract, both directions.** Spec v1 §7.5 defines the
+  members of every activity the reference implementation sends or
+  applies (`Like`, a comment `Create`, `aa:Share`, `aa:Unshare`), §3.6
+  the inline `aa:encryptionPublicKey`. A receiver refuses an undefined
+  member (`unknown_field`), a malformed one or a repeated member name
+  (the new `invalid_member`), and an unnegotiated profile member
+  (`profile_not_negotiated`); it checks before storing and again after
+  decryption, before applying. A `Create` that is not a comment is
+  `unsupported_activity`.
+- **The sender projects, never copies.** The local activity payload is
+  the audit record. What goes on the wire is its projection onto the
+  activity's defined members, made before encryption and signing.
+- **What no receiver applies is not sent.** Posts, collections,
+  profiles, direct messages, `Undo`, `Delete` and the rest stay local
+  (`activity_not_federated`) until a receiver applies them; each is
+  federated, with its members defined, when one does.
+- **No display hints.** A remote actor's name and icon come from its
+  actor document (#1526).
+- **An unshare names a tuple, not a grant.** `aa:Unshare` identifies
+  the share by object, peer and user (spec §7.5.2); it does not name
+  the grant it revokes, so a late revoke cannot be told from one meant
+  for a later re-grant. That identity and the ordering of grants and
+  revokes are #1571, not this amendment. (Resolved by the #1571
+  amendment: under `share-lifecycle-1` an `aa:Unshare` names its grant.)
+- **Renegotiating a profile** is a new offer to a connected peer with the
+  same key (spec §16.2). The operator action that sends it lands with the
+  first advertised profile; archival-1 stays unadvertised until #72,
+  #1574, #1575 and #1577 enforce it.
+
+**Compatibility.** Envelopes from an earlier release were already
+refused since #1526. An earlier release receives fewer members from
+this one and reads what it needs from them. The OpenAPI handshake
+schema now lists `supported_capabilities` and refuses other members,
+matching spec §11.1. Operator notes an earlier release already sent stay
+wherever the peer stored them. The rest of this ADR is unchanged.
+
+## Amendment 2026-11-17 (#1571): the receiver keeps its own record of grants, ordered by reference
+
+**What this ADR said.** The *Opt-in sharing model* has the recipient of
+an `aa:Share` record the grant and the recipient of an `aa:Unshare`
+"remove the grant and purge any locally cached copies". The reference
+implementation acknowledged both and applied neither: the receiver kept
+no record of what peers granted it, an `aa:Unshare` named a tuple rather
+than the grant it ended (the #1580 amendment), and the outbox addressed
+a share activity to every peer holding a live share of the same object,
+so a revoke, sent after its share was revoked, reached nobody.
+
+**Decision.**
+
+- **Grants apply only under the profile `share-lifecycle-1`** (spec
+  §16.6). Without it, in either direction, nothing is applied: the
+  sender does not send `aa:Share` / `aa:Unshare` to that peer and
+  records `profile_not_negotiated`; the receiver answers
+  `unsupported_activity`. There is no fallback that orders grants by the
+  sender's `published` time: a clock proves nothing about order.
+- **Order comes from signed references.** Under the profile, an
+  `aa:Share` names the grant it replaces in the same tuple
+  (`aa:supersedes`, absent on a tuple's first grant) and an `aa:Unshare`
+  names the grant it ends (`aa:revokes`, required). Both are activity
+  URIs on the sender's own origin. The tuple is the origin's own unique
+  slot: grantor, object, peer and recipient.
+- **The receiver applies each activity in one transaction**, serialised
+  per peer. A grant named before it arrives is tombstoned and stored
+  ended when it does. A grant whose tuple already holds another live
+  grant that it does not name, or that names a grant of another tuple,
+  ends both: the receiver fails closed until the origin sends a
+  consistent chain. A duplicate is a no-op.
+- **A recipient is bound once**, at apply time, to the local user's
+  immutable ref (usernames are immutable, spec §8.4). An unknown name is
+  stored ended (`recipient_unbound`), so a user created later with that
+  name gets nothing, and the inbox answers both cases the same way.
+- **A peer can grant only what it is the origin of**: the object and the
+  references must be on the sender's own origin, and the share must be
+  addressed to this instance. The scope ladder is enforced; `edit` is
+  refused (the #1524 amendment). `aa:originalTransfer` (the
+  original-file grant) is accepted only with `original-transfer-1`; the
+  origin's own record still decides every transfer it serves (the #1573
+  amendment).
+- **Authorisation reads the database every time.** No positive cache: a
+  grant authorises only while it is live, unexpired by the receiver's
+  own clock, from an enabled and connected peer, for the asking
+  recipient, at the asked scope, and for an original only with the
+  original-file grant. A container grant reaches a file only through a
+  membership the origin announced, which #1574 records; until then it
+  reaches none. Overlapping grants are independent: ending one leaves
+  access through another live one, and identical bytes are never a
+  right.
+- **Ending a grant denies at once.** Revocation, supersession, expiry
+  and peer removal are visible to the very next decision. The #72
+  receiver asks again inside its import transaction with the grant row
+  held, so a revoke either commits first (and nothing is recorded) or
+  waits for that commit. Queued work asks again when it runs.
+- **The sender addresses a share activity by its share row**: that
+  share's peer and recipient only, whether or not the share has been
+  revoked since (the `aa:Unshare` needs it) and whatever the object's
+  visibility tier. Each envelope's members are projected for its own
+  recipient's negotiated profiles.
+
+**What a revoke does not do.** It does not recall anything. Copies
+already delivered, viewed, downloaded, exported or kept by an operator
+stay where they are; the "purges any locally cached copies" wording in
+*Opt-in sharing model* describes a hope, not a guarantee this protocol
+can make (the #1573 amendment said the same).
+
+**What is not live.** Received assets, membership ingest and per-grant
+pins are #1574; the membership table exists empty. `original-transfer-1`
+stays unadvertised until #1574 works end to end. `share-lifecycle-1` is
+advertised: a pairing made before it lacks it until the two instances
+negotiate again (spec §16.2), and until then no grant flows between
+them. The rest of this ADR is unchanged.
+
+## Amendment 2026-11-17 (#1570): an inbound like or comment needs a live share of its target
+
+**What this ADR said.** The *Opt-in sharing model* makes a share the
+precondition for a peer's access, and the status note above lists the
+inbound check against the share list as not implemented. The reference
+implementation applied an inbound `Like` or comment `Create` without
+checking for a share, checked that the target existed only for posts,
+and its share-match helper never compared a share's peer with the
+requesting peer.
+
+**Decision.**
+
+- **One decision, inside the write.** Every applied inbound write is
+  authorised in the transaction that makes it: a like (posts and assets,
+  `view`) or a comment (posts, assets and collections, `comment`); the
+  target exists and is not deleted; a live share to that peer admits the
+  actor (named, or no actor named), unrevoked and unexpired by the
+  receiver's clock, from an enabled and connected peer. A collection
+  share reaches a member asset only when its grantor owns the asset or
+  holds `system.admin`. The rows relied on are held until the write
+  commits, so a revoke either commits first or waits; nothing is cached.
+- **Nothing before authority.** A refusal, a missing target or a failed
+  lookup writes no like, comment, notification or actor cache entry; a
+  failed lookup is retried. A reply whose parent is missing or belongs
+  to another target is refused, not re-parented.
+- **No existence oracle.** Refusals are recorded as `unshared_object` /
+  `unknown_object` on the receiver; the sender's answer, given at
+  receipt, is the same either way.
+
+**Compatibility.** Activities from a peer without a share of the target
+are now recorded as rejected. Likes and comments already written are
+kept. Spec v1 *Implementation status* D4 is resolved. The rest of this
+ADR is unchanged.
+
 ## Context
 
 [ADR 0007](/adr/0007-federation-thinking-ahead/) committed Artist Alley
@@ -355,7 +789,8 @@ manage it:
 
 - **`aa:Unshare`** — revoke a previous `aa:Share`. The recipient
   peer removes the grant and purges any locally cached copies of
-  the object.
+  the object. (Amended 2026-11-17, #1571 and #1573: the recipient ends
+  the grant it names; nothing already delivered is recalled.)
 
 The originating instance maintains the canonical truth of who has
 access. The recipient peer's local cache is best-effort. When the
@@ -585,7 +1020,8 @@ CHECK constraints above.
 - `GET /users/{username}/followers` — Followers collection.
 - `GET /users/{username}/following` — Following collection.
 - `POST /users/{username}/inbox` — Inbox delivery endpoint.
-- `POST /federation/peers/handshake` — Peer handshake endpoint.
+- `POST /api/v1/federation/peers/handshake`: peer handshake endpoint
+  (under the API base; see the 2026-11-17 #1592 amendment).
 - `GET /federation/instance` — Instance Actor (for instance-level
   activities like server announcements).
 - `GET /assets/{hash}/bytes` — CAS resolution endpoint (signed

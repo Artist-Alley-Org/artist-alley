@@ -1,0 +1,31 @@
+{
+  "description": "aa:Annotation carrying aa:annotationChange with operation withdraw withdraws the same author's earlier annotation: no aa:annotation (no body), only the aa:annotationMedia of the annotation it withdraws. Applying it (terminal; the author's own kept annotation, or a marker that suppresses only that author's later matching create) is #1578.",
+  "spec": "v1.md \u00a717.5",
+  "stage": "schema",
+  "negotiated": true,
+  "envelope": {
+    "@context": "https://artist-alley.org/protocol/v1",
+    "type": "aa:Annotation",
+    "id": "https://studio-a.example/activities/aa-annotation-1-w3",
+    "actor": "https://studio-a.example/users/alice",
+    "published": "2026-11-17T11:00:00Z",
+    "object": "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c",
+    "aa:annotationMedia": {
+      "version": "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/versions/3",
+      "contentUri": "cas://9f2b7c1e4d5a6b8c0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f"
+    },
+    "aa:annotationChange": {
+      "create": "https://studio-a.example/activities/aa-annotation-1",
+      "revision": 3,
+      "operation": "withdraw"
+    }
+  },
+  "expected": {
+    "outcome": "accept",
+    "reason": ""
+  },
+  "enforcement": {
+    "now": "federation.ValidateArchivalMembers (pure schema and placement check, ParseArchivalAnnotationChange)",
+    "pending": "#1580: inbox and parser enforcement (application: #1578)"
+  }
+}

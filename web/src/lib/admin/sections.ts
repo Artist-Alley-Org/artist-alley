@@ -108,7 +108,12 @@ export const ADMIN_SECTIONS: AdminSection[] = [
       // cap makes the delegation discoverable and keeps the invariant —
       // a visible tile never 403s on click — true in both directions.
       { key: 'asset_types', status: 'live',   href: '/admin/asset-types', cap: 'system.asset_types.admin' },
-      { key: 'fields',         status: 'live',   href: '/admin/fields' },
+      // Gated on `fields.admin` (#1576 S4): every write under
+      // /admin/fields, and the schema exchange and import history pages
+      // it links to, require it (or `system.admin`). Without a cap the
+      // tile meant superuser-only, and a delegated field admin could
+      // not find the pages their capability opens.
+      { key: 'fields',         status: 'live',   href: '/admin/fields', cap: 'fields.admin' },
       { key: 'metadata_extraction', status: 'live', href: '/admin/metadata-extraction/failures', cap: 'system.metadata_extraction.read' },
       { key: 'field_options',  status: 'future' },
       // `field_sets` removed 2026-07-31 (#738). The tile promised
@@ -141,6 +146,7 @@ export const ADMIN_SECTIONS: AdminSection[] = [
       { key: 'orphans',     status: 'live',   href: '/admin/storage/orphans',   cap: 'system.storage.read' },
       { key: 'duplicates',  status: 'future' },
       { key: 'checksums',   status: 'live',   href: '/admin/storage/checksums', cap: 'system.storage.read' },
+      { key: 'history',     status: 'live',   href: '/admin/storage/history',   cap: 'system.storage.read' },
       { key: 'reimport',    status: 'future' },
       { key: 'trash',       status: 'live',   href: '/admin/storage/trash' },
     ],
@@ -186,7 +192,8 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     slug: 'moderation',
     iconKey: 'moderation',
     tiles: [
-      { key: 'reports',         status: 'future' },
+      // #73: local abuse reports of received posts and assets (system.admin API).
+      { key: 'reports',         status: 'live',   href: '/admin/moderation/reports', cap: 'system.admin' },
       { key: 'queue',           status: 'future' },
       { key: 'comments',        status: 'future' },
       { key: 'banned',          status: 'future' },
@@ -218,6 +225,8 @@ export const ADMIN_SECTIONS: AdminSection[] = [
       { key: 'shares',        status: 'live',   href: '/admin/federation/shares', cap: 'federation.read' },
       { key: 'outbox',        status: 'live',   href: '/admin/federation/outbox', cap: 'federation.read' },
       { key: 'inbox',         status: 'live',   href: '/admin/federation/inbox', cap: 'federation.read' },
+      // #1574: received records and the transfer event ledger (system.admin API).
+      { key: 'received',      status: 'live',   href: '/admin/federation/received', cap: 'system.admin' },
       { key: 'blocklist',     status: 'future' },
       { key: 'activitypub',   status: 'future' },
     ],

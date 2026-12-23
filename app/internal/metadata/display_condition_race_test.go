@@ -65,7 +65,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // The two keys the handler passes to pg_advisory_xact_lock for the ASSET

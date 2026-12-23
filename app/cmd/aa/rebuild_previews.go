@@ -12,13 +12,13 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	aahttp "github.com/mscrnt/artist-alley/app/internal/http"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/logging"
-	"github.com/mscrnt/artist-alley/app/internal/preview"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	aahttp "github.com/Artist-Alley-Org/artist-alley/app/internal/http"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/logging"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // runRebuildPreviews is `aa rebuild-previews` (#760): re-render the

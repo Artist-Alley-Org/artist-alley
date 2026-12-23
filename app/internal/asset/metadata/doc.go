@@ -3,7 +3,7 @@
 
 // Package metadata is artist-alley's upload-time file-metadata
 // extraction subsystem (Phase 1.18.A-2). Lives as a sibling of
-// [github.com/mscrnt/artist-alley/app/internal/metadata] —
+// [github.com/Artist-Alley-Org/artist-alley/app/internal/metadata] —
 // deliberately distinct:
 //
 //   - The top-level metadata/ package owns the operator-defined

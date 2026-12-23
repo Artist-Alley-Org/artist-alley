@@ -38,8 +38,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // Local copies of the two helpers admin_test.go defines — that file is
@@ -219,6 +219,9 @@ type resetFixture struct {
 	stateID       uuid.UUID
 	roleID        uuid.UUID
 	assetTypeRef  int64
+	// peerID is a paired peer the reset keeps (federation state is out
+	// of scope for a content reset); remote-like fixtures name it.
+	peerID uuid.UUID
 }
 
 // plantOrphans writes one row into every SWEEPABLE polymorphic table,
@@ -240,6 +243,14 @@ func plantOrphans(t *testing.T, pool *pgxpool.Pool, f resetFixture) {
 			_, err := pool.Exec(ctx,
 				`INSERT INTO likes (target_kind, target_id, user_ref) VALUES ('post', $1, $2)`,
 				f.postID, f.userRef)
+			return err
+		},
+		"federation_remote_likes": func() error {
+			// #1572: a remote actor's Like of the post the reset wipes.
+			_, err := pool.Exec(ctx,
+				`INSERT INTO federation_remote_likes (peer_id, actor_uri, activity_uri, target_kind, target_id, binding)
+				 VALUES ($1, 'https://reset-peer.example/users/remote', 'https://reset-peer.example/activities/'||gen_random_uuid(),
+				         'post', $2, 'received')`, f.peerID, f.postID)
 			return err
 		},
 		"featured_items": func() error {
@@ -380,6 +391,20 @@ func TestReset_LeavesNoPolymorphicOrphans(t *testing.T) {
 		t.Fatalf("collection: %v", err)
 	}
 
+	// A paired peer for the remote-like fixtures (#1572). Federation
+	// state survives the reset, so the test removes it itself.
+	if err := pool.QueryRow(ctx,
+		`INSERT INTO federation_peers (instance_url, display_name, instance_public_key, handshake_by_user_ref)
+		 VALUES ($1, 'Reset peer', 'k', $2) RETURNING id`,
+		"https://reset-peer-"+resetSuffix()+".example", f.adminRef).Scan(&f.peerID); err != nil {
+		t.Fatalf("peer: %v", err)
+	}
+	t.Cleanup(func() {
+		ctxT, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(ctxT, `DELETE FROM federation_peers WHERE id = $1`, f.peerID)
+	})
+
 	// user_follows is not polymorphic, but carries no FK to "user"
 	// either, so it is the same "CASCADE cannot reach me" class.
 	if _, err := pool.Exec(ctx,
@@ -389,6 +414,17 @@ func TestReset_LeavesNoPolymorphicOrphans(t *testing.T) {
 	}
 
 	plantOrphans(t, pool, f)
+
+	// A tombstone (#1572): an Undo whose Like never arrived. It names no
+	// local target (NULL kind and id), so the reset must keep it, scoped
+	// to its peer, while the target-bound record above is swept.
+	tombstoneURI := "https://reset-peer.example/activities/tombstone-" + resetSuffix()
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO federation_remote_likes (peer_id, actor_uri, activity_uri, binding, undone_at, undo_activity_uri)
+		 VALUES ($1, 'https://reset-peer.example/users/remote', $2, 'tombstone', now(), $2 || '/undo')`,
+		f.peerID, tombstoneURI); err != nil {
+		t.Fatalf("tombstone: %v", err)
+	}
 
 	// A scheduled action against the SURVIVING admin. #569 assumed
 	// scheduled_actions had to be exempted wholesale to protect rows
@@ -400,6 +436,30 @@ func TestReset_LeavesNoPolymorphicOrphans(t *testing.T) {
 		strconv.FormatInt(f.adminRef, 10), f.adminRef).Scan(&keeperID); err != nil {
 		t.Fatalf("keeper action: %v", err)
 	}
+
+	// Local abuse reports (#73) are kept by the reset with their dangling
+	// targets: each names a received record id that does not exist, as
+	// after its target is lost. The surviving admin's open report stays as
+	// it is, the admin's resolved report decided by the victim stays with
+	// its decision and no decider, and the victim's own report goes with
+	// the victim's account.
+	reportKept, reportDecided, reportGone := uuid.New(), uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO federation_abuse_reports
+		       (id, reporter_user_ref, target_kind, target_id, peer_id, category, state, decided_at, decided_by_user_ref)
+		VALUES ($1, $4, 'received_post', $7, $6, 'spam', 'open', NULL, NULL),
+		       ($2, $4, 'received_asset', $8, $6, 'other', 'resolved', now(), $5),
+		       ($3, $5, 'received_post', $9, $6, 'harassment', 'open', NULL, NULL)`,
+		reportKept, reportDecided, reportGone, f.adminRef, f.userRef, f.peerID,
+		uuid.New(), uuid.New(), uuid.New()); err != nil {
+		t.Fatalf("abuse reports: %v", err)
+	}
+	t.Cleanup(func() {
+		ctxT, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		_, _ = pool.Exec(ctxT, `DELETE FROM federation_abuse_reports WHERE id = ANY($1::uuid[])`,
+			[]string{reportKept.String(), reportDecided.String(), reportGone.String()})
+	})
 
 	// Every sweepable table must have something to lose, or the
 	// invariant below would pass without proving anything.
@@ -445,6 +505,65 @@ func TestReset_LeavesNoPolymorphicOrphans(t *testing.T) {
 	if kept != 1 {
 		t.Errorf("scheduled_action against the surviving admin was deleted; the reset must "+
 			"sweep unresolvable rows, not truncate the table (found %d)", kept)
+	}
+
+	// The remote-like record of the wiped post is gone; the tombstone is
+	// still there, on its own peer, untouched.
+	var bound, tombstones int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FILTER (WHERE target_id IS NOT NULL), count(*) FILTER (WHERE target_id IS NULL AND activity_uri = $2)
+		   FROM federation_remote_likes WHERE peer_id = $1`, f.peerID, tombstoneURI).Scan(&bound, &tombstones); err != nil {
+		t.Fatalf("remote likes: %v", err)
+	}
+	if bound != 0 || tombstones != 1 {
+		t.Errorf("after Reset the peer holds %d target-bound remote-like record(s) and %d tombstone(s); want 0 and 1",
+			bound, tombstones)
+	}
+
+	// The abuse reports: kept with their dangling targets (the registry's
+	// keep, not a sweep), except the one removed with its reporter.
+	type reportState struct {
+		state   string
+		decider *int64
+	}
+	reports := map[uuid.UUID]reportState{}
+	rows, err := pool.Query(ctx,
+		`SELECT id, state, decided_by_user_ref FROM federation_abuse_reports WHERE id = ANY($1::uuid[])`,
+		[]string{reportKept.String(), reportDecided.String(), reportGone.String()})
+	if err != nil {
+		t.Fatalf("abuse reports: %v", err)
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		var r reportState
+		if err := rows.Scan(&id, &r.state, &r.decider); err != nil {
+			t.Fatalf("abuse report row: %v", err)
+		}
+		reports[id] = r
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("abuse reports: %v", err)
+	}
+	if r, ok := reports[reportKept]; !ok || r.state != "open" || r.decider != nil {
+		t.Errorf("the admin's open report after Reset: %+v (present %v); want kept, open, no decider", r, ok)
+	}
+	if r, ok := reports[reportDecided]; !ok || r.state != "resolved" || r.decider != nil {
+		t.Errorf("the admin's resolved report after Reset: %+v (present %v); want kept, resolved, decider cleared with the victim's account", r, ok)
+	}
+	if _, ok := reports[reportGone]; ok {
+		t.Errorf("the victim's report survived Reset; it must go with the reporter's account")
+	}
+	var dangling int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM federation_abuse_reports r
+		 WHERE r.id = ANY($1::uuid[])
+		   AND NOT EXISTS (SELECT 1 FROM federation_received_posts p WHERE r.target_kind = 'received_post' AND p.id = r.target_id)
+		   AND NOT EXISTS (SELECT 1 FROM federation_received_assets a WHERE r.target_kind = 'received_asset' AND a.id = r.target_id)`,
+		[]string{reportKept.String(), reportDecided.String()}).Scan(&dangling); err != nil {
+		t.Fatalf("dangling reports: %v", err)
+	}
+	if dangling != 2 {
+		t.Errorf("%d of the 2 kept reports still name a missing target; want 2 (a report outlives its target)", dangling)
 	}
 
 	// user_follows is the same no-FK class without being polymorphic:

@@ -1,0 +1,49 @@
+{
+  "description": "aa:Annotation carrying aa:annotationChange with operation revise is a revision of the same author's earlier annotation (create: that annotation's activity id on the actor's origin; revision: a canonical JSON integer from 2 to 2^53-1, the create being 1). It carries the whole new aa:annotation and the aa:annotationMedia of the annotation it revises. Applying it (the author's own kept annotation, a live share at annotate scope, the asset's current media, latest revision wins) is #1578.",
+  "spec": "v1.md \u00a717.5",
+  "stage": "schema",
+  "negotiated": true,
+  "envelope": {
+    "@context": "https://artist-alley.org/protocol/v1",
+    "type": "aa:Annotation",
+    "id": "https://studio-a.example/activities/aa-annotation-1-r2",
+    "actor": "https://studio-a.example/users/alice",
+    "published": "2026-11-17T11:00:00Z",
+    "object": "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c",
+    "aa:annotation": {
+      "type": "Annotation",
+      "motivation": "commenting",
+      "body": {
+        "type": "TextualBody",
+        "value": "The horizon line is tilted further left.",
+        "format": "text/plain",
+        "language": "en"
+      },
+      "target": {
+        "source": "https://studio-a.example/iiif/3/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/canvas/1",
+        "selector": {
+          "type": "FragmentSelector",
+          "conformsTo": "http://www.w3.org/TR/media-frags/",
+          "value": "xywh=120,80,640,360"
+        }
+      }
+    },
+    "aa:annotationMedia": {
+      "version": "https://studio-a.example/assets/7d6f1c2a-3b4e-4f5a-8b9c-0d1e2f3a4b5c/versions/3",
+      "contentUri": "cas://9f2b7c1e4d5a6b8c0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f"
+    },
+    "aa:annotationChange": {
+      "create": "https://studio-a.example/activities/aa-annotation-1",
+      "revision": 2,
+      "operation": "revise"
+    }
+  },
+  "expected": {
+    "outcome": "accept",
+    "reason": ""
+  },
+  "enforcement": {
+    "now": "federation.ValidateArchivalMembers (pure schema and placement check, ParseArchivalAnnotationChange)",
+    "pending": "#1580: inbox and parser enforcement (application: #1578)"
+  }
+}

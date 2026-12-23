@@ -7,7 +7,7 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 // Domain is this package's cache-domain identifier. Must be unique

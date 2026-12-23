@@ -6,7 +6,7 @@ package transcribe
 import (
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
 )
 
 func TestStitch_SingleChunk_PassThrough(t *testing.T) {

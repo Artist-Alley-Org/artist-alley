@@ -18,8 +18,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // AssetLookup resolves an asset id to the bits the IIIF surface
@@ -95,7 +95,9 @@ func servableVariant(stored []string, configured []VariantSize) bool {
 		have[k] = struct{}{}
 	}
 	for _, v := range configured {
-		if v.MaxDim <= 0 {
+		if v.MaxDim <= 0 || v.Key == OriginalVariantKey {
+			// The original is never an IIIF image (#1573), so a stored
+			// original makes nothing servable here.
 			continue
 		}
 		if _, ok := have[v.Key]; ok {

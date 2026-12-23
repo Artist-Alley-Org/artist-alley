@@ -1,0 +1,67 @@
+# artist-alley federation directory (#1520): one service running the
+# reference aa-directory server. See README.md next to this file.
+#
+# Every value comes from the environment (an env file passed with
+# --env-file, or the shell). Three are required and have no default:
+#
+#   AA_DIRECTORY_OPERATOR_URL   the directory's canonical public HTTPS origin,
+#                               e.g. https://directory.example.org (no path)
+#   AA_DIRECTORY_OPERATOR_NAME  the human-readable operator name
+#   AA_DIRECTORY_DATA_DIR       absolute host path of the persistent data
+#                               directory (store, signing key, auth token)
+#
+# The listener is published on 127.0.0.1 only by default: the directory is
+# meant to be reached through a reverse proxy or tunnel that terminates
+# HTTPS for AA_DIRECTORY_OPERATOR_URL.
+#
+# DNS-TXT verification of registrations is always enforced. There is
+# deliberately no option here to bypass it.
+
+name: ${AA_DIRECTORY_PROJECT:-aa-directory}
+
+services:
+  directory:
+    build:
+      context: ../../..
+      dockerfile: infra/docker/directory/Dockerfile
+      args:
+        BUILD_VERSION: ${AA_DIRECTORY_VERSION:-dev}
+        # Match the owner of AA_DIRECTORY_DATA_DIR on the host.
+        UID: ${AA_DIRECTORY_UID:-1000}
+        GID: ${AA_DIRECTORY_GID:-1000}
+    image: aa-directory:${AA_DIRECTORY_VERSION:-dev}
+    restart: unless-stopped
+    command:
+      - -operator-url=${AA_DIRECTORY_OPERATOR_URL:?set AA_DIRECTORY_OPERATOR_URL to the directory's canonical https origin}
+      - -operator-name=${AA_DIRECTORY_OPERATOR_NAME:?set AA_DIRECTORY_OPERATOR_NAME}
+      - -contact=${AA_DIRECTORY_CONTACT:-}
+      - -challenge-ttl=${AA_DIRECTORY_CHALLENGE_TTL:-1h}
+    volumes:
+      # The data directory holds store.json, operator.pub, operator.priv
+      # and auth-token. It must exist and be writable by UID:GID above.
+      # create_host_path: false makes a missing directory a start error
+      # instead of Docker creating an empty one, which would silently start
+      # a new directory identity with a new signing key.
+      - type: bind
+        source: ${AA_DIRECTORY_DATA_DIR:?set AA_DIRECTORY_DATA_DIR to an absolute host path for the directory's data}
+        target: /var/lib/aa-directory
+        bind:
+          create_host_path: false
+    ports:
+      - "${AA_DIRECTORY_BIND:-127.0.0.1}:${AA_DIRECTORY_PORT:-8090}:8090"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

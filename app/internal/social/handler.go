@@ -42,6 +42,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -49,13 +50,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/activities/emit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/social/mention"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/social/mention"
 )
 
 const (
@@ -283,21 +284,39 @@ func (h *Handler) LikePost(
 		postRef.AuthorURI = h.actorURIForUserRef(ctx, author.AuthorUserRef)
 	}
 
-	// Gold-standard path: WithEmission wraps the LikeTarget insert
+	// Gold-standard path: WithEmissionFn wraps the LikeTarget insert
 	// + activity row in one transaction. Notification fires AFTER
 	// commit through the writer's notifier. 1.22.B-cleanup made
 	// activities required.
+	//
+	// #1608: the Like is recorded only for a like this request inserted,
+	// bound to that likes row by its id (federation.LocalLikeIDKey), so a
+	// repeated request records no second Like (nothing more to federate
+	// or notify), and an Unlike names exactly this Like.
 	em := emit.Like(h.actorContext(ctx, caller), postRef)
-	if err := h.activities.WithEmission(ctx, activities.EmissionInput{
-		Activity:      em.Activity,
-		Notifications: convertNotifications(em.Notifications),
-	}, func(tx pgx.Tx) error {
-		return New(tx).LikeTarget(ctx, LikeTargetParams{
+	err := h.activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		likeID, err := New(tx).LikeTarget(ctx, LikeTargetParams{
 			TargetKind: "post",
 			TargetID:   pgID,
 			UserRef:    &caller.UserRef,
 		})
-	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return activities.EmissionInput{}, errLikePresent
+		}
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		em.Activity.Payload[federation.LocalLikeIDKey] = uuid.UUID(likeID.Bytes).String()
+		return activities.EmissionInput{
+			Activity:      em.Activity,
+			Notifications: convertNotifications(em.Notifications),
+		}, nil
+	})
+	if errors.Is(err, errLikePresent) {
+		// Already liked: idempotent, nothing recorded.
+		return openapi.LikePost204Response{}, nil
+	}
+	if err != nil {
 		return nil, fmt.Errorf("social: like: %w", err)
 	}
 	// The trigger just moved posts.like_count; the post cache does not
@@ -366,29 +385,43 @@ func (h *Handler) UnlikePost(
 	postIDStr := uuid.UUID(pgID.Bytes).String()
 
 	// Gold-standard path: WithEmissionFn so we can check the
-	// UnlikeTarget rows-affected count inside the tx and skip the
-	// Undo emission (returning a sentinel error) when there was
-	// no like to remove — the tx rolls back, no spurious activity.
-	// 1.22.B-cleanup made activities required.
-	// Look up the original Like's activity_uri BEFORE the tx
-	// so the Undo's object_uri is correctly populated.
-	originalURI := h.activities.LookupMostRecent(ctx, caller.UserRef, federation.ActivityLike, activities.ObjectKindPost, postIDStr)
-
+	// UnlikeTarget result inside the tx and skip the Undo emission
+	// (returning a sentinel error) when there was no like to remove:
+	// the tx rolls back, no spurious activity. 1.22.B-cleanup made
+	// activities required.
+	//
+	// #1608: the Undo names exactly the Like recorded with the like this
+	// transaction removes (its likes row id, federation.LocalLikeIDKey),
+	// read in the same transaction, never the most recent Like by time. A
+	// like that predates that binding has no recorded Like: its Undo names
+	// none and goes nowhere.
 	var notFound bool
 	err := h.activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
-		rows, err := New(tx).UnlikeTarget(ctx, UnlikeTargetParams{
+		likeID, err := New(tx).UnlikeTarget(ctx, UnlikeTargetParams{
 			TargetKind: "post",
 			TargetID:   pgID,
 			UserRef:    &caller.UserRef,
 		})
-		if err != nil {
-			return activities.EmissionInput{}, fmt.Errorf("social: unlike: %w", err)
-		}
-		if rows == 0 {
+		if errors.Is(err, pgx.ErrNoRows) {
 			notFound = true
 			return activities.EmissionInput{}, errLikeAbsent
 		}
-		em := emit.UndoLike(h.actorContext(ctx, caller), originalURI, postIDStr)
+		if err != nil {
+			return activities.EmissionInput{}, fmt.Errorf("social: unlike: %w", err)
+		}
+		objectKind := string(activities.ObjectKindPost)
+		originalURI, err := New(tx).LikeActivityForLike(ctx, LikeActivityForLikeParams{
+			ActorUserRef:  &caller.UserRef,
+			ObjectKind:    &objectKind,
+			ObjectLocalID: &postIDStr,
+			Column4:       uuid.UUID(likeID.Bytes).String(),
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			originalURI = ""
+		} else if err != nil {
+			return activities.EmissionInput{}, fmt.Errorf("social: unlike: the like's Like: %w", err)
+		}
+		em := emit.UndoLike(h.actorContext(ctx, caller), originalURI, emit.PostRef{ID: postIDStr})
 		return activities.EmissionInput{
 			Activity: em.Activity,
 		}, nil
@@ -410,6 +443,11 @@ func (h *Handler) UnlikePost(
 // handler treats this as the 404 path rather than a real error.
 // Used as an internal signal only; never escapes the handler.
 var errLikeAbsent = errors.New("social: like row absent")
+
+// errLikePresent is the sentinel the LikePost closure returns when the
+// like already existed: nothing is recorded and the request is answered
+// as done.
+var errLikePresent = errors.New("social: like row present")
 
 // ---------------------------------------------------------------------------
 // Comments
@@ -763,11 +801,23 @@ func (h *Handler) DeleteComment(
 	commentIDStr := uuid.UUID(pgID.Bytes).String()
 	postIDStr := uuid.UUID(row.TargetID.Bytes).String()
 
+	// Federate the Delete only when its actor wrote the comment (#1572):
+	// bound to the Create that federated it and addressed like it. A
+	// moderator's Delete of someone else's comment, or of a remote
+	// comment, stays a local record.
+	var createURI string
+	var createTo []string
+	if isOwn {
+		if createURI, createTo, err = h.localCommentCreate(ctx, caller.UserRef, commentIDStr); err != nil {
+			return nil, err
+		}
+	}
+
 	// Gold-standard path: wrap SoftDeleteComment + Delete(Note)
 	// activity in one tx per AP §6.4 (Tombstone semantics).
 	// 1.22.B-cleanup made activities required.
 	var notFound bool
-	em := emit.DeleteComment(h.actorContext(ctx, caller), commentIDStr, postIDStr)
+	em := emit.DeleteComment(h.actorContext(ctx, caller), commentIDStr, postIDStr, createURI, createTo)
 	err = h.activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
 		rows, err := New(tx).SoftDeleteComment(ctx, pgID)
 		if err != nil {
@@ -789,6 +839,131 @@ func (h *Handler) DeleteComment(
 	}
 	h.invalidatePostCache(ctx, postIDStr)
 	return openapi.DeleteComment204Response{}, nil
+}
+
+// UpdateComment is the author's edit of their own comment (#1572). Only
+// the comment's own local author may edit it, with what let them write it
+// (posts.comment, or system.admin, as for CreatePostComment). Nobody else
+// can, a moderator or system.admin included: a moderator removes a comment, it never puts words in its
+// author's mouth, and a remote comment is edited only on its author's
+// instance. The body is validated like a new comment's. Counts and
+// notifications do not change.
+//
+// The edit is recorded as an Update activity in the same transaction. It
+// is federated (bound to the comment's Create and addressed like it)
+// when that Create is on record; its published time is the edit's, kept
+// strictly after the comment's previous Update so receivers apply edits
+// in order (spec v1 §7.5.5).
+func (h *Handler) UpdateComment(
+	ctx context.Context,
+	req openapi.UpdateCommentRequestObject,
+) (openapi.UpdateCommentResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil {
+		return openapi.UpdateComment401JSONResponse{
+			UnauthorizedJSONResponse: openapi.UnauthorizedJSONResponse{Error: "authentication required"},
+		}, nil
+	}
+	if req.Body == nil {
+		return openapi.UpdateComment400JSONResponse{
+			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: "missing body"},
+		}, nil
+	}
+	body := strings.TrimSpace(req.Body.Body)
+	if body == "" {
+		return openapi.UpdateComment400JSONResponse{
+			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: "body is required"},
+		}, nil
+	}
+	if utf8.RuneCountInString(body) > maxCommentRunes {
+		return openapi.UpdateComment400JSONResponse{
+			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: "body is too long"},
+		}, nil
+	}
+	pgID := pgtype.UUID{Bytes: uuid.UUID(req.Id), Valid: true}
+	row, err := New(h.Pool).GetComment(ctx, pgID)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && row.DeletedAt.Valid) {
+		return openapi.UpdateComment404JSONResponse{
+			NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "comment not found"},
+		}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("social: get comment: %w", err)
+	}
+	// As for DeleteComment, the gate is ownership: only the author edits,
+	// and a comment of theirs on another instance's post names a post this
+	// instance does not hold, so no post readability is asked.
+	isOwn := row.AuthorUserRef != nil && *row.AuthorUserRef == caller.UserRef
+	if !isOwn || !(caller.Can(CapPostsComment) || caller.Can(CapSystemAdmin)) {
+		return openapi.UpdateComment403JSONResponse{
+			ForbiddenJSONResponse: openapi.ForbiddenJSONResponse{Error: "only the comment's author can edit it"},
+		}, nil
+	}
+
+	commentIDStr := uuid.UUID(pgID.Bytes).String()
+	postIDStr := uuid.UUID(row.TargetID.Bytes).String()
+	createURI, createTo, err := h.localCommentCreate(ctx, caller.UserRef, commentIDStr)
+	if err != nil {
+		return nil, err
+	}
+	var saved Comment
+	var gone bool
+	err = h.activities.WithEmissionFn(ctx, func(tx pgx.Tx) (activities.EmissionInput, error) {
+		r, err := New(tx).EditComment(ctx, EditCommentParams{ID: pgID, Body: body})
+		if errors.Is(err, pgx.ErrNoRows) {
+			gone = true
+			return activities.EmissionInput{}, errCommentAbsent
+		}
+		if err != nil {
+			return activities.EmissionInput{}, fmt.Errorf("social: edit comment: %w", err)
+		}
+		saved = r
+		published, err := activities.NextCommentEditPublished(ctx, tx, caller.UserRef, commentIDStr)
+		if err != nil {
+			return activities.EmissionInput{}, err
+		}
+		em := emit.UpdateComment(h.actorContext(ctx, caller), commentIDStr, postIDStr, createURI, createTo, body, published)
+		return activities.EmissionInput{Activity: em.Activity}, nil
+	})
+	if gone {
+		return openapi.UpdateComment404JSONResponse{
+			NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "comment not found"},
+		}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if row.TargetKind == "post" {
+		h.invalidatePostCache(ctx, postIDStr)
+	}
+	return openapi.UpdateComment200JSONResponse(commentRowToAPI(saved)), nil
+}
+
+// maxCommentRunes bounds a comment body, the same bound as
+// openapi.yaml CommentCreate.body and federation.CommentContentMaxRunes.
+const maxCommentRunes = 10000
+
+// localCommentCreate returns the id and `to` of the newest Create this
+// instance recorded for a comment by its author, or "" and nil when there
+// is none (a comment from before the activity ledger).
+func (h *Handler) localCommentCreate(ctx context.Context, authorRef int64, commentID string) (string, []string, error) {
+	var uri string
+	var to []byte
+	err := h.Pool.QueryRow(ctx, `SELECT activity_uri, to_uris FROM activities
+		WHERE source = 'local' AND activity_type = 'Create' AND object_kind = 'comment'
+		  AND object_local_id = $1 AND actor_user_ref = $2
+		ORDER BY published_at DESC, id DESC LIMIT 1`, commentID, authorRef).Scan(&uri, &to)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, fmt.Errorf("social: look up comment create: %w", err)
+	}
+	var recipients []string
+	if len(to) > 0 {
+		_ = json.Unmarshal(to, &recipients)
+	}
+	return uri, recipients, nil
 }
 
 // errCommentAbsent is the sentinel signalling "rows==0 from

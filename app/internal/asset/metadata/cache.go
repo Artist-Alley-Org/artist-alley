@@ -7,7 +7,7 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 // Cache holds the two LRU caches the metadata subsystem maintains:

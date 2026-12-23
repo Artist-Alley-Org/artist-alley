@@ -16,7 +16,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/sitetext"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sitetext"
 )
 
 // frontendCatalogue is the path the generate step copies from.

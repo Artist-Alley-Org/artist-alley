@@ -9,7 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/saved"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/saved"
 )
 
 func idFromHex(h string) uuid.UUID {

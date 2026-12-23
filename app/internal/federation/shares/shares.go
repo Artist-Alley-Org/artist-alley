@@ -29,8 +29,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // cacheDomainByObject keys the per-object active-shares snapshot
@@ -67,6 +67,22 @@ var (
 	// ErrScopeInvalid is returned when a supplied scope isn't in
 	// the federation.ShareScope closed catalogue.
 	ErrScopeInvalid = errors.New("shares: scope not in catalogue")
+	// ErrScopeEditReserved is returned for scope "edit" (#1524,
+	// spec v1 §7.5.1 erratum E7). It is refused, never aliased to
+	// remix: editing the original on its own instance is not a v1
+	// share scope.
+	ErrScopeEditReserved = errors.New(`shares: scope "edit" (editing the original on its own instance) is reserved and not available in protocol v1; "remix" grants reuse of the shared material on the recipient's instance and never modifies the original`)
+
+	// ErrOriginalKindInvalid is returned when allow_original is set on
+	// a share whose object kind reaches no stored bytes (#1573). Only
+	// asset shares and collection shares (whose member assets are each
+	// checked at fetch time) can carry the original-byte grant.
+	ErrOriginalKindInvalid = errors.New("shares: allow_original is only available on asset and collection shares")
+
+	// ErrAccessCopyKindInvalid is returned when allow_access_copies is
+	// set on a share whose object kind reaches no stored bytes (#1597).
+	// The same kinds as the original-byte grant can carry it.
+	ErrAccessCopyKindInvalid = errors.New("shares: allow_access_copies is only available on asset and collection shares")
 )
 
 // Share is the in-memory representation of one federation_shares
@@ -89,6 +105,17 @@ type Share struct {
 	RevokedActivityID *uuid.UUID
 	CreatedAt         pgtype.Timestamptz
 	UpdatedAt         pgtype.Timestamptz
+
+	// AllowOriginal is the explicit, default-off grant to receive the
+	// original bytes (#1573). Independent of Scope: no scope implies
+	// it. See CanPeerFetchOriginal for everything else a fetch needs.
+	AllowOriginal bool
+
+	// AllowAccessCopies is the explicit, default-off grant to receive the
+	// access copies of the asset's sealed versions (#1597). Independent of
+	// Scope and of AllowOriginal: neither implies the other. See
+	// CanPeerFetchAccessCopy for everything else a fetch needs.
+	AllowAccessCopies bool
 }
 
 // Active reports whether the share is currently in effect:
@@ -120,6 +147,25 @@ type InsertInput struct {
 	ExpiresAt         *pgtype.Timestamptz // nil = no expiry
 	Notes             string
 	GrantedActivityID uuid.UUID
+	// AllowOriginal: the explicit original-byte grant (#1573). Default
+	// false. Only asset and collection shares may set it; the
+	// sensitivity cap is checked by the grant handler, which can
+	// resolve the object's tier.
+	AllowOriginal bool
+	// AllowAccessCopies: the explicit access-copy grant (#1597). Default
+	// false, independent of Scope and of AllowOriginal: neither implies
+	// the other. Only asset and collection shares may set it; the
+	// sensitivity cap is checked by the grant handler for a direct
+	// asset, and per member asset at every fetch decision.
+	AllowAccessCopies bool
+}
+
+// OriginalKindAllowed reports whether a share of this object kind can
+// carry the original-byte grant (#1573): only kinds that reach stored
+// bytes. Mirrored by the federation_shares_allow_original_kind_check
+// constraint (migration 00075).
+func OriginalKindAllowed(kind federation.ShareObjectKind) bool {
+	return kind == federation.ShareObjectKindAsset || kind == federation.ShareObjectKindCollection
 }
 
 // Validate checks the typed inputs against the closed
@@ -135,8 +181,17 @@ func (in InsertInput) Validate() error {
 	if !in.ObjectKind.Valid() {
 		return ErrObjectKindInvalid
 	}
+	if in.Scope == federation.ShareScopeEditReserved {
+		return ErrScopeEditReserved
+	}
 	if !in.Scope.Valid() {
 		return ErrScopeInvalid
+	}
+	if in.AllowOriginal && !OriginalKindAllowed(in.ObjectKind) {
+		return ErrOriginalKindInvalid
+	}
+	if in.AllowAccessCopies && !OriginalKindAllowed(in.ObjectKind) {
+		return ErrAccessCopyKindInvalid
 	}
 	return nil
 }
@@ -200,6 +255,8 @@ func (r *Registry) Insert(ctx context.Context, in InsertInput) (*Share, error) {
 		ExpiresAt:         expires,
 		Notes:             in.Notes,
 		GrantedActivityID: pgtype.UUID{Bytes: in.GrantedActivityID, Valid: true},
+		AllowOriginal:     in.AllowOriginal,
+		AllowAccessCopies: in.AllowAccessCopies,
 	})
 	if err != nil {
 		return nil, err
@@ -402,6 +459,8 @@ func rowToShare(r FederationShare) *Share {
 		RevokedAt:         r.RevokedAt,
 		CreatedAt:         r.CreatedAt,
 		UpdatedAt:         r.UpdatedAt,
+		AllowOriginal:     r.AllowOriginal,
+		AllowAccessCopies: r.AllowAccessCopies,
 	}
 	if r.RevokedActivityID.Valid {
 		id := uuid.UUID(r.RevokedActivityID.Bytes)

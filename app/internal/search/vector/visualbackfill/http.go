@@ -14,11 +14,11 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualembed"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualprovider"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualstore"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualembed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualprovider"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualstore"
 )
 
 // Handler mounts the admin visual-backfill CRUD endpoints. All routes

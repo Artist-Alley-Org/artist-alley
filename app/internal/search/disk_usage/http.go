@@ -8,7 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 // Handler serves GET /admin/search/disk-usage. Admin-cap gated.

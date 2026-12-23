@@ -17,7 +17,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
 )
 
 // ToWebVTT marshals a transcript's segments into WebVTT bytes.

@@ -193,6 +193,61 @@ func (q *Queries) GetUserKeyByVersion(ctx context.Context, arg GetUserKeyByVersi
 	return i, err
 }
 
+const getUserKeyForDecrypt = `-- name: GetUserKeyForDecrypt :one
+SELECT user_ref, version, algorithm, public_key, private_key_enc,
+       is_current, created_at, retained_until
+FROM federation_user_keys
+WHERE user_ref = $1
+  AND version = $2
+  AND (is_current = TRUE OR retained_until > NOW())
+`
+
+type GetUserKeyForDecryptParams struct {
+	UserRef int64
+	Version int32
+}
+
+type GetUserKeyForDecryptRow struct {
+	UserRef       int64
+	Version       int32
+	Algorithm     string
+	PublicKey     []byte
+	PrivateKeyEnc []byte
+	IsCurrent     bool
+	CreatedAt     pgtype.Timestamptz
+	RetainedUntil pgtype.Timestamptz
+}
+
+// #1581: the one key the inbox decrypt path may use for an
+// encrypted envelope: the recipient user's key at exactly the
+// version the envelope's recipient_key_version names, full row
+// (public + WRAPPED PRIVATE bytes + version). Distinct from
+// ListPublicKeysByUser (no private bytes there) so the public
+// read-path can't accidentally leak the private column even
+// with code drift.
+//
+// Eligibility is checked here, at read time: the version must be
+// the user's current key, or a retained key whose retained_until
+// is still in the future. A retained row past its grace window may
+// still be in the table during the I-h sweeper delay, but it is
+// never returned. No other version is substituted: pgx.ErrNoRows
+// means the named version is not available for decryption.
+func (q *Queries) GetUserKeyForDecrypt(ctx context.Context, arg GetUserKeyForDecryptParams) (GetUserKeyForDecryptRow, error) {
+	row := q.db.QueryRow(ctx, getUserKeyForDecrypt, arg.UserRef, arg.Version)
+	var i GetUserKeyForDecryptRow
+	err := row.Scan(
+		&i.UserRef,
+		&i.Version,
+		&i.Algorithm,
+		&i.PublicKey,
+		&i.PrivateKeyEnc,
+		&i.IsCurrent,
+		&i.CreatedAt,
+		&i.RetainedUntil,
+	)
+	return i, err
+}
+
 const insertUserKey = `-- name: InsertUserKey :one
 
 INSERT INTO federation_user_keys (
@@ -346,6 +401,60 @@ func (q *Queries) InsertUserKeyAsCurrent(ctx context.Context, arg InsertUserKeyA
 	return i, err
 }
 
+const listActorProfileEncryptionKeys = `-- name: ListActorProfileEncryptionKeys :many
+SELECT version, public_key, is_current
+FROM federation_user_keys
+WHERE user_ref = $1
+  AND algorithm = $2
+  AND (is_current = TRUE OR retained_until > NOW())
+ORDER BY is_current DESC, version DESC
+LIMIT $3::integer
+`
+
+type ListActorProfileEncryptionKeysParams struct {
+	UserRef    int64
+	Algorithm  string
+	MaxEntries int32
+}
+
+type ListActorProfileEncryptionKeysRow struct {
+	Version   int32
+	PublicKey []byte
+	IsCurrent bool
+}
+
+// #1581, ADR 0049 Decision 2: the public X25519 keys the actor
+// document publishes as aa:encryptionPublicKeys. Public columns only
+// (version, public bytes, whether it is current); never the wrapped
+// private key, timestamps or rotation metadata. Only keys of the
+// supported storage algorithm ($2, the caller passes Algorithm), and
+// only keys this instance still accepts: the current key, or a
+// retained key whose stored retained_until is still in the future,
+// checked at read time. The actual current key sorts first (by
+// is_current, not by version), then retained keys newest-first.
+// Bounded in SQL by max_entries, which the actor document passes as
+// its one entry limit (32: the current key plus at most 31 retained
+// versions); older eligible versions are left out.
+func (q *Queries) ListActorProfileEncryptionKeys(ctx context.Context, arg ListActorProfileEncryptionKeysParams) ([]ListActorProfileEncryptionKeysRow, error) {
+	rows, err := q.db.Query(ctx, listActorProfileEncryptionKeys, arg.UserRef, arg.Algorithm, arg.MaxEntries)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListActorProfileEncryptionKeysRow
+	for rows.Next() {
+		var i ListActorProfileEncryptionKeysRow
+		if err := rows.Scan(&i.Version, &i.PublicKey, &i.IsCurrent); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPublicKeysByUser = `-- name: ListPublicKeysByUser :many
 SELECT user_ref, version, algorithm, public_key,
        is_current, created_at, retained_until
@@ -435,73 +544,6 @@ func (q *Queries) ListRecentRotations(ctx context.Context) ([]ListRecentRotation
 			&i.Version,
 			&i.RotatedAt,
 			&i.RotatedByUserRef,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listUserKeysForDecrypt = `-- name: ListUserKeysForDecrypt :many
-SELECT user_ref, version, algorithm, public_key, private_key_enc,
-       is_current, created_at, retained_until
-FROM federation_user_keys
-WHERE user_ref = $1
-  AND (is_current = TRUE OR retained_until > NOW())
-ORDER BY is_current DESC, version DESC
-`
-
-type ListUserKeysForDecryptRow struct {
-	UserRef       int64
-	Version       int32
-	Algorithm     string
-	PublicKey     []byte
-	PrivateKeyEnc []byte
-	IsCurrent     bool
-	CreatedAt     pgtype.Timestamptz
-	RetainedUntil pgtype.Timestamptz
-}
-
-// Phase 1.22.I-f — returns the current + retained-not-expired keys
-// for a user, full row (public + WRAPPED PRIVATE bytes + version)
-// so the inbox decrypt path can walk them in order until one
-// successfully opens the NaCl-box ciphertext. Distinct from
-// ListPublicKeysByUser (no private bytes there) so the public
-// read-path can't accidentally leak the private column even
-// with code drift.
-//
-// Ordering:
-//  1. is_current DESC — the active key always tried first;
-//     handles the common case (no rotation drift) at attempt #1.
-//  2. version DESC — among retained keys, walk newest-to-oldest
-//     so a sender that's one version behind hits a quick
-//     success; very-stale senders pay the linear walk cost.
-//
-// The retained_until filter excludes keys past their grace window
-// — those rows might still be in the table during the I-h sweeper
-// delay, but the dispatcher must NOT decrypt against them.
-func (q *Queries) ListUserKeysForDecrypt(ctx context.Context, userRef int64) ([]ListUserKeysForDecryptRow, error) {
-	rows, err := q.db.Query(ctx, listUserKeysForDecrypt, userRef)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListUserKeysForDecryptRow
-	for rows.Next() {
-		var i ListUserKeysForDecryptRow
-		if err := rows.Scan(
-			&i.UserRef,
-			&i.Version,
-			&i.Algorithm,
-			&i.PublicKey,
-			&i.PrivateKeyEnc,
-			&i.IsCurrent,
-			&i.CreatedAt,
-			&i.RetainedUntil,
 		); err != nil {
 			return nil, err
 		}

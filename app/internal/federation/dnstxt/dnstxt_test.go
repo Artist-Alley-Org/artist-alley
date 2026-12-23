@@ -19,7 +19,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/dnstxt"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/dnstxt"
 )
 
 // fakeResolver feeds canned TXT records.

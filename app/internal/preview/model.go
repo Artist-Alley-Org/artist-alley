@@ -21,18 +21,18 @@ import (
 	"strings"
 	"time"
 
+	mview "github.com/Artist-Alley-Org/mviewer/go"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	mview "github.com/mscrnt/mviewer/go"
 	xdraw "golang.org/x/image/draw"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/preview/format3d"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/format3d"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // ModelResult — what the worker writes back to jobs.result for the
@@ -144,11 +144,11 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessing(jobCtx, p.AssetID)
+	h.markProcessing(jobCtx, job, p)
 
 	work, cleanup, err := h.stage(jobCtx, p.FileHash, p.FileExtension)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 	defer cleanup()
@@ -193,7 +193,7 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 				slog.String("asset_id", p.AssetID.String()),
 				slog.String("ext", p.FileExtension),
 				slog.String("err", err.Error()))
-			h.markReady(jobCtx, p.AssetID)
+			h.markReady(jobCtx, job, p)
 			return json.Marshal(ModelResult{
 				FrameCount: 0,
 				WorkS:      time.Since(started).Seconds(),
@@ -209,7 +209,7 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 			h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.model.mview_convert_failed",
 				slog.String("asset_id", p.AssetID.String()),
 				slog.String("err", err.Error()))
-			h.markReady(jobCtx, p.AssetID)
+			h.markReady(jobCtx, job, p)
 			return json.Marshal(ModelResult{
 				FrameCount: 0,
 				Variants:   []string{"raster"},
@@ -249,7 +249,7 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 			Pool: h.Pool, Storage: h.Storage, SysConfig: h.SysConfig, Logger: h.Logger,
 			AssetID: p.AssetID, Hash: p.FileHash, Kind: "model",
 		})
-		h.markReady(jobCtx, p.AssetID)
+		h.markReady(jobCtx, job, p)
 		result.WorkS = time.Since(started).Seconds()
 		return json.Marshal(result)
 	}
@@ -277,7 +277,7 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 			slog.String("ext", renderExt))
 		result.FrameCount = 0
 		result.Skipped = append(result.Skipped, "render:no_renderer_for_format")
-		h.markReady(jobCtx, p.AssetID)
+		h.markReady(jobCtx, job, p)
 		result.WorkS = time.Since(started).Seconds()
 		return json.Marshal(result)
 	}
@@ -296,7 +296,7 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	// binds textures the same way the live viewer does, the raster ladder
 	// fans straight off the poster.
 	if err := h.renderThreeJS(jobCtx, work.sourcePath, work.dir, renderOut); err != nil {
-		h.markFailed(jobCtx, p.AssetID, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, fmt.Errorf("preview.model: render: %w", err)
 	}
 	// --- raster ladder: fan the poster into col / preview / screen / hires
@@ -384,7 +384,7 @@ func (h *ModelHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	// Skipped unconditionally, including on runs that had just uploaded
 	// it.
 
-	h.markReady(jobCtx, p.AssetID)
+	h.markReady(jobCtx, job, p)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -616,18 +616,10 @@ func (h *ModelHandler) uploadFile(ctx context.Context, hash, key, path, contentT
 		return fmt.Errorf("open %s: %w", key, err)
 	}
 	defer f.Close()
-	if _, err := h.Storage.Backend.Put(ctx, hash, key, f); err != nil {
+	// #1597: streamed through the digest; a failed row record after the
+	// bytes landed is tolerated, as before (the row says unverifiable).
+	if _, err := h.Storage.PutVariant(ctx, hash, key, f, contentType); err != nil && !errors.Is(err, storage.ErrVariantNotRecorded) {
 		return fmt.Errorf("backend put %s: %w", key, err)
-	}
-	info, err := f.Stat()
-	if err == nil {
-		_ = storage.New(h.Pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-			ObjectHash:  hash,
-			VariantKey:  key,
-			SizeBytes:   info.Size(),
-			ContentType: contentType,
-			Metadata:    []byte("{}"),
-		})
 	}
 	return nil
 }
@@ -861,16 +853,9 @@ func (h *ModelHandler) writeSprites(ctx context.Context, hash, framesDir string)
 	if err := jpeg.Encode(&buf, sheet, &jpeg.Options{Quality: 75}); err != nil {
 		return fmt.Errorf("encode sprite: %w", err)
 	}
-	if _, err := h.Storage.Backend.Put(ctx, hash, "sprites.jpg", bytes.NewReader(buf.Bytes())); err != nil {
+	if _, err := h.Storage.PutVariant(ctx, hash, "sprites.jpg", bytes.NewReader(buf.Bytes()), "image/jpeg"); err != nil && !errors.Is(err, storage.ErrVariantNotRecorded) {
 		return fmt.Errorf("put sprite: %w", err)
 	}
-	_ = storage.New(h.Pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-		ObjectHash:  hash,
-		VariantKey:  "sprites.jpg",
-		SizeBytes:   int64(buf.Len()),
-		ContentType: "image/jpeg",
-		Metadata:    []byte("{}"),
-	})
 
 	// WebVTT — give the turntable a synthetic timeline so the hover
 	// scrub picks the right cell. Each cell owns 1/loaded of a 4s loop.
@@ -885,16 +870,9 @@ func (h *ModelHandler) writeSprites(ctx context.Context, hash, framesDir string)
 		fmt.Fprintf(&vtt, "%s --> %s\nsprites.jpg#xywh=%d,%d,%d,%d\n\n",
 			vttTime(start), vttTime(end), x, y, modelSpriteCell, modelSpriteCell)
 	}
-	if _, err := h.Storage.Backend.Put(ctx, hash, "sprites.vtt", bytes.NewReader(vtt.Bytes())); err != nil {
+	if _, err := h.Storage.PutVariant(ctx, hash, "sprites.vtt", bytes.NewReader(vtt.Bytes()), "text/vtt"); err != nil && !errors.Is(err, storage.ErrVariantNotRecorded) {
 		return fmt.Errorf("put vtt: %w", err)
 	}
-	_ = storage.New(h.Pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-		ObjectHash:  hash,
-		VariantKey:  "sprites.vtt",
-		SizeBytes:   int64(vtt.Len()),
-		ContentType: "text/vtt",
-		Metadata:    []byte("{}"),
-	})
 	return nil
 }
 
@@ -902,27 +880,12 @@ func (h *ModelHandler) writeSprites(ctx context.Context, hash, framesDir string)
 // Shared plumbing — variantExists / mark* mirror VideoHandler.
 // ---------------------------------------------------------------------------
 
-func (h *ModelHandler) markProcessing(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.model.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *ModelHandler) markProcessing(ctx context.Context, job *jobs.Claim, p ModelPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "model", job, p, stateProcessing, "")
 }
-func (h *ModelHandler) markReady(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.model.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *ModelHandler) markReady(ctx context.Context, job *jobs.Claim, p ModelPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "model", job, p, stateReady, "")
 }
-func (h *ModelHandler) markFailed(ctx context.Context, id uuid.UUID, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.model.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *ModelHandler) markFailed(ctx context.Context, job *jobs.Claim, p ModelPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "model", job, p, stateFailed, msg)
 }

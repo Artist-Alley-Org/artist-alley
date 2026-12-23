@@ -13,8 +13,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // EmbeddedPreviewVariantKey is the storage variant key used for the
@@ -45,17 +45,18 @@ func NewPoolAssetAttributeWriter(pool *pgxpool.Pool) *PoolAssetAttributeWriter {
 
 // SetAssetPageCount implements [AssetAttributeWriter]. Zero
 // pageCount is a no-op so extractors can call unconditionally.
-func (w *PoolAssetAttributeWriter) SetAssetPageCount(ctx context.Context, assetID uuid.UUID, pageCount int) error {
+func (w *PoolAssetAttributeWriter) SetAssetPageCount(ctx context.Context, assetID uuid.UUID, fileHash string, pageCount int) error {
 	if w == nil || w.pool == nil {
 		return errors.New("metadata: PoolAssetAttributeWriter: nil pool")
 	}
-	if pageCount <= 0 {
+	if pageCount <= 0 || fileHash == "" {
 		return nil
 	}
 	n := int32(pageCount)
 	return assets.New(w.pool).SetAssetPageCount(ctx, assets.SetAssetPageCountParams{
 		ID:        pgtype.UUID{Bytes: assetID, Valid: true},
 		PageCount: &n,
+		FileHash:  fileHash,
 	})
 }
 
@@ -96,17 +97,9 @@ func (w *StoragePreviewVariantWriter) WriteEmbeddedPreview(ctx context.Context, 
 		return fmt.Errorf("metadata: embedded-preview stat: %w", err)
 	}
 
-	if _, err := w.storage.Backend.Put(ctx, fileHash, EmbeddedPreviewVariantKey, bytes.NewReader(jpeg)); err != nil {
+	// #1597: one call writes the bytes and records their digest.
+	if _, err := w.storage.PutVariant(ctx, fileHash, EmbeddedPreviewVariantKey, bytes.NewReader(jpeg), EmbeddedPreviewContentType); err != nil {
 		return fmt.Errorf("metadata: embedded-preview put: %w", err)
-	}
-	if err := storage.New(w.pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-		ObjectHash:  fileHash,
-		VariantKey:  EmbeddedPreviewVariantKey,
-		SizeBytes:   int64(len(jpeg)),
-		ContentType: EmbeddedPreviewContentType,
-		Metadata:    []byte("{}"),
-	}); err != nil {
-		return fmt.Errorf("metadata: embedded-preview upsert: %w", err)
 	}
 	return nil
 }

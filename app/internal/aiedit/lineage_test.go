@@ -21,8 +21,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/aiedit"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/aiedit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 func TestLineage_Insert_HappyPath_RoundTripsViaGetByDerivative(t *testing.T) {

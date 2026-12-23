@@ -7,7 +7,7 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/mscrnt/artist-alley/app/internal/notifications"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/notifications"
 )
 
 // Notifier is the slice of notifications.Writer this package needs,

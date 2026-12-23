@@ -21,7 +21,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/logging"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/logging"
 )
 
 // --- fixture ----------------------------------------------------------

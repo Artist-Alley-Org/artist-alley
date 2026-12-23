@@ -15,6 +15,7 @@ related:
   - "0043"
   - "0044"
   - "0045"
+  - "0106"
 tags:
   - federation
   - architecture
@@ -58,6 +59,92 @@ the soak is clean.
 > [`docs/spec/federation/v1.md`](../spec/federation/v1.md),
 > *Implementation status* D1. This note corrects the implementation
 > record only; the accepted decision is unchanged.
+>
+> **Update (2026-11-17, #1526):** per-actor signatures now ship: the
+> outbox signs each final envelope (after encryption) with the actor's
+> Ed25519 key and the inbox verifies it first, against the actor's key
+> pinned from the sending peer's actor document. Peers on an earlier
+> release are refused until they upgrade. Key rotation is still open
+> (#1581).
+>
+> **Operational note (2026-12-01, #1583):** the operator share screen
+> no longer says encrypted federation is unsupported or that held-back
+> activity will be delivered later. Restricted and embargoed activity
+> is sent only encrypted, to a named recipient whose key this instance
+> holds, on a peer that negotiated end-to-end encryption; otherwise it
+> is not sent, either because dispatch skips it (for example when this
+> instance cannot encrypt, or the peer did not negotiate
+> share-lifecycle-1) or because the delivery worker refuses it for that
+> recipient, and nothing resends it automatically. For `system.admin`,
+> the admin share list now reports what this instance observed about
+> sending each grant: pending, queued, delivered, refused, failed,
+> cancelled or unknown, and the grant form can check beforehand whether
+> a grant would be sent now. That check is a snapshot, not a promise.
+> "Delivered" means the peer's inbox accepted it, not that the peer
+> applied it, and revoking a grant stops new access without recalling
+> what a peer already received. The accepted decision is unchanged.
+>
+> **Implementation note (2026-12-06, #1583):** when dispatch does not
+> queue a grant's aa:Share because the share's own peer had not
+> negotiated share-lifecycle-1, that decision is now recorded for that
+> activity, peer and recipient in the transaction that completes the
+> activity's dispatch, and the admin share list reports the grant as
+> `unsupported` (ADR 0106). It is the recorded outcome of that send, not
+> the peer's current state, which the readiness check still reports
+> separately. An outbox row or pending dispatch work takes precedence;
+> other skips, and grants routed before this change, stay `unknown`.
+> Nothing is resent, and no wire format or negotiation changes. The
+> accepted decision is unchanged.
+>
+> **Implementation note (2026-12-01, #1581):** the inbox now opens an
+> encrypted envelope with exactly the recipient key version the
+> envelope names (`recipient_key_version`), instead of trying the
+> current key first and then each retained key (Decision 4). That
+> version is used only if it is the recipient's current key or a
+> retained key whose `retained_until` is still in the future when the
+> envelope is decrypted; no other version is tried in its place, and an
+> envelope naming a version that is unknown or past its window is
+> rejected as `decrypt_failed`. An envelope sealed during a rotation
+> grace window still decrypts, as Decision 4 requires. This change
+> sets no window: it honours each retained key's own stored
+> `retained_until`. The 7-day default in Decision 4 and the runtime
+> default of the `federation.user_keys.retained_until_days` setting
+> (30 days) still differ, and are not reconciled here. Selecting the
+> sender's key by `sender_key_version`, keeping earlier sender keys and
+> checking the key-id fields remain open under #1581 (spec
+> *Implementation status* D8). The accepted decision is unchanged.
+>
+> **Implementation note (2026-12-01, #1581, Decision 2):** the actor
+> document at `GET /users/{username}` now publishes the actor's public
+> X25519 keys in the optional member `aa:encryptionPublicKeys` (spec
+> §8.3): the current key first, then retained keys newest first, each
+> entry exactly `{type, publicKeyBase64, version}`, at most 32 entries.
+> Only the first entry may be used to seal a new message; later entries
+> only identify versions the actor used before. A retained key is
+> listed only while its stored `retained_until` is in the future when
+> the document is served, so this sets no window and changes no
+> setting; eligible older versions beyond 32 can be left out. The
+> member is left out when the actor has no current key of the
+> supported algorithm or the keys cannot be read; the signing members
+> and the signing-key rules (#1526) are unchanged either way. Decision 2
+> also says rotation is signalled by bumping a profile version; no such
+> version exists, and the document is computed on every request and
+> served `no-store`. Reading the member from peers, keeping a peer
+> actor's earlier keys and choosing between the 7-day default above and
+> the 30-day runtime default remain open under #1581. The accepted
+> decision is unchanged.
+
+> **Implementation note (2026-12-14, #1581, Decision 4):** the runtime
+> default of `federation.user_keys.retained_until_days` is now 7 days
+> (`userkeys.DefaultRetentionDays`), matching Decision 4, by the owner's
+> ruling on ADR 0105 O7. It applies to rotations from now on: a positive
+> whole-number value of the setting still overrides it, a missing,
+> unreadable or non-positive value means 7 days, and every retained key
+> keeps the `retained_until` stored when it was rotated, so an earlier
+> 30-day window is not shortened. Both rotation endpoints report the
+> window they applied. The two notes above that call the 7-day and
+> 30-day defaults unreconciled describe the state before this change.
+> The accepted decision is unchanged.
 
 The frontmatter `status: accepted` reflects the project's ADR
 convention (no `implemented` value is used anywhere else in
@@ -398,7 +485,8 @@ phases b through i (Track B).
   primitive (`RotateForUser`); background `Sweeper` goroutine
   that reaps retained keys past `retained_until` (configurable
   via `federation.user_keys.retained_until_days` system_config,
-  default 30 days); receiver-side `encryption_required` defense
+  default 30 days then, 7 days since the 2026-12-14 note above);
+  receiver-side `encryption_required` defense
   gate added (shipped DORMANT pending sensitivity columns on
   local objects — activated by I-i); admin observability via
   `GET /admin/federation/key-health` aggregating users-without-

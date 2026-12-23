@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/richtext"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/richtext"
 )
 
 // TestSanitizeStripsScriptTagsAndTheirContents is one of the four

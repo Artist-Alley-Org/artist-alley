@@ -1,29 +1,20 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
 <!--
-  Sender-side banner per the 1.22.D §5.5 addition 3 lock-in.
+  How restricted and embargoed content is sent to peers (#1583).
 
-  When an operator shares restricted- or embargo-tier content
-  with a federated peer, this banner makes the encrypted-
-  federation gap visible at share time. The share record still
-  gets created (so when 1.22.I ships encrypted-federation, the
-  backlog backfills naturally), but the operator knows nothing
-  actually federates today.
+  The delivery worker sends content whose tier requires encryption only
+  encrypted: to a named recipient whose key this instance holds, on a
+  peer that negotiated end-to-end encryption. Anything else is refused
+  for that recipient, never sent in plaintext, and nothing resends it
+  later on its own. This component states that rule; it does not predict
+  what will happen to one share. What happened is the share list's
+  per-share delivery (GET /admin/federation/shares, `delivery`).
 
   Two render modes:
-    - mode="page"   compact banner at the top of /admin/federation/shares
-                    explaining the general v1 → 1.22.I gap (always
-                    visible, no per-object check). For operator
-                    awareness.
-    - mode="grant"  per-share warning inside a grant dialog. Takes
-                    `sensitivity` + only renders when sensitivity is
-                    restricted | embargo. Future grant form slots
-                    this in next to the submit button.
-
-  When 1.22.I lands, both modes either drop entirely or pivot to
-  a "this share will federate via encrypted delivery" success
-  notice. The component is intentionally narrow so the swap is
-  trivial.
+    - mode="page"   at the top of /admin/federation/shares, always shown.
+    - mode="grant"  in the grant form, only when the looked-up object is
+                    restricted or embargo (`sensitivity`).
 -->
 
 <script lang="ts">
@@ -31,7 +22,7 @@
 
   type Props = {
     mode?: 'page' | 'grant';
-    /** restricted | embargo trigger the grant-mode banner; others render nothing */
+    /** restricted | embargo trigger the grant-mode note; others render nothing */
     sensitivity?: string;
   };
 
@@ -41,35 +32,29 @@
     mode === 'page' ||
       (mode === 'grant' && (sensitivity === 'restricted' || sensitivity === 'embargo'))
   );
+
+  const tierLabel = $derived.by(() => {
+    const key = `admin.federation.shares.tier_${sensitivity}`;
+    const lit = t(key);
+    return lit === key ? sensitivity : lit;
+  });
 </script>
 
 {#if needsBanner}
   <div
-    class="rounded-md border border-warning/40 bg-warning/10 px-4 py-3 text-sm text-fg"
+    class="rounded-md border border-border bg-bg-soft px-4 py-3 text-sm text-fg"
     role="note"
     aria-label={t('federation.banner_aria_label')}
+    data-testid="restricted-share-note"
   >
-    <div class="flex items-start gap-2">
-      <span class="mt-0.5 text-warning" aria-hidden="true">⚠</span>
-      <div class="flex-1 space-y-1">
-        {#if mode === 'page'}
-          <p class="font-medium">{t('federation.not_supported_headline')}</p>
-          <p class="text-fg-muted">
-            {t('federation.page_body')}
-          </p>
-        {:else}
-          <p class="font-medium">
-            {t('federation.grant_headline', { sensitivity })}
-          </p>
-          <p class="text-fg-muted">
-            {t('federation.grant_body')}
-          </p>
-          <ul class="ml-5 list-disc text-fg-muted">
-            <li>{t('federation.opt_share_anyway')}</li>
-            <li>{t('federation.opt_cancel')}</li>
-          </ul>
-        {/if}
-      </div>
+    <div class="space-y-1">
+      {#if mode === 'page'}
+        <p class="font-medium">{t('federation.page_headline')}</p>
+        <p class="text-fg-muted">{t('federation.page_body')}</p>
+      {:else}
+        <p class="font-medium">{t('federation.grant_headline', { sensitivity: tierLabel })}</p>
+        <p class="text-fg-muted">{t('federation.grant_body')}</p>
+      {/if}
     </div>
   </div>
 {/if}

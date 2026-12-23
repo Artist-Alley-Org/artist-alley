@@ -7,7 +7,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/iiif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif"
 )
 
 // defaultVariants mirrors the 4-tier preview ladder shipped by

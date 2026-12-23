@@ -6,6 +6,7 @@ package content_search
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -15,9 +16,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/search"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // Counter is the health-hook interface. Nil-safe. Latency is the
@@ -32,8 +33,14 @@ type Counter interface {
 // presentation.Loader; declared as an interface so tests inject
 // fixtures.
 type AssetPairSource interface {
-	LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, isAnonymous bool) ([]Pair, error)
+	// LoadMetadataPairs returns the pairs of assetID the caller may see,
+	// or ErrAssetNotFound when the caller may not see the asset at all.
+	LoadMetadataPairs(ctx context.Context, assetID uuid.UUID, caller visibility.Caller) ([]Pair, error)
 }
+
+// ErrAssetNotFound: the asset does not exist or the caller may not see
+// it (the two collapse, so a 404 confirms no hidden id).
+var ErrAssetNotFound = errors.New("content_search: asset not found")
 
 // Pair is the {label, value} shape returned by AssetPairSource.
 // Duplicated here (rather than reusing presentation.MetadataPair)
@@ -85,9 +92,11 @@ func (h *Handler) Mount(r chi.Router) {
 //
 // Every metadata pair on the asset whose label or value contains
 // the query string (case-insensitive) emits one Annotation targeting
-// canvas/1. Empty result pages still return HTTP 200 with an empty
-// items list — per spec, search-not-found is expressed as zero
-// items, not a 404.
+// canvas/1. For an asset the caller may see, an empty result page still
+// returns HTTP 200 with an empty items list: per spec, search-not-found
+// is expressed as zero items, not a 404. An asset the caller may NOT see
+// (hidden by the row predicate, or missing) is 404 before anything is
+// read, as its manifest is (#1577).
 func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -96,32 +105,53 @@ func (h *Handler) serveAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q, ignored := parseQuery(r)
-	isAnon := auth.IdentityFromContext(r.Context()) == nil
+	// #1577: the asset first, whatever the query (an empty one included):
+	// a hidden or missing asset, or one whose fields the caller may not
+	// read (visibility.FieldsReadable), is 404 exactly as its manifest
+	// is, before any value is read or matched. Each pair then passes its
+	// field's read gate for the caller (presentation).
+	caller := visibility.NewCaller(nil)
+	if ident := auth.IdentityFromContext(r.Context()); ident != nil {
+		caller = visibility.NewCaller(&ident.UserRef)
+	}
+	if h.Pairs == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	pairs, err := h.Pairs.LoadMetadataPairs(r.Context(), id, caller)
+	if errors.Is(err, ErrAssetNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
+		return
+	}
+	if err != nil {
+		if h.Logger != nil {
+			h.Logger.LogAttrs(r.Context(), slog.LevelError, "iiif.content_search.pairs.error", slog.String("err", err.Error()))
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal_error"})
+		return
+	}
 
 	baseURL := publicBaseURL(r)
 	items := []Annotation{}
-	if q != "" && h.Pairs != nil {
-		pairs, err := h.Pairs.LoadMetadataPairs(r.Context(), id, isAnon)
-		if err == nil {
-			needle := strings.ToLower(q)
-			canvasID := assetCanvasID(baseURL, id) + "/canvas/1"
-			for i, p := range pairs {
-				if strings.Contains(strings.ToLower(p.Label), needle) ||
-					strings.Contains(strings.ToLower(p.Value), needle) {
-					items = append(items, Annotation{
-						ID:         assetSearchID(baseURL, id) + "/annotation/" + itoa(i+1),
-						Type:       "Annotation",
-						Motivation: "supplementing",
-						Body: TextualBody{
-							Type:        "TextualBody",
-							Value:       p.Label + ": " + p.Value,
-							Format:      "text/plain",
-							Language:    "en",
-							Granularity: "line",
-						},
-						Target: canvasID,
-					})
-				}
+	if q != "" {
+		needle := strings.ToLower(q)
+		canvasID := assetCanvasID(baseURL, id) + "/canvas/1"
+		for i, p := range pairs {
+			if strings.Contains(strings.ToLower(p.Label), needle) ||
+				strings.Contains(strings.ToLower(p.Value), needle) {
+				items = append(items, Annotation{
+					ID:         assetSearchID(baseURL, id) + "/annotation/" + itoa(i+1),
+					Type:       "Annotation",
+					Motivation: "supplementing",
+					Body: TextualBody{
+						Type:        "TextualBody",
+						Value:       p.Label + ": " + p.Value,
+						Format:      "text/plain",
+						Language:    "en",
+						Granularity: "line",
+					},
+					Target: canvasID,
+				})
 			}
 		}
 	}

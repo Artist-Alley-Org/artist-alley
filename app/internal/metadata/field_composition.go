@@ -55,10 +55,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // fieldReadableOnSubject answers the ONE readability question, for one
@@ -91,17 +91,21 @@ import (
 // team-scoped grant confers nothing and the global holding is the whole
 // answer. That asymmetry is pre-existing and deliberate; giving
 // collections a team is a separate decision.
+//
+// The gate itself is [auth.FieldValueReadable], shared with the IIIF read
+// paths (#1577) so the metadata API and the manifest cannot disagree.
+// This package's endpoints all require an identity, so a missing one is
+// refused here before the shared rule runs.
 func fieldReadableOnSubject(id *auth.Identity, readCapability *string, teamID pgtype.UUID) bool {
 	if id == nil {
 		return false
 	}
-	if readCapability == nil || *readCapability == "" {
-		return true
+	var team *uuid.UUID
+	if teamID.Valid {
+		t := uuid.UUID(teamID.Bytes)
+		team = &t
 	}
-	if teamID.Valid && id.Can(*readCapability, auth.InTeam(uuid.UUID(teamID.Bytes))) {
-		return true
-	}
-	return id.Can(*readCapability)
+	return auth.FieldValueReadable(id, readCapability, team)
 }
 
 // assetTeamForFields loads the team scope of one asset.

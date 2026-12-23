@@ -18,10 +18,16 @@
   // The cascade-cancel hook (per-peer disable + cancel queued)
   // lives on /admin/federation/peers; this page just surfaces
   // the queue state.
+  //
+  // #73: a failed row whose peer is blocked cannot be re-queued (the
+  // server refuses it against the peer's current state); its button is
+  // disabled here with the reason, until the peer is unblocked and
+  // resumed.
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
   import { api } from '$api/client';
+  import { t } from '$stores/lang.svelte';
 
   type OutboxRow = {
     id: string;
@@ -38,7 +44,7 @@
     created_at: string;
     updated_at: string;
   };
-  type Peer = { id: string; instance_url: string; display_name?: string };
+  type Peer = { id: string; instance_url: string; display_name?: string; blocked?: boolean };
 
   // Non-retriable §12.1 reject reasons. The re-queue confirmation
   // prompts harder when last_error contains any of these — the
@@ -243,8 +249,20 @@
           <td class="px-3 py-2 text-fg-muted" title={row.created_at}>{relTime(row.created_at)}</td>
           <td class="max-w-md truncate px-3 py-2 text-fg-muted" title={row.last_error || ''}>{row.last_error || ''}</td>
           <td class="px-3 py-2 text-right">
-            {#if row.status === 'failed'}
+            {#if row.status === 'failed' && peerMap[row.peer_id]?.blocked}
               <button
+                type="button"
+                disabled
+                data-testid="outbox-requeue"
+                aria-describedby="requeue-blocked-{row.id}"
+                class="rounded border border-border px-2 py-1 text-xs text-fg-muted opacity-50"
+              >Re-queue</button>
+              <span id="requeue-blocked-{row.id}" class="block text-xs text-fg-muted" data-testid="outbox-requeue-blocked">
+                {t('admin.federation.requeue_blocked_help')}
+              </span>
+            {:else if row.status === 'failed'}
+              <button
+                data-testid="outbox-requeue"
                 onclick={() => requeue(row)}
                 class="rounded border border-accent px-2 py-1 text-xs text-accent hover:bg-accent hover:text-accent-fg"
               >Re-queue</button>

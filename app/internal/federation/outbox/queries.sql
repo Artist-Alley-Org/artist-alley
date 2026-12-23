@@ -5,19 +5,23 @@
 --
 -- Phase 1.22.I-g: sensitivity is denormalized from the activities
 -- ledger at INSERT time so the delivery Worker can consult
--- outbox.ChoosePathFor without a per-row JOIN. NULL passes through
--- when the resolver dispatcher has no sensitivity lookup wired
--- (pre-I-g rows or test fixtures); the Worker treats that as
--- conservative-public per the same default the resolver uses.
+-- outbox.ChoosePathFor without a per-row JOIN. The dispatcher
+-- always supplies a tier (unresolved when it cannot learn one);
+-- a NULL (pre-I-g rows or test fixtures) is treated by the Worker
+-- as unresolved, which requires encryption (#1525).
+--
+-- #1608 (00124): a conversation row names the exact share it is queued
+-- under (conversation_share_id), and is unique per (activity, peer,
+-- share); every other row passes NULL and keeps the one-row dedup.
 INSERT INTO federation_outbox (
-    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity
+    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity, conversation_share_id
 )
-VALUES ($1, $2, $3, 'queued', NOW(), $4)
+VALUES ($1, $2, $3, 'queued', NOW(), $4, $5)
 ON CONFLICT DO NOTHING
 RETURNING id, activity_id, peer_id, target_user_url, status,
           attempts, next_attempt_at, last_attempt_at, last_error,
           sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-          sensitivity, refused_reason;
+          sensitivity, refused_reason, conversation_share_id;
 
 -- name: ListDueOutbox :many
 -- Hot-path read for the delivery worker. Uses
@@ -28,7 +32,7 @@ RETURNING id, activity_id, peer_id, target_user_url, status,
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -42,7 +46,7 @@ LIMIT $1;
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -121,11 +125,30 @@ UPDATE federation_outbox
        updated_at      = NOW()
  WHERE id = $1 AND status = 'failed';
 
+-- name: LockOutboxTargetPeer :one
+-- #73: the requeue's recheck of the row's own peer, in the requeue's
+-- transaction: that peer's row is share-locked before the outbox row is
+-- changed (the peer-before-outbox order a block also takes), so a block
+-- committed first is seen and a block that comes later waits, then
+-- retires the requeued row with the others.
+SELECT p.blocked
+FROM federation_outbox o
+JOIN federation_peers p ON p.id = o.peer_id
+WHERE o.id = $1
+FOR SHARE OF p;
+
+-- name: LockPeerForEnqueue :one
+-- #73: the dispatcher's recheck of a recipient peer before it queues a
+-- row for it, in the dispatcher's transaction. A peer blocked after the
+-- recipients were resolved gets no new row; a block that comes later
+-- waits for this transaction and then retires the row it added.
+SELECT blocked FROM federation_peers WHERE id = $1 FOR SHARE;
+
 -- name: GetOutboxByID :one
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE id = $1;
 
@@ -134,7 +157,7 @@ WHERE id = $1;
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE peer_id = $1
 ORDER BY created_at DESC
@@ -180,43 +203,75 @@ LIMIT sqlc.arg('limit_n')::int;
 -- --- dispatch_state ---------------------------------------------------
 
 -- name: GetDispatchState :one
--- The single cursor row. NULL last_dispatched_activity_id means
--- "no activities dispatched yet" — first tick processes
--- everything from the beginning.
+-- The single progress row. NULL last_dispatched_activity_id means no
+-- activity has been dispatched yet. It does not decide what is pending
+-- (federation_dispatch_work does, #1577).
 SELECT id, last_dispatched_activity_id, last_dispatched_at, updated_at
 FROM federation_dispatch_state
 WHERE id = 1;
 
 -- name: AdvanceDispatchCursor :exec
--- Cursor advance happens in the SAME transaction as the
--- outbox INSERTs from the same batch (per design §3.7).
-UPDATE federation_dispatch_state
-   SET last_dispatched_activity_id = $1,
+-- Progress only (#1577): what is still to dispatch is the
+-- federation_dispatch_work rows, never a position. The cursor moves in the
+-- SAME transaction as the batch's outbox INSERTs and work acknowledgements,
+-- and only FORWARD by the activity's (created_at, id): a late-committed
+-- activity handled after a newer one, or a concurrent dispatcher's smaller
+-- batch, leaves it where it is. A NULL cursor, or one naming an activity
+-- that no longer exists, is replaced.
+UPDATE federation_dispatch_state s
+   SET last_dispatched_activity_id = sqlc.arg('activity_id')::uuid,
        last_dispatched_at          = NOW(),
        updated_at                  = NOW()
- WHERE id = 1;
+ WHERE s.id = 1
+   AND (s.last_dispatched_activity_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM activities c WHERE c.id = s.last_dispatched_activity_id)
+        OR EXISTS (SELECT 1 FROM activities n, activities c
+                    WHERE n.id = sqlc.arg('activity_id')::uuid AND c.id = s.last_dispatched_activity_id
+                      AND (n.created_at, n.id) > (c.created_at, c.id)));
 
--- name: ListUndispatchedActivities :many
--- Activities published after the cursor. The cursor itself is
--- compared via (created_at, id) so multi-row-same-timestamp
--- orderings stay correct. When the cursor's last_id is NULL
--- (first run) we return EVERYTHING ordered by (created_at, id).
-SELECT id, activity_uri, activity_type, actor_uri, actor_user_ref,
-       object_uri, object_kind, object_local_id, target_uri,
-       to_uris, cc_uris, bto_uris, bcc_uris, audience_uris,
-       payload, signature_value, signature_pubkey, source,
-       published_at, created_at
-FROM activities
-WHERE source = 'local'
-  AND (
-    sqlc.narg('cursor_id')::uuid IS NULL
-    OR (created_at, id) > (
-      (SELECT created_at FROM activities WHERE id = sqlc.narg('cursor_id')::uuid),
-      sqlc.narg('cursor_id')::uuid
-    )
-  )
-ORDER BY created_at, id
-LIMIT $1;
+-- name: ClaimDispatchWork :many
+-- The pending local activities (#1577, migration 00101): a bounded page of
+-- federation_dispatch_work rows, oldest activity first, each joined to its
+-- activity and locked FOR UPDATE SKIP LOCKED inside the dispatcher's
+-- transaction, so two dispatchers never handle the same row. Membership
+-- alone decides what is pending: a row that committed late is claimed
+-- whatever its created_at. The lock lasts until the batch commits (the row
+-- is then acknowledged) or rolls back (the row is pending again).
+SELECT a.id, a.activity_uri, a.activity_type, a.actor_uri, a.actor_user_ref,
+       a.object_uri, a.object_kind, a.object_local_id, a.target_uri,
+       a.to_uris, a.cc_uris, a.bto_uris, a.bcc_uris, a.audience_uris,
+       a.payload, a.signature_value, a.signature_pubkey, a.source,
+       a.published_at, a.created_at
+FROM federation_dispatch_work w
+JOIN activities a ON a.id = w.activity_id
+ORDER BY w.activity_created_at, w.activity_id
+LIMIT $1
+FOR UPDATE OF w SKIP LOCKED;
+
+-- name: AckDispatchWork :execrows
+-- Acknowledges the claimed rows once their activities are handled (outbox
+-- rows written, or the skip decided), in the same transaction.
+DELETE FROM federation_dispatch_work
+ WHERE activity_id = ANY (sqlc.arg('activity_ids')::uuid[]);
+
+-- name: RecordShareDispatchUnsupported :execrows
+-- #1583 (migration 00115): the dispatcher did not queue an aa:Share because
+-- the exact peer it was addressed to had not negotiated share-lifecycle-1.
+-- Written in the transaction that acknowledges the activity's dispatch work,
+-- so the record and the acknowledgement commit or roll back together.
+-- Recorded only when the activity is the granted activity of the share it
+-- names, with that same peer and (null-safe) recipient: never for another
+-- grant's activity, a replaced grant, an aa:Unshare, or a peer or recipient
+-- the share does not name. A retry or a concurrent dispatcher is a no-op on
+-- the primary key. Zero rows is not an error.
+INSERT INTO federation_share_dispatch_unsupported (activity_id, peer_id, target_user_url, reason)
+SELECT s.granted_activity_id, s.peer_id, s.target_user_url, 'profile_not_negotiated'
+  FROM federation_shares s
+ WHERE s.id = sqlc.arg('share_id')::uuid
+   AND s.granted_activity_id = sqlc.arg('activity_id')::uuid
+   AND s.peer_id = sqlc.arg('peer_id')::uuid
+   AND s.target_user_url IS NOT DISTINCT FROM sqlc.narg('target_user_url')::text
+ON CONFLICT (activity_id) DO NOTHING;
 
 -- name: MarkOutboxEncrypted :exec
 -- Phase 1.22.I-e — flips the row's was_encrypted observability

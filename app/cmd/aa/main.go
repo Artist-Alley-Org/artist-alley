@@ -19,22 +19,25 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/bootstrap"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/db"
-	"github.com/mscrnt/artist-alley/app/internal/debugsrv"
-	"github.com/mscrnt/artist-alley/app/internal/federation/userkeys"
-	aahttp "github.com/mscrnt/artist-alley/app/internal/http"
-	"github.com/mscrnt/artist-alley/app/internal/logging"
-	"github.com/mscrnt/artist-alley/app/internal/memlimit"
-	"github.com/mscrnt/artist-alley/app/internal/memwatch"
-	"github.com/mscrnt/artist-alley/app/internal/preview"
-	"github.com/mscrnt/artist-alley/app/internal/seed"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/bootstrap"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/debugsrv"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/userkeys"
+	aahttp "github.com/Artist-Alley-Org/artist-alley/app/internal/http"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/logging"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memlimit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memwatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
 // Version is overwritten at build time via -ldflags "-X main.Version=...".
@@ -105,6 +108,35 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "rebuild-previews" {
 		if err := runRebuildPreviews(os.Args[2:]); err != nil {
 			slog.Error("rebuild-previews failed", slog.String("err", err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
+	// `aa backfill-variant-digests [-apply]` rechecks stored variants that
+	// have no trustworthy digest (#1597). Dry run by default.
+	if len(os.Args) > 1 && os.Args[1] == "backfill-variant-digests" {
+		if err := runBackfillVariantDigests(os.Args[2:]); err != nil {
+			slog.Error("backfill-variant-digests failed", slog.String("err", err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
+	// `aa reconcile-asset-versions [-apply]` requests version
+	// reconciliation for drafts migration 00084 backfilled, once their
+	// original is verified (#1596). Dry run by default.
+	if len(os.Args) > 1 && os.Args[1] == "reconcile-asset-versions" {
+		if err := runReconcileAssetVersions(os.Args[2:]); err != nil {
+			slog.Error("reconcile-asset-versions failed", slog.String("err", err.Error()))
+			os.Exit(1)
+		}
+		return
+	}
+	// `aa reidentify-formats [-apply]` requests format identification of
+	// eligible stored originals under the current fingerprint (#1594).
+	// Dry run by default; the server's worker runs the jobs.
+	if len(os.Args) > 1 && os.Args[1] == "reidentify-formats" {
+		if err := runReidentifyFormats(os.Args[2:]); err != nil {
+			slog.Error("reidentify-formats failed", slog.String("err", err.Error()))
 			os.Exit(1)
 		}
 		return
@@ -588,6 +620,16 @@ func run() error {
 		)
 	}
 
+	// #1577: a read capability on a mirrored field definition (title,
+	// description) is not honoured by the surfaces that emit the asset
+	// column, so the server refuses to start on one rather than keep a
+	// protection that does not hold. The error names each definition and
+	// the statement that clears it; the row is not changed here.
+	if err := metadata.CheckMirroredFieldGates(ctx, pool); err != nil {
+		logger.LogAttrs(ctx, slog.LevelError, "mirrored field gate refuse to start", slog.String("error", err.Error()))
+		return err
+	}
+
 	// First-boot bootstrap: create the default admin when none
 	// exists. Idempotent — no-op on subsequent boots. Runs
 	// AFTER migrations + the DB pool are up so we have the
@@ -624,6 +666,19 @@ func run() error {
 		// surface to the caller so the boot fails loudly.
 		// Per-user mint failures are counted in stats + logged
 		// but DON'T propagate; the sweep continues.
+		return err
+	}
+
+	// #1526: every user gets the Ed25519 signing key its federation
+	// envelopes are signed with (and that its actor document serves).
+	// Idempotent and race-safe; users created later are minted on
+	// their first outbound envelope. The base URL only feeds the
+	// informational actor_uri column; empty before setup is fine.
+	siteBaseURL := ""
+	if site, err := sysconfig.NewStore(pool).GetSite(ctx); err == nil {
+		siteBaseURL = site.BaseURL
+	}
+	if _, _, err := users.BackfillActorKeys(ctx, users.NewHandler(pool, logger, nil), siteBaseURL); err != nil {
 		return err
 	}
 

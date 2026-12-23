@@ -14,10 +14,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
-	aitranscribe "github.com/mscrnt/artist-alley/app/internal/ai/transcribe"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/subtitles"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
+	aitranscribe "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/transcribe"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/subtitles"
 )
 
 // stubStorage captures PutBytes args + records the calls. Used by
@@ -60,6 +60,9 @@ func (s *stubSubs) Upsert(_ context.Context, t subtitles.Track) (subtitles.Track
 	s.called = true
 	s.got = t
 	return t, s.err
+}
+func (s *stubSubs) ReleaseUnusedTrackBytes(context.Context, uuid.UUID, string, string) error {
+	return nil
 }
 
 func TestWriter_HappyPath_StoresVTT_AndUpsertsTrack(t *testing.T) {

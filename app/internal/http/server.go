@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -20,32 +21,37 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
-	"github.com/mscrnt/artist-alley/app/internal/audiobook"
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/config"
-	"github.com/mscrnt/artist-alley/app/internal/email"
-	"github.com/mscrnt/artist-alley/app/internal/email/digest"
-	"github.com/mscrnt/artist-alley/app/internal/http/handlers"
-	"github.com/mscrnt/artist-alley/app/internal/http/middleware"
-	"github.com/mscrnt/artist-alley/app/internal/iiif"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/ldapauth"
-	"github.com/mscrnt/artist-alley/app/internal/licensing"
-	"github.com/mscrnt/artist-alley/app/internal/observability/healthhandler"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/preview"
-	"github.com/mscrnt/artist-alley/app/internal/samlauth"
-	"github.com/mscrnt/artist-alley/app/internal/search"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	storagefs "github.com/mscrnt/artist-alley/app/internal/storage/fs"
-	storages3 "github.com/mscrnt/artist-alley/app/internal/storage/s3"
-	"github.com/mscrnt/artist-alley/app/internal/subtitles"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/tenancy"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audiobook"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/config"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/email/digest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/formatid"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/http/handlers"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/http/middleware"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ldapauth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/licensing"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/observability/healthhandler"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/samlauth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	storagefs "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
+	storages3 "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/s3"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/subtitles"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/tenancy"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // Server bundles the [http.Server] with its dependencies so the
@@ -74,12 +80,21 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 	// cancel it after the HTTP listener stops accepting.
 	serverCtx, serverCancel := context.WithCancel(context.Background())
 
+	// #1605: refuse a pool too small to serve beside the long-lived
+	// LISTEN loops, before any listener is acquired or a request served.
+	if err := checkDBCapacity(pool); err != nil {
+		serverCancel()
+		return nil, err
+	}
+
 	backend, err := BuildStorageBackend(cfg)
 	if err != nil {
 		serverCancel()
 		return nil, fmt.Errorf("storage backend: %w", err)
 	}
 	storageSvc := storage.NewService(backend, pool)
+	// #1598: the software version recorded on local preservation events.
+	storageSvc.AgentVersion = version
 	// The worker process is where the split-brain reconcile fires
 	// (#827) and where its "healed a row nobody recorded" line is the
 	// only signal a restored-backup install ever gets.
@@ -187,8 +202,12 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 	// triggers like the asset_field_value rebuild) can drop our
 	// stale LRU entries. Per-domain Caches register themselves
 	// when their handlers are constructed below.
+	//
+	// Bound to the server's lifecycle (#1605): its listener holds a
+	// hijacked connection outside the pool, closed when serverCtx ends
+	// (Close, or Run's shutdown).
 	cacheReg := cache.NewRegistry(pool, logger)
-	if err := cacheReg.Start(context.Background()); err != nil {
+	if err := cacheReg.Start(serverCtx); err != nil {
 		serverCancel()
 		return nil, fmt.Errorf("cache registry: %w", err)
 	}
@@ -236,6 +255,27 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 	// fading up from a blur. The handlers are fixed for new ingests;
 	// this backfills what is already on disk.
 	jobRegistry.Register(preview.NewThumbhashBackfillHandler(pool, storageSvc, sysCfg, logger))
+	// #1596: version reconciliation. The database requests it (migration
+	// 00085): on every terminal processing event, on an insert that needs
+	// no processing, and in the same statement that records a verified
+	// digest for a key the access policy can choose while no preview job
+	// for the bytes is in flight.
+	// #1575: its announcer (a sealed version announced under the asset's
+	// existing shares) is installed once the API server exists, below.
+	versionReconciler := &assets.VersionReconciler{
+		Pool: pool, Storage: storageSvc, Logger: logger,
+		Ladder: func(ctx context.Context) (sysconfig.PreviewConfig, error) { return sysCfg.GetPreviews(ctx) },
+	}
+	jobRegistry.Register(versionReconciler)
+	// #1594: format identification of each newly eligible local original
+	// (a verified original a local asset version has), requested by the
+	// database (migration 00107) and run through the isolated helper at
+	// its fixed image path. Without the helper an attempt is retried and
+	// never recorded; it never blocks an upload or a seal.
+	// The path is the images' (formatid.DefaultHelperPath on Linux; the
+	// constant is repeated here because that one is Linux-only).
+	formatRunner := formatid.NewRunner("/usr/local/libexec/artist-alley/aa-format-identify")
+	jobRegistry.Register(storage.NewFormatIdentifyHandler(storageSvc, formatRunner, formatRunner.MaxBytes, logger))
 	// Audiobook post-processing — Phase B-2 stubs. Registered so
 	// the dispatcher knows the type names + the admin queue page
 	// renders them; the actual ffmpeg work is a TODO in
@@ -382,6 +422,13 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 			}
 			return impl.matureResolver
 		}))
+		// #1574: every answer of the received-asset routes is no-store,
+		// refusals included (receivedassets.NoStore).
+		r.Use(receivedassets.NoStore)
+		// #1575: every answer of the by-hash storage GET routes is
+		// no-store, refusals and partial bodies included
+		// (storage_read_gate.go).
+		r.Use(storageObjectsNoStore)
 
 		// HLS variants live at multi-segment keys like
 		// `hls/master.m3u8`, `hls/720p/seg00012.ts`. chi's default
@@ -418,6 +465,7 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 
 		impl = newAPIServer(pool, logger, cfg, storageSvc, sessions, limiter, auditRec, sysCfg, cacheReg, jobSvc, licState, backend.Name())
 		impl.version = version
+		versionReconciler.SetAnnouncer(impl.sealedVersionAnnouncer(sysCfg))
 		// Hand the provider registry to the auth handler now that
 		// both exist. Done out-of-band rather than threading through
 		// newAPIServer's positional args — same shape as the
@@ -480,6 +528,44 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		})
 		strict := openapi.NewStrictHandler(impl, nil)
 		openapi.HandlerFromMux(strict, r)
+
+		// Peer handshake (#1592), the operation's own path, served by
+		// a raw handler: the envelope signature covers the sender's
+		// bytes, which the strict adapter would decode and re-encode
+		// (not the signed bytes, and blind to undefined members). Registered
+		// after HandlerFromMux so chi's last-write-wins routes POST
+		// here. Anonymous, like the strict operation.
+		r.Post("/federation/peers/handshake", impl.peersPublic.ServeHandshake)
+
+		// The portable field-schema export (#1576), re-registered with a
+		// body cap in front of the same generated adapter HandlerFromMux
+		// mounted. The strict adapter decodes the whole body before the
+		// operation runs, so the 64 KiB bound has to sit ahead of it.
+		// chi's last write wins for the route, as for the handshake.
+		exportRoute := openapi.ServerInterfaceWrapper{
+			Handler: strict,
+			ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			},
+		}
+		r.With(middleware.CapRequestBody(metadata.FieldSchemaExportMaxRequestBytes)).
+			Post("/fields/export", exportRoute.ExportFieldSchema)
+
+		// #73: the abuse report and decision bodies, bounded the same way
+		// ahead of the generated adapter (mountFederationReportRoutes).
+		mountFederationReportRoutes(r, strict)
+
+		// The schema-import preview (#1576), served raw over the
+		// generated route: it authorizes before reading the body, caps
+		// the read itself, and decodes the whole request strictly.
+		r.Post("/fields/import/preview", impl.metadata.ServeImportPreview)
+		r.Post("/fields/import/apply", impl.metadata.ServeImportApply)
+		// Read-only import history (#1576 S4), raw for the same reason:
+		// authorization before the query or path is read.
+		r.Get("/fields/import/receipts", impl.metadata.ServeImportReceipts)
+		r.Get("/fields/import/receipts/{receipt_id}", func(w http.ResponseWriter, req *http.Request) {
+			impl.metadata.ServeImportReceipt(w, req, chi.URLParam(req, "receipt_id"))
+		})
 
 		// Phase 1.18.A-2 follow-up B (commit 2) — generic
 		// /admin/{subsystem}/health pattern. First user:
@@ -766,6 +852,45 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		r.Post("/federation/inbox/batch", impl.inboxHandler.PostInboxBatch)
 	}
 
+	// Legacy handshake path (#1580), ROOT POST
+	// /federation/peers/handshake. Releases up to v0.11.1 send their
+	// handshake offers there; the handshake itself is only served at
+	// /api/v1/federation/peers/handshake (above). Unrouted, this path
+	// falls through to the SPA fallback, which answers 200 with the
+	// web page, and those releases count any answer below 400 as a
+	// sent offer. A fixed 400 JSON refusal makes such a sender record
+	// a failed offer with the reason instead. The body is never read
+	// and nothing is stored. Other methods on the path fall through to
+	// the not-found handler (the SPA fallback once mounted, resolved
+	// per request) exactly as before.
+	r.HandleFunc(legacyHandshakePath, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost {
+			r.NotFoundHandler().ServeHTTP(w, req)
+			return
+		}
+		serveLegacyHandshakeRefusal(w)
+	})
+
+	// Actor document (#1526) at the actor URI itself, ROOT
+	// GET /users/{username}, also outside /api/v1. Answers only an
+	// HTTP-signed request from a paired peer; anything else falls
+	// through to the router's not-found handler, which is the SPA
+	// fallback once mountStaticFrontend below has run (resolved per
+	// request, so the order of registration does not matter).
+	if impl != nil && impl.actorDocument != nil {
+		impl.actorDocument.fallback = func() http.Handler { return r.NotFoundHandler() }
+		r.Get("/users/{username}", impl.actorDocument.ServeHTTP)
+	}
+
+	// #72 original-file transfer, ROOT GET and HEAD
+	// /federation/assets/{asset_id}/files/{class}/{sha256}?size=N,
+	// outside /api/v1 like the inbox: HTTP-signed by a paired peer
+	// (instance or actor key) and decided per request by the #1573
+	// policy. Never the local /assets/... or /storage/objects routes.
+	if impl != nil && impl.casHandler != nil {
+		impl.casHandler.Mount(r)
+	}
+
 	// Per-type concurrency caps (#278). Load the seeded
 	// `jobs.type_concurrency.<type>` rows so the Pool's gate actually
 	// enforces them; without this the caps silently no-op. Best-effort
@@ -865,118 +990,70 @@ func BuildStorageBackend(cfg config.Config) (storage.Backend, error) {
 	}
 }
 
+// Handler is the server's root HTTP handler, the router New built.
+// Exported for in-process harnesses that serve a production server
+// from their own listener (the #72 two-database gate).
+func (s *Server) Handler() http.Handler { return s.srv.Handler }
+
+// ReceivedAssets is the server's received-asset service (#1574), nil
+// before the API is built. Exported for in-process harnesses that drive a
+// production operation with no HTTP route yet: a holder's canvas annotation
+// (#1578, receivedassets.Handler.AnnotateReceivedAsset).
+func (s *Server) ReceivedAssets() *receivedassets.Handler {
+	if s.api == nil {
+		return nil
+	}
+	return s.api.receivedAssets
+}
+
+// Close cancels the server's lifecycle context without running it. For
+// in-process harnesses that never call Run.
+func (s *Server) Close() {
+	if s.lifecycleCancel != nil {
+		s.lifecycleCancel()
+	}
+}
+
+// runCASReconciler resolves #72 import intents left by a crash,
+// releases ingest pins ingest never converted, drops expired fetch
+// leases and old temp files: at start, then every ten minutes.
+func runCASReconciler(ctx context.Context, c *casfetch.Client, logger *slog.Logger) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		if err := c.Reconcile(ctx, storage.DefaultImportStaleAfter, 24*time.Hour); err != nil && ctx.Err() == nil {
+			logger.LogAttrs(ctx, slog.LevelWarn, "federation.cas.reconcile.error", slog.String("err", err.Error()))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
 // Run starts the listener and blocks until ctx is cancelled or the
 // server itself errors. On cancellation it performs a graceful shutdown
 // bounded by 15 seconds.
 func (s *Server) Run(ctx context.Context) error {
-	// Start the in-process worker pool first so jobs are draining
-	// before any HTTP traffic enqueues new work. instanceID is just
-	// the hostname for now; once federation lands it'll come from
-	// system_config (origin_server_id).
-	if s.workers != nil {
-		instanceID, _ := os.Hostname()
-		if instanceID == "" {
-			instanceID = "local"
+	// Every goroutine Run starts gets runCtx, which ends on EVERY return
+	// from Run, the listen-error path included, never only when the
+	// caller cancels ctx; the server's own lifecycle (the cache listener
+	// and other lifecycle-bound work) ends with it. Before #1605's
+	// review, a ListenAndServe failure returned with the three
+	// federation LISTEN loops and the cache listener still connected.
+	// The caller's ctx is never cancelled here.
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	defer func() {
+		if s.lifecycleCancel != nil {
+			s.lifecycleCancel()
 		}
-		s.workers.Start(ctx, instanceID)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "jobs.pool.start",
-			slog.Int("workers", s.workers.Size),
-		)
-		defer s.workers.Stop()
-	}
-
-	// Federation directory poller (Phase 1.22.B-c). Walks
-	// subscribed directories every 5 minutes; per-directory cadence
-	// is read from the row's poll_interval_seconds column. Stop
-	// via context cancellation alongside the HTTP server.
-	if s.api != nil && s.api.directoryPoller != nil {
-		go s.api.directoryPoller.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "directory.poller.start")
-	}
-
-	// Federation shares expiry sweeper (Phase 1.22.C-d). Periodic
-	// goroutine that emits aa:Unshare for expired-active shares
-	// so recipients purge cached bytes. Stop via ctx cancellation.
-	if s.api != nil && s.api.sharesSweeper != nil {
-		go s.api.sharesSweeper.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "shares.sweeper.start")
-	}
-
-	// Federation inbox dispatcher (Phase 1.22.D-a-4). Drains
-	// pending federation_inbox rows + invokes the per-verb
-	// handler. Stop via ctx cancellation.
-	if s.api != nil && s.api.inboxDispatcher != nil {
-		go s.api.inboxDispatcher.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "inbox.dispatcher.start")
-	}
-
-	// Federation OUTBOX dispatcher (Phase 1.22.D-b). LISTEN/
-	// NOTIFY-driven fan-out from activities → federation_outbox.
-	// Sub-100ms latency via the trigger from migration 00001;
-	// 30s ticker is correctness backstop only.
-	if s.api != nil && s.api.outboxDispatcher != nil {
-		go s.api.outboxDispatcher.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "outbox.dispatcher.start")
-	}
-
-	// Federation outbox DELIVERY worker (Phase 1.22.D-b-4).
-	// Drains federation_outbox rows + POSTs to recipient peer's
-	// /federation/inbox. nil when the instance identity hasn't
-	// been generated yet (first-run before /setup completes).
-	if s.api != nil && s.api.outboxDelivery != nil {
-		go s.api.outboxDelivery.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "outbox.delivery.start")
-	}
-
-	// Federation user-keys retained-row sweeper (Phase 1.22.I-h).
-	// Reaps federation_user_keys rows whose retained_until grace
-	// window has elapsed. Boot-time first sweep covers
-	// expirations accumulated during downtime; then ticks every
-	// SweepTickDefault (1h) until ctx cancels. The audit hook
-	// fires federation.user.key_retained_expired once per
-	// non-zero reap.
-	if s.api != nil && s.api.userKeysSweeper != nil {
-		go s.api.userKeysSweeper.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "userkeys.sweeper.start")
-	}
-	// Phase 1.17.C capability-expiry sweeper. Same lifecycle —
-	// starts here, runs until ctx cancels, log a start event so
-	// boot observability is consistent across both background
-	// reapers.
-	if s.api != nil && s.api.capabilitySweeper != nil {
-		go s.api.capabilitySweeper.Run(ctx)
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "auth.capability_sweeper.start")
-	}
-	// Phase 1.53.A — MCP-client per-server health-check supervisor.
-	// Spawns one polling goroutine per currently-enabled MCP server;
-	// supervisor + children exit when ctx cancels.
-	if s.api != nil && s.api.mcpHealth != nil {
-		go func() {
-			if err := s.api.mcpHealth.Run(ctx); err != nil {
-				s.logger.LogAttrs(ctx, slog.LevelWarn, "mcp.healthcheck.exit",
-					slog.String("err", err.Error()))
-			}
-		}()
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "mcp.healthcheck.start")
-	}
-
-	listenErr := make(chan error, 1)
-	go func() {
-		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.listen",
-			slog.String("addr", s.cfg.HTTPAddr),
-		)
-		err := s.srv.ListenAndServe()
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			listenErr <- err
-			return
-		}
-		listenErr <- nil
 	}()
-
-	select {
-	case err := <-listenErr:
-		return err
-	case <-ctx.Done():
+	// shutdown is Run's graceful end when the caller cancels ctx: it
+	// stops the HTTP server within 15s, cancels the server lifecycle and
+	// returns nil, or the Shutdown error.
+	shutdown := func() error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.shutdown.start", slog.Any("cause", ctx.Err()))
@@ -988,6 +1065,179 @@ func (s *Server) Run(ctx context.Context) error {
 		s.lifecycleCancel()
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "http.shutdown.done")
 		return nil
+	}
+	// Bind the HTTP listener before any worker starts (#1520 gate). A
+	// bind failure (the address is already in use) returns here, so no
+	// startup-owned worker is started only to be cancelled. When the
+	// workers started first, Run could return the bind error while they
+	// were still starting, and one could take a pool connection after
+	// Run had returned. The address rule is http.Server.ListenAndServe's:
+	// an empty address means ":http". The bind takes runCtx, so a caller
+	// that cancels ctx while a host name is still resolving ends the bind
+	// at once; Run then ends through shutdown, as it does when ctx is
+	// cancelled after the bind and before the workers start. Serve below
+	// owns the listener and closes it on Shutdown; the deferred Close
+	// covers a return before Serve has taken it (a second Close only
+	// reports an error).
+	s.logger.LogAttrs(ctx, slog.LevelInfo, "http.listen",
+		slog.String("addr", s.cfg.HTTPAddr),
+	)
+	addr := s.srv.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(runCtx, "tcp", addr)
+	if err != nil {
+		if ctx.Err() != nil {
+			return shutdown()
+		}
+		return err
+	}
+	defer ln.Close()
+	if ctx.Err() != nil {
+		return shutdown()
+	}
+	// Start the in-process worker pool first so jobs are draining
+	// before any HTTP traffic enqueues new work. instanceID is just
+	// the hostname for now; once federation lands it'll come from
+	// system_config (origin_server_id).
+	if s.workers != nil {
+		instanceID, _ := os.Hostname()
+		if instanceID == "" {
+			instanceID = "local"
+		}
+		s.workers.Start(runCtx, instanceID)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "jobs.pool.start",
+			slog.Int("workers", s.workers.Size),
+		)
+		defer s.workers.Stop()
+	}
+
+	// Federation directory poller (Phase 1.22.B-c). Walks
+	// subscribed directories every 5 minutes; per-directory cadence
+	// is read from the row's poll_interval_seconds column. Stop
+	// via context cancellation alongside the HTTP server.
+	if s.api != nil && s.api.directoryPoller != nil {
+		go s.api.directoryPoller.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "directory.poller.start")
+	}
+
+	// Federation shares expiry sweeper (Phase 1.22.C-d). Periodic
+	// goroutine that emits aa:Unshare for expired-active shares
+	// so recipients purge cached bytes. Stop via ctx cancellation.
+	if s.api != nil && s.api.casFetch != nil {
+		go runCASReconciler(runCtx, s.api.casFetch, s.logger)
+	}
+	// #1574 received asset worker: imports pending records the inbox
+	// dispatcher scheduled, a bounded number at a time.
+	if s.api != nil && s.api.assetIngest != nil {
+		go s.api.assetIngest.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "assetingest.worker.start")
+	}
+	if s.api != nil && s.api.sharesSweeper != nil {
+		go s.api.sharesSweeper.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "shares.sweeper.start")
+	}
+
+	// Federation inbox dispatcher (Phase 1.22.D-a-4). Drains
+	// pending federation_inbox rows + invokes the per-verb
+	// handler. Stop via ctx cancellation.
+	if s.api != nil && s.api.inboxDispatcher != nil {
+		go s.api.inboxDispatcher.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "inbox.dispatcher.start")
+	}
+
+	// Federation OUTBOX dispatcher (Phase 1.22.D-b). LISTEN/
+	// NOTIFY-driven fan-out from activities → federation_outbox.
+	// Sub-100ms latency via the trigger from migration 00001;
+	// 30s ticker is correctness backstop only.
+	if s.api != nil && s.api.outboxDispatcher != nil {
+		go s.api.outboxDispatcher.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "outbox.dispatcher.start")
+	}
+
+	// Federation outbox DELIVERY worker (Phase 1.22.D-b-4).
+	// Drains federation_outbox rows + POSTs to recipient peer's
+	// /federation/inbox. nil when the instance identity hasn't
+	// been generated yet (first-run before /setup completes).
+	if s.api != nil && s.api.outboxDelivery != nil {
+		go s.api.outboxDelivery.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "outbox.delivery.start")
+	}
+
+	// Federation metadata work (#1577): records the metadata Updates the
+	// migration 00100 triggers queued, a bounded page at a time.
+	if s.api != nil && s.api.metadataWork != nil {
+		go s.api.metadataWork.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "metadata_work.start")
+	}
+
+	// Federation provenance work (#1577): decides the obligation each
+	// completed origin transfer wrote, one row at a time.
+	if s.api != nil && s.api.provenanceWork != nil {
+		go s.api.provenanceWork.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "provenance_work.start")
+	}
+
+	// Federation user-keys retained-row sweeper (Phase 1.22.I-h).
+	// Reaps federation_user_keys rows whose retained_until grace
+	// window has elapsed. Boot-time first sweep covers
+	// expirations accumulated during downtime; then ticks every
+	// SweepTickDefault (1h) until ctx cancels. The audit hook
+	// fires federation.user.key_retained_expired once per
+	// non-zero reap.
+	if s.api != nil && s.api.userKeysSweeper != nil {
+		go s.api.userKeysSweeper.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "userkeys.sweeper.start")
+	}
+	// #1581 stale-lifetime sweep of the remote key observation ledger.
+	// Boot tick, then hourly; inert unless the history switch is JSON
+	// true. Stops with runCtx.
+	if s.api != nil && s.api.keyHistorySweeper != nil {
+		go s.api.keyHistorySweeper.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "remote.key_history_sweep.start")
+	}
+	// Phase 1.17.C capability-expiry sweeper. Same lifecycle —
+	// starts here, runs until ctx cancels, log a start event so
+	// boot observability is consistent across both background
+	// reapers.
+	if s.api != nil && s.api.schemaImportSweeper != nil {
+		go s.api.schemaImportSweeper.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "metadata.import_preview_sweeper.start")
+	}
+	if s.api != nil && s.api.capabilitySweeper != nil {
+		go s.api.capabilitySweeper.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "auth.capability_sweeper.start")
+	}
+	// Phase 1.53.A — MCP-client per-server health-check supervisor.
+	// Spawns one polling goroutine per currently-enabled MCP server;
+	// supervisor + children exit when ctx cancels.
+	if s.api != nil && s.api.mcpHealth != nil {
+		go func() {
+			if err := s.api.mcpHealth.Run(runCtx); err != nil {
+				s.logger.LogAttrs(ctx, slog.LevelWarn, "mcp.healthcheck.exit",
+					slog.String("err", err.Error()))
+			}
+		}()
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "mcp.healthcheck.start")
+	}
+
+	listenErr := make(chan error, 1)
+	go func() {
+		err := s.srv.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			listenErr <- err
+			return
+		}
+		listenErr <- nil
+	}()
+
+	select {
+	case err := <-listenErr:
+		return err
+	case <-ctx.Done():
+		return shutdown()
 	}
 }
 
@@ -1158,4 +1408,47 @@ func (s iiifStreamer) OpenVariant(ctx context.Context, hash, key string) (io.Rea
 		return nil, 0, "", err
 	}
 	return body, info.Size, info.ContentType, nil
+}
+
+// legacyHandshakePath is the root path releases up to v0.11.1 post
+// handshake envelopes to (#1580); see the route in New.
+const legacyHandshakePath = "/federation/peers/handshake"
+
+// legacyHandshakeRefusal is the whole answer at legacyHandshakePath:
+// fixed bytes, so the refusal never depends on what was sent.
+const legacyHandshakeRefusal = `{"error":"legacy_handshake_path","message":"This instance receives handshakes at /api/v1/federation/peers/handshake. Upgrade the sending instance, then retry pairing."}` + "\n"
+
+// serveLegacyHandshakeRefusal answers 400 with legacyHandshakeRefusal.
+// It does not read the request body.
+func serveLegacyHandshakeRefusal(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusBadRequest)
+	_, _ = io.WriteString(w, legacyHandshakeRefusal)
+}
+
+// FederationReportMaxRequestBytes bounds the body of the two local abuse
+// report routes and the administrators' report decision (#73): 16 KiB holds
+// a 1000-character note written entirely as JSON \u escapes and the fixed
+// fields, with room to spare.
+const FederationReportMaxRequestBytes = 16 << 10
+
+// mountFederationReportRoutes re-registers the report and decision routes
+// with a body cap in front of the generated adapter HandlerFromMux mounted
+// for them, as the field-schema export is: the strict adapter decodes the
+// whole body before the operation runs, so the bound has to sit ahead of it.
+// A larger body is refused 413 before anything is decoded, authorized or
+// written. chi's last write wins for each route.
+func mountFederationReportRoutes(r chi.Router, strict openapi.ServerInterface) {
+	w := openapi.ServerInterfaceWrapper{
+		Handler: strict,
+		ErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, err error) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		},
+	}
+	capped := r.With(middleware.CapRequestBody(FederationReportMaxRequestBytes))
+	capped.Post("/federation/received-posts/{id}/report", w.ReportReceivedPost)
+	capped.Post("/federation/received-assets/{id}/report", w.ReportReceivedAsset)
+	capped.Post("/admin/federation/reports/{id}/decision", w.DecideFederationReport)
 }

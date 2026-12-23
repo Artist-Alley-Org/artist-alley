@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth/lockout"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth/lockout"
 )
 
 // TestCache_NilReceiver — every method must survive a nil receiver

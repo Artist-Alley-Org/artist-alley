@@ -35,7 +35,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -45,9 +44,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/cmd/aa-directory/internal/store"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/dnstxt"
+	"github.com/Artist-Alley-Org/artist-alley/app/cmd/aa-directory/internal/store"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/dnstxt"
 )
 
 // Version is overwritten at build time via -ldflags.
@@ -127,19 +126,9 @@ func run() error {
 		bearerToken:  bearer,
 		logger:       logger,
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/operator", srvCfg.handleGetOperator)
-	mux.HandleFunc("GET /v1/listing", srvCfg.handleGetListing)
-	mux.HandleFunc("POST /v1/challenge", srvCfg.handlePostChallenge)
-	mux.HandleFunc("POST /v1/register", srvCfg.handlePostRegister)
-	mux.HandleFunc("DELETE /v1/listings/", srvCfg.handleDeleteListing)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok")
-	})
-
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           srvCfg.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

@@ -20,7 +20,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 func randomEncKey(t *testing.T) []byte {

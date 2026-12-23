@@ -26,7 +26,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // TestVisibilityDimension_UnknownTierRejected pins the fail-closed

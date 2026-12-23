@@ -11,18 +11,43 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const advanceDispatchCursor = `-- name: AdvanceDispatchCursor :exec
-UPDATE federation_dispatch_state
-   SET last_dispatched_activity_id = $1,
-       last_dispatched_at          = NOW(),
-       updated_at                  = NOW()
- WHERE id = 1
+const ackDispatchWork = `-- name: AckDispatchWork :execrows
+DELETE FROM federation_dispatch_work
+ WHERE activity_id = ANY ($1::uuid[])
 `
 
-// Cursor advance happens in the SAME transaction as the
-// outbox INSERTs from the same batch (per design §3.7).
-func (q *Queries) AdvanceDispatchCursor(ctx context.Context, lastDispatchedActivityID pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, advanceDispatchCursor, lastDispatchedActivityID)
+// Acknowledges the claimed rows once their activities are handled (outbox
+// rows written, or the skip decided), in the same transaction.
+func (q *Queries) AckDispatchWork(ctx context.Context, activityIds []pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, ackDispatchWork, activityIds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const advanceDispatchCursor = `-- name: AdvanceDispatchCursor :exec
+UPDATE federation_dispatch_state s
+   SET last_dispatched_activity_id = $1::uuid,
+       last_dispatched_at          = NOW(),
+       updated_at                  = NOW()
+ WHERE s.id = 1
+   AND (s.last_dispatched_activity_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM activities c WHERE c.id = s.last_dispatched_activity_id)
+        OR EXISTS (SELECT 1 FROM activities n, activities c
+                    WHERE n.id = $1::uuid AND c.id = s.last_dispatched_activity_id
+                      AND (n.created_at, n.id) > (c.created_at, c.id)))
+`
+
+// Progress only (#1577): what is still to dispatch is the
+// federation_dispatch_work rows, never a position. The cursor moves in the
+// SAME transaction as the batch's outbox INSERTs and work acknowledgements,
+// and only FORWARD by the activity's (created_at, id): a late-committed
+// activity handled after a newer one, or a concurrent dispatcher's smaller
+// batch, leaves it where it is. A NULL cursor, or one naming an activity
+// that no longer exists, is replaced.
+func (q *Queries) AdvanceDispatchCursor(ctx context.Context, activityID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, advanceDispatchCursor, activityID)
 	return err
 }
 
@@ -42,6 +67,67 @@ func (q *Queries) CancelOutboxByPeer(ctx context.Context, peerID pgtype.UUID) (i
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const claimDispatchWork = `-- name: ClaimDispatchWork :many
+SELECT a.id, a.activity_uri, a.activity_type, a.actor_uri, a.actor_user_ref,
+       a.object_uri, a.object_kind, a.object_local_id, a.target_uri,
+       a.to_uris, a.cc_uris, a.bto_uris, a.bcc_uris, a.audience_uris,
+       a.payload, a.signature_value, a.signature_pubkey, a.source,
+       a.published_at, a.created_at
+FROM federation_dispatch_work w
+JOIN activities a ON a.id = w.activity_id
+ORDER BY w.activity_created_at, w.activity_id
+LIMIT $1
+FOR UPDATE OF w SKIP LOCKED
+`
+
+// The pending local activities (#1577, migration 00101): a bounded page of
+// federation_dispatch_work rows, oldest activity first, each joined to its
+// activity and locked FOR UPDATE SKIP LOCKED inside the dispatcher's
+// transaction, so two dispatchers never handle the same row. Membership
+// alone decides what is pending: a row that committed late is claimed
+// whatever its created_at. The lock lasts until the batch commits (the row
+// is then acknowledged) or rolls back (the row is pending again).
+func (q *Queries) ClaimDispatchWork(ctx context.Context, limit int32) ([]Activity, error) {
+	rows, err := q.db.Query(ctx, claimDispatchWork, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Activity
+	for rows.Next() {
+		var i Activity
+		if err := rows.Scan(
+			&i.ID,
+			&i.ActivityUri,
+			&i.ActivityType,
+			&i.ActorUri,
+			&i.ActorUserRef,
+			&i.ObjectUri,
+			&i.ObjectKind,
+			&i.ObjectLocalID,
+			&i.TargetUri,
+			&i.ToUris,
+			&i.CcUris,
+			&i.BtoUris,
+			&i.BccUris,
+			&i.AudienceUris,
+			&i.Payload,
+			&i.SignatureValue,
+			&i.SignaturePubkey,
+			&i.Source,
+			&i.PublishedAt,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const countOutboxByStatusByPeer = `-- name: CountOutboxByStatusByPeer :many
@@ -87,9 +173,9 @@ WHERE id = 1
 `
 
 // --- dispatch_state ---------------------------------------------------
-// The single cursor row. NULL last_dispatched_activity_id means
-// "no activities dispatched yet" — first tick processes
-// everything from the beginning.
+// The single progress row. NULL last_dispatched_activity_id means no
+// activity has been dispatched yet. It does not decide what is pending
+// (federation_dispatch_work does, #1577).
 func (q *Queries) GetDispatchState(ctx context.Context) (FederationDispatchState, error) {
 	row := q.db.QueryRow(ctx, getDispatchState)
 	var i FederationDispatchState
@@ -106,7 +192,7 @@ const getOutboxByID = `-- name: GetOutboxByID :one
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE id = $1
 `
@@ -131,27 +217,29 @@ func (q *Queries) GetOutboxByID(ctx context.Context, id pgtype.UUID) (Federation
 		&i.WasEncrypted,
 		&i.Sensitivity,
 		&i.RefusedReason,
+		&i.ConversationShareID,
 	)
 	return i, err
 }
 
 const insertOutboxRow = `-- name: InsertOutboxRow :one
 INSERT INTO federation_outbox (
-    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity
+    activity_id, peer_id, target_user_url, status, next_attempt_at, sensitivity, conversation_share_id
 )
-VALUES ($1, $2, $3, 'queued', NOW(), $4)
+VALUES ($1, $2, $3, 'queued', NOW(), $4, $5)
 ON CONFLICT DO NOTHING
 RETURNING id, activity_id, peer_id, target_user_url, status,
           attempts, next_attempt_at, last_attempt_at, last_error,
           sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-          sensitivity, refused_reason
+          sensitivity, refused_reason, conversation_share_id
 `
 
 type InsertOutboxRowParams struct {
-	ActivityID    pgtype.UUID
-	PeerID        pgtype.UUID
-	TargetUserUrl *string
-	Sensitivity   *string
+	ActivityID          pgtype.UUID
+	PeerID              pgtype.UUID
+	TargetUserUrl       *string
+	Sensitivity         *string
+	ConversationShareID pgtype.UUID
 }
 
 // Idempotent via the partial UNIQUE indexes. ON CONFLICT DO
@@ -160,16 +248,21 @@ type InsertOutboxRowParams struct {
 //
 // Phase 1.22.I-g: sensitivity is denormalized from the activities
 // ledger at INSERT time so the delivery Worker can consult
-// outbox.ChoosePathFor without a per-row JOIN. NULL passes through
-// when the resolver dispatcher has no sensitivity lookup wired
-// (pre-I-g rows or test fixtures); the Worker treats that as
-// conservative-public per the same default the resolver uses.
+// outbox.ChoosePathFor without a per-row JOIN. The dispatcher
+// always supplies a tier (unresolved when it cannot learn one);
+// a NULL (pre-I-g rows or test fixtures) is treated by the Worker
+// as unresolved, which requires encryption (#1525).
+//
+// #1608 (00124): a conversation row names the exact share it is queued
+// under (conversation_share_id), and is unique per (activity, peer,
+// share); every other row passes NULL and keeps the one-row dedup.
 func (q *Queries) InsertOutboxRow(ctx context.Context, arg InsertOutboxRowParams) (FederationOutbox, error) {
 	row := q.db.QueryRow(ctx, insertOutboxRow,
 		arg.ActivityID,
 		arg.PeerID,
 		arg.TargetUserUrl,
 		arg.Sensitivity,
+		arg.ConversationShareID,
 	)
 	var i FederationOutbox
 	err := row.Scan(
@@ -189,6 +282,7 @@ func (q *Queries) InsertOutboxRow(ctx context.Context, arg InsertOutboxRowParams
 		&i.WasEncrypted,
 		&i.Sensitivity,
 		&i.RefusedReason,
+		&i.ConversationShareID,
 	)
 	return i, err
 }
@@ -197,7 +291,7 @@ const listDueOutbox = `-- name: ListDueOutbox :many
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -236,6 +330,7 @@ func (q *Queries) ListDueOutbox(ctx context.Context, limit int32) ([]FederationO
 			&i.WasEncrypted,
 			&i.Sensitivity,
 			&i.RefusedReason,
+			&i.ConversationShareID,
 		); err != nil {
 			return nil, err
 		}
@@ -251,7 +346,7 @@ const listDueOutboxByPeer = `-- name: ListDueOutboxByPeer :many
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE status = 'queued'
   AND next_attempt_at <= NOW()
@@ -294,6 +389,7 @@ func (q *Queries) ListDueOutboxByPeer(ctx context.Context, arg ListDueOutboxByPe
 			&i.WasEncrypted,
 			&i.Sensitivity,
 			&i.RefusedReason,
+			&i.ConversationShareID,
 		); err != nil {
 			return nil, err
 		}
@@ -309,7 +405,7 @@ const listOutboxByPeer = `-- name: ListOutboxByPeer :many
 SELECT id, activity_id, peer_id, target_user_url, status,
        attempts, next_attempt_at, last_attempt_at, last_error,
        sent_at, delivered_with_key_id, created_at, updated_at, was_encrypted,
-       sensitivity, refused_reason
+       sensitivity, refused_reason, conversation_share_id
 FROM federation_outbox
 WHERE peer_id = $1
 ORDER BY created_at DESC
@@ -348,6 +444,7 @@ func (q *Queries) ListOutboxByPeer(ctx context.Context, arg ListOutboxByPeerPara
 			&i.WasEncrypted,
 			&i.Sensitivity,
 			&i.RefusedReason,
+			&i.ConversationShareID,
 		); err != nil {
 			return nil, err
 		}
@@ -459,73 +556,39 @@ func (q *Queries) ListOutboxForAdmin(ctx context.Context, arg ListOutboxForAdmin
 	return items, nil
 }
 
-const listUndispatchedActivities = `-- name: ListUndispatchedActivities :many
-SELECT id, activity_uri, activity_type, actor_uri, actor_user_ref,
-       object_uri, object_kind, object_local_id, target_uri,
-       to_uris, cc_uris, bto_uris, bcc_uris, audience_uris,
-       payload, signature_value, signature_pubkey, source,
-       published_at, created_at
-FROM activities
-WHERE source = 'local'
-  AND (
-    $2::uuid IS NULL
-    OR (created_at, id) > (
-      (SELECT created_at FROM activities WHERE id = $2::uuid),
-      $2::uuid
-    )
-  )
-ORDER BY created_at, id
-LIMIT $1
+const lockOutboxTargetPeer = `-- name: LockOutboxTargetPeer :one
+SELECT p.blocked
+FROM federation_outbox o
+JOIN federation_peers p ON p.id = o.peer_id
+WHERE o.id = $1
+FOR SHARE OF p
 `
 
-type ListUndispatchedActivitiesParams struct {
-	Limit    int32
-	CursorID pgtype.UUID
+// #73: the requeue's recheck of the row's own peer, in the requeue's
+// transaction: that peer's row is share-locked before the outbox row is
+// changed (the peer-before-outbox order a block also takes), so a block
+// committed first is seen and a block that comes later waits, then
+// retires the requeued row with the others.
+func (q *Queries) LockOutboxTargetPeer(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockOutboxTargetPeer, id)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
 }
 
-// Activities published after the cursor. The cursor itself is
-// compared via (created_at, id) so multi-row-same-timestamp
-// orderings stay correct. When the cursor's last_id is NULL
-// (first run) we return EVERYTHING ordered by (created_at, id).
-func (q *Queries) ListUndispatchedActivities(ctx context.Context, arg ListUndispatchedActivitiesParams) ([]Activity, error) {
-	rows, err := q.db.Query(ctx, listUndispatchedActivities, arg.Limit, arg.CursorID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Activity
-	for rows.Next() {
-		var i Activity
-		if err := rows.Scan(
-			&i.ID,
-			&i.ActivityUri,
-			&i.ActivityType,
-			&i.ActorUri,
-			&i.ActorUserRef,
-			&i.ObjectUri,
-			&i.ObjectKind,
-			&i.ObjectLocalID,
-			&i.TargetUri,
-			&i.ToUris,
-			&i.CcUris,
-			&i.BtoUris,
-			&i.BccUris,
-			&i.AudienceUris,
-			&i.Payload,
-			&i.SignatureValue,
-			&i.SignaturePubkey,
-			&i.Source,
-			&i.PublishedAt,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+const lockPeerForEnqueue = `-- name: LockPeerForEnqueue :one
+SELECT blocked FROM federation_peers WHERE id = $1 FOR SHARE
+`
+
+// #73: the dispatcher's recheck of a recipient peer before it queues a
+// row for it, in the dispatcher's transaction. A peer blocked after the
+// recipients were resolved gets no new row; a block that comes later
+// waits for this transaction and then retires the row it added.
+func (q *Queries) LockPeerForEnqueue(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, lockPeerForEnqueue, id)
+	var blocked bool
+	err := row.Scan(&blocked)
+	return blocked, err
 }
 
 const markOutboxAttemptFailed = `-- name: MarkOutboxAttemptFailed :execrows
@@ -648,6 +711,46 @@ type MarkOutboxSentParams struct {
 // Transition queued → sent on a successful delivery.
 func (q *Queries) MarkOutboxSent(ctx context.Context, arg MarkOutboxSentParams) (int64, error) {
 	result, err := q.db.Exec(ctx, markOutboxSent, arg.ID, arg.DeliveredWithKeyID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordShareDispatchUnsupported = `-- name: RecordShareDispatchUnsupported :execrows
+INSERT INTO federation_share_dispatch_unsupported (activity_id, peer_id, target_user_url, reason)
+SELECT s.granted_activity_id, s.peer_id, s.target_user_url, 'profile_not_negotiated'
+  FROM federation_shares s
+ WHERE s.id = $1::uuid
+   AND s.granted_activity_id = $2::uuid
+   AND s.peer_id = $3::uuid
+   AND s.target_user_url IS NOT DISTINCT FROM $4::text
+ON CONFLICT (activity_id) DO NOTHING
+`
+
+type RecordShareDispatchUnsupportedParams struct {
+	ShareID       pgtype.UUID
+	ActivityID    pgtype.UUID
+	PeerID        pgtype.UUID
+	TargetUserUrl *string
+}
+
+// #1583 (migration 00115): the dispatcher did not queue an aa:Share because
+// the exact peer it was addressed to had not negotiated share-lifecycle-1.
+// Written in the transaction that acknowledges the activity's dispatch work,
+// so the record and the acknowledgement commit or roll back together.
+// Recorded only when the activity is the granted activity of the share it
+// names, with that same peer and (null-safe) recipient: never for another
+// grant's activity, a replaced grant, an aa:Unshare, or a peer or recipient
+// the share does not name. A retry or a concurrent dispatcher is a no-op on
+// the primary key. Zero rows is not an error.
+func (q *Queries) RecordShareDispatchUnsupported(ctx context.Context, arg RecordShareDispatchUnsupportedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordShareDispatchUnsupported,
+		arg.ShareID,
+		arg.ActivityID,
+		arg.PeerID,
+		arg.TargetUserUrl,
+	)
 	if err != nil {
 		return 0, err
 	}

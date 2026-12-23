@@ -30,7 +30,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 )
 
 // blockChecker is the social-graph slice we need — kept local so
@@ -77,6 +77,10 @@ type Writer struct {
 	prefs    prefsResolver
 	jobs     jobsEnqueuer
 	registry *cache.Registry
+	// txPrefs resolves channels inside a caller's transaction, for the
+	// writers that insert there (received_conversation.go); nil means
+	// the system default, in_app.
+	txPrefs txPrefsResolver
 
 	unread *cache.Cache[int64]
 }
@@ -111,6 +115,18 @@ func NewWriter(pool *pgxpool.Pool, logger *slog.Logger, blocks blockChecker, pre
 // pattern posts.Handler uses for follows.
 func (w *Writer) SetBlockChecker(b blockChecker)   { w.blocks = b }
 func (w *Writer) SetPrefsResolver(p prefsResolver) { w.prefs = p }
+
+// SetTxPrefsResolver wires the in-transaction channel resolver (in
+// production userprefs.ChannelsInTx) used by the writers that insert in a
+// caller's transaction.
+func (w *Writer) SetTxPrefsResolver(p txPrefsResolver) { w.txPrefs = p }
+
+// InvalidateUnread drops recipient's cached unread count (and tells
+// federated peers), as Notify does after it writes. A writer that inserts
+// in a caller's transaction calls it once that transaction committed.
+func (w *Writer) InvalidateUnread(ctx context.Context, recipient int64) {
+	w.invalidateUnread(ctx, recipient)
+}
 
 // Notify is the single write entry point. Returns nil on either a
 // successful insert OR a skip (any of the three gates above) — the

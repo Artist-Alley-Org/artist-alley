@@ -231,6 +231,49 @@ func (q *Queries) AdvanceSweepRun(ctx context.Context, arg AdvanceSweepRunParams
 	return err
 }
 
+const assetRowExists = `-- name: AssetRowExists :one
+SELECT EXISTS (SELECT 1 FROM assets WHERE id = $1::uuid)
+`
+
+// #1598: whether an asset row exists at all. A soft-deleted asset still
+// has a row, and its preservation history stays readable to operators.
+func (q *Queries) AssetRowExists(ctx context.Context, assetID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, assetRowExists, assetID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const beginVariantWrite = `-- name: BeginVariantWrite :one
+UPDATE storage_variants SET
+    content_sha256     = NULL,
+    content_size_bytes = NULL,
+    digest_source      = NULL,
+    fixity_status      = 'unverifiable',
+    fixity_checked_at  = NULL,
+    generation         = generation + 1
+WHERE object_hash = $1 AND variant_key = $2
+RETURNING generation
+`
+
+type BeginVariantWriteParams struct {
+	ObjectHash string
+	VariantKey string
+}
+
+// #1597, under LockVariantWrite, COMMITTED before the backend Put: the
+// existing row (if any) stops claiming any digest and moves to a new
+// generation. If the writer dies before its record step, the row says
+// unverifiable, never the digest of bytes that may already be replaced.
+// No row: pgx.ErrNoRows, and the record step inserts generation 1.
+// updated_at is left to the record step: it means "re-rendered" (#760).
+func (q *Queries) BeginVariantWrite(ctx context.Context, arg BeginVariantWriteParams) (int64, error) {
+	row := q.db.QueryRow(ctx, beginVariantWrite, arg.ObjectHash, arg.VariantKey)
+	var generation int64
+	err := row.Scan(&generation)
+	return generation, err
+}
+
 const clearGCEligible = `-- name: ClearGCEligible :exec
 
 UPDATE storage_objects
@@ -239,7 +282,9 @@ WHERE hash = $1
 `
 
 // a fresh upload cancels any pending GC
-// Called when a new pin reactivates a previously GC-eligible object.
+// Called when a new pin reactivates a previously GC-eligible object. A
+// pin's first statement (addPinTx): the UPDATE also takes the object
+// row's lock before the pin row is inserted.
 func (q *Queries) ClearGCEligible(ctx context.Context, hash string) error {
 	_, err := q.db.Exec(ctx, clearGCEligible, hash)
 	return err
@@ -256,6 +301,46 @@ func (q *Queries) CountActivePins(ctx context.Context, objectHash string) (int64
 	var value int64
 	err := row.Scan(&value)
 	return value, err
+}
+
+const countAssetFormatIdentifications = `-- name: CountAssetFormatIdentifications :one
+SELECT count(*) FROM storage_format_identifications fi
+WHERE fi.object_hash IN (SELECT v.original_hash FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                          WHERE v.asset_id = $1::uuid AND a.origin_server_id IS NULL)
+`
+
+// #1594: how many results ListAssetFormatIdentifications's scope holds.
+func (q *Queries) CountAssetFormatIdentifications(ctx context.Context, assetID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countAssetFormatIdentifications, assetID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countAssetPreservationEvents = `-- name: CountAssetPreservationEvents :one
+SELECT count(*) FROM asset_preservation_events WHERE asset_id = $1::uuid AND event_type = 'fixity-check'
+`
+
+// #1598: how many events an asset's history holds (cursor-independent).
+// Fixity-check events only, as ListAssetPreservationEvents (#1594).
+func (q *Queries) CountAssetPreservationEvents(ctx context.Context, assetID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countAssetPreservationEvents, assetID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countAssetPreservationEventsWithFormatIdentification = `-- name: CountAssetPreservationEventsWithFormatIdentification :one
+SELECT count(*) FROM asset_preservation_events
+WHERE asset_id = $1::uuid AND event_type IN ('fixity-check', 'format-identification')
+`
+
+// #1594: CountAssetPreservationEvents over both recorded event types.
+func (q *Queries) CountAssetPreservationEventsWithFormatIdentification(ctx context.Context, assetID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countAssetPreservationEventsWithFormatIdentification, assetID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
 const countSweepFindings = `-- name: CountSweepFindings :one
@@ -312,6 +397,35 @@ func (q *Queries) CreateSweepRun(ctx context.Context, arg CreateSweepRunParams) 
 	return i, err
 }
 
+const deleteImportIntent = `-- name: DeleteImportIntent :execrows
+DELETE FROM storage_import_intents WHERE lease_id = $1
+`
+
+// #72: removed in the transaction that records object, variant and pin.
+// Zero rows means the reconciler already treated the import as
+// abandoned, and the caller must not record the object.
+func (q *Queries) DeleteImportIntent(ctx context.Context, leaseID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteImportIntent, leaseID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteImportIntentsForHash = `-- name: DeleteImportIntentsForHash :execrows
+DELETE FROM storage_import_intents WHERE object_hash = $1
+`
+
+// #72: every intent of a hash. Only called by the reconciler while it
+// holds the exclusive import lock, when no import of the hash is alive.
+func (q *Queries) DeleteImportIntentsForHash(ctx context.Context, objectHash string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteImportIntentsForHash, objectHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const findObject = `-- name: FindObject :one
 SELECT hash, size_bytes, content_type, backend, backend_bucket, gc_eligible_at
 FROM storage_objects
@@ -360,6 +474,59 @@ func (q *Queries) FinishSweepRun(ctx context.Context, arg FinishSweepRunParams) 
 	return err
 }
 
+const getAssetLocality = `-- name: GetAssetLocality :one
+SELECT (origin_server_id IS NULL)::boolean AS is_local FROM assets WHERE id = $1::uuid
+`
+
+// #1594: whether an asset row exists and is this instance's own (no
+// origin server). pgx.ErrNoRows: no row has the id.
+func (q *Queries) GetAssetLocality(ctx context.Context, assetID pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, getAssetLocality, assetID)
+	var is_local bool
+	err := row.Scan(&is_local)
+	return is_local, err
+}
+
+const getFormatIdentificationResult = `-- name: GetFormatIdentificationResult :one
+SELECT id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+       fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+       candidate_puids, observed_at
+FROM storage_format_identifications
+WHERE object_hash = $1::text AND fingerprint = $2::text
+`
+
+type GetFormatIdentificationResultParams struct {
+	ObjectHash  string
+	Fingerprint string
+}
+
+// #1594: the one terminal result for (object, fingerprint), if any.
+func (q *Queries) GetFormatIdentificationResult(ctx context.Context, arg GetFormatIdentificationResultParams) (StorageFormatIdentification, error) {
+	row := q.db.QueryRow(ctx, getFormatIdentificationResult, arg.ObjectHash, arg.Fingerprint)
+	var i StorageFormatIdentification
+	err := row.Scan(
+		&i.ID,
+		&i.ObjectHash,
+		&i.ObservedSha256,
+		&i.ObservedSizeBytes,
+		&i.ObservedGeneration,
+		&i.Tool,
+		&i.ToolVersion,
+		&i.Fingerprint,
+		&i.SignatureSha256,
+		&i.Outcome,
+		&i.Reason,
+		&i.Puid,
+		&i.FormatName,
+		&i.FormatVersion,
+		&i.Mime,
+		&i.Basis,
+		&i.CandidatePuids,
+		&i.ObservedAt,
+	)
+	return i, err
+}
+
 const getVariant = `-- name: GetVariant :one
 SELECT object_hash, variant_key, size_bytes, content_type, metadata, created_at, updated_at
 FROM storage_variants
@@ -371,9 +538,19 @@ type GetVariantParams struct {
 	VariantKey string
 }
 
-func (q *Queries) GetVariant(ctx context.Context, arg GetVariantParams) (StorageVariant, error) {
+type GetVariantRow struct {
+	ObjectHash  string
+	VariantKey  string
+	SizeBytes   int64
+	ContentType string
+	Metadata    []byte
+	CreatedAt   pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) GetVariant(ctx context.Context, arg GetVariantParams) (GetVariantRow, error) {
 	row := q.db.QueryRow(ctx, getVariant, arg.ObjectHash, arg.VariantKey)
-	var i StorageVariant
+	var i GetVariantRow
 	err := row.Scan(
 		&i.ObjectHash,
 		&i.VariantKey,
@@ -384,6 +561,254 @@ func (q *Queries) GetVariant(ctx context.Context, arg GetVariantParams) (Storage
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getVariantFixity = `-- name: GetVariantFixity :one
+SELECT object_hash, variant_key, size_bytes, content_type,
+       content_sha256, content_size_bytes, digest_source, fixity_status,
+       generation, fixity_checked_at
+FROM storage_variants
+WHERE object_hash = $1 AND variant_key = $2
+`
+
+type GetVariantFixityParams struct {
+	ObjectHash string
+	VariantKey string
+}
+
+type GetVariantFixityRow struct {
+	ObjectHash       string
+	VariantKey       string
+	SizeBytes        int64
+	ContentType      string
+	ContentSha256    *string
+	ContentSizeBytes *int64
+	DigestSource     *string
+	FixityStatus     string
+	Generation       int64
+	FixityCheckedAt  pgtype.Timestamptz
+}
+
+// #1597: what a variant's row says about its bytes.
+func (q *Queries) GetVariantFixity(ctx context.Context, arg GetVariantFixityParams) (GetVariantFixityRow, error) {
+	row := q.db.QueryRow(ctx, getVariantFixity, arg.ObjectHash, arg.VariantKey)
+	var i GetVariantFixityRow
+	err := row.Scan(
+		&i.ObjectHash,
+		&i.VariantKey,
+		&i.SizeBytes,
+		&i.ContentType,
+		&i.ContentSha256,
+		&i.ContentSizeBytes,
+		&i.DigestSource,
+		&i.FixityStatus,
+		&i.Generation,
+		&i.FixityCheckedAt,
+	)
+	return i, err
+}
+
+const insertFixityEvent = `-- name: InsertFixityEvent :execrows
+INSERT INTO asset_preservation_events (
+    asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
+    object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
+    recorded_sha256, fixity_status, sweep_run_id, sweep_run_ref, agent_name, agent_version
+)
+SELECT a.id, 'local', 'fixity-check', $1::timestamptz, $2::text, $3::text, $4::text,
+       $5::text, $6::text, $7::bigint, $8::text, $9::bigint,
+       $10::text, $11::text, $12::uuid, $12::uuid, $13::text, $14::text
+FROM assets a
+WHERE a.id = $15::uuid
+FOR KEY SHARE OF a
+ON CONFLICT (sweep_run_id, asset_id, object_hash, variant_key, observed_generation, outcome_reason) WHERE sweep_run_id IS NOT NULL
+DO NOTHING
+`
+
+type InsertFixityEventParams struct {
+	OccurredAt         pgtype.Timestamptz
+	Outcome            string
+	OutcomeReason      string
+	Algorithm          *string
+	ObjectHash         string
+	VariantKey         string
+	ObservedGeneration int64
+	ObservedSha256     *string
+	ObservedSizeBytes  *int64
+	RecordedSha256     *string
+	FixityStatus       string
+	SweepRunID         pgtype.UUID
+	AgentName          string
+	AgentVersion       *string
+	AssetID            pgtype.UUID
+}
+
+// #1598: one local fixity-check event for one asset. Idempotent on
+// (run, asset, object, variant, generation, reason): a retried batch
+// inserts nothing; a new run, a new generation or a different result is
+// a new event. The run is written as both its immutable snapshot
+// (sweep_run_id) and its live reference (sweep_run_ref).
+//
+// The asset is read FOR KEY SHARE in the same statement: an asset
+// deleted since the reference lookup (committed, or committing while
+// this waits on its row) yields no row and no event, instead of a
+// foreign-key error that would fail the whole sweep. A surviving asset
+// is held until the transaction ends, so its event is always valid.
+func (q *Queries) InsertFixityEvent(ctx context.Context, arg InsertFixityEventParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertFixityEvent,
+		arg.OccurredAt,
+		arg.Outcome,
+		arg.OutcomeReason,
+		arg.Algorithm,
+		arg.ObjectHash,
+		arg.VariantKey,
+		arg.ObservedGeneration,
+		arg.ObservedSha256,
+		arg.ObservedSizeBytes,
+		arg.RecordedSha256,
+		arg.FixityStatus,
+		arg.SweepRunID,
+		arg.AgentName,
+		arg.AgentVersion,
+		arg.AssetID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const insertFormatIdentification = `-- name: InsertFormatIdentification :one
+INSERT INTO storage_format_identifications (
+    object_hash, observed_sha256, observed_size_bytes, observed_generation,
+    tool, tool_version, fingerprint, signature_sha256, outcome, reason,
+    puid, format_name, format_version, mime, basis, candidate_puids, observed_at
+) VALUES (
+    $1::text, $2::text, $3::bigint, $4::bigint,
+    $5::text, $6::text, $7::text, $8::text,
+    $9::text, $10::text,
+    $11::text, $12::text, $13::text, $14::text, $15::text,
+    $16::text[], $17::timestamptz
+)
+ON CONFLICT (object_hash, fingerprint) DO NOTHING
+RETURNING id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+          fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+          candidate_puids, observed_at
+`
+
+type InsertFormatIdentificationParams struct {
+	ObjectHash         string
+	ObservedSha256     *string
+	ObservedSizeBytes  *int64
+	ObservedGeneration int64
+	Tool               string
+	ToolVersion        string
+	Fingerprint        string
+	SignatureSha256    string
+	Outcome            string
+	Reason             string
+	Puid               *string
+	FormatName         *string
+	FormatVersion      *string
+	Mime               *string
+	Basis              *string
+	CandidatePuids     []string
+	ObservedAt         pgtype.Timestamptz
+}
+
+// #1594: one terminal identification result, written at most once per
+// (object, fingerprint) whatever its outcome: a retry, a duplicate or a
+// competing attempt returns no row and the first stays. observed_* are
+// the complete input's digest and size, both NULL without a complete
+// read.
+func (q *Queries) InsertFormatIdentification(ctx context.Context, arg InsertFormatIdentificationParams) (StorageFormatIdentification, error) {
+	row := q.db.QueryRow(ctx, insertFormatIdentification,
+		arg.ObjectHash,
+		arg.ObservedSha256,
+		arg.ObservedSizeBytes,
+		arg.ObservedGeneration,
+		arg.Tool,
+		arg.ToolVersion,
+		arg.Fingerprint,
+		arg.SignatureSha256,
+		arg.Outcome,
+		arg.Reason,
+		arg.Puid,
+		arg.FormatName,
+		arg.FormatVersion,
+		arg.Mime,
+		arg.Basis,
+		arg.CandidatePuids,
+		arg.ObservedAt,
+	)
+	var i StorageFormatIdentification
+	err := row.Scan(
+		&i.ID,
+		&i.ObjectHash,
+		&i.ObservedSha256,
+		&i.ObservedSizeBytes,
+		&i.ObservedGeneration,
+		&i.Tool,
+		&i.ToolVersion,
+		&i.Fingerprint,
+		&i.SignatureSha256,
+		&i.Outcome,
+		&i.Reason,
+		&i.Puid,
+		&i.FormatName,
+		&i.FormatVersion,
+		&i.Mime,
+		&i.Basis,
+		&i.CandidatePuids,
+		&i.ObservedAt,
+	)
+	return i, err
+}
+
+const insertFormatIdentificationEvent = `-- name: InsertFormatIdentificationEvent :execrows
+INSERT INTO asset_preservation_events (
+    asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
+    object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
+    fixity_status, agent_name, agent_version, format_identification_id, puid
+)
+SELECT $1::uuid, 'local', 'format-identification', fi.observed_at, 'success', 'unique_byte_match', 'sha256',
+       fi.object_hash, 'original', fi.observed_generation, fi.observed_sha256, fi.observed_size_bytes,
+       'verified', fi.tool, fi.tool_version, fi.id, fi.puid
+FROM storage_format_identifications fi
+WHERE fi.id = $2::uuid AND fi.outcome = 'identified'
+ON CONFLICT (asset_id, format_identification_id) WHERE event_type = 'format-identification'
+DO NOTHING
+`
+
+type InsertFormatIdentificationEventParams struct {
+	AssetID          pgtype.UUID
+	IdentificationID pgtype.UUID
+}
+
+// #1594: the format-identification event of one identified result for
+// one local asset, its fields copied from the identification row. At
+// most one per (asset, identification); a repeat inserts nothing. The
+// database checks the binding (migration 00106).
+func (q *Queries) InsertFormatIdentificationEvent(ctx context.Context, arg InsertFormatIdentificationEventParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertFormatIdentificationEvent, arg.AssetID, arg.IdentificationID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const insertImportIntent = `-- name: InsertImportIntent :exec
+INSERT INTO storage_import_intents (lease_id, object_hash) VALUES ($1, $2)
+`
+
+type InsertImportIntentParams struct {
+	LeaseID    pgtype.UUID
+	ObjectHash string
+}
+
+// #72: written before the backend Put of verified bytes.
+func (q *Queries) InsertImportIntent(ctx context.Context, arg InsertImportIntentParams) error {
+	_, err := q.db.Exec(ctx, insertImportIntent, arg.LeaseID, arg.ObjectHash)
+	return err
 }
 
 const insertObject = `-- name: InsertObject :exec
@@ -417,6 +842,37 @@ func (q *Queries) InsertObject(ctx context.Context, arg InsertObjectParams) erro
 		arg.OriginServerID,
 	)
 	return err
+}
+
+const insertUploadReceipt = `-- name: InsertUploadReceipt :one
+INSERT INTO upload_receipts (user_ref, file_hash, original_basename, original_basename_source, expires_at)
+VALUES ($1, $2, $3, $4,
+        now() + $5::INTERVAL)
+RETURNING id
+`
+
+type InsertUploadReceiptParams struct {
+	UserRef                int64
+	FileHash               string
+	OriginalBasename       *string
+	OriginalBasenameSource string
+	Ttl                    pgtype.Interval
+}
+
+// #1595: one receipt per successful upload, bound to the uploading user,
+// the exact hash and the base name the request carried (NULL with source
+// 'unknown' when it carried none). POST /assets consumes it.
+func (q *Queries) InsertUploadReceipt(ctx context.Context, arg InsertUploadReceiptParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, insertUploadReceipt,
+		arg.UserRef,
+		arg.FileHash,
+		arg.OriginalBasename,
+		arg.OriginalBasenameSource,
+		arg.Ttl,
+	)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const insertVariantIfMissing = `-- name: InsertVariantIfMissing :execrows
@@ -459,6 +915,37 @@ func (q *Queries) InsertVariantIfMissing(ctx context.Context, arg InsertVariantI
 	return result.RowsAffected(), nil
 }
 
+const isFormatIdentificationCandidate = `-- name: IsFormatIdentificationCandidate :one
+SELECT EXISTS (
+    SELECT 1
+    FROM storage_variants sv
+    JOIN storage_objects so ON so.hash = sv.object_hash
+    WHERE sv.variant_key = 'original'
+      AND sv.object_hash = $1::text
+      AND sv.fixity_status = 'verified'
+      AND sv.content_sha256 = sv.object_hash
+      AND sv.content_size_bytes = so.size_bytes
+      AND EXISTS (SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                   WHERE v.original_hash = sv.object_hash AND a.origin_server_id IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM storage_format_identifications fi
+                       WHERE fi.object_hash = sv.object_hash AND fi.fingerprint = $2::text)
+)::boolean AS eligible
+`
+
+type IsFormatIdentificationCandidateParams struct {
+	ObjectHash  string
+	Fingerprint string
+}
+
+// #1594: ListFormatIdentificationCandidates's predicate for one object, read
+// again at request time.
+func (q *Queries) IsFormatIdentificationCandidate(ctx context.Context, arg IsFormatIdentificationCandidateParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isFormatIdentificationCandidate, arg.ObjectHash, arg.Fingerprint)
+	var eligible bool
+	err := row.Scan(&eligible)
+	return eligible, err
+}
+
 const latestSweepRun = `-- name: LatestSweepRun :one
 SELECT id, kind, status, cursor, objects_scanned, findings_count,
        started_at, finished_at, error, triggered_by_user_ref
@@ -484,6 +971,633 @@ func (q *Queries) LatestSweepRun(ctx context.Context, kind string) (StorageSweep
 		&i.TriggeredByUserRef,
 	)
 	return i, err
+}
+
+const listAssetFormatIdentifications = `-- name: ListAssetFormatIdentifications :many
+SELECT fi.id, fi.object_hash, fi.observed_sha256, fi.observed_size_bytes, fi.observed_generation,
+       fi.tool, fi.tool_version, fi.fingerprint, fi.signature_sha256, fi.outcome, fi.reason,
+       fi.puid, fi.format_name, fi.format_version, fi.mime, fi.observed_at
+FROM storage_format_identifications fi
+WHERE fi.object_hash IN (SELECT v.original_hash FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+                          WHERE v.asset_id = $1::uuid AND a.origin_server_id IS NULL)
+  AND ($2::timestamptz IS NULL
+       OR (fi.observed_at, fi.id) < ($2::timestamptz, $3::uuid))
+ORDER BY fi.observed_at DESC, fi.id DESC
+LIMIT $4::int
+`
+
+type ListAssetFormatIdentificationsParams struct {
+	AssetID   pgtype.UUID
+	BeforeAt  pgtype.Timestamptz
+	BeforeID  pgtype.UUID
+	PageLimit int32
+}
+
+type ListAssetFormatIdentificationsRow struct {
+	ID                 pgtype.UUID
+	ObjectHash         string
+	ObservedSha256     *string
+	ObservedSizeBytes  *int64
+	ObservedGeneration int64
+	Tool               string
+	ToolVersion        string
+	Fingerprint        string
+	SignatureSha256    string
+	Outcome            string
+	Reason             string
+	Puid               *string
+	FormatName         *string
+	FormatVersion      *string
+	Mime               *string
+	ObservedAt         pgtype.Timestamptz
+}
+
+// #1594 (operator view): one page of the format identification results
+// of a LOCAL asset's originals: the objects its versions have as their
+// original, every fingerprint, newest first. Keyset on (observed_at, id),
+// both descending. A remote asset's scope is empty. The result row is
+// this instance's observation of its stored bytes; the declared media
+// type lives on the version (ListAssetVersionsOfOriginals).
+func (q *Queries) ListAssetFormatIdentifications(ctx context.Context, arg ListAssetFormatIdentificationsParams) ([]ListAssetFormatIdentificationsRow, error) {
+	rows, err := q.db.Query(ctx, listAssetFormatIdentifications,
+		arg.AssetID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetFormatIdentificationsRow
+	for rows.Next() {
+		var i ListAssetFormatIdentificationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ObjectHash,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.ObservedGeneration,
+			&i.Tool,
+			&i.ToolVersion,
+			&i.Fingerprint,
+			&i.SignatureSha256,
+			&i.Outcome,
+			&i.Reason,
+			&i.Puid,
+			&i.FormatName,
+			&i.FormatVersion,
+			&i.Mime,
+			&i.ObservedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetPreservationEvents = `-- name: ListAssetPreservationEvents :many
+SELECT id, asset_id, source, event_type, occurred_at, outcome, outcome_reason, algorithm,
+       object_hash, variant_key, observed_generation, observed_sha256, observed_size_bytes,
+       recorded_sha256, fixity_status, sweep_run_id, sweep_run_ref, agent_name, agent_version,
+       format_identification_id, puid
+FROM asset_preservation_events
+WHERE asset_id = $1::uuid
+  AND event_type = 'fixity-check'
+  AND ($2::timestamptz IS NULL
+       OR (occurred_at, id) < ($2::timestamptz, $3::uuid))
+ORDER BY occurred_at DESC, id DESC
+LIMIT $4::int
+`
+
+type ListAssetPreservationEventsParams struct {
+	AssetID   pgtype.UUID
+	BeforeAt  pgtype.Timestamptz
+	BeforeID  pgtype.UUID
+	PageLimit int32
+}
+
+// #1598: one page of an asset's preservation history, newest first.
+// Keyset on (occurred_at, id), both descending: rows with equal
+// timestamps still have one fixed order, and a page never shifts or
+// repeats when newer events are written while an operator pages back.
+// before_at/before_id are the last row of the previous page; NULL
+// fetches the newest page. Fixity-check events only: the operator API
+// is fixity-only until the format-identification view ships (#1594).
+// Every column is selected, so the row stays the table's model type;
+// format_identification_id and puid are NULL on a fixity-check row.
+func (q *Queries) ListAssetPreservationEvents(ctx context.Context, arg ListAssetPreservationEventsParams) ([]AssetPreservationEvent, error) {
+	rows, err := q.db.Query(ctx, listAssetPreservationEvents,
+		arg.AssetID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AssetPreservationEvent
+	for rows.Next() {
+		var i AssetPreservationEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.AssetID,
+			&i.Source,
+			&i.EventType,
+			&i.OccurredAt,
+			&i.Outcome,
+			&i.OutcomeReason,
+			&i.Algorithm,
+			&i.ObjectHash,
+			&i.VariantKey,
+			&i.ObservedGeneration,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.RecordedSha256,
+			&i.FixityStatus,
+			&i.SweepRunID,
+			&i.SweepRunRef,
+			&i.AgentName,
+			&i.AgentVersion,
+			&i.FormatIdentificationID,
+			&i.Puid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetPreservationEventsWithFormatIdentification = `-- name: ListAssetPreservationEventsWithFormatIdentification :many
+SELECT e.id, e.asset_id, e.source, e.event_type, e.occurred_at, e.outcome, e.outcome_reason, e.algorithm,
+       e.object_hash, e.variant_key, e.observed_generation, e.observed_sha256, e.observed_size_bytes,
+       e.recorded_sha256, e.fixity_status, e.sweep_run_id, e.sweep_run_ref, e.agent_name, e.agent_version,
+       e.format_identification_id, e.puid,
+       fi.format_name AS fi_format_name, fi.format_version AS fi_format_version, fi.mime AS fi_mime
+FROM asset_preservation_events e
+LEFT JOIN storage_format_identifications fi ON fi.id = e.format_identification_id
+WHERE e.asset_id = $1::uuid
+  AND e.event_type IN ('fixity-check', 'format-identification')
+  AND ($2::timestamptz IS NULL
+       OR (e.occurred_at, e.id) < ($2::timestamptz, $3::uuid))
+ORDER BY e.occurred_at DESC, e.id DESC
+LIMIT $4::int
+`
+
+type ListAssetPreservationEventsWithFormatIdentificationParams struct {
+	AssetID   pgtype.UUID
+	BeforeAt  pgtype.Timestamptz
+	BeforeID  pgtype.UUID
+	PageLimit int32
+}
+
+type ListAssetPreservationEventsWithFormatIdentificationRow struct {
+	ID                     pgtype.UUID
+	AssetID                pgtype.UUID
+	Source                 string
+	EventType              string
+	OccurredAt             pgtype.Timestamptz
+	Outcome                string
+	OutcomeReason          string
+	Algorithm              *string
+	ObjectHash             string
+	VariantKey             string
+	ObservedGeneration     int64
+	ObservedSha256         *string
+	ObservedSizeBytes      *int64
+	RecordedSha256         *string
+	FixityStatus           string
+	SweepRunID             pgtype.UUID
+	SweepRunRef            pgtype.UUID
+	AgentName              string
+	AgentVersion           *string
+	FormatIdentificationID pgtype.UUID
+	Puid                   *string
+	FiFormatName           *string
+	FiFormatVersion        *string
+	FiMime                 *string
+}
+
+// #1594 (operator view, opt-in): ListAssetPreservationEvents over both
+// recorded event types, fixity checks and format identifications, in the
+// same keyset order. A format-identification event is only ever written
+// for an identified result on one of the asset's local originals (the
+// database binds it, migration 00106); its identification's format
+// fields come from the result row. fi_* are NULL on a fixity-check row.
+func (q *Queries) ListAssetPreservationEventsWithFormatIdentification(ctx context.Context, arg ListAssetPreservationEventsWithFormatIdentificationParams) ([]ListAssetPreservationEventsWithFormatIdentificationRow, error) {
+	rows, err := q.db.Query(ctx, listAssetPreservationEventsWithFormatIdentification,
+		arg.AssetID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetPreservationEventsWithFormatIdentificationRow
+	for rows.Next() {
+		var i ListAssetPreservationEventsWithFormatIdentificationRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AssetID,
+			&i.Source,
+			&i.EventType,
+			&i.OccurredAt,
+			&i.Outcome,
+			&i.OutcomeReason,
+			&i.Algorithm,
+			&i.ObjectHash,
+			&i.VariantKey,
+			&i.ObservedGeneration,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.RecordedSha256,
+			&i.FixityStatus,
+			&i.SweepRunID,
+			&i.SweepRunRef,
+			&i.AgentName,
+			&i.AgentVersion,
+			&i.FormatIdentificationID,
+			&i.Puid,
+			&i.FiFormatName,
+			&i.FiFormatVersion,
+			&i.FiMime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetVersionsOfOriginals = `-- name: ListAssetVersionsOfOriginals :many
+SELECT x.id, x.number, x.origin, x.original_hash, x.original_media_type, x.created_at, x.version_count
+FROM (
+    SELECT v.id, v.number, v.origin, v.original_hash, v.original_media_type, v.created_at,
+           count(*) OVER (PARTITION BY v.original_hash) AS version_count,
+           row_number() OVER (PARTITION BY v.original_hash ORDER BY v.number DESC) AS rn
+    FROM asset_versions v
+    WHERE v.asset_id = $1::uuid AND v.original_hash = ANY ($2::text[])
+) x
+WHERE x.rn <= $3::bigint
+ORDER BY x.original_hash, x.number DESC
+`
+
+type ListAssetVersionsOfOriginalsParams struct {
+	AssetID        pgtype.UUID
+	ObjectHashes   []string
+	MaxPerOriginal int64
+}
+
+type ListAssetVersionsOfOriginalsRow struct {
+	ID                pgtype.UUID
+	Number            int64
+	Origin            string
+	OriginalHash      string
+	OriginalMediaType string
+	CreatedAt         pgtype.Timestamptz
+	VersionCount      int64
+}
+
+// #1594: the asset's versions that have one of these objects as their
+// original, at most max_per_original per object (newest first), each with
+// how many versions share that original: the provenance of a result and
+// the media type each version declared for its original.
+func (q *Queries) ListAssetVersionsOfOriginals(ctx context.Context, arg ListAssetVersionsOfOriginalsParams) ([]ListAssetVersionsOfOriginalsRow, error) {
+	rows, err := q.db.Query(ctx, listAssetVersionsOfOriginals, arg.AssetID, arg.ObjectHashes, arg.MaxPerOriginal)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListAssetVersionsOfOriginalsRow
+	for rows.Next() {
+		var i ListAssetVersionsOfOriginalsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Number,
+			&i.Origin,
+			&i.OriginalHash,
+			&i.OriginalMediaType,
+			&i.CreatedAt,
+			&i.VersionCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetsReferencingObject = `-- name: ListAssetsReferencingObject :many
+SELECT id FROM assets WHERE file_hash = $1::TEXT
+UNION
+SELECT asset_id FROM asset_alternates WHERE object_hash = $1::TEXT
+UNION
+SELECT asset_id FROM asset_companions WHERE object_hash = $1::TEXT
+ORDER BY 1
+`
+
+// #1598: every asset whose preservation history an observation of this
+// stored object belongs to: its primary file, an alternate, or a
+// companion. DISTINCT, so an asset that references the bytes twice gets
+// one event, and two assets sharing deduplicated bytes get one each. A
+// storage pin alone is not proof that an asset owns the bytes.
+func (q *Queries) ListAssetsReferencingObject(ctx context.Context, objectHash string) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listAssetsReferencingObject, objectHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFormatIdentificationCandidates = `-- name: ListFormatIdentificationCandidates :many
+SELECT sv.object_hash
+FROM storage_variants sv
+JOIN storage_objects so ON so.hash = sv.object_hash
+WHERE sv.variant_key = 'original'
+  AND sv.object_hash > $1::text
+  AND sv.fixity_status = 'verified'
+  AND sv.content_sha256 = sv.object_hash
+  AND sv.content_size_bytes = so.size_bytes
+  AND EXISTS (SELECT 1 FROM asset_versions v JOIN assets a ON a.id = v.asset_id
+               WHERE v.original_hash = sv.object_hash AND a.origin_server_id IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM storage_format_identifications fi
+                   WHERE fi.object_hash = sv.object_hash AND fi.fingerprint = $2::text)
+ORDER BY sv.object_hash
+LIMIT $3
+`
+
+type ListFormatIdentificationCandidatesParams struct {
+	AfterHash   string
+	Fingerprint string
+	MaxRows     int32
+}
+
+// #1594 (aa reidentify-formats): a page of the objects eligible for a
+// format identification under fingerprint, after a cursor, in primary key
+// order: an original row that is verified with its own address as digest
+// and the object's size as verified size, that a LOCAL asset has as a
+// version's original, and that has no result (every result is terminal)
+// under this fingerprint. One row per object however many versions share
+// it. Results under other fingerprints do not matter. Keep the predicate
+// equal to IsFormatIdentificationCandidate's (test-pinned).
+func (q *Queries) ListFormatIdentificationCandidates(ctx context.Context, arg ListFormatIdentificationCandidatesParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listFormatIdentificationCandidates, arg.AfterHash, arg.Fingerprint, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var object_hash string
+		if err := rows.Scan(&object_hash); err != nil {
+			return nil, err
+		}
+		items = append(items, object_hash)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFormatIdentificationEvents = `-- name: ListFormatIdentificationEvents :many
+SELECT id, asset_id, occurred_at, object_hash, observed_generation, observed_size_bytes,
+       agent_name, agent_version, format_identification_id, puid
+FROM asset_preservation_events
+WHERE asset_id = $1::uuid AND event_type = 'format-identification'
+ORDER BY occurred_at, id
+`
+
+type ListFormatIdentificationEventsRow struct {
+	ID                     pgtype.UUID
+	AssetID                pgtype.UUID
+	OccurredAt             pgtype.Timestamptz
+	ObjectHash             string
+	ObservedGeneration     int64
+	ObservedSizeBytes      *int64
+	AgentName              string
+	AgentVersion           *string
+	FormatIdentificationID pgtype.UUID
+	Puid                   *string
+}
+
+// #1594: an asset's format-identification events, oldest first.
+func (q *Queries) ListFormatIdentificationEvents(ctx context.Context, assetID pgtype.UUID) ([]ListFormatIdentificationEventsRow, error) {
+	rows, err := q.db.Query(ctx, listFormatIdentificationEvents, assetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFormatIdentificationEventsRow
+	for rows.Next() {
+		var i ListFormatIdentificationEventsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AssetID,
+			&i.OccurredAt,
+			&i.ObjectHash,
+			&i.ObservedGeneration,
+			&i.ObservedSizeBytes,
+			&i.AgentName,
+			&i.AgentVersion,
+			&i.FormatIdentificationID,
+			&i.Puid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFormatIdentifications = `-- name: ListFormatIdentifications :many
+SELECT id, object_hash, observed_sha256, observed_size_bytes, observed_generation, tool, tool_version,
+       fingerprint, signature_sha256, outcome, reason, puid, format_name, format_version, mime, basis,
+       candidate_puids, observed_at
+FROM storage_format_identifications
+WHERE object_hash = $1::text
+ORDER BY observed_at, id
+`
+
+// #1594: an object's identification history, oldest first.
+func (q *Queries) ListFormatIdentifications(ctx context.Context, objectHash string) ([]StorageFormatIdentification, error) {
+	rows, err := q.db.Query(ctx, listFormatIdentifications, objectHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StorageFormatIdentification
+	for rows.Next() {
+		var i StorageFormatIdentification
+		if err := rows.Scan(
+			&i.ID,
+			&i.ObjectHash,
+			&i.ObservedSha256,
+			&i.ObservedSizeBytes,
+			&i.ObservedGeneration,
+			&i.Tool,
+			&i.ToolVersion,
+			&i.Fingerprint,
+			&i.SignatureSha256,
+			&i.Outcome,
+			&i.Reason,
+			&i.Puid,
+			&i.FormatName,
+			&i.FormatVersion,
+			&i.Mime,
+			&i.Basis,
+			&i.CandidatePuids,
+			&i.ObservedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLocalAssetsWithOriginal = `-- name: ListLocalAssetsWithOriginal :many
+SELECT a.id FROM assets a
+WHERE a.origin_server_id IS NULL
+  AND (a.file_hash = $1::text
+       OR EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = a.id AND v.original_hash = $1::text))
+ORDER BY a.id
+FOR KEY SHARE OF a
+`
+
+// #1594: the local assets (origin_server_id IS NULL) that have the object
+// as their file or as a version's original, each once, held FOR KEY
+// SHARE. Alternates and companions are not an asset's original.
+func (q *Queries) ListLocalAssetsWithOriginal(ctx context.Context, objectHash string) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listLocalAssetsWithOriginal, objectHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []pgtype.UUID
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStaleImportIntentHashes = `-- name: ListStaleImportIntentHashes :many
+SELECT DISTINCT object_hash
+FROM storage_import_intents
+WHERE created_at < now() - $1::INTERVAL
+ORDER BY object_hash
+LIMIT $2
+`
+
+type ListStaleImportIntentHashesParams struct {
+	StaleAfter pgtype.Interval
+	MaxRows    int32
+}
+
+// #72: hashes with at least one intent older than the cutoff.
+func (q *Queries) ListStaleImportIntentHashes(ctx context.Context, arg ListStaleImportIntentHashesParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listStaleImportIntentHashes, arg.StaleAfter, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var object_hash string
+		if err := rows.Scan(&object_hash); err != nil {
+			return nil, err
+		}
+		items = append(items, object_hash)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStalePinsOfType = `-- name: ListStalePinsOfType :many
+SELECT object_hash, pin_subject_id
+FROM storage_pins
+WHERE pin_subject_type = $1
+  AND created_at < now() - $2::INTERVAL
+ORDER BY created_at
+LIMIT $3
+`
+
+type ListStalePinsOfTypeParams struct {
+	PinSubjectType string
+	StaleAfter     pgtype.Interval
+	MaxRows        int32
+}
+
+type ListStalePinsOfTypeRow struct {
+	ObjectHash   string
+	PinSubjectID string
+}
+
+// #72: pins of one subject type older than the cutoff. Used to release
+// federation_ingest pins that ingest (#1574) never converted into an
+// asset pin.
+func (q *Queries) ListStalePinsOfType(ctx context.Context, arg ListStalePinsOfTypeParams) ([]ListStalePinsOfTypeRow, error) {
+	rows, err := q.db.Query(ctx, listStalePinsOfType, arg.PinSubjectType, arg.StaleAfter, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStalePinsOfTypeRow
+	for rows.Next() {
+		var i ListStalePinsOfTypeRow
+		if err := rows.Scan(&i.ObjectHash, &i.PinSubjectID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listSweepFindings = `-- name: ListSweepFindings :many
@@ -625,6 +1739,160 @@ func (q *Queries) ListVariantsForVerify(ctx context.Context, arg ListVariantsFor
 	return items, nil
 }
 
+const listVariantsWithoutDigest = `-- name: ListVariantsWithoutDigest :many
+SELECT object_hash, variant_key
+FROM storage_variants
+WHERE content_sha256 IS NULL
+  AND fixity_status = ANY (ARRAY['unverifiable', 'missing'])
+  AND (object_hash, variant_key) > ($1::TEXT, $2::TEXT)
+ORDER BY object_hash, variant_key
+LIMIT $3
+`
+
+type ListVariantsWithoutDigestParams struct {
+	AfterHash    string
+	AfterVariant string
+	MaxRows      int32
+}
+
+type ListVariantsWithoutDigestRow struct {
+	ObjectHash string
+	VariantKey string
+}
+
+// #1597: paged walk of rows with no trustworthy digest, for the explicit
+// backfill: unverifiable rows, and rows marked missing that never had a
+// digest (so a backfill revisits them once their bytes are back). A row
+// with a recorded digest, whatever its status, is left to the sweep.
+// Ordered by the primary key so it can resume after a cursor.
+func (q *Queries) ListVariantsWithoutDigest(ctx context.Context, arg ListVariantsWithoutDigestParams) ([]ListVariantsWithoutDigestRow, error) {
+	rows, err := q.db.Query(ctx, listVariantsWithoutDigest, arg.AfterHash, arg.AfterVariant, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListVariantsWithoutDigestRow
+	for rows.Next() {
+		var i ListVariantsWithoutDigestRow
+		if err := rows.Scan(&i.ObjectHash, &i.VariantKey); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockImportHashExclusiveSession = `-- name: LockImportHashExclusiveSession :exec
+SELECT pg_advisory_lock(hashtextextended('storage-import:' || $1::TEXT, 0))
+`
+
+// #1596: the same per-hash import lock, EXCLUSIVE and SESSION-level, for
+// an import that must never write over an original another importer has
+// recorded (ImportRequest.KeepExistingOriginal). Held like the shared
+// one, so the reconciler still reads it as "import alive"; while it is
+// held no other import of the hash can be between its existence check
+// and its commit.
+func (q *Queries) LockImportHashExclusiveSession(ctx context.Context, objectHash string) error {
+	_, err := q.db.Exec(ctx, lockImportHashExclusiveSession, objectHash)
+	return err
+}
+
+const lockImportHashSharedSession = `-- name: LockImportHashSharedSession :exec
+SELECT pg_advisory_lock_shared(hashtextextended('storage-import:' || $1::TEXT, 0))
+`
+
+// #72: the per-hash import lock, SHARED and SESSION-level, held by an
+// importer on one connection from before its intent is recorded until
+// its commit has finished (Put included). A crashed importer's session
+// ends and the lock goes with it, so "lock held" means "import alive".
+func (q *Queries) LockImportHashSharedSession(ctx context.Context, objectHash string) error {
+	_, err := q.db.Exec(ctx, lockImportHashSharedSession, objectHash)
+	return err
+}
+
+const lockObjectForPinChange = `-- name: LockObjectForPinChange :exec
+SELECT 1 FROM storage_objects WHERE hash = $1 FOR UPDATE
+`
+
+// #1596: a pin removal locks the object row BEFORE it changes a pin row,
+// the order every pin writer uses (AddPin, casfetch, migration 00084).
+// A concurrent pinner already holding the lock has committed by the time
+// this returns, so the GC mark that follows, a separate statement with a
+// fresh snapshot, sees that pin.
+func (q *Queries) LockObjectForPinChange(ctx context.Context, hash string) error {
+	_, err := q.db.Exec(ctx, lockObjectForPinChange, hash)
+	return err
+}
+
+const lockVariantRead = `-- name: LockVariantRead :exec
+SELECT pg_advisory_lock_shared(hashtextextended('storage-variant:' || $1::TEXT || '/' || $2::TEXT, 0))
+`
+
+type LockVariantReadParams struct {
+	ObjectHash string
+	VariantKey string
+}
+
+func (q *Queries) LockVariantRead(ctx context.Context, arg LockVariantReadParams) error {
+	_, err := q.db.Exec(ctx, lockVariantRead, arg.ObjectHash, arg.VariantKey)
+	return err
+}
+
+const lockVariantWrite = `-- name: LockVariantWrite :exec
+SELECT pg_advisory_lock(hashtextextended('storage-variant:' || $1::TEXT || '/' || $2::TEXT, 0))
+`
+
+type LockVariantWriteParams struct {
+	ObjectHash string
+	VariantKey string
+}
+
+// #1597: the per-(hash, variant) WRITE lock, exclusive and session-level,
+// held on one connection from before a write's begin step until its
+// record step (backend Put included). Writers of one variant are
+// serialized, so a row can only ever record the digest of the bytes
+// that were Put last. A crashed writer's session ends and the lock with
+// it. Readers that need the row and the bytes to agree (the integrity
+// sweep) take it SHARED.
+func (q *Queries) LockVariantWrite(ctx context.Context, arg LockVariantWriteParams) error {
+	_, err := q.db.Exec(ctx, lockVariantWrite, arg.ObjectHash, arg.VariantKey)
+	return err
+}
+
+const lockVerifiedOriginalForIdentification = `-- name: LockVerifiedOriginalForIdentification :one
+SELECT sv.generation, sv.content_sha256, sv.content_size_bytes, so.size_bytes AS object_size_bytes
+FROM storage_variants sv
+JOIN storage_objects so ON so.hash = sv.object_hash
+WHERE sv.object_hash = $1::text AND sv.variant_key = 'original'
+  AND sv.fixity_status = 'verified' AND sv.content_sha256 = $1::text
+FOR SHARE OF sv, so
+`
+
+type LockVerifiedOriginalForIdentificationRow struct {
+	Generation       int64
+	ContentSha256    *string
+	ContentSizeBytes *int64
+	ObjectSizeBytes  int64
+}
+
+// #1594: the stored original an identification is recorded against, held
+// FOR SHARE until the transaction ends: its verified digest, size and
+// generation, and the object's size. No row: not a verified original.
+func (q *Queries) LockVerifiedOriginalForIdentification(ctx context.Context, objectHash string) (LockVerifiedOriginalForIdentificationRow, error) {
+	row := q.db.QueryRow(ctx, lockVerifiedOriginalForIdentification, objectHash)
+	var i LockVerifiedOriginalForIdentificationRow
+	err := row.Scan(
+		&i.Generation,
+		&i.ContentSha256,
+		&i.ContentSizeBytes,
+		&i.ObjectSizeBytes,
+	)
+	return i, err
+}
+
 const markGCEligibleIfOrphaned = `-- name: MarkGCEligibleIfOrphaned :exec
 UPDATE storage_objects
 SET gc_eligible_at = NOW() + ($2::INTERVAL)
@@ -647,9 +1915,115 @@ func (q *Queries) MarkGCEligibleIfOrphaned(ctx context.Context, arg MarkGCEligib
 	return err
 }
 
+const markVariantFixity = `-- name: MarkVariantFixity :execrows
+UPDATE storage_variants SET
+    fixity_status     = $1,
+    fixity_checked_at = now()
+WHERE object_hash = $2 AND variant_key = $3
+  AND generation = $4
+`
+
+type MarkVariantFixityParams struct {
+	FixityStatus string
+	ObjectHash   string
+	VariantKey   string
+	Generation   int64
+}
+
+// #1597: a sweep's verdict on generation `generation` of a variant. A
+// compare-and-set, so a verdict about older bytes never lands on a row a
+// newer write has since replaced.
+func (q *Queries) MarkVariantFixity(ctx context.Context, arg MarkVariantFixityParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markVariantFixity,
+		arg.FixityStatus,
+		arg.ObjectHash,
+		arg.VariantKey,
+		arg.Generation,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const objectRowExists = `-- name: ObjectRowExists :one
+SELECT EXISTS (SELECT 1 FROM storage_objects WHERE hash = $1)::BOOLEAN AS value
+`
+
+func (q *Queries) ObjectRowExists(ctx context.Context, hash string) (bool, error) {
+	row := q.db.QueryRow(ctx, objectRowExists, hash)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
+}
+
+const recordOriginalVariant = `-- name: RecordOriginalVariant :exec
+INSERT INTO storage_variants (
+    object_hash, variant_key, size_bytes, content_type, metadata,
+    content_sha256, content_size_bytes, digest_source, fixity_status, generation, fixity_checked_at
+) VALUES (
+    $1, 'original', $2, $3, '{}',
+    $1, $2, 'write', 'verified', 1, now()
+)
+ON CONFLICT (object_hash, variant_key) DO UPDATE SET
+    size_bytes         = EXCLUDED.size_bytes,
+    content_type       = EXCLUDED.content_type,
+    content_sha256     = EXCLUDED.content_sha256,
+    content_size_bytes = EXCLUDED.content_size_bytes,
+    digest_source      = 'write',
+    fixity_status      = 'verified',
+    fixity_checked_at  = now(),
+    generation         = storage_variants.generation + 1,
+    updated_at         = now()
+`
+
+type RecordOriginalVariantParams struct {
+	ObjectHash  string
+	SizeBytes   int64
+	ContentType string
+}
+
+// #1597: the ORIGINAL's row after its bytes were written. An original is
+// addressed by its own SHA-256, so its digest is object_hash, which the
+// caller computed from the very bytes it Put (UploadOriginal hashes the
+// stream; ImportVerified re-hashes the staged file). Two writers of one
+// hash can only write identical bytes, so no write lock is needed.
+func (q *Queries) RecordOriginalVariant(ctx context.Context, arg RecordOriginalVariantParams) error {
+	_, err := q.db.Exec(ctx, recordOriginalVariant, arg.ObjectHash, arg.SizeBytes, arg.ContentType)
+	return err
+}
+
+const recordOriginalVariantIfAbsent = `-- name: RecordOriginalVariantIfAbsent :exec
+INSERT INTO storage_variants (
+    object_hash, variant_key, size_bytes, content_type, metadata,
+    content_sha256, content_size_bytes, digest_source, fixity_status, generation, fixity_checked_at
+) VALUES (
+    $1, 'original', $2, $3, '{}',
+    $1, $2, 'write', 'verified', 1, now()
+)
+ON CONFLICT (object_hash, variant_key) DO NOTHING
+`
+
+type RecordOriginalVariantIfAbsentParams struct {
+	ObjectHash  string
+	SizeBytes   int64
+	ContentType string
+}
+
+// #1596: RecordOriginalVariant for an import that must never rewrite an
+// existing original's row (a promoted access copy, ImportRequest.
+// KeepExistingOriginal). If the hash already has an original row (an
+// upload of the same bytes recorded it first), it keeps its content type,
+// digest, status and generation.
+func (q *Queries) RecordOriginalVariantIfAbsent(ctx context.Context, arg RecordOriginalVariantIfAbsentParams) error {
+	_, err := q.db.Exec(ctx, recordOriginalVariantIfAbsent, arg.ObjectHash, arg.SizeBytes, arg.ContentType)
+	return err
+}
+
 const recordSweepFinding = `-- name: RecordSweepFinding :exec
 INSERT INTO storage_sweep_findings (id, run_id, finding, object_hash, variant_key, detail)
 VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (run_id, object_hash, variant_key, finding) DO NOTHING
 `
 
 type RecordSweepFindingParams struct {
@@ -661,6 +2035,8 @@ type RecordSweepFindingParams struct {
 	Detail     string
 }
 
+// One finding per (run, object, variant, finding) (#1598, migration
+// 00083): a batch retried after an interruption records nothing twice.
 func (q *Queries) RecordSweepFinding(ctx context.Context, arg RecordSweepFindingParams) error {
 	_, err := q.db.Exec(ctx, recordSweepFinding,
 		arg.ID,
@@ -671,6 +2047,98 @@ func (q *Queries) RecordSweepFinding(ctx context.Context, arg RecordSweepFinding
 		arg.Detail,
 	)
 	return err
+}
+
+const recordVariantRecheck = `-- name: RecordVariantRecheck :execrows
+UPDATE storage_variants SET
+    content_sha256     = $1,
+    content_size_bytes = $2,
+    digest_source      = 'recheck',
+    fixity_status      = 'verified',
+    fixity_checked_at  = now()
+WHERE object_hash = $3 AND variant_key = $4
+  AND generation = $5 AND fixity_status = 'unverifiable'
+  AND size_bytes = $2
+`
+
+type RecordVariantRecheckParams struct {
+	ContentSha256    *string
+	ContentSizeBytes *int64
+	ObjectHash       string
+	VariantKey       string
+	Generation       int64
+}
+
+// #1597: an explicit recheck of an UNVERIFIABLE row (legacy, healed, or
+// interrupted) records the digest of the bytes it read back from the
+// backend, marked digest_source 'recheck' so it is never mistaken for a
+// write-time digest. Only an unverifiable row of the same generation is
+// touched; a recorded digest is never overwritten by a recheck.
+func (q *Queries) RecordVariantRecheck(ctx context.Context, arg RecordVariantRecheckParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordVariantRecheck,
+		arg.ContentSha256,
+		arg.ContentSizeBytes,
+		arg.ObjectHash,
+		arg.VariantKey,
+		arg.Generation,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recordVariantWrite = `-- name: RecordVariantWrite :execrows
+INSERT INTO storage_variants (
+    object_hash, variant_key, size_bytes, content_type, metadata,
+    content_sha256, content_size_bytes, digest_source, fixity_status, generation, fixity_checked_at
+) VALUES (
+    $1, $2, $3, $4, $5,
+    $6, $3, 'write', 'verified', 1, now()
+)
+ON CONFLICT (object_hash, variant_key) DO UPDATE SET
+    size_bytes         = EXCLUDED.size_bytes,
+    content_type       = EXCLUDED.content_type,
+    metadata           = EXCLUDED.metadata,
+    content_sha256     = EXCLUDED.content_sha256,
+    content_size_bytes = EXCLUDED.content_size_bytes,
+    digest_source      = 'write',
+    fixity_status      = 'verified',
+    fixity_checked_at  = now(),
+    updated_at         = now()
+WHERE storage_variants.generation = $7
+`
+
+type RecordVariantWriteParams struct {
+	ObjectHash    string
+	VariantKey    string
+	SizeBytes     int64
+	ContentType   string
+	Metadata      []byte
+	ContentSha256 *string
+	Generation    int64
+}
+
+// #1597, under LockVariantWrite, after the backend Put: the digest and
+// size the server computed from the bytes it streamed, for the generation
+// its begin step returned (0 when there was no row). The update is a
+// compare-and-set on that generation; 0 rows means the row moved, and
+// the caller reports it rather than recording over a newer write.
+// Only storage.Service calls this (guard test).
+func (q *Queries) RecordVariantWrite(ctx context.Context, arg RecordVariantWriteParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordVariantWrite,
+		arg.ObjectHash,
+		arg.VariantKey,
+		arg.SizeBytes,
+		arg.ContentType,
+		arg.Metadata,
+		arg.ContentSha256,
+		arg.Generation,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const removePin = `-- name: RemovePin :exec
@@ -691,41 +2159,129 @@ func (q *Queries) RemovePin(ctx context.Context, arg RemovePinParams) error {
 	return err
 }
 
-const upsertVariant = `-- name: UpsertVariant :exec
+const requestFormatIdentification = `-- name: RequestFormatIdentification :exec
+SELECT public.storage_format_identify_enqueue($1::text)
+`
+
+// #1594: ask for a 'storage.format_identify' job through migration
+// 00107's storage_format_identify_enqueue, so its coalescing, claim
+// coordination, attempt budget and local-only claim apply.
+func (q *Queries) RequestFormatIdentification(ctx context.Context, objectHash string) error {
+	_, err := q.db.Exec(ctx, requestFormatIdentification, objectHash)
+	return err
+}
+
+const sweepExpiredUploadReceipts = `-- name: SweepExpiredUploadReceipts :execrows
+DELETE FROM upload_receipts
+WHERE id IN (
+    SELECT r.id FROM upload_receipts r
+    WHERE r.expires_at <= now()
+    ORDER BY r.expires_at
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+)
+`
+
+// #1595: delete at most max_rows expired receipts. Run on every upload,
+// so expired rows are removed faster than uploads can add them and the
+// table stays bounded without a background job. SKIP LOCKED keeps two
+// concurrent uploads from waiting on each other's sweep.
+func (q *Queries) SweepExpiredUploadReceipts(ctx context.Context, maxRows int32) (int64, error) {
+	result, err := q.db.Exec(ctx, sweepExpiredUploadReceipts, maxRows)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const touchOriginalVariant = `-- name: TouchOriginalVariant :exec
 INSERT INTO storage_variants (object_hash, variant_key, size_bytes, content_type, metadata)
-VALUES ($1, $2, $3, $4, $5)
+VALUES ($1, 'original', $2, $3, '{}')
 ON CONFLICT (object_hash, variant_key) DO UPDATE SET
-    size_bytes   = EXCLUDED.size_bytes,
     content_type = EXCLUDED.content_type,
-    metadata     = EXCLUDED.metadata,
     updated_at   = now()
 `
 
-type UpsertVariantParams struct {
+type TouchOriginalVariantParams struct {
 	ObjectHash  string
-	VariantKey  string
 	SizeBytes   int64
 	ContentType string
-	Metadata    []byte
 }
 
-// One INSERT-or-update for the variant metadata. Variant bytes already
-// live in the backend by the time this runs.
-//
-// updated_at moves on EVERY write, including a re-render of bytes that
-// were already there (#760). created_at deliberately does not: the pair
-// is what lets an operator tell "rendered once, long ago" from
-// "re-rendered just now", which a force-rebuild is otherwise unable to
-// demonstrate — the bytes change on disk and the database says nothing.
-func (q *Queries) UpsertVariant(ctx context.Context, arg UpsertVariantParams) error {
-	_, err := q.db.Exec(ctx, upsertVariant,
-		arg.ObjectHash,
-		arg.VariantKey,
-		arg.SizeBytes,
-		arg.ContentType,
-		arg.Metadata,
-	)
+// #1597: a re-upload that wrote NO bytes (the hash was already stored).
+// It may carry a richer content type, so that is kept, but it proves
+// nothing about the stored bytes: an existing row keeps its digest and
+// status, and a missing row is created unverifiable (column defaults).
+func (q *Queries) TouchOriginalVariant(ctx context.Context, arg TouchOriginalVariantParams) error {
+	_, err := q.db.Exec(ctx, touchOriginalVariant, arg.ObjectHash, arg.SizeBytes, arg.ContentType)
 	return err
+}
+
+const tryLockImportHashExclusive = `-- name: TryLockImportHashExclusive :one
+SELECT pg_try_advisory_xact_lock(hashtextextended('storage-import:' || $1::TEXT, 0))::BOOLEAN AS value
+`
+
+// #72: the reconciler's side, EXCLUSIVE, transaction-level, never
+// waiting: false while any import of the hash is alive.
+func (q *Queries) TryLockImportHashExclusive(ctx context.Context, objectHash string) (bool, error) {
+	row := q.db.QueryRow(ctx, tryLockImportHashExclusive, objectHash)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
+}
+
+const unlockImportHashExclusiveSession = `-- name: UnlockImportHashExclusiveSession :one
+SELECT pg_advisory_unlock(hashtextextended('storage-import:' || $1::TEXT, 0))::BOOLEAN AS value
+`
+
+func (q *Queries) UnlockImportHashExclusiveSession(ctx context.Context, objectHash string) (bool, error) {
+	row := q.db.QueryRow(ctx, unlockImportHashExclusiveSession, objectHash)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
+}
+
+const unlockImportHashSharedSession = `-- name: UnlockImportHashSharedSession :one
+SELECT pg_advisory_unlock_shared(hashtextextended('storage-import:' || $1::TEXT, 0))::BOOLEAN AS value
+`
+
+func (q *Queries) UnlockImportHashSharedSession(ctx context.Context, objectHash string) (bool, error) {
+	row := q.db.QueryRow(ctx, unlockImportHashSharedSession, objectHash)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
+}
+
+const unlockVariantRead = `-- name: UnlockVariantRead :one
+SELECT pg_advisory_unlock_shared(hashtextextended('storage-variant:' || $1::TEXT || '/' || $2::TEXT, 0))::BOOLEAN AS value
+`
+
+type UnlockVariantReadParams struct {
+	ObjectHash string
+	VariantKey string
+}
+
+func (q *Queries) UnlockVariantRead(ctx context.Context, arg UnlockVariantReadParams) (bool, error) {
+	row := q.db.QueryRow(ctx, unlockVariantRead, arg.ObjectHash, arg.VariantKey)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
+}
+
+const unlockVariantWrite = `-- name: UnlockVariantWrite :one
+SELECT pg_advisory_unlock(hashtextextended('storage-variant:' || $1::TEXT || '/' || $2::TEXT, 0))::BOOLEAN AS value
+`
+
+type UnlockVariantWriteParams struct {
+	ObjectHash string
+	VariantKey string
+}
+
+func (q *Queries) UnlockVariantWrite(ctx context.Context, arg UnlockVariantWriteParams) (bool, error) {
+	row := q.db.QueryRow(ctx, unlockVariantWrite, arg.ObjectHash, arg.VariantKey)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
 }
 
 const variantExists = `-- name: VariantExists :one

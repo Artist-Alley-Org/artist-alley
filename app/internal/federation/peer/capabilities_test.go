@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 func TestCapabilitySet_Has_True(t *testing.T) {
@@ -238,5 +240,170 @@ func TestCapabilitySet_UnmarshalUnknownCapability_Preserves(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "future-pq-kem") {
 		t.Errorf("re-marshalled output dropped unknown cap: %s", raw)
+	}
+}
+
+// archivalNegotiation is the advertised-set check shared by the two
+// archive profiles of #1574: c is in KnownCapabilities exactly once, has
+// a dispatch purpose, lands exactly once in the intersection two
+// instances of this build store, and is absent from it when either side
+// does not advertise it (an older build).
+func archivalNegotiation(t *testing.T, c PeerCapability) {
+	t.Helper()
+	once := func(set CapabilitySet) bool {
+		n := 0
+		for _, x := range set {
+			if x == c {
+				n++
+			}
+		}
+		return n == 1
+	}
+	if !once(KnownCapabilities) {
+		t.Fatalf("%s is not in KnownCapabilities exactly once: %v", c, KnownCapabilities)
+	}
+	if purposeOf(c) == "" {
+		t.Errorf("%s has no dispatch purpose", c)
+	}
+	if got := Intersect(KnownCapabilities, KnownCapabilities); !once(got) {
+		t.Errorf("two instances of this build store %v, want %s exactly once", got, c)
+	}
+	var older CapabilitySet
+	for _, x := range KnownCapabilities {
+		if x != c {
+			older = append(older, x)
+		}
+	}
+	if Intersect(KnownCapabilities, older).Has(c) || Intersect(older, KnownCapabilities).Has(c) {
+		t.Errorf("%s was negotiated with a peer that does not advertise it", c)
+	}
+}
+
+// #1574 (§16, §17.9, ADR 0109): archival-1 is advertised in the normal
+// capability set of this private review candidate, together with
+// original-transfer-1, and negotiated only with a peer that advertises it.
+func TestCapArchival1_Advertised(t *testing.T) {
+	if CapArchival1 != "archival-1" || string(CapArchival1) != federation.ProfileArchival1 {
+		t.Fatalf("token drifted: %q", CapArchival1)
+	}
+	archivalNegotiation(t, CapArchival1)
+}
+
+// #1574 (§7.5.7, §16): original-transfer-1 is advertised in the normal
+// capability set of this private review candidate, together with
+// archival-1, as the exact federation.ProfileOriginalTransfer1, and
+// negotiated only with a peer that advertises it.
+func TestCapOriginalTransfer1_Advertised(t *testing.T) {
+	if CapOriginalTransfer1 != "original-transfer-1" || string(CapOriginalTransfer1) != federation.ProfileOriginalTransfer1 {
+		t.Fatalf("token drifted: %q", CapOriginalTransfer1)
+	}
+	archivalNegotiation(t, CapOriginalTransfer1)
+}
+
+// TestCapDerivedTransfer1_NotAdvertised pins #1597's rule: the
+// derived-transfer-1 profile is reserved but not advertised until the
+// access-copy route, the share member and the receiver all exist, so a
+// handshake never offers it and a negotiated intersection never contains
+// it, even when the other side claims it.
+func TestCapDerivedTransfer1_NotAdvertised(t *testing.T) {
+	if CapDerivedTransfer1 != "derived-transfer-1" {
+		t.Fatalf("token drifted: %q", CapDerivedTransfer1)
+	}
+	if KnownCapabilities.Has(CapDerivedTransfer1) {
+		t.Fatal("derived-transfer-1 is in KnownCapabilities before the access-copy route, member and receiver exist (#1597)")
+	}
+	theirs := append(CapabilitySet{CapDerivedTransfer1}, KnownCapabilities...)
+	if Intersect(KnownCapabilities, theirs).Has(CapDerivedTransfer1) {
+		t.Fatal("derived-transfer-1 reached a negotiated intersection")
+	}
+	if purposeOf(CapDerivedTransfer1) != "" {
+		t.Error("derived-transfer-1 has a dispatch purpose; it must stay undispatched until implemented")
+	}
+}
+
+// TestConversation1_Advertised pins the private review candidate's exact
+// normal capability set: conversation-1 (#1608), the exact
+// federation.ProfileConversation1, once with a dispatch purpose, the two
+// archive profiles of #1574 after it, and asset-metadata-1 (#1577), the
+// exact federation.ProfileAssetMetadata1, once after them with a dispatch
+// purpose. derived-transfer-1 stays unadvertised.
+func TestConversation1_Advertised(t *testing.T) {
+	if CapConversation1 != "conversation-1" || string(CapConversation1) != federation.ProfileConversation1 {
+		t.Fatalf("token drifted: %q", CapConversation1)
+	}
+	if CapAssetMetadata1 != "asset-metadata-1" || string(CapAssetMetadata1) != federation.ProfileAssetMetadata1 {
+		t.Fatalf("token drifted: %q", CapAssetMetadata1)
+	}
+	want := CapabilitySet{CapE2EEncrypted, CapNaClBox, CapX25519, CapEd25519EnvelopeSig, CapHTTP2BatchedInbox, CapShareLifecycle1, CapConversation1,
+		CapArchival1, CapOriginalTransfer1, CapAssetMetadata1}
+	if !slices.Equal(KnownCapabilities, want) {
+		t.Fatalf("KnownCapabilities = %v, want %v", KnownCapabilities, want)
+	}
+	for _, c := range []PeerCapability{CapConversation1, CapAssetMetadata1} {
+		if purposeOf(c) == "" {
+			t.Errorf("%s has no dispatch purpose", c)
+		}
+	}
+	if KnownCapabilities.Has(CapDerivedTransfer1) || purposeOf(CapDerivedTransfer1) != "" {
+		t.Errorf("%s is advertised or dispatched; it stays out of the normal set", CapDerivedTransfer1)
+	}
+}
+
+// TestConversation1_InEffectOnlyWithBothProfiles is the bilateral
+// intersection the handshake stores on both sides (Intersect of our
+// KnownCapabilities with the other side's advertisement, handshake.go),
+// read through the production gate federation.ConversationInEffect. It
+// separates the three cases: neither or only one side advertises
+// conversation-1 (not negotiated), conversation-1 without
+// share-lifecycle-1 (negotiated, not in effect), and both (in effect).
+func TestConversation1_InEffectOnlyWithBothProfiles(t *testing.T) {
+	without := func(drop PeerCapability) CapabilitySet {
+		var out CapabilitySet
+		for _, c := range KnownCapabilities {
+			if c != drop {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	inEffect := func(s CapabilitySet) bool {
+		return federation.ConversationInEffect(func(tok string) bool { return s.Has(PeerCapability(tok)) })
+	}
+	cases := []struct {
+		name         string
+		ours, theirs CapabilitySet
+		negotiated   bool
+		effect       bool
+	}{
+		{"the other side advertises nothing", KnownCapabilities, CapabilitySet{}, false, false},
+		{"the other side lacks conversation-1 (an older build)", KnownCapabilities, without(CapConversation1), false, false},
+		{"only the other side advertises conversation-1", without(CapConversation1), KnownCapabilities, false, false},
+		{"conversation-1 without share-lifecycle-1", KnownCapabilities, without(CapShareLifecycle1), true, false},
+		{"conversation-1 alone", KnownCapabilities, CapabilitySet{CapConversation1}, true, false},
+		{"both profiles", KnownCapabilities, CapabilitySet{CapShareLifecycle1, CapConversation1}, true, true},
+		{"both profiles beside asset and unknown tokens", KnownCapabilities,
+			append(CapabilitySet{"future-pq-kem", CapArchival1, CapOriginalTransfer1, CapDerivedTransfer1}, KnownCapabilities...), true, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			for _, side := range []struct {
+				who    string
+				stored CapabilitySet
+			}{{"ours", Intersect(c.ours, c.theirs)}, {"theirs", Intersect(c.theirs, c.ours)}} {
+				if got := side.stored.Has(CapConversation1); got != c.negotiated {
+					t.Errorf("%s stored %v: conversation-1 negotiated %v, want %v", side.who, side.stored, got, c.negotiated)
+				}
+				if got := inEffect(side.stored); got != c.effect {
+					t.Errorf("%s stored %v: in effect %v, want %v", side.who, side.stored, got, c.effect)
+				}
+				// derived-transfer-1 is never advertised, so never stored;
+				// the archive profiles (#1574) are covered by
+				// TestCapArchival1_Advertised and
+				// TestCapOriginalTransfer1_Advertised.
+				if side.stored.Has(CapDerivedTransfer1) {
+					t.Errorf("%s stored %v: %s negotiated", side.who, side.stored, CapDerivedTransfer1)
+				}
+			}
+		})
 	}
 }

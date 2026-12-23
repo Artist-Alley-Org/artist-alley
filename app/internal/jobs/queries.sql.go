@@ -310,6 +310,7 @@ WITH picked AS (
     SELECT id
       FROM jobs
      WHERE status = 'pending'
+       AND type <> 'storage.format_identify'
        AND ($3::TEXT[] IS NULL
             OR cardinality($3::TEXT[]) = 0
             OR type = ANY($3::TEXT[]))
@@ -344,6 +345,9 @@ type ClaimJobBatchParams struct {
 
 // Like ClaimNextJob but returns up to `limit` rows for batched
 // external-worker pulls. Same FOR UPDATE SKIP LOCKED semantics.
+// storage.format_identify is never handed out here, whatever the scope
+// (#1594): it reads this instance's stored originals and is fulfilled
+// locally only.
 func (q *Queries) ClaimJobBatch(ctx context.Context, arg ClaimJobBatchParams) ([]Job, error) {
 	rows, err := q.db.Query(ctx, claimJobBatch,
 		arg.ClaimedBy,
@@ -771,19 +775,38 @@ func (q *Queries) PurgeOldDoneJobs(ctx context.Context, keepDays int32) (int64, 
 
 const requeueStuckJobs = `-- name: RequeueStuckJobs :execrows
 UPDATE jobs SET
-    status           = 'pending',
+    status           = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
+    finished_at      = CASE WHEN attempts >= max_attempts THEN NOW() ELSE finished_at END,
     claimed_by       = NULL,
     claimed_at       = NULL,
     lease_expires_at = NULL,
-    last_error       = COALESCE(last_error, '') || ' [lease expired]'
+    last_error       = COALESCE(last_error, '') ||
+        CASE WHEN attempts >= max_attempts
+             THEN ' [lease expired on the final attempt; no attempts left, failed by the lease watchdog]'
+             ELSE ' [lease expired]'
+        END
 WHERE status = 'running'
   AND lease_expires_at IS NOT NULL
   AND lease_expires_at < NOW()
 `
 
-// Watchdog. Returns any job whose lease has expired to the pending
-// pool so another worker can pick it up. The attempts counter has
-// already been incremented at claim time, so retries are capped.
+// Watchdog. Releases every running job whose lease has expired (its
+// worker died, restarted or stopped heartbeating). The attempts counter
+// was already incremented at claim time, so:
+//   - a job with attempts left goes back to the pending pool, where
+//     another worker can claim it;
+//   - a job whose lease expired on its final attempt is failed, with
+//     finished_at and a reason saying so (#1639). Returning it to
+//     pending would leave a row no claim can ever take (ClaimNextJob
+//     requires attempts < max_attempts) that still holds its in-flight
+//     idempotency key, so every later enqueue of the same key would be
+//     absorbed by it. As failed, it releases the key and the admin
+//     requeue (AdminRequeueJob) can retry it.
+//
+// Either way the claim and lease are cleared, so a late completion,
+// failure or heartbeat from the old worker (keyed on status = 'running'
+// and its claimed_by) matches nothing. Attempts and the idempotency key
+// are kept. Pending, unexpired and finished rows are not touched.
 func (q *Queries) RequeueStuckJobs(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, requeueStuckJobs)
 	if err != nil {

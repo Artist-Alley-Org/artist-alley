@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
 )
 
 func mustInit(t *testing.T) {

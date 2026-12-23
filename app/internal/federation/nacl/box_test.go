@@ -9,7 +9,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/nacl"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/nacl"
 )
 
 // helper: fresh X25519 keypair via the package's exported helper.

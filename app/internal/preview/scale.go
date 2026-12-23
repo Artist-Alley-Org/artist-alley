@@ -11,7 +11,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/sync/semaphore"
 
-	"github.com/mscrnt/artist-alley/app/internal/memlimit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memlimit"
 )
 
 // ---------------------------------------------------------------------------

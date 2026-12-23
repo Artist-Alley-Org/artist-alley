@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/asset/metadata/iptc"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/metadata/iptc"
 )
 
 // dataset builds one IPTC IIM dataset record.

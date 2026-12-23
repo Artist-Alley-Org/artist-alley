@@ -42,10 +42,10 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
-	mcpregistry "github.com/mscrnt/artist-alley/app/internal/ai/mcp_registry"
-	mcpserver "github.com/mscrnt/artist-alley/app/internal/ai/providers/mcp_server"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
+	mcpregistry "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_registry"
+	mcpserver "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/providers/mcp_server"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 // Errors surfaced by Invoke. The admin HTTP handler maps each to a

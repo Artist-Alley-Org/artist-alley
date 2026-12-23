@@ -20,6 +20,32 @@
   // The page reuses the existing peer cache via the peers
   // dropdown: a single GET /admin/federation/peers feeds both
   // the picker and the display-name lookup in the table.
+  //
+  // #1573: the grant form (POST /admin/federation/shares). Before a
+  // share is made it reads GET /admin/federation/shares/grant-context
+  // for the object: the asset's tier, its local copyright and credit
+  // fields (free text, context only), and whether the
+  // original-file permission can be set at all. The toggle starts off
+  // and stays disabled until that answer says it may be set; the
+  // server refuses a disallowed one regardless.
+  //
+  // #1583: for a system.admin caller each listed share carries
+  // `delivery`, what this instance observed about sending the grant to
+  // its own peer and recipient. It is shown as reported, never guessed:
+  // a share without it (a federation.read caller) says so. A new grant's
+  // 201 is the local record only; the list reload shows its delivery.
+  // `unsupported` is the recorded outcome of routing it to a peer without
+  // share support, not the peer's current state, which the readiness
+  // check below reports separately.
+  //
+  // #1583: "Check delivery readiness" asks the grant context, with the
+  // chosen peer and recipient, for `delivery_forecast`: a snapshot of
+  // whether the grant would be sent now. It is asked for only on that
+  // explicit click, never per keystroke. Any edit of the object, peer or
+  // recipient hides it, and an answer is applied only if it is the newest
+  // check AND still names the object, peer and recipient in the form, so
+  // a late answer for earlier inputs never shows, even if the same inputs
+  // come back. Granting never depends on it.
 
   import { onMount } from 'svelte';
   import { api } from '$api/client';
@@ -49,7 +75,53 @@
     revoked_activity_id?: string | null;
     created_at: string;
     updated_at: string;
+    allow_original: boolean;
+    delivery?: ShareDelivery | null;
   }
+
+  type DeliveryState =
+    | 'pending'
+    | 'queued'
+    | 'delivered'
+    | 'refused'
+    | 'failed'
+    | 'cancelled'
+    | 'unsupported'
+    | 'unknown';
+
+  interface ShareDelivery {
+    state: DeliveryState;
+    encrypted?: boolean;
+  }
+
+  type ForecastOutcome = 'encrypted' | 'plaintext' | 'not_sent' | 'unknown';
+  type ForecastReason =
+    | 'peer_unavailable'
+    | 'share_profile_not_negotiated'
+    | 'encryption_unavailable'
+    | 'peer_without_encryption'
+    | 'no_named_recipient'
+    | 'recipient_key_missing';
+
+  interface DeliveryForecast {
+    outcome: ForecastOutcome;
+    reason?: ForecastReason | null;
+  }
+
+  interface GrantContext {
+    object_kind: string;
+    object_id: string;
+    delivery_forecast?: DeliveryForecast | null;
+    title?: string | null;
+    sensitivity?: string | null;
+    original_allowed: boolean;
+    original_refusal?: string | null;
+    copyright_notice?: string | null;
+    credit?: string | null;
+  }
+
+  type GrantKind = 'asset' | 'collection' | 'post';
+  type GrantScope = 'view' | 'comment' | 'annotate' | 'remix';
 
   type FilterMode = 'by_peer' | 'by_grantor' | 'by_object';
 
@@ -64,6 +136,232 @@
   let loading = $state(false);
   let error = $state('');
   let revokeBusyId = $state('');
+
+  // Grant form state (#1573).
+  let grantKind = $state<GrantKind>('asset');
+  let grantObjectId = $state('');
+  let grantPeerId = $state('');
+  let grantScope = $state<GrantScope>('view');
+  let grantRecipient = $state('');
+  let grantExpires = $state('');
+  let grantAllowOriginal = $state(false);
+  let grantContext = $state<GrantContext | null>(null);
+  let grantLookupBusy = $state(false);
+  let grantBusy = $state(false);
+  let grantError = $state('');
+  let grantNotice = $state('');
+
+  // Delivery readiness (#1583). `forecastShown` is set once an answer for
+  // the current inputs arrived; `forecast` is null when that answer had
+  // none (not available to this account).
+  let forecast = $state<DeliveryForecast | null>(null);
+  let forecastShown = $state(false);
+  let forecastBusy = $state(false);
+  let forecastError = $state('');
+  let forecastGeneration = 0;
+
+  // Only an enabled, connected peer can receive a share (the server
+  // refuses any other), so the form offers no other.
+  let grantablePeers = $derived(peers.filter((p) => p.enabled && p.status === 'connected'));
+
+  // A context answers for exactly one (kind, id). Every lookup takes a
+  // new generation number, and any edit of kind or id bumps it too, so a
+  // response is applied only if it is the newest lookup AND still names
+  // the object the form names now. A stale success or error is dropped:
+  // an answer for one object can never enable the toggle for another.
+  let lookupGeneration = 0;
+
+  function sameObject(c: GrantContext | null, kind: string, id: string): boolean {
+    return c != null && c.object_kind === kind && c.object_id.toLowerCase() === id.trim().toLowerCase();
+  }
+
+  // The context the form may act on: the stored one, only while it still
+  // names the object in the form.
+  let currentContext = $derived(sameObject(grantContext, grantKind, grantObjectId) ? grantContext : null);
+
+  function resetGrantContext(): void {
+    lookupGeneration += 1;
+    grantContext = null;
+    grantAllowOriginal = false;
+    grantLookupBusy = false;
+    grantNotice = '';
+    grantError = '';
+    resetForecast();
+  }
+
+  // Any edit of the object, peer or recipient: hide the readiness and
+  // drop any answer still on its way.
+  function resetForecast(): void {
+    forecastGeneration += 1;
+    forecast = null;
+    forecastShown = false;
+    forecastBusy = false;
+    forecastError = '';
+  }
+
+  const FORECAST_OUTCOMES: readonly ForecastOutcome[] = ['encrypted', 'plaintext', 'not_sent', 'unknown'];
+  const FORECAST_REASONS: readonly ForecastReason[] = [
+    'peer_unavailable',
+    'share_profile_not_negotiated',
+    'encryption_unavailable',
+    'peer_without_encryption',
+    'no_named_recipient',
+    'recipient_key_missing',
+  ];
+
+  function forecastOutcomeText(f: DeliveryForecast): string {
+    const o = FORECAST_OUTCOMES.includes(f.outcome) ? f.outcome : 'unknown';
+    return t(`admin.federation.shares.forecast_${o}`);
+  }
+
+  function forecastReasonText(f: DeliveryForecast): string {
+    if (f.outcome !== 'not_sent' || !f.reason || !FORECAST_REASONS.includes(f.reason)) return '';
+    return t(`admin.federation.shares.forecast_reason_${f.reason}`);
+  }
+
+  async function checkForecast(): Promise<void> {
+    const kind = grantKind;
+    const id = grantObjectId.trim();
+    const peer = grantPeerId;
+    const recipient = grantRecipient.trim();
+    if (!id) {
+      forecastError = t('admin.federation.shares.need_object');
+      return;
+    }
+    if (!peer) {
+      forecastError = t('admin.federation.shares.forecast_needs_peer');
+      return;
+    }
+    resetForecast();
+    const generation = forecastGeneration;
+    forecastBusy = true;
+    const r = await api.GET('/admin/federation/shares/grant-context', {
+      params: {
+        query: {
+          object_kind: kind,
+          object_id: id,
+          peer_id: peer,
+          ...(recipient ? { target_user_url: recipient } : {}),
+        },
+      },
+    });
+    // Stale: a newer check started, or an input changed since this one.
+    if (
+      generation !== forecastGeneration ||
+      kind !== grantKind ||
+      id !== grantObjectId.trim() ||
+      peer !== grantPeerId ||
+      recipient !== grantRecipient.trim()
+    ) {
+      return;
+    }
+    forecastBusy = false;
+    if (r.error) {
+      forecastError = t('admin.federation.shares.forecast_error', {
+        error: (r.error as { error?: string }).error ?? String(r.response.status),
+      });
+      return;
+    }
+    const c = r.data as GrantContext;
+    if (!sameObject(c, kind, id)) return;
+    forecast = c.delivery_forecast ?? null;
+    forecastShown = true;
+  }
+
+  async function lookupGrantContext(): Promise<void> {
+    grantError = '';
+    grantNotice = '';
+    const kind = grantKind;
+    const id = grantObjectId.trim();
+    if (!id) {
+      grantError = t('admin.federation.shares.need_object');
+      return;
+    }
+    const generation = ++lookupGeneration;
+    grantContext = null;
+    grantAllowOriginal = false;
+    grantLookupBusy = true;
+    const r = await api.GET('/admin/federation/shares/grant-context', {
+      params: { query: { object_kind: kind, object_id: id } },
+    });
+    // Stale: a newer lookup started, or the operator edited the object.
+    if (generation !== lookupGeneration || kind !== grantKind || id !== grantObjectId.trim()) return;
+    grantLookupBusy = false;
+    if (r.error) {
+      grantError = t('admin.federation.shares.grant_lookup_error', {
+        error: (r.error as { error?: string }).error ?? String(r.response.status),
+      });
+      return;
+    }
+    const c = r.data as GrantContext;
+    // The answer must be about the object that was asked for.
+    if (!sameObject(c, kind, id)) return;
+    grantContext = c;
+  }
+
+  async function submitGrant(e: SubmitEvent): Promise<void> {
+    e.preventDefault();
+    grantError = '';
+    grantNotice = '';
+    const id = grantObjectId.trim();
+    if (!id) {
+      grantError = t('admin.federation.shares.need_object');
+      return;
+    }
+    if (!grantPeerId) {
+      grantError = t('admin.federation.shares.pick_peer');
+      return;
+    }
+    grantBusy = true;
+    const body = {
+      object_kind: grantKind,
+      object_id: id,
+      peer_id: grantPeerId,
+      scope: grantScope,
+      // True only when the box is ticked AND the current context, for
+      // exactly this kind and id, allowed it. Otherwise false; the server
+      // refuses a disallowed one regardless.
+      allow_original:
+        grantAllowOriginal &&
+        sameObject(grantContext, grantKind, id) &&
+        grantContext?.original_allowed === true,
+      allow_access_copies: false,
+      ...(grantRecipient.trim() ? { target_user_url: grantRecipient.trim() } : {}),
+      ...(grantExpires ? { expires_at: new Date(grantExpires).toISOString() } : {}),
+    };
+    const r = await api.POST('/admin/federation/shares', { body });
+    grantBusy = false;
+    if (r.error) {
+      if (r.response.status === 409) {
+        grantError = t('admin.federation.shares.grant_conflict');
+      } else {
+        grantError = t('admin.federation.shares.grant_error', {
+          error: (r.error as { error?: string }).error ?? String(r.response.status),
+        });
+      }
+      return;
+    }
+    grantNotice = t('admin.federation.shares.grant_success');
+    // Show the stored share, including the stored original choice.
+    mode = 'by_object';
+    objectKind = grantKind;
+    objectId = id;
+    await loadShares();
+  }
+
+  function tierLabel(tier: string | null | undefined): string {
+    if (!tier) return '';
+    const key = `admin.federation.shares.tier_${tier}`;
+    const lit = t(key);
+    return lit === key ? tier : lit;
+  }
+
+  function originalRefusalText(c: GrantContext): string {
+    if (c.original_refusal === 'sensitivity_refused') {
+      return t('admin.federation.shares.grant_original_refused_sensitivity', { tier: tierLabel(c.sensitivity) });
+    }
+    return t('admin.federation.shares.grant_original_refused_kind');
+  }
 
   // peerMap is a memoised id→display lookup so we don't
   // do an O(N*M) inner loop per render. Recomputed only when
@@ -148,6 +446,36 @@
     return lit === key ? k : lit;
   }
 
+  const DELIVERY_STATES: readonly DeliveryState[] = [
+    'pending',
+    'queued',
+    'delivered',
+    'refused',
+    'failed',
+    'cancelled',
+    'unsupported',
+    'unknown',
+  ];
+
+  // The reported state, or unknown for a value this build does not know.
+  function deliveryState(d: ShareDelivery): DeliveryState {
+    return DELIVERY_STATES.includes(d.state) ? d.state : 'unknown';
+  }
+
+  function deliveryLabel(d: ShareDelivery): string {
+    const st = deliveryState(d);
+    if (st === 'delivered') {
+      return d.encrypted
+        ? t('admin.federation.shares.delivery_delivered_encrypted')
+        : t('admin.federation.shares.delivery_delivered_plain');
+    }
+    return t(`admin.federation.shares.delivery_${st}`);
+  }
+
+  function deliveryHint(d: ShareDelivery): string {
+    return t(`admin.federation.shares.delivery_${deliveryState(d)}_hint`);
+  }
+
   function expiryLabel(s: Share): string {
     if (!s.expires_at) return t('admin.federation.shares.expiry_none');
     const d = new Date(s.expires_at);
@@ -167,6 +495,216 @@
 <div class="mb-4">
   <RestrictedShareBanner mode="page" />
 </div>
+
+<section class="mb-6 rounded border border-border bg-bg-soft p-4" aria-labelledby="share-grant-heading">
+  <h3 id="share-grant-heading" class="mb-1 text-sm font-semibold uppercase tracking-wide text-fg-muted">
+    {t('admin.federation.shares.grant_heading')}
+  </h3>
+  <p class="mb-3 text-sm text-fg-muted">{t('admin.federation.shares.grant_intro')}</p>
+
+  <form class="flex flex-col gap-3" onsubmit={submitGrant} data-testid="share-grant-form">
+    <div class="flex flex-wrap items-end gap-3">
+      <label class="flex flex-col text-sm">
+        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_kind_label')}</span>
+        <select
+          bind:value={grantKind}
+          onchange={resetGrantContext}
+          class="rounded border border-border-strong bg-bg px-3 py-2"
+          name="grant_kind"
+        >
+          <option value="asset">{t('admin.federation.shares.grant_kind_asset')}</option>
+          <option value="collection">{t('admin.federation.shares.grant_kind_collection')}</option>
+          <option value="post">{t('admin.federation.shares.grant_kind_post')}</option>
+        </select>
+      </label>
+      <label class="flex flex-col text-sm">
+        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_object_label')}</span>
+        <input
+          type="text"
+          bind:value={grantObjectId}
+          oninput={resetGrantContext}
+          class="w-96 max-w-full rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
+          placeholder="00000000-0000-0000-0000-000000000000"
+          name="grant_object_id"
+          autocomplete="off"
+        />
+      </label>
+      <button
+        type="button"
+        class="rounded border border-border-strong px-3 py-2 text-sm hover:bg-bg disabled:opacity-50"
+        disabled={grantLookupBusy}
+        onclick={lookupGrantContext}
+      >
+        {grantLookupBusy ? t('admin.federation.shares.grant_looking_up') : t('admin.federation.shares.grant_lookup')}
+      </button>
+    </div>
+
+    {#if currentContext?.sensitivity}
+      <RestrictedShareBanner mode="grant" sensitivity={currentContext.sensitivity} />
+    {/if}
+
+    {#if currentContext}
+      <div class="rounded border border-border bg-bg p-3 text-sm" data-testid="share-grant-context" aria-live="polite">
+        <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
+          {#if currentContext.title != null}
+            <dt class="text-fg-muted">{t('admin.federation.shares.grant_title_label')}</dt>
+            <dd>{currentContext.title}</dd>
+          {/if}
+          {#if currentContext.sensitivity}
+            <dt class="text-fg-muted">{t('admin.federation.shares.grant_tier_label')}</dt>
+            <dd>{tierLabel(currentContext.sensitivity)}</dd>
+          {/if}
+          {#if currentContext.object_kind === 'asset'}
+            {#if currentContext.copyright_notice || currentContext.credit}
+              {#if currentContext.copyright_notice}
+                <dt class="text-fg-muted">{t('admin.federation.shares.grant_copyright_label')}</dt>
+                <dd>{currentContext.copyright_notice}</dd>
+              {/if}
+              {#if currentContext.credit}
+                <dt class="text-fg-muted">{t('admin.federation.shares.grant_credit_label')}</dt>
+                <dd>{currentContext.credit}</dd>
+              {/if}
+            {:else}
+              <dt class="sr-only">{t('admin.federation.shares.grant_copyright_label')}</dt>
+              <dd class="col-span-2 text-fg-muted">{t('admin.federation.shares.grant_copyright_none')}</dd>
+            {/if}
+          {/if}
+        </dl>
+        {#if currentContext.object_kind === 'asset'}
+          <p class="mt-2 text-xs text-fg-muted">{t('admin.federation.shares.grant_copyright_note')}</p>
+        {/if}
+      </div>
+    {/if}
+
+    <div class="flex flex-wrap items-end gap-3">
+      <label class="flex flex-col text-sm">
+        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_label')}</span>
+        <select
+          bind:value={grantPeerId}
+          onchange={resetForecast}
+          class="rounded border border-border-strong bg-bg px-3 py-2"
+          name="grant_peer"
+        >
+          <option value="">{t('admin.federation.shares.grant_peer_pick')}</option>
+          {#each grantablePeers as p (p.id)}
+            <option value={p.id}>{p.display_name} ({p.instance_url})</option>
+          {/each}
+        </select>
+      </label>
+      <label class="flex flex-col text-sm">
+        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_scope_label')}</span>
+        <select bind:value={grantScope} class="rounded border border-border-strong bg-bg px-3 py-2" name="grant_scope">
+          <option value="view">{scopeLabel('view')}</option>
+          <option value="comment">{scopeLabel('comment')}</option>
+          <option value="annotate">{scopeLabel('annotate')}</option>
+          <option value="remix">{scopeLabel('remix')}</option>
+        </select>
+      </label>
+      <label class="flex flex-col text-sm">
+        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_expires_label')}</span>
+        <input
+          type="datetime-local"
+          bind:value={grantExpires}
+          class="rounded border border-border-strong bg-bg px-3 py-2"
+          name="grant_expires"
+        />
+      </label>
+    </div>
+    {#if grantablePeers.length === 0}
+      <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_none')}</p>
+    {/if}
+
+    <label class="flex flex-col text-sm">
+      <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_recipient_label')}</span>
+      <input
+        type="url"
+        bind:value={grantRecipient}
+        oninput={resetForecast}
+        class="w-full max-w-xl rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
+        placeholder="https://peer.example/users/name"
+        name="grant_recipient"
+        aria-describedby="share-grant-recipient-hint"
+        autocomplete="off"
+      />
+      <span id="share-grant-recipient-hint" class="mt-1 text-xs text-fg-muted">
+        {t('admin.federation.shares.grant_recipient_hint')}
+      </span>
+    </label>
+
+    <div class="rounded border border-border p-3">
+      <label class="inline-flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          bind:checked={grantAllowOriginal}
+          disabled={!currentContext?.original_allowed}
+          aria-describedby="share-grant-original-help"
+          class="mt-1"
+          name="grant_allow_original"
+        />
+        <span class="font-medium">{t('admin.federation.shares.grant_original_label')}</span>
+      </label>
+      <div id="share-grant-original-help" class="mt-1 flex flex-col gap-1 text-xs text-fg-muted">
+        <span>{t('admin.federation.shares.grant_original_hint')}</span>
+        {#if !currentContext}
+          <span>{t('admin.federation.shares.grant_original_needs_lookup')}</span>
+        {:else if !currentContext.original_allowed}
+          <span class="text-danger" data-testid="share-grant-original-refusal">{originalRefusalText(currentContext)}</span>
+        {:else if currentContext.object_kind === 'collection'}
+          <span>{t('admin.federation.shares.grant_original_collection_note')}</span>
+        {/if}
+        <span>{t('admin.federation.shares.grant_original_not_live')}</span>
+      </div>
+    </div>
+
+    <div class="rounded border border-border p-3" data-testid="share-grant-forecast">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="text-sm font-medium">{t('admin.federation.shares.forecast_heading')}</span>
+        <button
+          type="button"
+          class="rounded border border-border-strong px-3 py-1 text-sm hover:bg-bg disabled:opacity-50"
+          disabled={forecastBusy}
+          onclick={checkForecast}
+        >
+          {forecastBusy ? t('admin.federation.shares.forecast_checking') : t('admin.federation.shares.forecast_check')}
+        </button>
+      </div>
+      <div role="status" aria-live="polite" class="mt-2 flex flex-col gap-1 text-sm">
+        {#if forecastShown}
+          {#if forecast}
+            <span class="font-medium" data-forecast-outcome={forecast.outcome}>{forecastOutcomeText(forecast)}</span>
+            {#if forecastReasonText(forecast)}
+              <span>{forecastReasonText(forecast)}</span>
+            {/if}
+          {:else}
+            <span class="text-fg-muted">{t('admin.federation.shares.forecast_unavailable')}</span>
+          {/if}
+        {/if}
+        {#if forecastError}
+          <span class="text-danger">{forecastError}</span>
+        {/if}
+      </div>
+      <p class="mt-1 text-xs text-fg-muted">{t('admin.federation.shares.forecast_note')}</p>
+    </div>
+
+    <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_no_recall')}</p>
+
+    <div class="flex flex-wrap items-center gap-3">
+      <button
+        type="submit"
+        class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent-strong disabled:opacity-50"
+        disabled={grantBusy}
+      >
+        {grantBusy ? t('admin.federation.shares.grant_submitting') : t('admin.federation.shares.grant_submit')}
+      </button>
+      {#if grantNotice}
+        <p class="text-sm text-success" role="status">{grantNotice}</p>
+      {/if}
+    </div>
+    {#if grantError}
+      <p class="text-sm text-danger" role="alert">{grantError}</p>
+    {/if}
+  </form>
+</section>
 
 <section class="mb-6 rounded border border-border bg-bg-soft p-4">
   <h3 class="mb-3 text-sm font-semibold uppercase tracking-wide text-fg-muted">
@@ -254,6 +792,7 @@
 {#if shares.length === 0 && !loading && !error}
   <p class="text-sm text-fg-muted">{t('admin.federation.shares.empty')}</p>
 {:else if shares.length > 0}
+  <p class="mb-2 text-xs text-fg-muted" data-testid="share-delivery-note">{t('admin.federation.shares.delivery_note')}</p>
   <div class="overflow-x-auto rounded border border-border">
     <table class="min-w-full text-sm">
       <thead class="bg-bg-soft text-left text-xs uppercase tracking-wide text-fg-muted">
@@ -262,8 +801,10 @@
           <th class="px-3 py-2">{t('admin.federation.shares.col_peer')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_recipient')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_scope')}</th>
+          <th class="px-3 py-2">{t('admin.federation.shares.col_original')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_granted')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_expires')}</th>
+          <th class="px-3 py-2">{t('admin.federation.shares.col_delivery')}</th>
           <th class="px-3 py-2 text-right">{t('admin.federation.shares.col_actions')}</th>
         </tr>
       </thead>
@@ -283,8 +824,19 @@
               {/if}
             </td>
             <td class="px-3 py-2">{scopeLabel(s.scope)}</td>
+            <td class="px-3 py-2" data-testid="share-original-cell">
+              {s.allow_original ? t('admin.federation.shares.original_yes') : t('admin.federation.shares.original_no')}
+            </td>
             <td class="px-3 py-2 text-xs text-fg-muted">{new Date(s.granted_at).toLocaleString()}</td>
             <td class="px-3 py-2 text-xs text-fg-muted">{expiryLabel(s)}</td>
+            <td class="px-3 py-2" data-testid="share-delivery-cell">
+              {#if s.delivery}
+                <div class="font-medium" data-delivery-state={deliveryState(s.delivery)}>{deliveryLabel(s.delivery)}</div>
+                <div class="text-xs text-fg-muted">{deliveryHint(s.delivery)}</div>
+              {:else}
+                <span class="text-xs text-fg-muted">{t('admin.federation.shares.delivery_hidden')}</span>
+              {/if}
+            </td>
             <td class="px-3 py-2 text-right">
               <button
                 type="button"

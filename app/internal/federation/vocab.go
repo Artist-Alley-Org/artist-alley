@@ -16,6 +16,8 @@
 
 package federation
 
+import "errors"
+
 // ContextV1 is the exact string the envelope's `@context` field
 // MUST equal. Parser does string equality, not JSON-LD context
 // resolution.
@@ -66,6 +68,13 @@ const (
 	ActivityAAAssetVersion       ActivityType = "aa:AssetVersion"
 	ActivityAASubscribe          ActivityType = "aa:Subscribe"
 	ActivityAAMention            ActivityType = "aa:Mention"
+	// aa:Provenance (#1513) carries one PREMIS 3 preservation event
+	// in its aa:event member (v1.md §17.4). It is the twelfth custom
+	// type and exists only under the negotiated archival-1 profile
+	// (§16): the parser recognises it, nothing in this implementation
+	// emits it yet, and the inbox refuses it as unsupported_activity
+	// (#1569) until a receiving handler ships.
+	ActivityAAProvenance ActivityType = "aa:Provenance"
 )
 
 // KnownActivityTypes is the closed set the parser accepts. Any
@@ -98,6 +107,7 @@ var KnownActivityTypes = map[ActivityType]struct{}{
 	ActivityAAAssetVersion:       {},
 	ActivityAASubscribe:          {},
 	ActivityAAMention:            {},
+	ActivityAAProvenance:         {},
 }
 
 // Valid reports whether t is in the closed catalogue.
@@ -263,20 +273,33 @@ func (t TrustTier) Valid() bool {
 	return ok
 }
 
-// ObjectVisibility is the 4-tier closed catalogue for object
-// visibility per the 1.22.C design proposal §1. Mirrors the
-// CHECK constraint added in migration 00001 on posts.visibility
-// + collections.visibility (and any future shareable object).
+// ObjectVisibility is the 5-tier closed catalogue for object
+// visibility. Mirrors the CHECK constraints on posts.visibility +
+// collections.visibility: four tiers from migration 00001 (1.22.C
+// design proposal §1) plus `public`, which migration 00008 added
+// (#414) and the write API accepts (#1176).
 //
-//	private        — author + local admins only (no federation)
-//	org-only       — local users with ACL access (no federation)
-//	followers      — federated via Accept(Follow) per-user gates
-//	explicit-share — federated via per-recipient federation_shares
+// A tier answers two different questions: LOCAL READ (who on this
+// instance may read the object) and PEER AUDIENCE (which paired peers
+// its activities are sent to). Only the second is a federation
+// question.
 //
-// `public` is reserved for a future public-fediverse phase; v1
-// implementations MUST reject it at the write API per the
-// reviewer's locked-in answer (§12.5 #5 of the proposal). The
-// constant ObjectVisibilityPublic is INTENTIONALLY absent.
+//	private        — read: author + local admins.   Audience: none.
+//	org-only       — read: local users with access. Audience: none.
+//	followers      — audience: Accept(Follow) per-user gates.
+//	explicit-share — audience: live per-recipient federation_shares.
+//	public         — read: anyone who can reach this instance
+//	                 (anonymous callers too, in public mode).
+//	                 Audience: EXACTLY as explicit-share, i.e. only
+//	                 peers holding a live share of the object (#1233).
+//
+// Public read visibility is never a peer audience on its own: pairing
+// is not consent to receive content, so a public object with no live
+// share federates to nobody, and nothing broadcasts to every paired
+// peer. Federating to the open fediverse (servers outside the walled
+// garden, ADR 0043) is still out of scope. The outbox resolver
+// (federation/outbox.Resolver.Resolve) is the one place that turns a
+// tier into recipients.
 type ObjectVisibility string
 
 const (
@@ -284,40 +307,64 @@ const (
 	ObjectVisibilityOrgOnly       ObjectVisibility = "org-only"
 	ObjectVisibilityFollowers     ObjectVisibility = "followers"
 	ObjectVisibilityExplicitShare ObjectVisibility = "explicit-share"
+	ObjectVisibilityPublic        ObjectVisibility = "public"
 )
 
-// Valid reports whether v is in the closed catalogue. `public` is
-// NOT considered valid at v1 (reserved value).
+// KnownObjectVisibilities is the closed catalogue. It must equal the
+// posts/collections visibility CHECK sets; the outbox resolver tests
+// compare the three (catalogue, live schema, resolver) on real
+// Postgres.
+var KnownObjectVisibilities = map[ObjectVisibility]struct{}{
+	ObjectVisibilityPrivate:       {},
+	ObjectVisibilityOrgOnly:       {},
+	ObjectVisibilityFollowers:     {},
+	ObjectVisibilityExplicitShare: {},
+	ObjectVisibilityPublic:        {},
+}
+
+// Valid reports whether v is in the closed catalogue.
 func (v ObjectVisibility) Valid() bool {
+	_, ok := KnownObjectVisibilities[v]
+	return ok
+}
+
+// IsFederated reports whether an object of this tier MAY have
+// activities sent to peers at all. private + org-only never do.
+// followers, explicit-share and public may, but only to the audience
+// their gate names (see the type comment): for public that is the
+// object's live explicit shares, never every paired peer. true is
+// therefore "may federate to authorised recipients", not "federates".
+func (v ObjectVisibility) IsFederated() bool {
 	switch v {
-	case ObjectVisibilityPrivate, ObjectVisibilityOrgOnly,
-		ObjectVisibilityFollowers, ObjectVisibilityExplicitShare:
+	case ObjectVisibilityFollowers, ObjectVisibilityExplicitShare, ObjectVisibilityPublic:
 		return true
 	}
 	return false
 }
 
-// IsFederated reports whether the tier flows content across the
-// federation boundary. private + org-only stay local.
-func (v ObjectVisibility) IsFederated() bool {
-	return v == ObjectVisibilityFollowers || v == ObjectVisibilityExplicitShare
-}
-
-// ShareScope is the 4-rung ladder of access scopes per the
-// 1.22.C design proposal §1 + §12.5 #1. Mirrors the CHECK
-// constraint on federation_shares.scope.
+// ShareScope is the 4-rung ladder of access scopes. It is the
+// normative v1 catalogue of docs/spec/federation/v1.md §7.5.1 (as
+// corrected by erratum E7, #1524), decided in the 1.22.C design
+// proposal §1 + §12.5 #1, and mirrors the CHECK constraint on
+// federation_shares.scope and the OpenAPI scope enums. A drift test
+// (shares.TestShareScopeContract_SpecGoDBOpenAPIAgree) compares all
+// four.
 //
-// Ordering: view < comment < annotate < remix.
+// Ordering: view < comment < annotate < remix. Each rung covers every
+// rung below it.
 //
 //	view     — read-only; can Like / Announce
 //	comment  — view + can Create(Note) (comments)
 //	annotate — comment + can aa:Annotation (whiteboards, text annotations)
-//	remix    — annotate + can incorporate shared assets into
-//	           own posts/collections/workspaces/brand_kits on
-//	           recipient instance. Original NEVER modified.
+//	remix    — annotate + can incorporate the shared material into the
+//	           recipient's OWN posts/collections/workspaces/brand_kits
+//	           on the recipient instance. Original NEVER modified.
 //
-// Future fifth scope `edit` reserved for cross-instance edit of
-// the original (lands when that becomes a real ask). Not v1.
+// No v1 scope authorises modifying the original (its content,
+// metadata, workflow state or, for a collection, membership) on the
+// instance that holds it; that stays with local users there. The value
+// `edit` is reserved for a possible future cross-instance scope for
+// that, and is NOT a v1 scope: see ShareScopeEditReserved.
 type ShareScope string
 
 const (
@@ -325,6 +372,13 @@ const (
 	ShareScopeComment  ShareScope = "comment"
 	ShareScopeAnnotate ShareScope = "annotate"
 	ShareScopeRemix    ShareScope = "remix"
+
+	// ShareScopeEditReserved names the reserved `edit` value so code
+	// can refuse it explicitly. It is NOT in the catalogue: Valid() is
+	// false and Rank() is 0, so no grant can carry it, it is never
+	// treated as `remix`, and no grant Covers an activity that
+	// requires it (an activity that would modify the original).
+	ShareScopeEditReserved ShareScope = "edit"
 )
 
 // Valid reports whether s is in the closed catalogue.
@@ -542,7 +596,8 @@ const (
 	InboxStatusSigMalformed         InboxStatus = "sig_malformed"         // wrong length / undecodable
 	InboxStatusSigInvalid           InboxStatus = "sig_invalid"           // verify failed
 	InboxStatusUnknownKey           InboxStatus = "unknown_key"           // publicKey URL not a known actor key
-	InboxStatusUnknownField         InboxStatus = "unknown_field"         // strict-parse caught extra field
+	InboxStatusUnknownField         InboxStatus = "unknown_field"         // a member the activity's v1 schema does not define (#1580)
+	InboxStatusInvalidMember        InboxStatus = "invalid_member"        // #1580: a defined member is missing, repeated or has the wrong shape or value
 	InboxStatusInvalidType          InboxStatus = "invalid_type"          // type not in ActivityType catalogue
 	InboxStatusInvalidActor         InboxStatus = "invalid_actor"         // actor URI malformed
 	InboxStatusInvalidObject        InboxStatus = "invalid_object"        // object URI malformed
@@ -559,9 +614,20 @@ const (
 	InboxStatusEncryptionNotSupported InboxStatus = "encryption_not_supported" // RECEIVER hasn't shipped 1.22.I X25519 decode yet (inverse of EncryptionRequired)
 	InboxStatusPlaintextTypeMismatch  InboxStatus = "plaintext_type_mismatch"  // decrypted type ≠ envelope type
 	InboxStatusDecryptFailed          InboxStatus = "decrypt_failed"           // 1.22.I-f: walked every retained receiver key + every attempt's nacl/box.Open returned !ok — tamper, corruption, or sender used a recipient key version we've fully aged out
+	InboxStatusUnsupportedActivity    InboxStatus = "unsupported_activity"     // #1569: §7 type this receiver does not apply; recorded, never applied (inbox.Applies)
+	InboxStatusProfileNotNegotiated   InboxStatus = "profile_not_negotiated"   // #1513 §16.3: a profile member (e.g. archival-1) from a peer whose negotiated capabilities lack that profile. Specified; enforced from #1580
+	InboxStatusArchivalInvalid        InboxStatus = "archival_invalid"         // #1513 §17: an archival-1 member does not match the profile. Enforced by the inbox since #1580
+	InboxStatusMetadataInvalid        InboxStatus = "metadata_invalid"         // #1577 §18: an asset-metadata-1 member, or its placement, does not match the profile, once the member stage is reached (§18.5)
+	InboxStatusFixityMismatch         InboxStatus = "fixity_mismatch"          // #1513 §17.6: received bytes differ from the listed size or checksum. Specified; enforced from #72 / #1574
 	InboxStatusStaleRequest           InboxStatus = "stale_request"            // HTTP-Sig date out of window
 	InboxStatusReplay                 InboxStatus = "replay"                   // activity id already seen
 	InboxStatusError                  InboxStatus = "error"                    // internal error during processing
+
+	// #73: refusals of this receiver's own inbound policy for the sending
+	// peer, set by its administrator. Neither names the rule, the
+	// material or any value from it.
+	InboxStatusPeerMuted       InboxStatus = "peer_muted"       // the peer's incoming social material is muted here
+	InboxStatusContentFiltered InboxStatus = "content_filtered" // this kind of incoming material is filtered for the peer here
 )
 
 // KnownInboxStatuses is the closed catalogue (used by the
@@ -577,6 +643,7 @@ var KnownInboxStatuses = map[InboxStatus]struct{}{
 	InboxStatusSigInvalid:             {},
 	InboxStatusUnknownKey:             {},
 	InboxStatusUnknownField:           {},
+	InboxStatusInvalidMember:          {},
 	InboxStatusInvalidType:            {},
 	InboxStatusInvalidActor:           {},
 	InboxStatusInvalidObject:          {},
@@ -591,9 +658,16 @@ var KnownInboxStatuses = map[InboxStatus]struct{}{
 	InboxStatusEncryptionNotSupported: {},
 	InboxStatusPlaintextTypeMismatch:  {},
 	InboxStatusDecryptFailed:          {},
+	InboxStatusUnsupportedActivity:    {},
 	InboxStatusStaleRequest:           {},
 	InboxStatusReplay:                 {},
 	InboxStatusError:                  {},
+	InboxStatusProfileNotNegotiated:   {},
+	InboxStatusArchivalInvalid:        {},
+	InboxStatusMetadataInvalid:        {},
+	InboxStatusFixityMismatch:         {},
+	InboxStatusPeerMuted:              {},
+	InboxStatusContentFiltered:        {},
 }
 
 // IsReject reports whether s is one of the rejection statuses (vs
@@ -607,6 +681,69 @@ func (s InboxStatus) IsReject() bool {
 	_, known := KnownInboxStatuses[s]
 	return known
 }
+
+// InboundFilter is one kind of incoming material an administrator can
+// filter for a peer (#73, federation_peers.inbound_filters). The catalogue
+// is closed; the database check (00141) holds the same values.
+type InboundFilter string
+
+const (
+	// InboundFilterPostSnapshots: a post's snapshot, on a bootstrap
+	// aa:Share or an Update of the post (a revision).
+	InboundFilterPostSnapshots InboundFilter = "post_snapshots"
+	// InboundFilterComments: a comment Create and a comment's edit.
+	InboundFilterComments InboundFilter = "comments"
+	// InboundFilterReactions: a Like.
+	InboundFilterReactions InboundFilter = "reactions"
+	// InboundFilterAnnotations: a new or revised aa:Annotation.
+	InboundFilterAnnotations InboundFilter = "annotations"
+	// InboundFilterAssetVersions: an archival asset version, an
+	// aa:AssetVersion or an origin's Create of its own asset.
+	InboundFilterAssetVersions InboundFilter = "asset_versions"
+	// InboundFilterMatureAssetVersions: only those asset versions whose
+	// verified aa:asset member declares mature true.
+	InboundFilterMatureAssetVersions InboundFilter = "mature_asset_versions"
+)
+
+// KnownInboundFilters is the closed catalogue, in its canonical order.
+var KnownInboundFilters = []InboundFilter{
+	InboundFilterPostSnapshots, InboundFilterComments, InboundFilterReactions,
+	InboundFilterAnnotations, InboundFilterAssetVersions, InboundFilterMatureAssetVersions,
+}
+
+// Valid reports whether f is in the closed catalogue.
+func (f InboundFilter) Valid() bool {
+	for _, k := range KnownInboundFilters {
+		if f == k {
+			return true
+		}
+	}
+	return false
+}
+
+// CanonicalInboundFilters validates in and returns its values once each,
+// in catalogue order. An unknown value is an error naming none of the
+// input.
+func CanonicalInboundFilters(in []string) ([]string, error) {
+	seen := make(map[InboundFilter]bool, len(in))
+	for _, v := range in {
+		f := InboundFilter(v)
+		if !f.Valid() {
+			return nil, ErrInboundFilterInvalid
+		}
+		seen[f] = true
+	}
+	out := make([]string, 0, len(seen))
+	for _, k := range KnownInboundFilters {
+		if seen[k] {
+			out = append(out, string(k))
+		}
+	}
+	return out, nil
+}
+
+// ErrInboundFilterInvalid: an inbound filter value outside the catalogue.
+var ErrInboundFilterInvalid = errors.New("federation: inbound filter not in the closed catalogue")
 
 // OutboxStatus is the typed result of an outbox-side dispatch
 // attempt. Maps to federation_outbox.status (Phase 1.22.D).

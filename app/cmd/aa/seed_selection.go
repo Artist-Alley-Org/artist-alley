@@ -8,7 +8,7 @@ import (
 	"flag"
 	"fmt"
 
-	"github.com/mscrnt/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
 )
 
 // `aa seed-selection ...` writes the exact selection `aa seed --profile ci`

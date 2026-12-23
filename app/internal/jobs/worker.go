@@ -521,8 +521,9 @@ func (p *Pool) Start(ctx context.Context, instanceID string) {
 		}()
 	}
 
-	// Watchdog: every 30s requeue any stuck rows + every hour purge
-	// old completed rows.
+	// Watchdog: every 30s release every expired lease (requeued, or
+	// failed on its final attempt; see Service.RequeueStuck) + every
+	// hour purge old completed rows.
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
@@ -539,6 +540,8 @@ func (p *Pool) Start(ctx context.Context, instanceID string) {
 					p.Logger.LogAttrs(rootCtx, slog.LevelWarn, "jobs.watchdog.requeue_error",
 						slog.String("err", err.Error()))
 				} else if n > 0 {
+					// count: expired leases released, requeued and
+					// failed together (the event name is kept).
 					p.Logger.LogAttrs(rootCtx, slog.LevelInfo, "jobs.watchdog.requeued",
 						slog.Int64("count", n))
 				}

@@ -77,36 +77,53 @@ WHERE user_ref = $1
   AND (is_current = TRUE OR retained_until > NOW())
 ORDER BY version DESC;
 
+-- name: ListActorProfileEncryptionKeys :many
+-- #1581, ADR 0049 Decision 2: the public X25519 keys the actor
+-- document publishes as aa:encryptionPublicKeys. Public columns only
+-- (version, public bytes, whether it is current); never the wrapped
+-- private key, timestamps or rotation metadata. Only keys of the
+-- supported storage algorithm ($2, the caller passes Algorithm), and
+-- only keys this instance still accepts: the current key, or a
+-- retained key whose stored retained_until is still in the future,
+-- checked at read time. The actual current key sorts first (by
+-- is_current, not by version), then retained keys newest-first.
+-- Bounded in SQL by max_entries, which the actor document passes as
+-- its one entry limit (32: the current key plus at most 31 retained
+-- versions); older eligible versions are left out.
+SELECT version, public_key, is_current
+FROM federation_user_keys
+WHERE user_ref = sqlc.arg(user_ref)
+  AND algorithm = sqlc.arg(algorithm)
+  AND (is_current = TRUE OR retained_until > NOW())
+ORDER BY is_current DESC, version DESC
+LIMIT sqlc.arg(max_entries)::integer;
+
 -- name: CountUserKeys :one
 -- Total key versions for a user (current + retained, regardless of
 -- expiry). Test helper + future admin UI; not on any hot path.
 SELECT COUNT(*) FROM federation_user_keys WHERE user_ref = $1;
 
--- name: ListUserKeysForDecrypt :many
--- Phase 1.22.I-f — returns the current + retained-not-expired keys
--- for a user, full row (public + WRAPPED PRIVATE bytes + version)
--- so the inbox decrypt path can walk them in order until one
--- successfully opens the NaCl-box ciphertext. Distinct from
+-- name: GetUserKeyForDecrypt :one
+-- #1581: the one key the inbox decrypt path may use for an
+-- encrypted envelope: the recipient user's key at exactly the
+-- version the envelope's recipient_key_version names, full row
+-- (public + WRAPPED PRIVATE bytes + version). Distinct from
 -- ListPublicKeysByUser (no private bytes there) so the public
 -- read-path can't accidentally leak the private column even
 -- with code drift.
 --
--- Ordering:
---   1. is_current DESC — the active key always tried first;
---      handles the common case (no rotation drift) at attempt #1.
---   2. version DESC — among retained keys, walk newest-to-oldest
---      so a sender that's one version behind hits a quick
---      success; very-stale senders pay the linear walk cost.
---
--- The retained_until filter excludes keys past their grace window
--- — those rows might still be in the table during the I-h sweeper
--- delay, but the dispatcher must NOT decrypt against them.
+-- Eligibility is checked here, at read time: the version must be
+-- the user's current key, or a retained key whose retained_until
+-- is still in the future. A retained row past its grace window may
+-- still be in the table during the I-h sweeper delay, but it is
+-- never returned. No other version is substituted: pgx.ErrNoRows
+-- means the named version is not available for decryption.
 SELECT user_ref, version, algorithm, public_key, private_key_enc,
        is_current, created_at, retained_until
 FROM federation_user_keys
 WHERE user_ref = $1
-  AND (is_current = TRUE OR retained_until > NOW())
-ORDER BY is_current DESC, version DESC;
+  AND version = $2
+  AND (is_current = TRUE OR retained_until > NOW());
 
 -- name: InsertUserKeyAsCurrent :one
 -- Phase 1.22.I-h rotation primitive. Inserts a new key with

@@ -14,9 +14,9 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // JobTypeThumbhashBackfill sweeps assets that have a rendered preview
@@ -140,7 +140,7 @@ func (h *ThumbhashBackfillHandler) Handle(ctx context.Context, job *jobs.Claim) 
 					slog.String("err", err.Error()))
 				continue
 			}
-			setThumbhashIfMissing(ctx, h.Pool, h.Logger, "thumbhash_backfill", id, src)
+			setThumbhashIfMissing(ctx, h.Pool, h.Logger, "thumbhash_backfill", id, row.FileHash, src)
 			result.Stamped++
 		}
 		if len(page) < thumbhashBackfillBatch {

@@ -10,7 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/notifications"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/notifications"
 )
 
 // DueCadences returns the cadences whose digest is due at `now` (UTC).

@@ -5,7 +5,7 @@
 // home for derived-asset operations like img2img, inpaint, outpaint,
 // variations, and background removal.
 //
-// Lives as a sibling of [github.com/mscrnt/artist-alley/app/internal/ai]
+// Lives as a sibling of [github.com/Artist-Alley-Org/artist-alley/app/internal/ai]
 // rather than nested under it. ai/ is infrastructure (provider
 // abstraction, embeddings, transcription, the router); aiedit is
 // product surface (image-edit operations the operator + artists
@@ -19,7 +19,7 @@
 //     signature, BUT only Img2Img is implemented; the other four
 //     return [ErrUnsupportedOp] so E-2 can flip them without
 //     interface churn. One concrete provider:
-//     [github.com/mscrnt/artist-alley/app/internal/aiedit/providers/comfyuimcp].
+//     [github.com/Artist-Alley-Org/artist-alley/app/internal/aiedit/providers/comfyuimcp].
 //     One HTTP endpoint: POST /assets/{id}/edit/img2img.
 //     One job kind: aiedit.img2img.
 //     One viewer trigger: the "Generate variation (AI)" button.

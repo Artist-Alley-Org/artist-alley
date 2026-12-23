@@ -27,7 +27,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/userkeys"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/userkeys"
 )
 
 // rotateSpy captures every RotateAuditFireFn invocation so the
@@ -159,9 +159,9 @@ func TestRotateForUser_DemotedRowCarriesRetentionAndMetadata(t *testing.T) {
 	if !v1.RetainedUntil.Valid {
 		t.Errorf("v1 retained_until is NULL after rotation; CHECK constraint expects non-NULL on demoted")
 	}
-	// Retained TTL should be ~30 days out. We don't bind a tight
-	// window because Now() drifts across the rotation tx; +/- 1
-	// day buffer is plenty to assert "in the right ballpark."
+	// The exact window (DefaultRetentionDays, an override, an invalid
+	// setting) is asserted through the real handlers in
+	// retention_default_test.go; here only its presence.
 	if !v1.RotatedAt.Valid {
 		t.Errorf("v1 rotated_at not populated on demoted row")
 	}

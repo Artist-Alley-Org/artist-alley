@@ -101,6 +101,12 @@ type Asset struct {
 	Mature           bool    `json:"mature"`
 	// The MAKER'S DECLARATION about generative-AI involvement in this work (#1167, ADR 0094). Three declared values — `none` (the maker declares no generative AI was involved), `assisted` (AI used in part: upscaling, inpainting, an AI-generated texture on hand-made geometry), `generated` (substantially AI-generated) — plus NULL, which means UNDECLARED: nobody was asked. ⚠️ NULL IS NOT `none`. The column is nullable and unbackfilled precisely so the rows predating the feature do not assert a disclaimer their makers never made; a reader that renders NULL as "no AI" is lying on the artist's behalf. ⚠️ A DECLARATION IS NOT A PERMISSION (ADR 0094 §4): this is orthogonal to `sensitivity` and to `mature`; it is a FILTER a viewer may apply to their own feed and never a GATE that withholds the work from others, and nothing derived from the asset — search text, facets, suggest, thumbhash, embeddings, counts, covers — is withheld on account of it. That property is what keeps this column cheap and it holds only while nothing gates on it. Extraction may one day CORROBORATE `generated`/`assisted` from `Iptc4xmpExt:DigitalSourceType` on an UNDECLARED work, and may NEVER establish `none`: the IPTC vocabulary has no term meaning "no AI", so absence of an AI term is not evidence of absence (ADR 0094 §3). Does not federate yet — the v1 envelope rejects unknown top-level fields; the wire mapping is pre-decided in ADR 0094 §6.
 	AiProvenance *string `json:"ai_provenance"`
+	// The base name the upload request carried (#1595): untrusted, never a path, never an attestation of a name on a user's disk. Write-once. NULL exactly when original_basename_source is unknown.
+	OriginalBasename *string `json:"original_basename"`
+	// Where original_basename came from (#1595): upload_request (the upload request itself, via its receipt), client_reported (backfilled from editable metadata.original_filename), unknown. Write-once.
+	OriginalBasenameSource string `json:"original_basename_source"`
+	// The version whose original is this asset's file (#1596). Set only by the version machinery; a local asset has one exactly when it has bytes.
+	CurrentVersionID pgtype.UUID `json:"current_version_id"`
 }
 
 type AssetAlternate struct {
@@ -163,6 +169,31 @@ type AssetFieldValueHistory struct {
 	SetBy            string             `json:"set_by"`
 }
 
+// An asset's preservation history (#1598, ADR 0101, spec v1 §17.4): append-only PREMIS-style events, one per asset per observation. Local fixity-check events, and local format-identification events for a verified identification of the asset's original (#1594), each type with its own constraints. object_hash/variant_key are the only file reference: no storage path or free text. sweep_run_id is an immutable snapshot that outlives the run row; sweep_run_ref is the live FK.
+type AssetPreservationEvent struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AssetID                pgtype.UUID        `json:"asset_id"`
+	Source                 string             `json:"source"`
+	EventType              string             `json:"event_type"`
+	OccurredAt             pgtype.Timestamptz `json:"occurred_at"`
+	Outcome                string             `json:"outcome"`
+	OutcomeReason          string             `json:"outcome_reason"`
+	Algorithm              *string            `json:"algorithm"`
+	ObjectHash             string             `json:"object_hash"`
+	VariantKey             string             `json:"variant_key"`
+	ObservedGeneration     int64              `json:"observed_generation"`
+	ObservedSha256         *string            `json:"observed_sha256"`
+	ObservedSizeBytes      *int64             `json:"observed_size_bytes"`
+	RecordedSha256         *string            `json:"recorded_sha256"`
+	FixityStatus           string             `json:"fixity_status"`
+	SweepRunID             pgtype.UUID        `json:"sweep_run_id"`
+	SweepRunRef            pgtype.UUID        `json:"sweep_run_ref"`
+	AgentName              string             `json:"agent_name"`
+	AgentVersion           *string            `json:"agent_version"`
+	FormatIdentificationID pgtype.UUID        `json:"format_identification_id"`
+	Puid                   *string            `json:"puid"`
+}
+
 // Subtitle / caption tracks attached to video or audio assets. NOT first-class assets — excluded from asset counts. FK + CASCADE binds tracks to their parent. Phase 1.18.B-3.
 type AssetSubtitleTrack struct {
 	AssetID      pgtype.UUID `json:"asset_id"`
@@ -206,6 +237,37 @@ type AssetTypeAcl struct {
 	GrantedAt        pgtype.Timestamptz `json:"granted_at"`
 	GrantedByUserRef *int64             `json:"granted_by_user_ref"`
 	ExpiresAt        pgtype.Timestamptz `json:"expires_at"`
+}
+
+// Immutable, numbered, predecessor-linked versions of a LOCAL asset (#1596). A version is a draft until asset_version_seal() fixes its file set; nothing is announced to peers yet. origin backfill_current is a snapshot of the bytes present when migration 00084 ran, not an ingest record.
+type AssetVersion struct {
+	ID                     pgtype.UUID        `json:"id"`
+	AssetID                pgtype.UUID        `json:"asset_id"`
+	Number                 int64              `json:"number"`
+	PredecessorID          pgtype.UUID        `json:"predecessor_id"`
+	Origin                 string             `json:"origin"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	CreatedByUserRef       *int64             `json:"created_by_user_ref"`
+	OriginalHash           string             `json:"original_hash"`
+	OriginalSizeBytes      int64              `json:"original_size_bytes"`
+	OriginalMediaType      string             `json:"original_media_type"`
+	OriginalExtension      *string            `json:"original_extension"`
+	OriginalBasename       *string            `json:"original_basename"`
+	OriginalBasenameSource string             `json:"original_basename_source"`
+	SealedXid              pgtype.Uint64      `json:"sealed_xid"`
+	SealedAt               pgtype.Timestamptz `json:"sealed_at"`
+	AnnouncedAt            pgtype.Timestamptz `json:"announced_at"`
+}
+
+// The sealed file set of an asset version (#1596): written only by asset_version_seal() in the transaction that claimed the version, and never changed afterwards.
+type AssetVersionFile struct {
+	VersionID         pgtype.UUID `json:"version_id"`
+	Role              string      `json:"role"`
+	ObjectHash        string      `json:"object_hash"`
+	SizeBytes         int64       `json:"size_bytes"`
+	MediaType         string      `json:"media_type"`
+	DerivedFromHash   *string     `json:"derived_from_hash"`
+	DerivedVariantKey *string     `json:"derived_variant_key"`
 }
 
 type AssetVisualEmbedding struct {
@@ -452,6 +514,135 @@ type FeaturedItem struct {
 	BandID pgtype.UUID `json:"band_id"`
 }
 
+// #73: local abuse reports by this instance's users about received posts and assets, for this instance's administrators only. Never sent to the peer. The target is the local received record by id (no content copied, no foreign key so the report outlives the record); the peer is derived from the record when reported. At most one open report per reporter and record. Removed with the reporter's account.
+type FederationAbuseReport struct {
+	ID               pgtype.UUID        `json:"id"`
+	ReporterUserRef  int64              `json:"reporter_user_ref"`
+	TargetKind       string             `json:"target_kind"`
+	TargetID         pgtype.UUID        `json:"target_id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	Category         string             `json:"category"`
+	Note             *string            `json:"note"`
+	State            string             `json:"state"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	DecidedAt        pgtype.Timestamptz `json:"decided_at"`
+	DecidedByUserRef *int64             `json:"decided_by_user_ref"`
+}
+
+// archival-1 (#1578, spec v1 §17.5): one immutable row per accepted aa:Annotation, a peer grantee's W3C Web Annotation on the canonical IIIF canvas of a local asset: the bound peer, actor and envelope id, the asset and canvas, a non-public snapshot of the backing file hash and version annotated, the signed published time, the motivation and plain text body, the checked xywh region (or none for the whole canvas) and the member as received. Apart from local whiteboards, text annotations and comments; not shown or sent.
+type FederationAssetAnnotation struct {
+	ID               pgtype.UUID        `json:"id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	ActorUri         string             `json:"actor_uri"`
+	ActivityUri      string             `json:"activity_uri"`
+	AssetID          pgtype.UUID        `json:"asset_id"`
+	CanvasUri        string             `json:"canvas_uri"`
+	AssetFileHash    string             `json:"asset_file_hash"`
+	AssetVersionID   pgtype.UUID        `json:"asset_version_id"`
+	Published        pgtype.Timestamptz `json:"published"`
+	PublishedSeconds int64              `json:"published_seconds"`
+	PublishedNanos   int32              `json:"published_nanos"`
+	Motivation       string             `json:"motivation"`
+	BodyValue        string             `json:"body_value"`
+	BodyLanguage     *string            `json:"body_language"`
+	SelectorValue    *string            `json:"selector_value"`
+	RegionX          *int32             `json:"region_x"`
+	RegionY          *int32             `json:"region_y"`
+	RegionW          *int32             `json:"region_w"`
+	RegionH          *int32             `json:"region_h"`
+	Annotation       []byte             `json:"annotation"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+}
+
+// archival-1 (#1578, spec v1 §17.5 aa:annotationChange): the append-only lifecycle ledger of received canvas annotations. One row per accepted revision or withdrawal (or a withdrawal received before its create), named by the bound peer, the verified original author and the create activity id, with the asset, canvas and media binding of that create, the signed published time and, for a revision, the whole new annotation as checked. The create stays immutable; a view shows the latest accepted revision, or nothing once withdrawn.
+type FederationAssetAnnotationChange struct {
+	ID                pgtype.UUID        `json:"id"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ActorUri          string             `json:"actor_uri"`
+	CreateActivityUri string             `json:"create_activity_uri"`
+	ActivityUri       string             `json:"activity_uri"`
+	Revision          int64              `json:"revision"`
+	Operation         string             `json:"operation"`
+	AssetID           pgtype.UUID        `json:"asset_id"`
+	CanvasUri         string             `json:"canvas_uri"`
+	AssetFileHash     string             `json:"asset_file_hash"`
+	AssetVersionID    pgtype.UUID        `json:"asset_version_id"`
+	Published         pgtype.Timestamptz `json:"published"`
+	PublishedSeconds  int64              `json:"published_seconds"`
+	PublishedNanos    int32              `json:"published_nanos"`
+	Motivation        *string            `json:"motivation"`
+	BodyValue         *string            `json:"body_value"`
+	BodyLanguage      *string            `json:"body_language"`
+	SelectorValue     *string            `json:"selector_value"`
+	RegionX           *int32             `json:"region_x"`
+	RegionY           *int32             `json:"region_y"`
+	RegionW           *int32             `json:"region_w"`
+	RegionH           *int32             `json:"region_h"`
+	Annotation        []byte             `json:"annotation"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+}
+
+// What each aa:AssetVersion delivery told its peer (#1575): the version number and the sealed files (wire role and sha256) of the aa:asset member, written by the sender as it builds the member, under a share lock of the live asset row, before the request. An asset's withdrawal names the highest of these whose announcement was delivered. No foreign key to the asset: kept after a purge, removed with the activity or the peer.
+type FederationAssetAnnouncementClaim struct {
+	ActivityID    pgtype.UUID        `json:"activity_id"`
+	PeerID        pgtype.UUID        `json:"peer_id"`
+	AssetID       pgtype.UUID        `json:"asset_id"`
+	VersionNumber int64              `json:"version_number"`
+	Files         []byte             `json:"files"`
+	RecordedAt    pgtype.Timestamptz `json:"recorded_at"`
+}
+
+// One in-progress original-file download per (peer, origin asset, hash, signer) across all workers (#72). Never keyed by hash alone. Taken in a short transaction, renewed by heartbeat, released on commit or failure, taken over after expires_at.
+type FederationCasFetchLease struct {
+	PeerID     pgtype.UUID        `json:"peer_id"`
+	AssetID    pgtype.UUID        `json:"asset_id"`
+	ObjectHash string             `json:"object_hash"`
+	Signer     string             `json:"signer"`
+	LeaseID    pgtype.UUID        `json:"lease_id"`
+	Owner      string             `json:"owner"`
+	ExpiresAt  pgtype.Timestamptz `json:"expires_at"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 sender (#1608, spec v1 §16.8): the exact share, and its aa:Share id (aa:audience), one queued conversation activity is sent under to one peer.
+type FederationConversationDelivery struct {
+	ActivityID          pgtype.UUID        `json:"activity_id"`
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	ShareID             pgtype.UUID        `json:"share_id"`
+	AudienceActivityUri string             `json:"audience_activity_uri"`
+	ParentActivityUri   *string            `json:"parent_activity_uri"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+	// conversation-1 sender (#1608): the one outbox row this route belongs to. NULL only for a route 00124 could not link to a row; the delivery worker then reads it by activity and peer, as before.
+	OutboxID pgtype.UUID `json:"outbox_id"`
+}
+
+// conversation-1 sender (#1608, spec v1 §16.8): one outbox delivery (activity, peer) of a bootstrap aa:Share of a post or a revision of it, with its association (share, aa:Share id), post and author. carried_snapshot: the first attempt carried aa:post (fixed for the delivery). delivered_at: an acknowledged attempt carried it; unconfirmed_attempts: attempts that carried it whose storage is unknown. Deleting or unpublishing the post retracts it under exactly the associations that carried one.
+type FederationConversationSnapshotDelivery struct {
+	ActivityID          pgtype.UUID        `json:"activity_id"`
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	ShareID             pgtype.UUID        `json:"share_id"`
+	AudienceActivityUri string             `json:"audience_activity_uri"`
+	PostID              pgtype.UUID        `json:"post_id"`
+	AuthorUserRef       int64              `json:"author_user_ref"`
+	CarriedSnapshot     bool               `json:"carried_snapshot"`
+	UnconfirmedAttempts int32              `json:"unconfirmed_attempts"`
+	FirstProjectedAt    pgtype.Timestamptz `json:"first_projected_at"`
+	LastProjectedAt     pgtype.Timestamptz `json:"last_projected_at"`
+	DeliveredAt         pgtype.Timestamptz `json:"delivered_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a stored, admitted conversation activity waiting for its exact in-profile dependency (awaiting_grant, awaiting_post, awaiting_parent), bounded by expires_at (24 hours from receipt). The inbox dispatcher skips its inbox row until not_before, without counting an attempt.
+type FederationConversationWait struct {
+	InboxID          pgtype.UUID        `json:"inbox_id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	Reason           string             `json:"reason"`
+	WaitingFor       string             `json:"waiting_for"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	NotBefore        pgtype.Timestamptz `json:"not_before"`
+	ExpiresAt        pgtype.Timestamptz `json:"expires_at"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
 type FederationDirectory struct {
 	ID                    pgtype.UUID        `json:"id"`
 	DirectoryUrl          string             `json:"directory_url"`
@@ -507,6 +698,53 @@ type FederationDispatchState struct {
 	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
 }
 
+// Local activities still to be dispatched to the federation outbox (#1577): one row per local activity, written by a trigger in the activity's own transaction and deleted by the dispatcher in the transaction that writes its outbox rows (or records its skip). activity_created_at only orders pending rows; membership alone decides what is pending. Holds UUID references and that time only.
+type FederationDispatchWork struct {
+	ActivityID        pgtype.UUID        `json:"activity_id"`
+	ActivityCreatedAt pgtype.Timestamptz `json:"activity_created_at"`
+}
+
+// Grants a paired peer gave this instance (#1571), one row per applied aa:Share under share-lifecycle-1. Live or ended; ordered only by the signed aa:supersedes / aa:revokes references. Tuple (peer, grantor, object, recipient) has at most one live grant. Read on every authorisation (no positive cache), with expiry by this database clock and the peer enabled and connected. Ending a grant stops new access; it recalls nothing already delivered.
+type FederationInboundGrant struct {
+	ID               pgtype.UUID `json:"id"`
+	PeerID           pgtype.UUID `json:"peer_id"`
+	GrantActivityUri string      `json:"grant_activity_uri"`
+	GrantorActorUri  string      `json:"grantor_actor_uri"`
+	ObjectKind       string      `json:"object_kind"`
+	ObjectUri        string      `json:"object_uri"`
+	TargetUserUri    *string     `json:"target_user_uri"`
+	// The local user the grant is for, bound once at apply time from target_user_uri to the immutable user ref. NULL with target_user_uri NULL: any local user (peer-wide). NULL with target_user_uri set: the name did not resolve, so the grant is ended (recipient_unbound) and never activates.
+	RecipientUserRef      *int64             `json:"recipient_user_ref"`
+	Scope                 string             `json:"scope"`
+	AllowOriginal         bool               `json:"allow_original"`
+	ExpiresAt             pgtype.Timestamptz `json:"expires_at"`
+	SupersedesActivityUri *string            `json:"supersedes_activity_uri"`
+	State                 string             `json:"state"`
+	EndReason             *string            `json:"end_reason"`
+	EndedByActivityUri    *string            `json:"ended_by_activity_uri"`
+	ReceivedAt            pgtype.Timestamptz `json:"received_at"`
+	EndedAt               pgtype.Timestamptz `json:"ended_at"`
+	// The peer's grant carries the access-copy grant (aa:accessTransfer, #1597, spec v1 §16.7): the receiver may fetch the access copies of the granted asset's sealed versions, or of each member asset of a granted collection, while the grant is live. Independent of scope and of allow_original. Default false; only asset and collection grants may carry it.
+	AllowAccessCopies bool `json:"allow_access_copies"`
+}
+
+// Origin assets a peer's container (collection) holds, as that peer announced them (#1571 schema; written only by authenticated membership ingest, #1574). Empty until then: a container grant authorises a file only through a recorded membership.
+type FederationInboundMembership struct {
+	PeerID       pgtype.UUID        `json:"peer_id"`
+	ContainerUri string             `json:"container_uri"`
+	MemberUri    string             `json:"member_uri"`
+	RecordedAt   pgtype.Timestamptz `json:"recorded_at"`
+}
+
+// An aa:Share a peer revoked (aa:revokes) or superseded (aa:supersedes) before it arrived here (#1571). The grant is stored ended when it arrives, so a reordered delivery never grants.
+type FederationInboundTombstone struct {
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	Kind             string             `json:"kind"`
+	ByActivityUri    string             `json:"by_activity_uri"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+}
+
 // One row per inbound federation activity. Pipeline ingest persists status=pending; background worker transitions to processed/rejected/failed per §2.2 of the 1.22.D design proposal. activity_uri UNIQUE is the load-bearing replay guard.
 type FederationInbox struct {
 	ID                    pgtype.UUID        `json:"id"`
@@ -532,6 +770,106 @@ type FederationInbox struct {
 	WasEncrypted bool `json:"was_encrypted"`
 	// Phase 1.22.I-f: which version of the receiver's X25519 key successfully decrypted the envelope. NULL when was_encrypted=false. Surfaces rotation health to operator analytics via the I-h admin federation page.
 	DecryptedWithKeyVersion *int32 `json:"decrypted_with_key_version"`
+	// Lifetime (federation_remote_actors.key_lifetime) of the actor row whose pinned key verified this envelope at stage 10b (#1581, ADR 0105, proposed). NULL with verified_signing_key when nothing was captured.
+	VerifiedKeyLifetime *int64 `json:"verified_key_lifetime"`
+	// Pinned Ed25519 public key (32 octets) that verified this envelope at stage 10b, read with verified_key_lifetime from the same actor row (#1581, ADR 0105, proposed). NULL with verified_key_lifetime when nothing was captured.
+	VerifiedSigningKey []byte `json:"verified_signing_key"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8 Repeated id): a second authenticated claim of a stored conversation activity under one more exact grant, stored at receipt and applied by the dispatcher, owned by that delivery's receipt (00125), with its own verified envelope as received (plaintext, or sealed to the account its receipt names), dispatch outcome and bounded wait. The first claim stays the inbox row.
+type FederationInboxConversationClaim struct {
+	InboxID             pgtype.UUID        `json:"inbox_id"`
+	GrantActivityUri    string             `json:"grant_activity_uri"`
+	EnvelopeJson        []byte             `json:"envelope_json"`
+	HttpSigKey          string             `json:"http_sig_key"`
+	VerifiedKeyLifetime int64              `json:"verified_key_lifetime"`
+	VerifiedSigningKey  []byte             `json:"verified_signing_key"`
+	ReceivedAt          pgtype.Timestamptz `json:"received_at"`
+	Status              string             `json:"status"`
+	RejectReason        *string            `json:"reject_reason"`
+	DispatchAttempts    int32              `json:"dispatch_attempts"`
+	LastAttemptAt       pgtype.Timestamptz `json:"last_attempt_at"`
+	LastError           string             `json:"last_error"`
+	ProcessedAt         pgtype.Timestamptz `json:"processed_at"`
+	WaitReason          *string            `json:"wait_reason"`
+	WaitingFor          *string            `json:"waiting_for"`
+	WaitNotBefore       pgtype.Timestamptz `json:"wait_not_before"`
+	WaitExpiresAt       pgtype.Timestamptz `json:"wait_expires_at"`
+	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the authenticated logical identity of a stored sealed conversation comment (its logical digest and the grant of its first delivery), written once with the inbox row. It keeps no recipient and no content and outlives the account the first delivery was sealed to, so a claim of another named grant is compared with it.
+type FederationInboxConversationIdentity struct {
+	InboxID               pgtype.UUID        `json:"inbox_id"`
+	Kind                  string             `json:"kind"`
+	LogicalDigest         string             `json:"logical_digest"`
+	FirstGrantActivityUri string             `json:"first_grant_activity_uri"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the authenticated receipt of a stored conversation activity under one exact grant (its aa:audience), with its logical digest and, for a sealed delivery, the local account it was opened for (NULL: plaintext), written once with the inbox row or with a secondary claim and read by the repeated-id comparison. No content is kept here.
+type FederationInboxConversationReceipt struct {
+	InboxID          pgtype.UUID        `json:"inbox_id"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	LogicalDigest    string             `json:"logical_digest"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	RecipientUserRef *int64             `json:"recipient_user_ref"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): the derived facts of a sealed aa:Share of a post, revision or retraction of a post, opened and admitted at receipt: its logical digest, audience, the local account it was opened for and, for a share, its snapshot author and route. The inbox row keeps the sealed envelope as received; no content is kept here.
+type FederationInboxSealedPostEvidence struct {
+	InboxID             pgtype.UUID        `json:"inbox_id"`
+	Kind                string             `json:"kind"`
+	LogicalDigest       string             `json:"logical_digest"`
+	AudienceActivityUri *string            `json:"audience_activity_uri"`
+	RecipientUserRef    int64              `json:"recipient_user_ref"`
+	ShareHasSnapshot    *bool              `json:"share_has_snapshot"`
+	SnapshotAuthorUri   *string            `json:"snapshot_author_uri"`
+	ShareScope          *string            `json:"share_scope"`
+	ShareTargetUserUri  *string            `json:"share_target_user_uri"`
+	CreatedAt           pgtype.Timestamptz `json:"created_at"`
+}
+
+// Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): 'asset' rows (send asset_id's current metadata to its peers, from peer_cursor on) and 'all' rows (add an 'asset' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.
+type FederationMetadataWork struct {
+	ID          pgtype.UUID        `json:"id"`
+	Kind        string             `json:"kind"`
+	AssetID     pgtype.UUID        `json:"asset_id"`
+	AssetCursor pgtype.UUID        `json:"asset_cursor"`
+	PeerCursor  pgtype.UUID        `json:"peer_cursor"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
+// archival-1 origin (#1577, spec v1 §17.4, ADR 0101): the obligation to send one aa:Provenance for one origin transfer event, inserted with the event; pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send: the live peer, share, asset and announcement are checked again.
+type FederationOriginProvenanceWork struct {
+	TransferEventID pgtype.UUID        `json:"transfer_event_id"`
+	State           string             `json:"state"`
+	Attempts        int32              `json:"attempts"`
+	NextAttemptAt   pgtype.Timestamptz `json:"next_attempt_at"`
+	LastReason      *string            `json:"last_reason"`
+	ActivityID      pgtype.UUID        `json:"activity_id"`
+	Reason          *string            `json:"reason"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	DecidedAt       pgtype.Timestamptz `json:"decided_at"`
+}
+
+// archival-1 origin (#1577, spec v1 §17.4, ADR 0101): one immutable row per completed signed GET of the original file route, written after the whole body was copied: the asset (the row goes with it), snapshots of its owner, the peer and the share the CAS decision allowed (no foreign key: history, not a live permission), the signer, the validated hash and size, and the bytes written. This instance's own transfer record, not proof of receipt or fixity; nothing sends it yet.
+type FederationOriginTransferEvent struct {
+	ID                pgtype.UUID        `json:"id"`
+	EventType         string             `json:"event_type"`
+	AssetID           pgtype.UUID        `json:"asset_id"`
+	OwnerUserRef      int64              `json:"owner_user_ref"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ShareID           pgtype.UUID        `json:"share_id"`
+	SignerKeyID       string             `json:"signer_key_id"`
+	RequesterActorUri *string            `json:"requester_actor_uri"`
+	ByteClass         string             `json:"byte_class"`
+	ObjectHash        string             `json:"object_hash"`
+	SizeBytes         int64              `json:"size_bytes"`
+	BytesSent         int64              `json:"bytes_sent"`
+	StartedAt         pgtype.Timestamptz `json:"started_at"`
+	CompletedAt       pgtype.Timestamptz `json:"completed_at"`
+	RecordedAt        pgtype.Timestamptz `json:"recorded_at"`
 }
 
 // Per-recipient outbound queue. Derived from activities ledger via the dispatcher (Phase 1.22.D-b). Idempotent on (activity_id, peer_id, target_user_url) so the dispatcher is re-runnable. Sender-side emission refusal for restricted/embargo content (until 1.22.I ships X25519) is enforced at the dispatcher; refused activities never get an outbox row, they emit federation.emission.skipped audit instead.
@@ -553,6 +891,8 @@ type FederationOutbox struct {
 	WasEncrypted  bool    `json:"was_encrypted"`
 	Sensitivity   *string `json:"sensitivity"`
 	RefusedReason *string `json:"refused_reason"`
+	// conversation-1 sender (#1608, spec v1 §16.8): the exact share a conversation row is queued under, with its route (federation_conversation_deliveries.outbox_id). NULL for every other row, which keeps the one-row dedup per (activity, peer[, target_user_url]).
+	ConversationShareID pgtype.UUID `json:"conversation_share_id"`
 }
 
 type FederationPeer struct {
@@ -575,6 +915,12 @@ type FederationPeer struct {
 	Capabilities []byte `json:"capabilities"`
 	// When the handshake completed with capability exchange. NULL means "never negotiated" (pre-1.22.I-d peer); peers in that state are surfaced via ListPeersMissingCapabilities for operator re-pairing. Distinct from `capabilities = '[]'` which means "we negotiated and got an empty intersection" — also legal.
 	CapabilitiesNegotiatedAt pgtype.Timestamptz `json:"capabilities_negotiated_at"`
+	// An administrator's persistent block of this peer (#73), distinct from pause. A blocked peer is always disabled (federation_peers_blocked_disabled_check); while blocked it cannot be resumed, defederated, re-offered, accepted or renegotiated, and its inbound handshake is refused. Unblocking leaves the peer disabled until it is resumed.
+	Blocked bool `json:"blocked"`
+	// An administrator's inbound social mute of this peer (#73): new or edited incoming post snapshots and revisions, comments and revisions, Likes and new or revised annotations are refused (peer_muted). Withdrawals, transport, handshakes, stored content and outward traffic are unaffected. Distinct from blocked and enabled.
+	InboundMuted bool `json:"inbound_muted"`
+	// An administrator's inbound content filters for this peer (#73), from a closed catalogue: post_snapshots, comments, reactions, annotations, asset_versions, mature_asset_versions. Incoming material of a named kind is refused (content_filtered); withdrawals and stored content are unaffected.
+	InboundFilters []string `json:"inbound_filters"`
 }
 
 type FederationPeerSuggestion struct {
@@ -585,6 +931,302 @@ type FederationPeerSuggestion struct {
 	SuggestedPublicKey   string             `json:"suggested_public_key"`
 	SuggestedFingerprint string             `json:"suggested_fingerprint"`
 	CachedAt             pgtype.Timestamptz `json:"cached_at"`
+}
+
+// Admitted, undecided access-copy work (#1597, spec v1 §16.7): one row per access entry being fetched, bounded in number, with its due time, attempts and claim. The file row (federation_received_asset_files) is the candidate and the outcome; this row only schedules it and is deleted when the work is decided or stale.
+type FederationReceivedAccessWork struct {
+	ReceivedAssetID pgtype.UUID        `json:"received_asset_id"`
+	Position        int32              `json:"position"`
+	Attempts        int32              `json:"attempts"`
+	NextAttemptAt   pgtype.Timestamptz `json:"next_attempt_at"`
+	// The current claim (#1597): set with claim_expires_at when a worker takes the row; every write that decides the work requires this token, unexpired.
+	ClaimToken     pgtype.UUID        `json:"claim_token"`
+	ClaimExpiresAt pgtype.Timestamptz `json:"claim_expires_at"`
+	// The last transient failure that rescheduled the row (#1597): timeout, transport_error, http_status (429/5xx) or lease_lost.
+	LastReason *string            `json:"last_reason"`
+	AdmittedAt pgtype.Timestamptz `json:"admitted_at"`
+	UpdatedAt  pgtype.Timestamptz `json:"updated_at"`
+}
+
+// An aa:asset record a paired peer announced under archival-1 (#1574, spec v1 §17.2, §17.6), one row per announcing activity. complete = every original fetched under a live inbound grant, verified here and pinned under this record in one transaction; pending and rejected hold no pin. Held, not shown: no assets row, no reader yet. record and declared_* values are the sender's untrusted claims.
+type FederationReceivedAsset struct {
+	ID                 pgtype.UUID        `json:"id"`
+	PeerID             pgtype.UUID        `json:"peer_id"`
+	ActivityUri        string             `json:"activity_uri"`
+	ActorUri           string             `json:"actor_uri"`
+	OriginAssetUri     string             `json:"origin_asset_uri"`
+	OriginAssetID      pgtype.UUID        `json:"origin_asset_id"`
+	VersionUri         string             `json:"version_uri"`
+	VersionNumber      int64              `json:"version_number"`
+	FileSetSha256      string             `json:"file_set_sha256"`
+	Record             []byte             `json:"record"`
+	Sensitivity        string             `json:"sensitivity"`
+	SignerKeyID        string             `json:"signer_key_id"`
+	SignerActorUri     *string            `json:"signer_actor_uri"`
+	State              string             `json:"state"`
+	Reason             *string            `json:"reason"`
+	Attempts           int32              `json:"attempts"`
+	AuthorizingGrantID pgtype.UUID        `json:"authorizing_grant_id"`
+	ReceivedAt         pgtype.Timestamptz `json:"received_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	CompletedAt        pgtype.Timestamptz `json:"completed_at"`
+	CreatedXid         pgtype.Uint64      `json:"created_xid"`
+	// When a pending record may be started (#1574): now() when bound, a lease ahead while an attempt runs, a capped backoff ahead after a transient failure. assetingest.Worker claims due pending records with FOR UPDATE SKIP LOCKED.
+	NextAttemptAt pgtype.Timestamptz `json:"next_attempt_at"`
+	WithdrawnAt   pgtype.Timestamptz `json:"withdrawn_at"`
+	// The version id this record must follow (#1575, spec v1 §17.2.1): set when it was bound as the successor of a version this instance had accepted of the asset; NULL for the first version received of it.
+	PredecessorVersionUri *string `json:"predecessor_version_uri"`
+	// The record of that predecessor, linked once, as this record completes and the predecessor becomes superseded (#1575).
+	PredecessorID pgtype.UUID `json:"predecessor_id"`
+	// When a verified successor replaced this complete version (#1575). A superseded record keeps its originals verified and pinned.
+	SupersededAt pgtype.Timestamptz `json:"superseded_at"`
+}
+
+// The file set of a received asset record (#1574, spec v1 §17.2.2). Originals are fetched and verified (state verified only on a complete record); preservation and access entries are declared claims (not_transferred, #1597). declared_* are untrusted sender claims, never a path.
+type FederationReceivedAssetFile struct {
+	ReceivedAssetID          pgtype.UUID        `json:"received_asset_id"`
+	Position                 int32              `json:"position"`
+	Role                     string             `json:"role"`
+	ObjectHash               string             `json:"object_hash"`
+	SizeBytes                int64              `json:"size_bytes"`
+	Checksums                []byte             `json:"checksums"`
+	DeclaredMediaType        string             `json:"declared_media_type"`
+	DeclaredOriginalFilename *string            `json:"declared_original_filename"`
+	State                    string             `json:"state"`
+	VerifiedAt               pgtype.Timestamptz `json:"verified_at"`
+	// The receiver's own identification of a verified original's bytes (#1574), written when the record completes; declared_media_type is the sender's claim.
+	DetectedMediaType *string `json:"detected_media_type"`
+	// The tool that produced detected_media_type (#1574).
+	DetectedBy *string `json:"detected_by"`
+	// Why the last attempt to receive this access copy failed (#1597, spec v1 §16.7): a bounded transfer reason, only on a not_transferred access row. NULL: unattempted (every row written before 00104), or not an access row.
+	AccessFailureReason *string `json:"access_failure_reason"`
+	// The receiver's measurement of a verified original's displayed width in pixels (#1575, ADR 0104): the header's width, swapped with its height for an EXIF orientation of 5 to 8. Set with its verification, never changed; NULL when not measured.
+	PixelWidth *int32 `json:"pixel_width"`
+	// The receiver's measurement of a verified original's displayed height in pixels (#1575, ADR 0104). Set with pixel_width, never changed; NULL when not measured.
+	PixelHeight *int32 `json:"pixel_height"`
+	// The measurement that produced pixel_width and pixel_height (#1575).
+	GeometryBy *string `json:"geometry_by"`
+	// The receiver's display validation of a verified original (#1575, ADR 0104): the validation that decoded the whole image, here, to exactly pixel_width by pixel_height. Set with its verification, never changed; NULL when not validated, which says nothing else about the original.
+	DisplayValidatedBy *string `json:"display_validated_by"`
+}
+
+// #1608: a local user's Like of a received asset, by the peer and the asset's URI on its origin (never a received record id), with the Like's activity id and recipient kept for its Undo. At most one not withdrawn per user, peer and asset. The user's own state only: never a count or the owner's ledger.
+type FederationReceivedAssetLike struct {
+	ID              pgtype.UUID        `json:"id"`
+	ActorUserRef    int64              `json:"actor_user_ref"`
+	PeerID          pgtype.UUID        `json:"peer_id"`
+	OriginAssetUri  string             `json:"origin_asset_uri"`
+	RecipientUri    string             `json:"recipient_uri"`
+	LikeActivityUri string             `json:"like_activity_uri"`
+	LikedAt         pgtype.Timestamptz `json:"liked_at"`
+	WithdrawnAt     pgtype.Timestamptz `json:"withdrawn_at"`
+	UndoActivityUri *string            `json:"undo_activity_uri"`
+}
+
+// The complete descriptive snapshot of an asset-metadata-1 Update as this instance received it (#1577, spec v1 §18.4): one immutable row per accepted aa:metadata member, linked to its revision, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance's recipient identity. Which snapshot is current is derived when read; nothing that decides access reads it.
+type FederationReceivedAssetMetadatum struct {
+	RevisionID               pgtype.UUID        `json:"revision_id"`
+	ProfileToken             string             `json:"profile_token"`
+	Snapshot                 []byte             `json:"snapshot"`
+	PublishedSeconds         int64              `json:"published_seconds"`
+	PublishedNanos           int32              `json:"published_nanos"`
+	PublishedText            string             `json:"published_text"`
+	OriginSignerKeyID        string             `json:"origin_signer_key_id"`
+	OriginSignatureAlgorithm string             `json:"origin_signature_algorithm"`
+	OriginSignatureValue     string             `json:"origin_signature_value"`
+	RecipientSignerKeyID     string             `json:"recipient_signer_key_id"`
+	ReceivedAt               pgtype.Timestamptz `json:"received_at"`
+}
+
+// archival-1 receiver (#1577, spec v1 §17.4, ADR 0101): a preservation event a peer sent about an asset received from it, kept as that peer's claim, associated with the exact received record and actor (and its bytes, with the file when unique), never copied into this instance's own fixity results, ledger or history, and granting no read. Immutable; one per (peer, activity) and per (peer, event id).
+type FederationReceivedAssetProvenance struct {
+	ID               pgtype.UUID        `json:"id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	ActivityUri      string             `json:"activity_uri"`
+	ActorUri         string             `json:"actor_uri"`
+	Published        pgtype.Timestamptz `json:"published"`
+	PublishedSeconds int64              `json:"published_seconds"`
+	PublishedNanos   int32              `json:"published_nanos"`
+	OriginAssetUri   string             `json:"origin_asset_uri"`
+	ReceivedAssetID  pgtype.UUID        `json:"received_asset_id"`
+	VersionUri       *string            `json:"version_uri"`
+	ContentHash      *string            `json:"content_hash"`
+	FilePosition     *int32             `json:"file_position"`
+	EventID          string             `json:"event_id"`
+	EventType        string             `json:"event_type"`
+	EventDateTime    pgtype.Timestamptz `json:"event_date_time"`
+	Outcome          string             `json:"outcome"`
+	Event            []byte             `json:"event"`
+	GrantID          pgtype.UUID        `json:"grant_id"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+}
+
+// An origin's mature and aiProvenance flags of an asset as this instance received them (#1575, spec v1 §17.2.8): one immutable row per accepted aa:AssetVersion, Create of an asset (#1574, §17.1) or flag Update, ordered by the activity's signed published, then its URI. activity_type is the type the activity was signed as. The flags shown are the greatest row's. Read by nothing that decides access.
+type FederationReceivedAssetRevision struct {
+	ID             pgtype.UUID        `json:"id"`
+	PeerID         pgtype.UUID        `json:"peer_id"`
+	OriginAssetUri string             `json:"origin_asset_uri"`
+	ActivityUri    string             `json:"activity_uri"`
+	ActivityType   string             `json:"activity_type"`
+	ActorUri       string             `json:"actor_uri"`
+	Published      pgtype.Timestamptz `json:"published"`
+	VersionUri     string             `json:"version_uri"`
+	FileSetSha256  string             `json:"file_set_sha256"`
+	Mature         bool               `json:"mature"`
+	AiProvenance   *string            `json:"ai_provenance"`
+	Record         []byte             `json:"record"`
+	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a received comment associated with the received post (one grant's record) it was applied under, with what that grant shows: the latest edit admitted under it and its retraction.
+type FederationReceivedCommentAssociation struct {
+	CommentID                pgtype.UUID        `json:"comment_id"`
+	ReceivedPostID           pgtype.UUID        `json:"received_post_id"`
+	GrantActivityUri         string             `json:"grant_activity_uri"`
+	Content                  string             `json:"content"`
+	RevisionPublishedSeconds *int64             `json:"revision_published_seconds"`
+	RevisionPublishedNanos   *int32             `json:"revision_published_nanos"`
+	RevisionActivityUri      *string            `json:"revision_activity_uri"`
+	DeletedAt                pgtype.Timestamptz `json:"deleted_at"`
+	DeletedActivityUri       *string            `json:"deleted_activity_uri"`
+	CreatedAt                pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Like a peer delivered of the post it shared, under the grant its aa:audience named, by its signed actor and Like id; its Undo by the same peer, actor and grant marks it undone, finally. Separate from local users' Likes of a received post (federation_received_post_likes) and from Likes of local objects.
+type FederationReceivedConversationLike struct {
+	ID               pgtype.UUID        `json:"id"`
+	ReceivedPostID   pgtype.UUID        `json:"received_post_id"`
+	PeerID           pgtype.UUID        `json:"peer_id"`
+	ActivityUri      string             `json:"activity_uri"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	ActorUri         string             `json:"actor_uri"`
+	LogicalDigest    string             `json:"logical_digest"`
+	ReceivedAt       pgtype.Timestamptz `json:"received_at"`
+	UndoneAt         pgtype.Timestamptz `json:"undone_at"`
+	UndoActivityUri  *string            `json:"undo_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a received conversation Like associated with the received post (one grant's record) it was applied under, and that grant's Undo.
+type FederationReceivedConversationLikeAssociation struct {
+	LikeID           pgtype.UUID        `json:"like_id"`
+	ReceivedPostID   pgtype.UUID        `json:"received_post_id"`
+	GrantActivityUri string             `json:"grant_activity_uri"`
+	UndoneAt         pgtype.Timestamptz `json:"undone_at"`
+	UndoActivityUri  *string            `json:"undo_activity_uri"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): an Undo of a Like that arrived before the Like it names, for that peer, Like id, actor and grant; that Like, if it arrives later from that actor under that grant, is stored already undone.
+type FederationReceivedConversationLikeTombstone struct {
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	OriginalActivityUri string             `json:"original_activity_uri"`
+	ActorUri            string             `json:"actor_uri"`
+	GrantActivityUri    string             `json:"grant_activity_uri"`
+	UndoActivityUri     string             `json:"undo_activity_uri"`
+	RecordedAt          pgtype.Timestamptz `json:"recorded_at"`
+}
+
+// conversation-1 receiver (#1608, ADR 0108): a local user was considered for the in-app notice of one received conversation comment, recorded with the association that applied it (also when muted), so the notice is written at most once per logical comment and user. Identities only: no text, title, actor, origin or grant.
+type FederationReceivedConversationNotification struct {
+	CommentID pgtype.UUID        `json:"comment_id"`
+	UserRef   int64              `json:"user_ref"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a peer's aa:post snapshot from the bootstrap aa:Share, bound to that exact grant (peer_id, grant_activity_uri). Never a local post; read only through the received-post API under the live grant. The text values are the sender's untrusted claims.
+type FederationReceivedPost struct {
+	ID                      pgtype.UUID        `json:"id"`
+	PeerID                  pgtype.UUID        `json:"peer_id"`
+	GrantActivityUri        string             `json:"grant_activity_uri"`
+	ObjectUri               string             `json:"object_uri"`
+	AuthorActorUri          string             `json:"author_actor_uri"`
+	Title                   string             `json:"title"`
+	Description             string             `json:"description"`
+	Sensitivity             string             `json:"sensitivity"`
+	CommentsEnabled         bool               `json:"comments_enabled"`
+	PublishedAt             pgtype.Timestamptz `json:"published_at"`
+	UpdatedAt               pgtype.Timestamptz `json:"updated_at"`
+	LogicalDigest           string             `json:"logical_digest"`
+	ReceivedAt              pgtype.Timestamptz `json:"received_at"`
+	VersionPublishedSeconds *int64             `json:"version_published_seconds"`
+	VersionPublishedNanos   *int32             `json:"version_published_nanos"`
+	// conversation-1 (#1608, spec v1 §16.8): the bootstrap aa:Share or the latest applied Update of the post whose snapshot the record shows, with its signed published time to the nanosecond in version_published_seconds and version_published_nanos. A later revision applies only when its (published, id) is greater. NULL on a record stored before it, whose version is its bootstrap aa:Share (grant_activity_uri), at the published time of that stored delivery.
+	VersionActivityUri *string            `json:"version_activity_uri"`
+	RetractedAt        pgtype.Timestamptz `json:"retracted_at"`
+	// conversation-1 (#1608, spec v1 §16.8): the author's Delete of the post that retracted this record, at retracted_at. The title and description are cleared and the record and its conversation are no longer read; a retraction is final for this grant association.
+	RetractedActivityUri *string `json:"retracted_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): one comment or reply a peer sent under the exact grant its aa:audience named, with the logical digest a repeated delivery of the same activity must match. Read only through the received-post API under that live grant at comment scope.
+type FederationReceivedPostComment struct {
+	ID                pgtype.UUID        `json:"id"`
+	ReceivedPostID    pgtype.UUID        `json:"received_post_id"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ActivityUri       string             `json:"activity_uri"`
+	GrantActivityUri  string             `json:"grant_activity_uri"`
+	ActorUri          string             `json:"actor_uri"`
+	Content           string             `json:"content"`
+	ParentActivityUri *string            `json:"parent_activity_uri"`
+	PublishedAt       pgtype.Timestamptz `json:"published_at"`
+	LogicalDigest     string             `json:"logical_digest"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+	PublishedSeconds  *int64             `json:"published_seconds"`
+	// conversation-1 (#1608, spec v1 §16.8): with published_seconds, the Create's signed published time to the nanosecond, the comment's initial version in the edit order. NULL on a row stored before it, ordered by published_at to the microsecond.
+	PublishedNanos           *int32 `json:"published_nanos"`
+	RevisionPublishedSeconds *int64 `json:"revision_published_seconds"`
+	RevisionPublishedNanos   *int32 `json:"revision_published_nanos"`
+	// conversation-1 (#1608, spec v1 §16.8): the Update whose text the comment shows, with its signed published time to the nanosecond in revision_published_seconds and revision_published_nanos. A later Update applies only when its (published, id) is greater. NULL until the first edit.
+	RevisionActivityUri *string            `json:"revision_activity_uri"`
+	DeletedAt           pgtype.Timestamptz `json:"deleted_at"`
+	// conversation-1 (#1608, spec v1 §16.8): the sender's Delete that removed the comment, at deleted_at. The text is cleared and the comment is no longer read; a deletion is final.
+	DeletedActivityUri *string `json:"deleted_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a comment that arrived before the Create it names, for that peer, actor, original id and grant. A matching Create arriving later is stored deleted; an Update waiting for it is dropped.
+type FederationReceivedPostCommentTombstone struct {
+	PeerID              pgtype.UUID        `json:"peer_id"`
+	OriginalActivityUri string             `json:"original_activity_uri"`
+	ActorUri            string             `json:"actor_uri"`
+	GrantActivityUri    string             `json:"grant_activity_uri"`
+	DeleteActivityUri   string             `json:"delete_activity_uri"`
+	RecordedAt          pgtype.Timestamptz `json:"recorded_at"`
+}
+
+// #1608: a local user's Like of a received post, by the peer and the post's URI there (never a snapshot id), with the Like's activity id and author kept for its Undo. At most one not withdrawn per user, peer and post. The user's own state only: never a count or the owner's ledger.
+type FederationReceivedPostLike struct {
+	ID              pgtype.UUID        `json:"id"`
+	ActorUserRef    int64              `json:"actor_user_ref"`
+	PeerID          pgtype.UUID        `json:"peer_id"`
+	ObjectUri       string             `json:"object_uri"`
+	AuthorUri       string             `json:"author_uri"`
+	LikeActivityUri string             `json:"like_activity_uri"`
+	LikedAt         pgtype.Timestamptz `json:"liked_at"`
+	WithdrawnAt     pgtype.Timestamptz `json:"withdrawn_at"`
+	UndoActivityUri *string            `json:"undo_activity_uri"`
+}
+
+// conversation-1 receiver (#1608, spec v1 §16.8): a Delete of a post that arrived before its grant had a received post, for that peer, grant, post and signing actor. A snapshot arriving later under that grant from that author is stored retracted; one from another author is not affected.
+type FederationReceivedPostRetraction struct {
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	GrantActivityUri  string             `json:"grant_activity_uri"`
+	ObjectUri         string             `json:"object_uri"`
+	ActorUri          string             `json:"actor_uri"`
+	DeleteActivityUri string             `json:"delete_activity_uri"`
+	RecordedAt        pgtype.Timestamptz `json:"recorded_at"`
+}
+
+// The aa:tombstone an origin sent for an asset (#1575, spec v1 §17.3), kept once per (peer, asset), also before any announcement of it. Its presence withdraws every record of that asset from that peer and refuses later announcements.
+type FederationReceivedTombstone struct {
+	ID             pgtype.UUID        `json:"id"`
+	PeerID         pgtype.UUID        `json:"peer_id"`
+	OriginAssetUri string             `json:"origin_asset_uri"`
+	ActivityUri    string             `json:"activity_uri"`
+	ActorUri       string             `json:"actor_uri"`
+	Tombstone      []byte             `json:"tombstone"`
+	Deleted        string             `json:"deleted"`
+	Reason         *string            `json:"reason"`
+	LastVersion    string             `json:"last_version"`
+	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
 }
 
 // Display cache for remote actors surfaced in UI. The inbound dispatch handler upserts on every activity from a remote actor; display fields refresh naturally on each interaction. Keyed on actor_uri (globally unique per spec §8.3).
@@ -602,6 +1244,79 @@ type FederationRemoteActor struct {
 	EncryptionPublicKeyVersion *int32 `json:"encryption_public_key_version"`
 	// When we last observed a key for this actor. Updated on every inbound envelope carrying the block (even when the value did not change) so an operator can see how stale our knowledge is.
 	EncryptionPublicKeyUpdatedAt pgtype.Timestamptz `json:"encryption_public_key_updated_at"`
+	// Pinned raw 32-byte Ed25519 public key of the remote actor (#1526), from its actor document. Envelopes from this actor must verify against it. Never replaced automatically.
+	SigningPublicKey []byte `json:"signing_public_key"`
+	// Key id the actor document published with the pinned key: <actor_uri>#main-key.
+	SigningKeyID *string `json:"signing_key_id"`
+	// When the signing key was first fetched and pinned.
+	SigningKeyPinnedAt pgtype.Timestamptz `json:"signing_key_pinned_at"`
+	// Lifetime of this actor row (#1581, ADR 0105, proposed): a new value from federation_remote_actor_key_lifetime_seq on every insert and on every change of peer_id or signing_public_key, kept on any other update. Never reused while the sequence is not reset.
+	KeyLifetime int64 `json:"key_lifetime"`
+}
+
+// The federated Update (#1572) a remote comment currently shows: its signed published time and id, the order key. An Update applies only when its (published, id) is greater. No row until the first edit, and never for a local comment.
+type FederationRemoteCommentEdit struct {
+	CommentID         pgtype.UUID        `json:"comment_id"`
+	UpdateActivityUri string             `json:"update_activity_uri"`
+	Published         pgtype.Timestamptz `json:"published"`
+	AppliedAt         pgtype.Timestamptz `json:"applied_at"`
+}
+
+// The newest federated Update of a comment whose Create has not arrived (#1572), keyed by (peer, signed actor, Create id). The Create is stored with this content. A Delete of the comment discards it. Goes only with its peer.
+type FederationRemoteCommentPendingEdit struct {
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ActorUri          string             `json:"actor_uri"`
+	CreateActivityUri string             `json:"create_activity_uri"`
+	UpdateActivityUri string             `json:"update_activity_uri"`
+	Content           string             `json:"content"`
+	Published         pgtype.Timestamptz `json:"published"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+}
+
+// A federated Delete of a comment whose Create this instance has not received (#1572), keyed by (peer, signed actor, Create activity id). A Create with exactly that identity is processed with no comment and no notification. Another actor or peer never matches. Goes only with its peer.
+type FederationRemoteCommentTombstone struct {
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	ActorUri          string             `json:"actor_uri"`
+	CreateActivityUri string             `json:"create_activity_uri"`
+	DeleteActivityUri string             `json:"delete_activity_uri"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+}
+
+// List state of one remote actor and lifetime: the ordering token of the last applied aa:encryptionPublicKeys list (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. last_list_received_at is local receipt metadata; order comes only from the token.
+type FederationRemoteEncryptionKeyList struct {
+	ActorUri           string             `json:"actor_uri"`
+	KeyLifetime        int64              `json:"key_lifetime"`
+	PeerID             pgtype.UUID        `json:"peer_id"`
+	LastListToken      int64              `json:"last_list_token"`
+	LastListReceivedAt pgtype.Timestamptz `json:"last_list_received_at"`
+}
+
+// Observed versions of a remote actor's encryption public key, one row per version within one lifetime of the actor's pairing and signing pin (#1581, ADR 0105, proposed). Inert in milestone 1: nothing writes or reads it. Timestamps are local receipt metadata, never a remote expiry.
+type FederationRemoteEncryptionKeyObservation struct {
+	ActorUri        string             `json:"actor_uri"`
+	KeyLifetime     int64              `json:"key_lifetime"`
+	PeerID          pgtype.UUID        `json:"peer_id"`
+	Version         int32              `json:"version"`
+	PublicKey       []byte             `json:"public_key"`
+	FirstSource     string             `json:"first_source"`
+	FirstObservedAt pgtype.Timestamptz `json:"first_observed_at"`
+	LastObservedAt  pgtype.Timestamptz `json:"last_observed_at"`
+	LastListedAt    pgtype.Timestamptz `json:"last_listed_at"`
+	DelistedAt      pgtype.Timestamptz `json:"delisted_at"`
+}
+
+// Inbound Like activities bound to (peer, signed actor, Like activity id) (#1572). The aggregate likes row for (target, peer, actor) exists while at least one record is live. An Undo of an unseen id stores a tombstone (binding tombstone, no target, undone); a later matching Like is recorded undone and creates no like and no notification. Retractions need no live share.
+type FederationRemoteLike struct {
+	PeerID      pgtype.UUID `json:"peer_id"`
+	ActorUri    string      `json:"actor_uri"`
+	ActivityUri string      `json:"activity_uri"`
+	TargetKind  *string     `json:"target_kind"`
+	TargetID    pgtype.UUID `json:"target_id"`
+	// received: recorded on arrival. backfilled: from a processed federation_inbox Like row (migration 00078). legacy_unbound: a like received before 00078 with no inbox evidence, bound to the synthetic urn:aa:legacy-like:<likes.id>, which no Undo can name. tombstone: an Undo whose Like has not arrived.
+	Binding         string             `json:"binding"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+	UndoneAt        pgtype.Timestamptz `json:"undone_at"`
+	UndoActivityUri *string            `json:"undo_activity_uri"`
 }
 
 type FederationShare struct {
@@ -620,6 +1335,57 @@ type FederationShare struct {
 	RevokedActivityID pgtype.UUID        `json:"revoked_activity_id"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	// Explicit grant for the peer to receive the ORIGINAL bytes of the shared asset, or of each member asset of a shared collection (#1573). Independent of scope: no scope, remix included, implies it. Default false; only asset and collection shares may set it. Public and team assets only, checked at grant time and at every fetch decision; restricted, embargoed and unresolved tiers are refused even when this is true. Ends with the share (revoke, expiry). Does not recall bytes already delivered.
+	AllowOriginal bool `json:"allow_original"`
+	// Explicit grant for the peer to receive the ACCESS COPIES of the shared asset's sealed versions, or of each member asset of a shared collection (#1597, spec v1 §7.5.7). Independent of scope and of allow_original: neither implies the other. Default false; only asset and collection shares may set it. Public and team assets only, checked at every fetch decision. Ends with the share (revoke, expiry). Does not recall bytes already delivered.
+	AllowAccessCopies bool `json:"allow_access_copies"`
+}
+
+// Observed terminal dispatch outcome of a grant's aa:Share (#1583): the dispatcher did not queue it because the exact addressed peer had not negotiated share-lifecycle-1. One row per aa:Share activity, with the peer and recipient (NULL = the peer as a whole) it was addressed to, written in the transaction that acknowledges the activity's dispatch work. Lives as long as the activity and the peer. No row means no such observation (grants dispatched before 00115 included), never inferred from current peer state.
+type FederationShareDispatchUnsupported struct {
+	ActivityID    pgtype.UUID        `json:"activity_id"`
+	PeerID        pgtype.UUID        `json:"peer_id"`
+	TargetUserUrl *string            `json:"target_user_url"`
+	Reason        string             `json:"reason"`
+	ObservedAt    pgtype.Timestamptz `json:"observed_at"`
+}
+
+// The receiver's durable ledger of transfer and fixity events (#1574): snapshots with no foreign key, immutable, deleted only past the retention period (aa.federation_event_retention, default 365 days, at least 30).
+type FederationTransferEvent struct {
+	ID                pgtype.UUID        `json:"id"`
+	OccurredAt        pgtype.Timestamptz `json:"occurred_at"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	PeerInstanceUrl   string             `json:"peer_instance_url"`
+	PeerDisplayName   *string            `json:"peer_display_name"`
+	ReceivedAssetID   pgtype.UUID        `json:"received_asset_id"`
+	ActivityUri       string             `json:"activity_uri"`
+	OriginAssetUri    string             `json:"origin_asset_uri"`
+	VersionUri        string             `json:"version_uri"`
+	VersionNumber     int64              `json:"version_number"`
+	Sensitivity       string             `json:"sensitivity"`
+	FilePosition      *int32             `json:"file_position"`
+	FileRole          *string            `json:"file_role"`
+	ObjectHash        *string            `json:"object_hash"`
+	DeclaredMediaType *string            `json:"declared_media_type"`
+	EventType         string             `json:"event_type"`
+	Outcome           string             `json:"outcome"`
+	Reason            *string            `json:"reason"`
+	ExpectedSha256    *string            `json:"expected_sha256"`
+	ExpectedSizeBytes *int64             `json:"expected_size_bytes"`
+	// Where the observation came from: received_bytes, stored_bytes, response_header (Content-Length, no byte read) or unavailable.
+	ObservedBasis     *string `json:"observed_basis"`
+	ObservedSha256    *string `json:"observed_sha256"`
+	ObservedSizeBytes *int64  `json:"observed_size_bytes"`
+	// The body was read only to one byte past its listed size: observed_size_bytes is a lower bound and there is no digest.
+	ObservedTruncated bool    `json:"observed_truncated"`
+	MismatchAlgorithm *string `json:"mismatch_algorithm"`
+	MismatchExpected  *string `json:"mismatch_expected"`
+	MismatchObserved  *string `json:"mismatch_observed"`
+	Attempt           int32   `json:"attempt"`
+	AgentName         string  `json:"agent_name"`
+	AgentVersion      *string `json:"agent_version"`
+	RecordStateAfter  string  `json:"record_state_after"`
+	Detail            *string `json:"detail"`
 }
 
 // Per-user X25519 keypairs for NaCl-box encrypted federation. Phase 1.22.I-b. Private key column is atrest-wrapped (AES-GCM, host master key per app/internal/atrest). See ADR 0049 §Track B.
@@ -695,6 +1461,45 @@ type FieldDefinition struct {
 	RegexpFilter *string `json:"regexp_filter"`
 	// When this field should be OFFERED on a composition surface (#1173, #1119, ADR 0099). NULL (the default) = always, and NULL is the ONLY representation of that: the CHECK refuses [], {}, "" and JSON null, so no reader has to know a second spelling of unset. Otherwise a JSON array of bare <code><op><value> strings with NO field: prefix, combined with AND, parsed by the EXISTING search term grammar (facet.SplitFieldTerm) — the search grammar is NOT extended. A FORM HINT and never authorization: it decides whether a CONTROL is drawn and nothing about access, filtering, indexing or write validity, so a hidden field keeps its values and can still be written through PUT /assets/{id}/fields/{field_id}. Hiding a field emits no Set, no Clear and no empty row, and revealing it restores the persisted value byte for byte. Update-only on the API (display_condition + clear_display_condition on FieldDefinitionUpdate, neither on FieldDefinitionCreate), because a create body cannot reference a graph that does not exist yet. At runtime the condition is CONJUNCTIVE, and if ANY term is unevaluable — controller definition missing or unresolvable, or unreadable by this caller on this subject — the WHOLE condition fails open and the dependent is SHOWN; a readable controller with genuinely no value is a real FALSE and still hides. Configuration refuses malformed terms, unsupported operator/type pairings, unknown or mirrored or already-archived controllers, mirrored dependents, subject-kind mismatches, cycles walked across the WHOLE subject-kind graph, an empty N-way applies_to intersection, and distinct = literals on one single-valued controller. Archiving a controller later does NOT rewrite or clear a stored condition; the dependent fails open and ordinary evaluation resumes if the controller is restored. The acyclicity invariant is NOT expressible as a constraint on this column and is held by a transaction-scoped advisory lock in UpdateField. FEDERATES with the definition (ADR 0083, amendment 2026-09-03): it names the field rather than the server, and it is the first such property to reference a SECOND field, so a missing referent is preserved verbatim and its cycle and applicability checks are deferred.
 	DisplayCondition []byte `json:"display_condition"`
+}
+
+type FieldSchemaImportPreview struct {
+	ID             pgtype.UUID        `json:"id"`
+	ActorRef       int64              `json:"actor_ref"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+	State          string             `json:"state"`
+	Document       []byte             `json:"document"`
+	DocumentDigest string             `json:"document_digest"`
+	SourceLabel    *string            `json:"source_label"`
+	SourceUri      *string            `json:"source_uri"`
+	Allowed        []byte             `json:"allowed"`
+	BoundState     []byte             `json:"bound_state"`
+	TombstoneUntil pgtype.Timestamptz `json:"tombstone_until"`
+}
+
+type FieldSchemaImportReceipt struct {
+	ID              pgtype.UUID        `json:"id"`
+	PreviewID       pgtype.UUID        `json:"preview_id"`
+	ActorRef        *int64             `json:"actor_ref"`
+	AppliedAt       pgtype.Timestamptz `json:"applied_at"`
+	Format          string             `json:"format"`
+	DocumentDigest  string             `json:"document_digest"`
+	DecisionsDigest string             `json:"decisions_digest"`
+	Decisions       []byte             `json:"decisions"`
+	SourceLabel     *string            `json:"source_label"`
+	SourceUri       *string            `json:"source_uri"`
+	Changed         int32              `json:"changed"`
+}
+
+type FieldSchemaImportReceiptItem struct {
+	ReceiptID           pgtype.UUID `json:"receipt_id"`
+	Ordinal             int16       `json:"ordinal"`
+	Code                string      `json:"code"`
+	Decision            string      `json:"decision"`
+	Outcome             string      `json:"outcome"`
+	FieldID             pgtype.UUID `json:"field_id"`
+	IncomingFieldDigest string      `json:"incoming_field_digest"`
 }
 
 type GooseDbVersion struct {
@@ -1004,6 +1809,35 @@ type SiteText struct {
 	UpdatedByUserRef *int64             `json:"updated_by_user_ref"`
 }
 
+// This instance's format identifications of its local stored originals (#1594): append-only; one terminal result per (object, fingerprint), the first written; observed digest and size only from a complete read. The declared media type is elsewhere and unchanged.
+type StorageFormatIdentification struct {
+	ID                 pgtype.UUID        `json:"id"`
+	ObjectHash         string             `json:"object_hash"`
+	ObservedSha256     *string            `json:"observed_sha256"`
+	ObservedSizeBytes  *int64             `json:"observed_size_bytes"`
+	ObservedGeneration int64              `json:"observed_generation"`
+	Tool               string             `json:"tool"`
+	ToolVersion        string             `json:"tool_version"`
+	Fingerprint        string             `json:"fingerprint"`
+	SignatureSha256    string             `json:"signature_sha256"`
+	Outcome            string             `json:"outcome"`
+	Reason             string             `json:"reason"`
+	Puid               *string            `json:"puid"`
+	FormatName         *string            `json:"format_name"`
+	FormatVersion      *string            `json:"format_version"`
+	Mime               *string            `json:"mime"`
+	Basis              *string            `json:"basis"`
+	CandidatePuids     []string           `json:"candidate_puids"`
+	ObservedAt         pgtype.Timestamptz `json:"observed_at"`
+}
+
+// A verified import about to Put bytes to the backend (#72). Inserted before the Put, deleted in the transaction that records object, variant and pin. A stale intent is reconciled under the per-hash import lock: the bytes are deleted only when no storage_objects row and no live intent for the hash exist.
+type StorageImportIntent struct {
+	LeaseID    pgtype.UUID        `json:"lease_id"`
+	ObjectHash string             `json:"object_hash"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
+}
+
 type StorageObject struct {
 	Hash           string             `json:"hash"`
 	SizeBytes      int64              `json:"size_bytes"`
@@ -1047,13 +1881,29 @@ type StorageSweepRun struct {
 }
 
 type StorageVariant struct {
-	ObjectHash  string             `json:"object_hash"`
-	VariantKey  string             `json:"variant_key"`
-	SizeBytes   int64              `json:"size_bytes"`
-	ContentType string             `json:"content_type"`
-	Metadata    []byte             `json:"metadata"`
-	CreatedAt   pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+	ObjectHash       string             `json:"object_hash"`
+	VariantKey       string             `json:"variant_key"`
+	SizeBytes        int64              `json:"size_bytes"`
+	ContentType      string             `json:"content_type"`
+	Metadata         []byte             `json:"metadata"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	ContentSha256    *string            `json:"content_sha256"`
+	ContentSizeBytes *int64             `json:"content_size_bytes"`
+	DigestSource     *string            `json:"digest_source"`
+	Generation       int64              `json:"generation"`
+	FixityStatus     string             `json:"fixity_status"`
+	FixityCheckedAt  pgtype.Timestamptz `json:"fixity_checked_at"`
+}
+
+// Every verified digest recorded for a derived variant the access policy can choose (#1596): (object, key, generation) -> digest. Insert-only, each row mirroring a verified storage_variants row; the provenance an access copy is sealed against.
+type StorageVariantDigestHistory struct {
+	ObjectHash       string             `json:"object_hash"`
+	VariantKey       string             `json:"variant_key"`
+	Generation       int64              `json:"generation"`
+	ContentSha256    string             `json:"content_sha256"`
+	ContentSizeBytes int64              `json:"content_size_bytes"`
+	RecordedAt       pgtype.Timestamptz `json:"recorded_at"`
 }
 
 type SystemConfig struct {
@@ -1103,6 +1953,17 @@ type TeamMembership struct {
 type TeamParent struct {
 	ChildID  pgtype.UUID `json:"child_id"`
 	ParentID pgtype.UUID `json:"parent_id"`
+}
+
+// One per successful POST /storage/objects (#1595): the uploading user, the exact hash and the base name that request carried. Consumed once by POST /assets inside its transaction (user and hash must match); expired rows are swept in bounded batches by later uploads. Never on storage_objects or storage_pins, which are shared by every upload of the same bytes.
+type UploadReceipt struct {
+	ID                     pgtype.UUID        `json:"id"`
+	UserRef                int64              `json:"user_ref"`
+	FileHash               string             `json:"file_hash"`
+	OriginalBasename       *string            `json:"original_basename"`
+	OriginalBasenameSource string             `json:"original_basename_source"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	ExpiresAt              pgtype.Timestamptz `json:"expires_at"`
 }
 
 type User struct {

@@ -94,7 +94,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // RejectReason is the closed taxonomy of "why was this activity
@@ -190,6 +190,12 @@ type AccessRequest struct {
 // specific reason if we found a share that ALMOST matched —
 // wrong user / insufficient scope / expired).
 func (r *Registry) CanPeerAccess(ctx context.Context, req AccessRequest) (AccessDecision, error) {
+	// #1524: an activity that would modify the original requires the
+	// reserved `edit`, which no v1 grant holds. Denied under every
+	// share, before any lookup, and never treated as remix.
+	if req.RequiredScope == federation.ShareScopeEditReserved {
+		return AccessDecision{Allowed: false, Reason: RejectReasonInsufficientScope}, nil
+	}
 	if !req.RequiredScope.Valid() {
 		return AccessDecision{}, fmt.Errorf("shares.CanPeerAccess: invalid required scope %q", req.RequiredScope)
 	}
@@ -204,9 +210,32 @@ func (r *Registry) CanPeerAccess(ctx context.Context, req AccessRequest) (Access
 	if !req.PeerConnected {
 		return AccessDecision{Allowed: false, Reason: RejectReasonPeerNotConnected}, nil
 	}
+	return r.decide(ctx, r.Pool, r.activeSharesByObject, appClock, req)
+}
 
+// shareClock is the time a set of loaded share rows is judged against
+// (expiry). It is read AFTER those rows were loaded: for the
+// transactional gate that is after any wait for their row locks, so a
+// share that expired while the decision waited is never judged by a
+// time from before the wait (#1570 review).
+type shareClock func(ctx context.Context) (pgtype.Timestamptz, error)
+
+// appClock is the cached gate's clock: this process's time.
+func appClock(context.Context) (pgtype.Timestamptz, error) { return nowFn(), nil }
+
+// shareLoader returns the unrevoked shares of one object: the cached
+// per-object snapshot for CanPeerAccess, the locked rows of the caller's
+// transaction for CanPeerAccessTx.
+type shareLoader func(ctx context.Context, kind federation.ShareObjectKind, id uuid.UUID) ([]Share, error)
+
+// decide is the one share policy both gates apply: the direct share,
+// then, for an asset, a covering collection share whose grantor could
+// have shared the asset directly (#893). db reads membership, ownership
+// and grantor authority; load reads share rows; clock, read after each
+// load, decides expiry.
+func (r *Registry) decide(ctx context.Context, db DBTX, load shareLoader, clock shareClock, req AccessRequest) (AccessDecision, error) {
 	// Direct lookup — covers the common case.
-	direct, directReason, err := r.matchSharesForObject(ctx, req.ObjectKind, req.ObjectID, req)
+	direct, directReason, err := r.matchSharesForObject(ctx, load, clock, req.ObjectKind, req.ObjectID, req)
 	if err != nil {
 		return AccessDecision{}, err
 	}
@@ -216,7 +245,7 @@ func (r *Registry) CanPeerAccess(ctx context.Context, req AccessRequest) (Access
 
 	// Container fallback for assets: check any covering collection.
 	if req.ObjectKind == federation.ShareObjectKindAsset {
-		containerHit, containerReason, err := r.matchContainingCollectionShares(ctx, req.ObjectID, req)
+		containerHit, containerReason, err := r.matchContainingCollectionShares(ctx, db, load, clock, req.ObjectID, req)
 		if err != nil {
 			return AccessDecision{}, err
 		}
@@ -245,18 +274,24 @@ func (r *Registry) CanPeerAccess(ctx context.Context, req AccessRequest) (Access
 // scope / expired").
 func (r *Registry) matchSharesForObject(
 	ctx context.Context,
+	load shareLoader,
+	clock shareClock,
 	kind federation.ShareObjectKind,
 	objectID uuid.UUID,
 	req AccessRequest,
 ) (*Share, RejectReason, error) {
-	candidates, err := r.activeSharesByObject(ctx, kind, objectID)
+	candidates, err := load(ctx, kind, objectID)
 	if err != nil {
 		return nil, "", err
 	}
 	if len(candidates) == 0 {
 		return nil, RejectReasonNoShareRow, nil
 	}
-	return pickBestMatch(candidates, req)
+	now, err := clock(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	return pickBestMatch(candidates, req, now)
 }
 
 // matchContainingCollectionShares is the container fallback for
@@ -265,10 +300,13 @@ func (r *Registry) matchSharesForObject(
 // could have shared this asset directly (#893).
 func (r *Registry) matchContainingCollectionShares(
 	ctx context.Context,
+	db DBTX,
+	load shareLoader,
+	clock shareClock,
 	assetID uuid.UUID,
 	req AccessRequest,
 ) (*Share, RejectReason, error) {
-	containerIDs, err := New(r.Pool).FindContainingCollections(ctx, pgtype.UUID{Bytes: assetID, Valid: true})
+	containerIDs, err := New(db).FindContainingCollections(ctx, pgtype.UUID{Bytes: assetID, Valid: true})
 	if err != nil {
 		return nil, "", err
 	}
@@ -281,7 +319,7 @@ func (r *Registry) matchContainingCollectionShares(
 	// header). No resolvable owner is a denial, not an error:
 	// nothing can be transitively re-shared on behalf of an owner
 	// we cannot name.
-	memberOwnerRef, ownerKnown, err := ObjectOwnerRef(ctx, r.Pool, federation.ShareObjectKindAsset, assetID)
+	memberOwnerRef, ownerKnown, err := ObjectOwnerRef(ctx, db, federation.ShareObjectKindAsset, assetID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -295,7 +333,7 @@ func (r *Registry) matchContainingCollectionShares(
 	// most-specific failure reason we saw.
 	bestReason := RejectReasonNoShareRow
 	for _, cid := range containerIDs {
-		candidates, err := r.activeSharesByObject(ctx, federation.ShareObjectKindCollection, uuid.UUID(cid.Bytes))
+		candidates, err := load(ctx, federation.ShareObjectKindCollection, uuid.UUID(cid.Bytes))
 		if err != nil {
 			return nil, "", err
 		}
@@ -309,7 +347,7 @@ func (r *Registry) matchContainingCollectionShares(
 		// on the same collection.
 		kept := candidates[:0]
 		for i := range candidates {
-			authorized, err := r.grantorAuthority(ctx, candidates[i].GrantorUserRef, memberOwnerRef, adminSeen)
+			authorized, err := r.grantorAuthority(ctx, db, candidates[i].GrantorUserRef, memberOwnerRef, adminSeen)
 			if err != nil {
 				return nil, "", err
 			}
@@ -323,7 +361,13 @@ func (r *Registry) matchContainingCollectionShares(
 			bestReason = bumpReason(bestReason, RejectReasonGrantorNotOwner)
 			continue
 		}
-		share, reason, err := pickBestMatch(kept, req)
+		// The clock after this container's rows were loaded (and, in
+		// the transactional gate, locked).
+		now, err := clock(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		share, reason, err := pickBestMatch(kept, req, now)
 		if err != nil {
 			return nil, "", err
 		}
@@ -338,6 +382,7 @@ func (r *Registry) matchContainingCollectionShares(
 // pickBestMatch iterates the active candidates for a single
 // object + returns the highest-priority matching share. Match
 // rules per the design §5.1:
+//   - peer_id == req.PeerID
 //   - target_user_url NULL (broadcast) OR == req.UserURL
 //   - scope sufficient (share.Scope.Covers(req.RequiredScope))
 //   - revoked_at IS NULL (already filtered by the SQL caller)
@@ -353,12 +398,19 @@ func (r *Registry) matchContainingCollectionShares(
 // the most-specific failure reason on no-match (so the caller
 // can surface "wrong_user" vs "insufficient_scope" vs "expired"
 // instead of the catch-all "no_share_row").
-func pickBestMatch(candidates []Share, req AccessRequest) (*Share, RejectReason, error) {
+func pickBestMatch(candidates []Share, req AccessRequest, now pgtype.Timestamptz) (*Share, RejectReason, error) {
 	var best *Share
 	bestReason := RejectReasonNoShareRow
-	now := nowFn()
 	for i := range candidates {
 		c := &candidates[i]
+		// A share is a grant to ONE peer. The candidates are every
+		// unrevoked share of the object, to any peer, so a share to
+		// another peer is not a match at all (#1570: until then this
+		// loop never compared peers, and a share to peer X admitted
+		// every connected peer).
+		if c.PeerID != req.PeerID {
+			continue
+		}
 		if !c.Active(now) {
 			// Cache might hold a row that ticked over expiry
 			// between the load + this check; mark it expired so
@@ -524,17 +576,30 @@ func ActivityRequiredScope(t federation.ActivityType) (federation.ShareScope, bo
 		return federation.ShareScopeComment, true
 	case federation.ActivityAAAnnotation:
 		return federation.ShareScopeAnnotate, true
-	case federation.ActivityAAWorkflowTransition,
-		federation.ActivityAAApprove,
+	case federation.ActivityAAApprove,
 		federation.ActivityAARequestChanges,
 		federation.ActivityAAMarkReviewed:
+		// A review verdict ABOUT the shared object, recorded by the
+		// origin. Highest grantable scope, per the 1.22.C mapping. It
+		// does not authorise changing the original: moving it through
+		// workflow is aa:WorkflowTransition, below.
 		return federation.ShareScopeRemix, true
-	case federation.ActivityDelete, federation.ActivityUpdate:
-		// Recipient deleting/updating their OWN derivative work
-		// only needs view on the original. Origin-side
-		// Update/Delete of the original object always passes the
-		// gate from the source (since the source IS the grantor).
-		return federation.ShareScopeView, true
+	case federation.ActivityAAWorkflowTransition,
+		federation.ActivityDelete, federation.ActivityUpdate:
+		// #1524 (spec v1 §7.5.1, erratum E7): these MODIFY the
+		// original. This gate only ever evaluates activities about
+		// objects held by THIS instance (a share is this instance's
+		// grant of its own object), so an inbound Update or Delete
+		// reaching it targets the original, and a workflow
+		// transition moves the original's state. A peer's own
+		// derivative work lives on the peer and never reaches this
+		// gate. No v1 scope authorises editing the original, so the
+		// required scope is the reserved `edit`, which no grant can
+		// hold: CanPeerAccess denies these under every share.
+		// (Before #1524 the 1.22.C table mapped WorkflowTransition
+		// to remix as "write authority" and Update/Delete to view;
+		// the gate had, and still has, no production caller.)
+		return federation.ShareScopeEditReserved, true
 	case federation.ActivityUndo:
 		// Undoing a prior activity inherits the prior's scope;
 		// view is the safe minimum (you can always undo your own
@@ -551,21 +616,22 @@ func ActivityRequiredScope(t federation.ActivityType) (federation.ShareScope, bo
 		// relevant.
 		return federation.ShareScopeView, false
 	case federation.ActivityAdd, federation.ActivityRemove:
-		// Collection membership changes — gated against the TARGET
-		// COLLECTION at remix scope.
+		// Collection membership changes on the TARGET COLLECTION,
+		// which is held by this instance: they modify the original
+		// collection, so (#1524, erratum E7) they require the
+		// reserved `edit` and are denied under every v1 share, with
+		// whatever object they carry.
 		//
-		// #893 note: the original rationale was "emitted by the
-		// collection owner", and that is all this still checks —
-		// an inbound Add carrying a FOREIGN object is authorised
-		// by the collection's remix share and by nothing about the
-		// object. The local equivalent has the same shape
-		// (collections.AddCollectionResource authorises against
-		// the collection, never the asset), so this is not a
-		// federation-only gap and closing it belongs with #882
-		// rather than here. The READ side is covered: a member the
-		// grantor doesn't own confers no scope no matter how it
-		// got into the collection.
-		return federation.ShareScopeRemix, true
+		// History: before #1524 this returned remix, so an inbound
+		// Add carrying a FOREIGN object would have been authorised by
+		// the collection's remix share and by nothing about the object
+		// (#893). That gap is closed here by denial. The local
+		// equivalent, collections.AddCollectionResource authorising
+		// against the collection and never the asset, is #882's
+		// concern. The READ side is unchanged: a member the grantor
+		// doesn't own confers no scope no matter how it got into the
+		// collection.
+		return federation.ShareScopeEditReserved, true
 	case federation.ActivityAAShare, federation.ActivityAAUnshare, federation.ActivityAARevokeShare:
 		// Share-flow activities are gated differently (the share
 		// IS the grant). Dispatcher handles separately.

@@ -25,11 +25,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.n16f.net/thumbhash"
 
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	storagefs "github.com/mscrnt/artist-alley/app/internal/storage/fs"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	storagefs "github.com/Artist-Alley-Org/artist-alley/app/internal/storage/fs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 // ---------------------------------------------------------------------------
@@ -428,7 +428,7 @@ func TestThumbhashBackfill_NeverOverwritesAnExistingHash(t *testing.T) {
 	// filter would exclude this row, so going through the writer is the
 	// only way to prove the writer itself refuses.
 	img := image.NewNRGBA(image.Rect(0, 0, 64, 64))
-	setThumbhashIfMissing(ctx, rig.pool, rig.logger, "test", assetID, img)
+	setThumbhashIfMissing(ctx, rig.pool, rig.logger, "test", assetID, hash, img)
 
 	if got := rig.thumbhashOf(t, assetID); !bytes.Equal(got, sentinel) {
 		t.Errorf("existing thumbhash was overwritten: %x -> %x", sentinel, got)
@@ -448,15 +448,8 @@ func seedRenderedRungs(t *testing.T, rig *previewTestRig, hash string) {
 		t.Fatalf("read fixture: %v", err)
 	}
 	for _, key := range []string{"col", "preview"} {
-		if _, err := rig.storage.Backend.Put(ctx, hash, key, bytes.NewReader(body)); err != nil {
+		if _, err := rig.storage.PutVariant(ctx, hash, key, bytes.NewReader(body), "image/png"); err != nil {
 			t.Fatalf("put %s: %v", key, err)
-		}
-		if err := storage.New(rig.pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-			ObjectHash: hash, VariantKey: key,
-			SizeBytes: int64(len(body)), ContentType: "image/png",
-			Metadata: []byte("{}"),
-		}); err != nil {
-			t.Fatalf("upsert %s: %v", key, err)
 		}
 	}
 }

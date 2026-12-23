@@ -9,7 +9,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/atrest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/atrest"
 )
 
 // initAtrest seeds atrest with a fresh random master key.

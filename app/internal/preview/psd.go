@@ -21,14 +21,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // PSD worker — Photoshop (.psd / .psb).
@@ -103,11 +101,11 @@ func (h *PSDHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMessa
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessing(jobCtx, p.AssetID)
+	h.markProcessing(jobCtx, job, p)
 
 	src, cleanup, err := h.stage(jobCtx, p.FileHash, p.FileExtension)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 	defer cleanup()
@@ -124,7 +122,7 @@ func (h *PSDHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMessa
 			Pool: h.Pool, Storage: h.Storage, SysConfig: h.SysConfig, Logger: h.Logger,
 			AssetID: p.AssetID, Hash: p.FileHash, Kind: "psd",
 		})
-		h.markReady(jobCtx, p.AssetID)
+		h.markReady(jobCtx, job, p)
 		result.WorkS = time.Since(started).Seconds()
 		return json.Marshal(result)
 	}
@@ -142,7 +140,7 @@ func (h *PSDHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMessa
 			slog.String("err", err.Error()))
 		// Slow path: ImageMagick renders the flattened composite.
 		if err := h.renderViaImageMagick(jobCtx, src, posterPath); err != nil {
-			h.markFailed(jobCtx, p.AssetID, err.Error())
+			h.markFailed(jobCtx, job, p, err.Error())
 			return nil, &jobs.TerminalError{Err: fmt.Errorf("preview.psd: imagemagick: %w", err)}
 		}
 		result.Source = "imagemagick"
@@ -155,7 +153,7 @@ func (h *PSDHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMessa
 		result.Variants = append(result.Variants, "raster")
 	}
 
-	h.markReady(jobCtx, p.AssetID)
+	h.markReady(jobCtx, job, p)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -379,29 +377,14 @@ func (h *PSDHandler) convertBin() string {
 	return "convert"
 }
 
-func (h *PSDHandler) markProcessing(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.psd.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *PSDHandler) markProcessing(ctx context.Context, job *jobs.Claim, p PSDPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "psd", job, p, stateProcessing, "")
 }
-func (h *PSDHandler) markReady(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.psd.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *PSDHandler) markReady(ctx context.Context, job *jobs.Claim, p PSDPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "psd", job, p, stateReady, "")
 }
-func (h *PSDHandler) markFailed(ctx context.Context, id uuid.UUID, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.psd.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *PSDHandler) markFailed(ctx context.Context, job *jobs.Claim, p PSDPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "psd", job, p, stateFailed, msg)
 }
 
 func isPSDExt(ext string) bool {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/email"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/email"
 )
 
 func TestCapture_RecordsMessages(t *testing.T) {

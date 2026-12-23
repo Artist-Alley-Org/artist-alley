@@ -23,15 +23,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/activities/emit"
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // ObjectOwnerResolver returns true when the supplied caller may
@@ -72,6 +74,10 @@ type AdminHandler struct {
 	pendingHandshakeCounter PendingHandshakeCounter
 	suggestionCounter       SuggestionCounter
 	peerDisplay             PeerDisplay
+
+	// forecast reads the inputs of the grant context's delivery
+	// forecast (#1583, delivery_forecast.go). Nil leaves it out.
+	forecast ForecastObserver
 }
 
 // NewAdminHandler wires the admin surface. All five callbacks
@@ -144,25 +150,65 @@ func (h *AdminHandler) ListFederationShares(
 			}
 			return nil, err
 		}
-		return openapi.ListFederationShares200JSONResponse(toShareList(shares)), nil
+		list, err := h.shareListFor(ctx, id, shares)
+		if err != nil {
+			return nil, err
+		}
+		return openapi.ListFederationShares200JSONResponse(list), nil
 	case req.Params.PeerId != nil:
 		shares, err := h.registry.ListByPeer(ctx, uuid.UUID(*req.Params.PeerId), limit)
 		if err != nil {
 			return nil, err
 		}
-		return openapi.ListFederationShares200JSONResponse(toShareList(shares)), nil
+		list, err := h.shareListFor(ctx, id, shares)
+		if err != nil {
+			return nil, err
+		}
+		return openapi.ListFederationShares200JSONResponse(list), nil
 	case req.Params.GrantorUserRef != nil:
 		shares, err := h.registry.ListByGrantor(ctx, *req.Params.GrantorUserRef, limit)
 		if err != nil {
 			return nil, err
 		}
-		return openapi.ListFederationShares200JSONResponse(toShareList(shares)), nil
+		list, err := h.shareListFor(ctx, id, shares)
+		if err != nil {
+			return nil, err
+		}
+		return openapi.ListFederationShares200JSONResponse(list), nil
 	}
 	return openapi.ListFederationShares400JSONResponse{
 		BadRequestJSONResponse: openapi.BadRequestJSONResponse{
 			Error: "exactly one filter required: (object_kind+object_id) | peer_id | grantor_user_ref",
 		},
 	}, nil
+}
+
+// shareListFor is the list body for the caller. A system.admin caller
+// also gets each share's observed grant delivery (#1583, DeliveryOf);
+// any other caller allowed to list (federation.read) gets the shares
+// exactly as before, with `delivery` omitted.
+func (h *AdminHandler) shareListFor(ctx context.Context, id *auth.Identity, in []Share) (openapi.FederationShareList, error) {
+	out := toShareList(in)
+	if len(in) == 0 || !id.Can(capAdmin) {
+		return out, nil
+	}
+	deliveries, err := h.registry.DeliveryOf(ctx, in)
+	if err != nil {
+		return openapi.FederationShareList{}, err
+	}
+	for i := range in {
+		d, ok := deliveries[in[i].ID]
+		if !ok {
+			continue
+		}
+		v := openapi.FederationShareDelivery{State: openapi.FederationShareDeliveryState(d.State)}
+		if d.State == DeliveryDelivered {
+			enc := d.Encrypted
+			v.Encrypted = &enc
+		}
+		out.Items[i].Delivery = &v
+	}
+	return out, nil
 }
 
 // --- POST /admin/federation/shares (grant) ------------------------------
@@ -228,6 +274,11 @@ func (h *AdminHandler) GrantFederationShare(
 	if req.Body.Notes != nil {
 		notes = *req.Body.Notes
 	}
+	// #1573: the original-byte grant is explicit and off unless set.
+	allowOriginal := req.Body.AllowOriginal != nil && *req.Body.AllowOriginal
+	// #1597: the access-copy grant, likewise explicit and off unless set,
+	// and independent of scope and of the original-byte grant.
+	allowAccessCopies := req.Body.AllowAccessCopies != nil && *req.Body.AllowAccessCopies
 
 	// Pre-validate via InsertInput.Validate() so the catalogue
 	// errors surface BEFORE we mint the activity URI.
@@ -240,11 +291,41 @@ func (h *AdminHandler) GrantFederationShare(
 		Scope:          scope,
 		ExpiresAt:      expiresPgtype,
 		Notes:          notes,
+		AllowOriginal:  allowOriginal,
+		// AllowAccessCopies: only what this request supplies. A regrant
+		// after expiry inserts a new row with these flags; nothing is
+		// inherited from the row it replaces.
+		AllowAccessCopies: allowAccessCopies,
 	}
 	if err := in.Validate(); err != nil {
 		return openapi.GrantFederationShare400JSONResponse{
 			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: err.Error()},
 		}, nil
+	}
+	// #1573, #1597: the sensitivity cap, at grant time, for either byte
+	// grant. A collection's member assets are each checked when a file or
+	// copy is requested (CanPeerFetchOriginal, CanPeerFetchAccessCopy); an
+	// asset is checked here too, so the operator is told now rather than
+	// finding every fetch refused. One read serves both flags.
+	if (allowOriginal || allowAccessCopies) && objectKind == federation.ShareObjectKindAsset {
+		row, err := New(h.registry.Pool).GetAssetGrantContext(ctx, pgtype.UUID{Bytes: objectID, Valid: true})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return openapi.GrantFederationShare404JSONResponse{Error: "asset not found"}, nil
+			}
+			return nil, fmt.Errorf("shares: grant: asset tier: %w", err)
+		}
+		if !OriginalTierAllowed(row.Sensitivity) {
+			what := "original files"
+			if !allowOriginal {
+				what = "access copies"
+			}
+			return openapi.GrantFederationShare400JSONResponse{
+				BadRequestJSONResponse: openapi.BadRequestJSONResponse{
+					Error: "sensitivity_refused: " + what + " can only be shared for public and team assets; this asset is " + row.Sensitivity,
+				},
+			}, nil
+		}
 	}
 
 	// Build the actor context for the emit envelope.
@@ -254,6 +335,90 @@ func (h *AdminHandler) GrantFederationShare(
 		BaseURL:  h.instanceURLFn(ctx),
 	}
 
+	// #1586: settle the grant tuple's unique slot first, then grant.
+	//
+	// federation_shares_active_uniq_idx holds (grantor, object, peer,
+	// recipient) for every row with revoked_at IS NULL, EXPIRED ones
+	// included, so an expired share used to block a regrant with 409
+	// until the hourly sweeper revoked it, and the 409 body came back
+	// zero-valued because the lookup behind it skipped expired rows.
+	//
+	//   - slot held by a LIVE share: 409 with exactly that row (same
+	//     grantor, object, peer and recipient: the row the index matched);
+	//   - slot held by an EXPIRED share: retire it the way the sweeper
+	//     does (a local aa:Unshare + revoked_at + federation.share.revoked
+	//     "expired", committed in its own tx, so the Unshare precedes the
+	//     new aa:Share in the activity ledger), then grant. The revoke is
+	//     conditional on the row still being expired; if it was closed or
+	//     its expiry extended meanwhile, re-read the slot instead;
+	//   - slot free: grant.
+	//
+	// A concurrent grant or the sweeper can change the slot between the
+	// read and the INSERT. The INSERT's unique violation sends us round
+	// again, where the slot now resolves to the winner's live row (409)
+	// or to free. Bounded: a slot that keeps changing is an error, never
+	// an empty 409.
+	retirer := expiryRetirer{
+		registry:      h.registry,
+		activities:    h.activities,
+		auditRec:      h.auditRec,
+		lookupPeer:    h.lookupPeer,
+		instanceURLFn: h.instanceURLFn,
+		usernameFn:    h.usernameFn,
+	}
+	const maxSlotAttempts = 3
+	for attempt := 1; ; attempt++ {
+		held, expired, err := h.registry.unrevokedForTuple(ctx, in)
+		switch {
+		case err == nil && !expired:
+			return openapi.GrantFederationShare409JSONResponse(toShareAPI(held)), nil
+		case err == nil && expired:
+			retired, err := retirer.retire(ctx, held,
+				"auto-revoked on expiry before a regrant",
+				map[string]any{"retired_by": "regrant"})
+			if err != nil {
+				return nil, fmt.Errorf("shares: grant: retire expired share %s: %w", held.ID, err)
+			}
+			if !retired {
+				// Someone else closed it, or its expiry was extended
+				// and it is live again: re-read the slot (a live row
+				// answers 409 with that row) instead of inserting.
+				if attempt >= maxSlotAttempts {
+					return nil, fmt.Errorf("shares: grant: the slot for this grant tuple changed on %d consecutive attempts", attempt)
+				}
+				continue
+			}
+		case errors.Is(err, ErrShareNotFound):
+			// Slot free.
+		default:
+			return nil, fmt.Errorf("shares: grant: read grant slot: %w", err)
+		}
+
+		resp, conflict, err := h.insertGrant(ctx, caller, in, peer, expiresPtr, actor)
+		if err != nil {
+			return nil, err
+		}
+		if !conflict {
+			return resp, nil
+		}
+		if attempt >= maxSlotAttempts {
+			return nil, fmt.Errorf("shares: grant: the slot for this grant tuple changed on %d consecutive attempts", attempt)
+		}
+	}
+}
+
+// insertGrant runs the write-ahead grant transaction. conflict=true
+// means the INSERT hit federation_shares_active_uniq_idx (another row
+// took the tuple's slot first); the transaction is rolled back and the
+// caller re-reads the slot.
+func (h *AdminHandler) insertGrant(
+	ctx context.Context,
+	caller *auth.Identity,
+	in InsertInput,
+	peer PeerInfo,
+	expiresPtr *time.Time,
+	actor emit.ActorContext,
+) (openapi.GrantFederationShareResponseObject, bool, error) {
 	// Direct-tx flow (NOT WithEmissionFn) because the share row's
 	// granted_activity_id FK requires the activity row's id to
 	// exist FIRST. Sequence per the design §7.2 write-ahead
@@ -269,35 +434,48 @@ func (h *AdminHandler) GrantFederationShare(
 	// invalidate the per-object cache so the next CanPeerAccess
 	// sees the fresh state.
 
-	// Build the emit envelope BEFORE the tx so we have the
-	// activity URI for the audit correlation.
 	shareID := uuid.New()
-	em := emit.Share(actor, emit.ShareRef{
-		ShareID:       shareID,
-		ObjectKind:    in.ObjectKind,
-		ObjectID:      in.ObjectID,
-		PeerURL:       peer.InstanceURL,
-		TargetUserURL: derefOrEmpty(in.TargetUserURL),
-		Scope:         in.Scope,
-		ExpiresAt:     expiresPtr,
-		Notes:         in.Notes,
-	})
-
 	tx, err := h.registry.Pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer tx.Rollback(ctx)
+
+	// #1571: the previous share of this grant tuple, if any, is the
+	// grant this one supersedes on the receiver (aa:supersedes). Read
+	// inside the grant transaction, after the caller settled the slot:
+	// at most one unrevoked row per tuple exists, and it is not this one.
+	supersedes, err := previousShareActivityURI(ctx, tx, in)
+	if err != nil {
+		return nil, false, fmt.Errorf("shares: grant: previous share: %w", err)
+	}
+	em := emit.Share(actor, emit.ShareRef{
+		ShareID:               shareID,
+		ObjectKind:            in.ObjectKind,
+		ObjectID:              in.ObjectID,
+		PeerURL:               peer.InstanceURL,
+		TargetUserURL:         derefOrEmpty(in.TargetUserURL),
+		Scope:                 in.Scope,
+		ExpiresAt:             expiresPtr,
+		Notes:                 in.Notes,
+		SupersedesActivityURI: supersedes,
+		AllowOriginal:         in.AllowOriginal,
+		// The same typed input the row below persists (#1597).
+		AllowAccessCopies: in.AllowAccessCopies,
+	})
 
 	// 1. Activity row → activity_id.
 	activityRow, err := h.activities.RecordActivity(ctx, tx, em.Activity)
 	if err != nil {
-		return nil, fmt.Errorf("shares: grant: emit aa:Share: %w", err)
+		return nil, false, fmt.Errorf("shares: grant: emit aa:Share: %w", err)
 	}
 	activityID := activityRow.ID
 
 	// 2. Share row with the real activity_id.
 	shareRow, err := New(tx).InsertShare(ctx, InsertShareParams{
+		// The id the envelope and the audit already carry (#1586);
+		// before, the row got a different, database-generated id.
+		ID:                pgtype.UUID{Bytes: shareID, Valid: true},
 		GrantorUserRef:    in.GrantorUserRef,
 		ObjectKind:        string(in.ObjectKind),
 		ObjectID:          pgtype.UUID{Bytes: in.ObjectID, Valid: true},
@@ -307,19 +485,35 @@ func (h *AdminHandler) GrantFederationShare(
 		ExpiresAt:         pgtype.Timestamptz{Time: timeOrZero(expiresPtr), Valid: expiresPtr != nil},
 		Notes:             in.Notes,
 		GrantedActivityID: pgtype.UUID{Bytes: activityID, Valid: true},
+		AllowOriginal:     in.AllowOriginal,
+		AllowAccessCopies: in.AllowAccessCopies,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
-			// Roll back the tx (defer handles it), then look up
-			// the existing share + return 409.
+			// Lost the slot to a concurrent grant (or a row that
+			// expired after the slot was read): roll back and let the
+			// caller re-read the slot, which answers with the exact
+			// row or retries. Never a 409 without a row (#1586).
 			_ = tx.Rollback(ctx)
-			existing := h.findActiveDuplicate(ctx, in)
-			if existing != nil {
-				return openapi.GrantFederationShare409JSONResponse(toShareAPI(existing)), nil
-			}
-			return openapi.GrantFederationShare409JSONResponse{}, nil
+			return nil, true, nil
 		}
-		return nil, fmt.Errorf("shares: grant: insert: %w", err)
+		return nil, false, fmt.Errorf("shares: grant: insert: %w", err)
+	}
+
+	// #1574: an original-file share of an asset to the peer as a whole
+	// also announces the asset's current version to that peer
+	// (aa:AssetVersion), in this transaction, after the aa:Share. It is
+	// recorded only for a live local public or team asset and a peer that
+	// negotiated archival-1 and original-transfer-1 (assetsend.Record);
+	// the delivery worker sends it only after this aa:Share reached the
+	// peer.
+	if in.ObjectKind == federation.ShareObjectKindAsset && in.AllowOriginal && in.TargetUserURL == nil {
+		if _, err := assetsend.Record(ctx, tx, h.activities, assetsend.Grant{
+			ShareID: shareID, ShareActivityID: activityID, AssetID: in.ObjectID, PeerID: in.PeerID,
+			PeerURL: peer.InstanceURL, BaseURL: actor.BaseURL, Username: h.usernameFn,
+		}); err != nil {
+			return nil, false, fmt.Errorf("shares: grant: %w", err)
+		}
 	}
 
 	// 3. Audit event (federation.share.granted) — same tx, so
@@ -332,7 +526,10 @@ func (h *AdminHandler) GrantFederationShare(
 		"object_id":      in.ObjectID.String(),
 		"peer_id":        in.PeerID.String(),
 		"scope":          string(in.Scope),
-		"correlation_id": activityID.String(),
+		"allow_original": in.AllowOriginal,
+		// #1597: recorded in the same transaction as the row.
+		"allow_access_copies": in.AllowAccessCopies,
+		"correlation_id":      activityID.String(),
 	}
 	if in.TargetUserURL != nil {
 		auditMeta["target_user_url"] = *in.TargetUserURL
@@ -343,14 +540,45 @@ func (h *AdminHandler) GrantFederationShare(
 	h.auditRec.WriteInTx(ctx, audit.New(tx), audit.EventFederationShareGranted, nil, &actorRef, auditMeta)
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	saved := rowToShare(shareRow)
 	// Cache invalidation post-commit so the next CanPeerAccess
 	// sees the fresh state immediately (cross-process via
 	// cache.Registry NOTIFY).
 	h.registry.invalidateObject(ctx, saved.ObjectKind, saved.ObjectID)
-	return openapi.GrantFederationShare201JSONResponse(toShareAPI(saved)), nil
+	return openapi.GrantFederationShare201JSONResponse(toShareAPI(saved)), false, nil
+}
+
+// previousShareActivityURI is the aa:Share activity URI of the most
+// recent share of in's grant tuple (grantor, object, peer, recipient,
+// the federation_shares_active_uniq_idx key), or "" when there is none.
+func previousShareActivityURI(ctx context.Context, tx pgx.Tx, in InsertInput) (string, error) {
+	var uri string
+	err := tx.QueryRow(ctx, `SELECT a.activity_uri
+		  FROM federation_shares s
+		  JOIN activities a ON a.id = s.granted_activity_id
+		 WHERE s.grantor_user_ref = $1 AND s.object_kind = $2 AND s.object_id = $3
+		   AND s.peer_id = $4 AND COALESCE(s.target_user_url, '') = $5
+		 ORDER BY s.granted_at DESC, s.id DESC
+		 LIMIT 1`,
+		in.GrantorUserRef, string(in.ObjectKind), in.ObjectID, in.PeerID, derefOrEmpty(in.TargetUserURL)).Scan(&uri)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return uri, err
+}
+
+// grantedActivityURI is the aa:Share activity URI a share row was
+// granted by: the grant an aa:Unshare of that row revokes (aa:revokes).
+func grantedActivityURI(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, share *Share) (string, error) {
+	var uri string
+	if err := q.QueryRow(ctx, `SELECT activity_uri FROM activities WHERE id = $1`, share.GrantedActivityID).Scan(&uri); err != nil {
+		return "", fmt.Errorf("granted activity of share %s: %w", share.ID, err)
+	}
+	return uri, nil
 }
 
 // derefOrEmpty unwraps a string pointer or returns "".
@@ -359,22 +587,6 @@ func derefOrEmpty(s *string) string {
 		return ""
 	}
 	return *s
-}
-
-// findActiveDuplicate looks up the active share that caused a
-// UNIQUE violation. Used to surface the existing share to the
-// caller via 409. Best-effort — failing the lookup just means
-// we surface a generic 409 without the row body.
-func (h *AdminHandler) findActiveDuplicate(ctx context.Context, in InsertInput) *Share {
-	target := ""
-	if in.TargetUserURL != nil {
-		target = *in.TargetUserURL
-	}
-	existing, err := h.registry.FindActive(ctx, in.ObjectKind, in.ObjectID, in.PeerID, target)
-	if err != nil {
-		return nil
-	}
-	return existing
 }
 
 // --- DELETE /admin/federation/shares/{id} (revoke) ----------------------
@@ -428,6 +640,10 @@ func (h *AdminHandler) RevokeFederationShare(
 	if share.TargetUserURL != nil {
 		target = *share.TargetUserURL
 	}
+	revokes, err := grantedActivityURI(ctx, h.registry.Pool, share)
+	if err != nil {
+		return nil, fmt.Errorf("shares: revoke: %w", err)
+	}
 	em := emit.Unshare(actor, emit.ShareRef{
 		ShareID:       share.ID,
 		ObjectKind:    share.ObjectKind,
@@ -436,7 +652,7 @@ func (h *AdminHandler) RevokeFederationShare(
 		TargetUserURL: target,
 		Scope:         share.Scope,
 		Notes:         share.Notes,
-	}, "" /* TODO: lookup original aa:Share activity uri */)
+	}, revokes)
 
 	tx, err := h.registry.Pool.Begin(ctx)
 	if err != nil {
@@ -477,6 +693,130 @@ func (h *AdminHandler) RevokeFederationShare(
 	return openapi.RevokeFederationShare204Response{}, nil
 }
 
+// --- GET /admin/federation/shares/grant-context (#1573) -----------------
+
+// GetFederationShareGrantContext answers what the grant form shows
+// before a share is made: whether allow_original can be set on the
+// object and why not, and for an asset its title, tier and its local
+// copyright and credit fields. Same permission as granting. The two
+// fields are the owner's free text, passed through as typed: they are
+// not an ArchivePub rights URI or requiredStatement (spec v1 §17.2.5),
+// nothing is derived from them, and they grant or block nothing.
+func (h *AdminHandler) GetFederationShareGrantContext(
+	ctx context.Context,
+	req openapi.GetFederationShareGrantContextRequestObject,
+) (openapi.GetFederationShareGrantContextResponseObject, error) {
+	caller := auth.IdentityFromContext(ctx)
+	if caller == nil {
+		return openapi.GetFederationShareGrantContext401JSONResponse{
+			UnauthorizedJSONResponse: openapi.UnauthorizedJSONResponse{Error: "authentication required"},
+		}, nil
+	}
+	kind := federation.ShareObjectKind(req.Params.ObjectKind)
+	if !kind.Valid() || kind == federation.ShareObjectKindUser {
+		return openapi.GetFederationShareGrantContext400JSONResponse{
+			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: ErrObjectKindInvalid.Error()},
+		}, nil
+	}
+	objectID := uuid.UUID(req.Params.ObjectId)
+	if !caller.Can(capAdmin) {
+		ok, err := h.resolveOwner(ctx, kind, objectID, caller)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return openapi.GetFederationShareGrantContext403JSONResponse{
+				ForbiddenJSONResponse: openapi.ForbiddenJSONResponse{Error: "not the owner of this object (and not system.admin)"},
+			}, nil
+		}
+	}
+	out := openapi.FederationShareGrantContext{
+		ObjectKind: openapi.FederationShareGrantContextObjectKind(kind),
+		ObjectId:   objectID,
+	}
+	refuse := func(r openapi.FederationShareGrantContextOriginalRefusal) {
+		out.OriginalAllowed = false
+		out.OriginalRefusal = &r
+	}
+	switch kind {
+	case federation.ShareObjectKindAsset:
+		q := New(h.registry.Pool)
+		row, err := q.GetAssetGrantContext(ctx, pgtype.UUID{Bytes: objectID, Valid: true})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return openapi.GetFederationShareGrantContext404JSONResponse{
+					NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "asset not found"},
+				}, nil
+			}
+			return nil, fmt.Errorf("shares: grant context: asset: %w", err)
+		}
+		title := row.Title
+		out.Title = &title
+		tier := openapi.FederationShareGrantContextSensitivity(row.Sensitivity)
+		out.Sensitivity = &tier
+		if OriginalTierAllowed(row.Sensitivity) {
+			out.OriginalAllowed = true
+		} else {
+			refuse(openapi.FederationShareGrantContextOriginalRefusal("sensitivity_refused"))
+		}
+		fields, err := q.ListAssetRightsFields(ctx, pgtype.UUID{Bytes: objectID, Valid: true})
+		if err != nil {
+			return nil, fmt.Errorf("shares: grant context: rights fields: %w", err)
+		}
+		for _, f := range fields {
+			if f.ValueText == nil || (f.ReadCapability != "" && !caller.Can(f.ReadCapability)) {
+				continue
+			}
+			v := *f.ValueText
+			switch f.Code {
+			case "copyright":
+				out.CopyrightNotice = &v
+			case "credit":
+				out.Credit = &v
+			}
+		}
+	case federation.ShareObjectKindCollection, federation.ShareObjectKindPost:
+		if _, ok, err := ObjectOwnerRef(ctx, h.registry.Pool, kind, objectID); err != nil {
+			return nil, fmt.Errorf("shares: grant context: %s: %w", kind, err)
+		} else if !ok {
+			return openapi.GetFederationShareGrantContext404JSONResponse{
+				NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: string(kind) + " not found"},
+			}, nil
+		}
+		if kind == federation.ShareObjectKindCollection {
+			out.OriginalAllowed = true
+		} else {
+			refuse(openapi.FederationShareGrantContextOriginalRefusal("kind_without_bytes"))
+		}
+	default:
+		refuse(openapi.FederationShareGrantContextOriginalRefusal("kind_without_bytes"))
+	}
+	// #1583: the pre-grant delivery forecast, for system.admin only and
+	// only for a chosen peer. An owner without system.admin gets the
+	// context above unchanged, with no further lookup. The forecast is
+	// advisory: GrantFederationShare does not read it.
+	if h.forecast != nil && req.Params.PeerId != nil && caller.Can(capAdmin) {
+		recipient := ""
+		if req.Params.TargetUserUrl != nil {
+			recipient = *req.Params.TargetUserUrl
+		}
+		f := h.forecastFor(ctx, ForecastQuery{
+			ObjectKind: kind,
+			ObjectID:   objectID,
+			PeerID:     uuid.UUID(*req.Params.PeerId),
+			Recipient:  recipient,
+			GrantorRef: caller.UserRef,
+		})
+		v := openapi.FederationShareDeliveryForecast{Outcome: openapi.FederationShareDeliveryForecastOutcome(f.Outcome)}
+		if f.Reason != ForecastReasonNone {
+			r := openapi.FederationShareDeliveryForecastReason(f.Reason)
+			v.Reason = &r
+		}
+		out.DeliveryForecast = &v
+	}
+	return openapi.GetFederationShareGrantContext200JSONResponse(out), nil
+}
+
 // --- adapters -----------------------------------------------------------
 
 func toShareAPI(s *Share) openapi.FederationShare {
@@ -489,6 +829,8 @@ func toShareAPI(s *Share) openapi.FederationShare {
 		Scope:             openapi.FederationShareScope(s.Scope),
 		Notes:             s.Notes,
 		GrantedActivityId: uuid.UUID(s.GrantedActivityID),
+		AllowOriginal:     s.AllowOriginal,
+		AllowAccessCopies: s.AllowAccessCopies,
 	}
 	if s.GrantedAt.Valid {
 		out.GrantedAt = s.GrantedAt.Time

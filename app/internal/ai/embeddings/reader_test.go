@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/ai"
-	"github.com/mscrnt/artist-alley/app/internal/ai/embeddings"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/ai/embeddings"
 )
 
 func TestReader_FindSimilarByAnchor_HappyPath_RanksByDistance(t *testing.T) {

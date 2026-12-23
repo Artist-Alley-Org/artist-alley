@@ -13,8 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	mcpregistry "github.com/mscrnt/artist-alley/app/internal/ai/mcp_registry"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	mcpregistry "github.com/Artist-Alley-Org/artist-alley/app/internal/ai/mcp_registry"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 func openPool(t *testing.T) *pgxpool.Pool {

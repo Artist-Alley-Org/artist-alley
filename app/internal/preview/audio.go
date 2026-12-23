@@ -24,13 +24,13 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/cue"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/nfo"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cue"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/nfo"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
 )
 
 // AudioResult — what the worker writes back into jobs.result for
@@ -242,11 +242,11 @@ func (h *AudioHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	jobCtx, cancel := context.WithTimeout(ctx, h.MaxJobDuration)
 	defer cancel()
 
-	h.markProcessing(jobCtx, p.AssetID)
+	h.markProcessing(jobCtx, job, p)
 
 	src, cleanup, err := h.stage(jobCtx, p.FileHash, p.FileExtension)
 	if err != nil {
-		h.markFailed(jobCtx, p.AssetID, err.Error())
+		h.markFailed(jobCtx, job, p, err.Error())
 		return nil, &jobs.TerminalError{Err: err}
 	}
 	defer cleanup()
@@ -327,12 +327,12 @@ func (h *AudioHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 
 	// Persist metadata onto the asset so the post detail page can
 	// show duration / artist / title without re-probing.
-	if err := h.persistMetadata(jobCtx, p.AssetID, meta); err != nil {
+	if err := h.persistMetadata(jobCtx, p.AssetID, p.FileHash, meta); err != nil {
 		h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.persist_meta_failed",
 			slog.String("err", err.Error()))
 	}
 
-	h.markReady(jobCtx, p.AssetID)
+	h.markReady(jobCtx, job, p)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -618,16 +618,11 @@ func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error
 		return fmt.Errorf("cover bytes not an image: %s", ctype)
 	}
 
-	if _, err := h.Storage.Backend.Put(ctx, hash, "cover", bytes.NewReader(data)); err != nil {
+	// #1597: bytes and digest in one call; a failed row record after the
+	// bytes landed is tolerated, as before.
+	if _, err := h.Storage.PutVariant(ctx, hash, "cover", bytes.NewReader(data), ctype); err != nil && !errors.Is(err, storage.ErrVariantNotRecorded) {
 		return fmt.Errorf("backend put cover: %w", err)
 	}
-	_ = storage.New(h.Pool).UpsertVariant(ctx, storage.UpsertVariantParams{
-		ObjectHash:  hash,
-		VariantKey:  "cover",
-		SizeBytes:   int64(len(data)),
-		ContentType: ctype,
-		Metadata:    []byte("{}"),
-	})
 	return nil
 }
 
@@ -655,8 +650,8 @@ func (h *AudioHandler) fanWaveformToLadder(ctx context.Context, assetID uuid.UUI
 // persistMetadata merges the probed audio metadata into the asset's
 // `metadata` JSONB column under an "audio" key. Existing fields stay
 // put — we only own our own namespace.
-func (h *AudioHandler) persistMetadata(ctx context.Context, id uuid.UUID, meta AudioMetadata) error {
-	payload, err := json.Marshal(map[string]any{"audio": meta})
+func (h *AudioHandler) persistMetadata(ctx context.Context, id uuid.UUID, hash string, meta AudioMetadata) error {
+	payload, err := json.Marshal(map[string]any{assets.MetadataNamespaceAudio: meta})
 	if err != nil {
 		return err
 	}
@@ -664,6 +659,7 @@ func (h *AudioHandler) persistMetadata(ctx context.Context, id uuid.UUID, meta A
 	return q.MergeAssetMetadata(ctx, assets.MergeAssetMetadataParams{
 		ID:       pgtype.UUID{Bytes: id, Valid: true},
 		Metadata: payload,
+		FileHash: hash,
 	})
 }
 
@@ -680,29 +676,14 @@ func (h *AudioHandler) ffprobeBin() string {
 	return "ffprobe"
 }
 
-func (h *AudioHandler) markProcessing(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetProcessing(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.audio.mark_processing_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *AudioHandler) markProcessing(ctx context.Context, job *jobs.Claim, p AudioPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "audio", job, p, stateProcessing, "")
 }
-func (h *AudioHandler) markReady(ctx context.Context, id uuid.UUID) {
-	if err := assets.New(h.Pool).MarkAssetReady(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.audio.mark_ready_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *AudioHandler) markReady(ctx context.Context, job *jobs.Claim, p AudioPayload) {
+	markProcessingState(ctx, h.Pool, h.Logger, "audio", job, p, stateReady, "")
 }
-func (h *AudioHandler) markFailed(ctx context.Context, id uuid.UUID, msg string) {
-	if err := assets.New(h.Pool).MarkAssetFailed(ctx, assets.MarkAssetFailedParams{
-		ID:              pgtype.UUID{Bytes: id, Valid: true},
-		ProcessingError: msg,
-	}); err != nil {
-		h.Logger.LogAttrs(ctx, slog.LevelWarn, "preview.audio.mark_failed_failed",
-			slog.String("asset_id", id.String()),
-			slog.String("err", err.Error()))
-	}
+func (h *AudioHandler) markFailed(ctx context.Context, job *jobs.Claim, p AudioPayload, msg string) {
+	markProcessingState(ctx, h.Pool, h.Logger, "audio", job, p, stateFailed, msg)
 }
 
 func isAudioExt(ext string) bool {

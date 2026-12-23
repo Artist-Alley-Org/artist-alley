@@ -124,6 +124,9 @@ const (
 	// operator can search — the per-value history rows say WHAT changed
 	// on each record, and this says why they all changed at once.
 	EventVocabularyMerged = "metadata.vocabulary.merged"
+	// EventFieldSchemaImported records an applied field-schema import
+	// (#1576): the receipt id, preview id, document digest and counts.
+	EventFieldSchemaImported = "metadata.field_schema.imported"
 
 	// #709 — the browse-layout allowlist. Its own event because
 	// disabling a layout is the kind of change users notice and report
@@ -142,6 +145,15 @@ const (
 	// not require diffing the changeset of an unrelated system-config
 	// save.
 	EventAdminMatureContentUpdated = "admin.system.mature_content_updated"
+
+	// #1518 / ADR 0107 — the opt-in release update check. Consent gets
+	// its own event because it decides whether this install sends a
+	// daily request to a project server at all; "who turned that on, and
+	// when" must be answerable without diffing an unrelated save. The
+	// dismissal records which release an admin chose to stop being told
+	// about. Both carry only the consent flag or the version.
+	EventAdminUpdateCheckUpdated   = "admin.system.update_check_updated"
+	EventAdminUpdateCheckDismissed = "admin.system.update_check_dismissed"
 
 	// #40 — the scheduled-action engine (ADR 0020). Each execution
 	// writes one of these, tx-bound with the domain change, so the
@@ -203,6 +215,51 @@ const (
 	EventFederationOutboxRequeued       = "federation.outbox.requeued"
 	EventFederationPeerCascadeCancelled = "federation.peer.cascade_cancelled"
 
+	// #1574 (spec v1 §16.2): an admin asked to negotiate a connected
+	// peer's capabilities again. One row per attempt, with the outcome
+	// and the stored intersection before and after it.
+	EventFederationPeerRenegotiated = "federation.peer.renegotiated"
+
+	// #73: an admin paused or resumed a peer (its enabled flag changed).
+	// Written in the transaction that made the change; never for a
+	// PATCH that left the flag as it was.
+	EventFederationPeerEnabledChanged = "federation.peer.enabled_changed"
+
+	// #73: an admin blocked or unblocked a peer. Written in the
+	// transaction that made the change, with the peer's control state
+	// (enabled and blocked) before and after; never for a PATCH that
+	// left the block as it was. A block that also paused the peer is
+	// this one event, not an enabled_changed as well.
+	EventFederationPeerBlockedChanged = "federation.peer.blocked_changed"
+
+	// #73: an admin changed this instance's inbound policy for a peer:
+	// its social mute or its content filters. Written in the transaction
+	// that made the change; never for a PATCH that left both as they were.
+	// Distinct from the block, the pause and any presentation preference.
+	EventFederationPeerInboundPolicyChanged = "federation.peer.inbound_policy_changed"
+
+	// #73: a local user reported a received post or asset to this
+	// instance's administrators. Written in the transaction that recorded
+	// the report, only when a new report was recorded (a repeat while it is
+	// open writes none). Metadata: the report id, the peer, the target kind
+	// and the category; never the note, the content or a remote URI.
+	EventFederationReportSubmitted = "federation.report.submitted"
+
+	// #73: an administrator resolved or dismissed an open report. Written
+	// in the transaction of the decision, only for a real one. Metadata:
+	// the report id, the peer and the previous and current state.
+	EventFederationReportDecided = "federation.report.decided"
+
+	// #1639: an operator's preview retry for one asset version's draft
+	// (aa reconcile-asset-versions -preview-retry -apply). Requested: the
+	// jobs it queued, in the transaction that queued them. Refused: a
+	// stable reason the retry cannot help (the original is not verified,
+	// not pinned, or not the version's bytes), written once per version
+	// and reason. Metadata names the asset, version and outcome; never a
+	// payload or file content.
+	EventAssetVersionPreviewRetryRequested = "asset.version.preview_retry_requested"
+	EventAssetVersionPreviewRetryRefused   = "asset.version.preview_retry_refused"
+
 	// 1.22.I-b per-user federation keypair events. Fired from the
 	// three user-create paths (bootstrap, /setup, /admin/seed/users)
 	// when EnsureCurrentForUser actually mints a new keypair — the
@@ -219,6 +276,13 @@ const (
 	// and not transactional; pairing the audit to it via a tx
 	// would change the inbox dispatcher's correctness story.
 	EventFederationRemoteActorKeyUpdated = "federation.remote_actor.key_updated"
+
+	// #1581 (ADR 0105, proposed) inline key history: the same version
+	// of a remote actor's encryption key was observed with bytes that
+	// differ from the first bytes the ledger kept for that actor and
+	// lifetime. The first bytes are kept. Emitted only after the ledger
+	// transaction's commit is confirmed; carries no key bytes.
+	EventFederationRemoteActorKeyObservationConflict = "federation.remote_actor.key_observation_conflict"
 
 	// 1.22.I-d per-recipient capability-gate skip. Fired by the
 	// outbox resolver when an activity requires encryption AND
@@ -324,6 +388,40 @@ const (
 	// decryption attempts) — this one fires BEFORE the decrypt
 	// stage on the plaintext-but-shouldn't-be path.
 	EventFederationInboxEncryptionRequiredRejected = "federation.inbox.encryption_required_rejected"
+
+	// #72 original-file transfer (CAS). On the origin: one row per
+	// served or refused GET / HEAD of
+	// /federation/assets/{asset_id}/files/{class}/{sha256}, with the
+	// precise internal reason (the response itself says only
+	// not_available for every asset-level refusal). On the receiver:
+	// one row per fetch outcome, with a typed reason on failure. A
+	// fetched row also carries reused, fetched_bytes and avoided_bytes
+	// (transfer accounting; docs/operator/federation-cas-transfer.md).
+	EventFederationCASServed      = "federation.cas.served"
+	EventFederationCASRefused     = "federation.cas.refused"
+	EventFederationCASFetched     = "federation.cas.fetched"
+	EventFederationCASFetchFailed = "federation.cas.fetch_failed"
+
+	// #1571 inbound grants (receiver). Applied: an aa:Share recorded,
+	// live or ended on arrival, with its outcome. Ended: a live grant
+	// ended by aa:Unshare, a supersede or a fail-closed ambiguity. Both
+	// written in the grant transaction; no acting local user.
+	EventFederationInboundGrantApplied = "federation.inbound_grant.applied"
+	EventFederationInboundGrantEnded   = "federation.inbound_grant.ended"
+
+	// #1574 received asset records (receiver). Completed: every
+	// original of an announced aa:asset was fetched under a live inbound
+	// grant, verified here and pinned under the record. Deferred: a
+	// transient failure (an outage, a timeout) left the record pending
+	// for a later delivery. Rejected: refused with a closed reason
+	// (fixity_mismatch, no_inbound_grant, version_conflict, ...); nothing
+	// the attempt fetched stays pinned. No acting local user.
+	EventFederationAssetIngestCompleted = "federation.asset_ingest.completed"
+	EventFederationAssetIngestDeferred  = "federation.asset_ingest.deferred"
+	EventFederationAssetIngestRejected  = "federation.asset_ingest.rejected"
+	// #1575: an origin withdrew a received record (aa:tombstone, spec v1
+	// §17.3): its pins released, the record kept as withdrawn.
+	EventFederationAssetIngestWithdrawn = "federation.asset_ingest.withdrawn"
 
 	// Demo-seed loader events (post-1.22.D dogfood unblock).
 	// Both gated on system.admin; emitted by the apply-side
@@ -609,6 +707,14 @@ func (r *Recorder) ImpersonationEnded(ctx context.Context, req *http.Request, ta
 	})
 }
 
+// UpdateCheckDismissed records an admin dismissing the release update
+// notice for one version (#1518). The version is the only metadata.
+func (r *Recorder) UpdateCheckDismissed(ctx context.Context, req *http.Request, actorUserRef int64, version string) {
+	r.write(ctx, EventAdminUpdateCheckDismissed, nil, &actorUserRef, ctxFromRequest(req), map[string]any{
+		"version": version,
+	})
+}
+
 // CapabilityGranted records an explicit grant being added to a
 // user. `teamID` is empty for global grants.
 func (r *Recorder) CapabilityGranted(ctx context.Context, req *http.Request, subjectUserRef, actorUserRef int64, capability, teamID, note string) {
@@ -820,6 +926,35 @@ func (r *Recorder) PeerCascadeCancelled(
 	r.write(ctx, EventFederationPeerCascadeCancelled, nil, &actorUserRef, ctxFromRequest(req), meta)
 }
 
+// PeerRenegotiated records a federation.peer.renegotiated event: one
+// admin renegotiation attempt with a connected peer (spec v1 §16.2).
+// outcome is "renegotiated", "refused" (nothing was sent: the peer is
+// not connected or is disabled) or "failed" (the peer did not complete
+// it); reason is the error text for the last two. previous and current
+// are the stored intersection before and after the attempt.
+func (r *Recorder) PeerRenegotiated(
+	ctx context.Context,
+	req *http.Request,
+	actorUserRef int64,
+	peerID, outcome, reason string,
+	previous, current []string,
+) {
+	if previous == nil {
+		previous = []string{}
+	}
+	if current == nil {
+		current = []string{}
+	}
+	meta := map[string]any{
+		"peer_id":               peerID,
+		"outcome":               outcome,
+		"reason":                reason,
+		"previous_capabilities": previous,
+		"capabilities":          current,
+	}
+	r.write(ctx, EventFederationPeerRenegotiated, nil, &actorUserRef, ctxFromRequest(req), meta)
+}
+
 // SeedTimestampsBackfilled records an
 // admin.seed.timestamps_backfilled event. One per call;
 // captures per-kind counts so operators can later answer
@@ -1020,6 +1155,30 @@ func (r *Recorder) FederationRemoteActorKeyUpdated(
 	r.write(ctx, EventFederationRemoteActorKeyUpdated, nil, nil, reqContext{}, meta)
 }
 
+// FederationRemoteActorKeyObservationConflict records a
+// federation.remote_actor.key_observation_conflict event (#1581, ADR 0105
+// proposed): the ledger kept the first bytes of a version and refused
+// different bytes for it. Pool-bound like FederationRemoteActorKeyUpdated.
+// The inline key history writer's caller fires it only after the ledger
+// transaction's commit is confirmed. A first-contact document list that
+// names such a version is rolled back whole, with nothing applied; the
+// inbox fires this once the list writer has reported that rollback, with
+// the conflicting version. The metadata names the actor, peer, version and
+// a fixed reason, never key bytes.
+func (r *Recorder) FederationRemoteActorKeyObservationConflict(
+	ctx context.Context,
+	actorURI, peerID string,
+	version int32,
+) {
+	meta := map[string]any{
+		"actor_uri": actorURI,
+		"peer_id":   peerID,
+		"version":   version,
+		"reason":    "same_version_different_key",
+	}
+	r.write(ctx, EventFederationRemoteActorKeyObservationConflict, nil, nil, reqContext{}, meta)
+}
+
 // FederationUserKeyGenerated records a federation.user.key_generated
 // event per Phase 1.22.I-b. Fires from the three user-create paths
 // (bootstrap, /setup, /admin/seed/users) when EnsureCurrentForUser
@@ -1077,6 +1236,147 @@ func (r *Recorder) FederationUserKeyGeneratedSystem(
 		"algorithm": algorithm,
 	}
 	r.write(ctx, EventFederationUserKeyGenerated, &subjectUserRef, nil, reqContext{}, meta)
+}
+
+// peerEnabledNoteLimit bounds the operator note kept in a
+// federation.peer.enabled_changed record, in characters.
+const peerEnabledNoteLimit = 500
+
+// PeerEnabledChangedInTx records federation.peer.enabled_changed (#73):
+// the acting admin, the peer, its enabled flag before and after, and
+// the note the same PATCH supplied, if any, cut to peerEnabledNoteLimit
+// characters. q must be bound to the transaction that changed the flag.
+func (r *Recorder) PeerEnabledChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID string,
+	previous, current bool, note *string) {
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"previous_enabled": previous,
+		"current_enabled":  current,
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerEnabledChanged, nil, actor, meta)
+}
+
+// PeerControlState is a peer's control state as an audit record keeps
+// it (#73): paused or resumed, and blocked or not.
+type PeerControlState struct {
+	Enabled, Blocked bool
+}
+
+// PeerBlockedChangedInTx records federation.peer.blocked_changed (#73):
+// the acting admin, the peer's id and normalized instance URL, its
+// control state before and after, how many queued deliveries a block
+// retired, and the note the same PATCH supplied, if any, cut to
+// peerEnabledNoteLimit characters. q must be bound to the transaction
+// that changed the block.
+func (r *Recorder) PeerBlockedChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID, instanceURL string,
+	previous, current PeerControlState, retiredOutbox int64, note *string) {
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"instance_url":     instanceURL,
+		"previous_blocked": previous.Blocked,
+		"current_blocked":  current.Blocked,
+		"previous_enabled": previous.Enabled,
+		"current_enabled":  current.Enabled,
+	}
+	if current.Blocked && !previous.Blocked {
+		meta["retired_outbox"] = retiredOutbox
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerBlockedChanged, nil, actor, meta)
+}
+
+// PeerInboundPolicyChangedInTx records federation.peer.inbound_policy_changed
+// (#73): the acting admin, the peer's id and normalized instance URL, its
+// inbound mute and filters before and after (filters in catalogue order),
+// and the note the same PATCH supplied, cut to peerEnabledNoteLimit
+// characters. q must be bound to the transaction that changed the policy.
+func (r *Recorder) PeerInboundPolicyChangedInTx(ctx context.Context, q *Queries, actorUserRef int64, peerID, instanceURL string,
+	previousMuted, currentMuted bool, previousFilters, currentFilters []string, note *string) {
+	nonNil := func(fs []string) []string {
+		if fs == nil {
+			return []string{}
+		}
+		return fs
+	}
+	meta := map[string]any{
+		"peer_id":          peerID,
+		"instance_url":     instanceURL,
+		"previous_muted":   previousMuted,
+		"current_muted":    currentMuted,
+		"previous_filters": nonNil(previousFilters),
+		"current_filters":  nonNil(currentFilters),
+	}
+	if note != nil && *note != "" {
+		n := []rune(*note)
+		meta["note_truncated"] = len(n) > peerEnabledNoteLimit
+		if len(n) > peerEnabledNoteLimit {
+			n = n[:peerEnabledNoteLimit]
+		}
+		meta["note"] = string(n)
+	}
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationPeerInboundPolicyChanged, nil, actor, meta)
+}
+
+// FederationReportSubmittedInTx records federation.report.submitted (#73):
+// the reporter as the actor, the report id, the peer the reported record
+// came from, its kind (received_post or received_asset) and the category.
+// q must be bound to the transaction that recorded the report. The note,
+// the record's content and any remote URI are never recorded.
+func (r *Recorder) FederationReportSubmittedInTx(ctx context.Context, q *Queries, reporterUserRef int64, reportID, peerID, targetKind, category string) {
+	var actor *int64
+	if reporterUserRef > 0 {
+		actor = &reporterUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationReportSubmitted, nil, actor, map[string]any{
+		"report_id":   reportID,
+		"peer_id":     peerID,
+		"target_kind": targetKind,
+		"category":    category,
+	})
+}
+
+// FederationReportDecidedInTx records federation.report.decided (#73): the
+// acting administrator, the report id, the peer and the state before and
+// after (open, then resolved or dismissed). q must be bound to the
+// transaction that made the decision.
+func (r *Recorder) FederationReportDecidedInTx(ctx context.Context, q *Queries, actorUserRef int64, reportID, peerID, previousState, currentState string) {
+	var actor *int64
+	if actorUserRef > 0 {
+		actor = &actorUserRef
+	}
+	r.WriteInTx(ctx, q, EventFederationReportDecided, nil, actor, map[string]any{
+		"report_id":      reportID,
+		"peer_id":        peerID,
+		"previous_state": previousState,
+		"current_state":  currentState,
+	})
 }
 
 // WriteInTx is the tx-aware public funnel. Callers needing the
@@ -1471,4 +1771,29 @@ func (r *Recorder) VocabularyMerged(ctx context.Context, actor *int64, m Vocabul
 		"asset_values_rewritten":      m.AssetValuesRewritten,
 		"collection_values_rewritten": m.CollectionValuesRewritten,
 	})
+}
+
+// FieldSchemaImported records an applied field-schema import (#1576),
+// after its transaction committed. actor is the operator who applied it.
+func (r *Recorder) FieldSchemaImported(ctx context.Context, actor *int64, meta map[string]any) {
+	r.write(ctx, EventFieldSchemaImported, nil, actor, reqContext{}, meta)
+}
+
+// FederationAssetIngest records one #1574 received-asset outcome
+// (EventFederationAssetIngestCompleted / Deferred / Rejected). meta
+// carries peer_id, record_id (when a record exists), activity_uri,
+// origin_asset_uri, version_uri and, where it applies, reason,
+// grant_id and files. No acting local user.
+func (r *Recorder) FederationAssetIngest(ctx context.Context, eventType string, meta map[string]any) {
+	r.write(ctx, eventType, nil, nil, reqContext{}, meta)
+}
+
+// FederationCAS records one #72 original-file transfer event
+// (EventFederationCASServed / Refused on the origin, Fetched /
+// FetchFailed on the receiver). meta carries peer_id, asset_id, class,
+// hash, size, signer and, where it applies, share_id, reason, deduped
+// and, on Fetched only, reused, fetched_bytes and avoided_bytes.
+// No acting local user: these are instance-to-instance transfers.
+func (r *Recorder) FederationCAS(ctx context.Context, eventType string, meta map[string]any) {
+	r.write(ctx, eventType, nil, nil, reqContext{}, meta)
 }

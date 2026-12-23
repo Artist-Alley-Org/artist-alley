@@ -11,10 +11,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/assets"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // ---------------------------------------------------------------------------
@@ -190,7 +190,9 @@ func Rebuild(
 		// questions an operator asks a rebuild report — "how much of my
 		// library did this sweep" and "how much work did it make" — want
 		// different answers.
-		payload := dispatch.NewPayload(uuid.UUID(row.ID.Bytes), *row.FileHash, &ext, opts.Force)
+		// Bound to the version the row names with these bytes (#1639).
+		payload := dispatch.NewPayload(uuid.UUID(row.ID.Bytes), uuid.NullUUID{UUID: uuid.UUID(row.CurrentVersionID.Bytes), Valid: row.CurrentVersionID.Valid},
+			*row.FileHash, &ext, opts.Force)
 		enqueued := 0
 		for _, step := range steps {
 			priority := step.Priority

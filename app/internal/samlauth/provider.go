@@ -29,7 +29,7 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 )
 
 // LicenseFeature is the feature flag string a license must include

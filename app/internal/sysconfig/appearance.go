@@ -7,7 +7,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/mscrnt/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 )
 
 // KeyAppearance — system_config key for installation-wide brand and

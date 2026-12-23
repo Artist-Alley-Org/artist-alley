@@ -71,6 +71,12 @@ services:
       # default (zero footprint); the public demo deployment sets
       # AA_DEMO_MODE=1. Write-blocking itself is enforced at the edge.
       AA_DEMO_MODE: ${AA_DEMO_MODE:-0}
+      # Suggested federation directory (#1520). This passes the value through
+      # only when it is set. When it is unset, the app suggests the official
+      # directory. Set it to another directory's origin, or to an empty value
+      # to suggest none. The suggestion contacts nothing until an admin
+      # subscribes.
+      AA_FEDERATION_DIRECTORY_SUGGESTED_URL:
       # Storage root for the fs backend. Mounted as a named volume below
       # so uploads survive container rebuilds. Operators pointing at s3
       # set AA_STORAGE_BACKEND=s3 and ignore this.

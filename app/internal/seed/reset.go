@@ -97,7 +97,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/db"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/db"
 )
 
 // polyTarget is the table + primary-key column a single kind value
@@ -157,6 +157,26 @@ var polymorphicRefs = []polymorphicRef{
 		},
 		Sweep:  true,
 		Reason: "seeded content; surviving likes orphan AND undercount like_count on re-seed",
+	},
+	{
+		// #1572: the per-activity record of an inbound remote Like
+		// (migration 00078). peer_id has an FK (it cascades with its
+		// peer, and peers survive this reset), but the target has none,
+		// so the TRUNCATE of posts/assets/comments never reaches it. The
+		// record follows its aggregate `likes` row, which this reset
+		// wipes with the target: a surviving record would claim a live
+		// like with no like row behind it, and bind a reused target id.
+		// A tombstone (an Undo whose Like never arrived) has NULL
+		// target_kind, matches no Targets key, and is never swept: it
+		// is scoped to its peer and stays until that peer goes.
+		Table: "federation_remote_likes", KindColumn: "target_kind", IDColumn: "target_id",
+		Targets: map[string]polyTarget{
+			"post":    {"posts", "id"},
+			"asset":   {"assets", "id"},
+			"comment": {"comments", "id"},
+		},
+		Sweep:  true,
+		Reason: "per-activity record of a remote like; follows its likes row, which is wiped with the target. NULL-target tombstones are peer-scoped and kept",
 	},
 	{
 		// Seeded by applyFeatured, and NOT covered before this change:
@@ -335,6 +355,15 @@ var polymorphicRefs = []polymorphicRef{
 		Table: "storage_pins", KindColumn: "pin_subject_type", IDColumn: "pin_subject_id",
 		Targets: map[string]polyTarget{
 			"asset": {"assets", "id"},
+			// #1596: a version's pin. Released by the database itself when
+			// its version goes, TRUNCATE included (migration 00084), so it
+			// never dangles; the seeded asset's own "asset" pin above keeps
+			// protecting the blob across a reset.
+			"asset_version": {"asset_versions", "id"},
+			// #1574: a complete received asset record's pin. Released by
+			// the database itself when its record goes, with its peer or a
+			// TRUNCATE (migration 00086), so it never dangles.
+			"federation_received_asset": {"federation_received_assets", "id"},
 		},
 		Sweep:  false,
 		Reason: "#355: pins guard blobs against the storage sweep; unpinning here lets a re-seed's dedup target be reclaimed",
@@ -371,6 +400,24 @@ var polymorphicRefs = []polymorphicRef{
 		Sweep:   false,
 		Reason:  "outbound grant history held by peers; federation state is out of scope for a content reset",
 	},
+	{
+		// KEEP (#73): a local abuse report names the received post or
+		// asset it is about by id, with no foreign key on purpose
+		// (migration 00142): the report is moderation history for this
+		// instance's administrators and outlives its target, so it must
+		// not be swept when the target is gone. Its other references are
+		// real foreign keys and stay in charge: a report is removed with
+		// its reporter's account (ON DELETE CASCADE), and a decision
+		// keeps no reference to a removed administrator (ON DELETE SET
+		// NULL).
+		Table: "federation_abuse_reports", KindColumn: "target_kind", IDColumn: "target_id",
+		Targets: map[string]polyTarget{
+			"received_post":  {"federation_received_posts", "id"},
+			"received_asset": {"federation_received_assets", "id"},
+		},
+		Sweep:  false,
+		Reason: "#73: moderation reports deliberately outlive their received target (00142); removed only with the reporter's account",
+	},
 }
 
 // nonReferenceKindColumns are the text `…kind` / `…type` columns that
@@ -393,6 +440,56 @@ var nonReferenceKindColumns = map[string]string{
 	"storage_objects.content_type":      "MIME type",
 	"storage_sweep_runs.kind":           "sweep mode (orphan_scan/checksum_verify)",
 	"storage_variants.content_type":     "MIME type",
+
+	// #1596: MIME types of a version's original and of its file-set
+	// entries, not references.
+	"asset_version_files.media_type":     "MIME type",
+	"asset_versions.original_media_type": "MIME type",
+
+	// #1598: a spec §17.4 PREMIS event token (fixity-check/…), not a
+	// reference; the row's asset is a real FK with ON DELETE CASCADE, so
+	// a reset reaches it.
+	"asset_preservation_events.event_type": "PREMIS event type token; asset is a cascading FK",
+
+	// #1571: the kind of the PEER's object, named by object_uri on the
+	// peer's origin; there is no local id column, so nothing local to
+	// orphan. The rows cascade with their peer.
+	"federation_inbound_grants.object_kind": "kind of a remote object (object_uri); no local id",
+	"federation_inbound_tombstones.kind":    "tombstone reason (revoked/superseded)",
+
+	// #1574: the media type a peer declared for a received file, a claim
+	// and not a reference; the row cascades with its record and peer.
+	"federation_received_asset_files.declared_media_type": "declared MIME type (sender claim)",
+	"federation_received_asset_files.detected_media_type": "detected MIME type (this instance's identification, #1574)",
+	// #1575: the type of the activity a received asset revision came
+	// with (aa:AssetVersion or Update), not a reference; the row cascades
+	// with its peer.
+	"federation_received_asset_revisions.activity_type": "type of the received activity (aa:AssetVersion / Update); cascades with its peer",
+	// #1577: a peer's preservation event claim (spec §17.4): a PREMIS event
+	// token, not a reference; the row cascades with its received record and
+	// its peer.
+	"federation_received_asset_provenance.event_type": "PREMIS event type token (sender claim); cascades with its received record and peer",
+	// #1577: this instance's own record of a completed original transfer to
+	// a peer: a PREMIS event token ('transfer'), not a reference; its asset,
+	// owner, peer and share are cascading FKs.
+	"federation_origin_transfer_events.event_type": "PREMIS event type token ('transfer'); asset, owner, peer and share are cascading FKs",
+	// #1608 (00123, 00129): what a sealed inbox row's receipt evidence is
+	// about (share / revision / retraction / comment) and the kind of a
+	// sealed comment's identity ('comment'): constrained discriminators,
+	// not references. Each row's inbox_id is a real FK to federation_inbox
+	// with ON DELETE CASCADE, and neither names a local polymorphic row.
+	"federation_inbox_sealed_post_evidence.kind":    "sealed receipt evidence type (share / revision / retraction / comment); inbox_id is a cascading FK",
+	"federation_inbox_conversation_identities.kind": "sealed comment identity kind ('comment'); inbox_id is a cascading FK",
+	// #1574 slice 2: the transfer and fixity event ledger. Snapshots with
+	// no foreign key by design (migration 00089): kept across content
+	// resets, removed only by the retention sweep.
+	"federation_transfer_events.event_type":          "ledger event type (transfer / fixity-check / ingestion)",
+	"federation_transfer_events.declared_media_type": "declared MIME type snapshot (sender claim)",
+	// #1577: the shape of a metadata work row ('asset' or 'all'), not a
+	// reference. asset_id always names an asset and has no foreign key by
+	// design (migration 00099); a row whose asset is gone completes as a
+	// no-op, so a content reset orphans nothing that matters.
+	"federation_metadata_work.kind": "work row shape (asset / all); asset_id is always an asset, unenforced by design",
 }
 
 // sweepStmt is one orphan-delete: the SQL plus the kind value it is

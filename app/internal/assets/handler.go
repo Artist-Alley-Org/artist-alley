@@ -42,21 +42,22 @@ import (
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
-	"github.com/mscrnt/artist-alley/app/internal/asset/imagefmt"
-	"github.com/mscrnt/artist-alley/app/internal/asset/pixeldims"
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/iiif/presentation"
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/metadata"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/posts"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
-	"github.com/mscrnt/artist-alley/app/internal/softdelete"
-	"github.com/mscrnt/artist-alley/app/internal/storage"
-	"github.com/mscrnt/artist-alley/app/internal/sysconfig"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/imagefmt"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/asset/pixeldims"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif/presentation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/metadata"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/posts"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/provenance"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/softdelete"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // softDeleteReasonMaxLen bounds the operator-supplied reason string
@@ -132,6 +133,9 @@ const CacheDomainEPUBChapter = "asset.epub.chapter"
 // Handler implements the asset-entity slice of
 // openapi.StrictServerInterface.
 type Handler struct {
+	// replaceHooks are #1596 test seams (replace.go); zero in production.
+	replaceHooks replaceHooks
+
 	Pool    *pgxpool.Pool
 	Storage *storage.Service
 	Logger  *slog.Logger
@@ -156,6 +160,17 @@ type Handler struct {
 	// Audit records admin lifecycle events (soft_deleted currently;
 	// restored fires from the softdelete.Service directly). Nil-safe.
 	Audit *audit.Recorder
+
+	// withdrawals records, in the soft delete's own transaction, the
+	// asset's withdrawal to every peer it was announced to (#1575,
+	// assetsend.RecordWithdrawals). nil records nothing.
+	withdrawals func(ctx context.Context, tx pgx.Tx, assetID uuid.UUID) error
+
+	// flagUpdates records, in an edit's own transaction, an Update of the
+	// asset's mature and aiProvenance flags to every peer that holds the
+	// asset under a live share (#1575, assetsend.RecordFlagUpdates), when
+	// the edit changed either. nil records nothing.
+	flagUpdates func(ctx context.Context, tx pgx.Tx, assetID uuid.UUID) error
 
 	// SoftDelete handles restore (clear deleted_at + audit) via the
 	// shared softdelete.Service. Nil at construction time in tests;
@@ -252,7 +267,10 @@ func (h *Handler) SetManifestCache(c *presentation.Cache) { h.manifests = c }
 // interface lives here (consumer-defined) so the assets package
 // doesn't import the visualembed package.
 type VisualEmbedDispatcher interface {
-	Dispatch(ctx context.Context, in VisualEmbedInput)
+	// Dispatch returns an error only when in.DB is set and the
+	// transactional insert failed; skips and best-effort enqueues
+	// return nil.
+	Dispatch(ctx context.Context, in VisualEmbedInput) error
 }
 
 // VisualEmbedInput mirrors visualembed.DispatchInput as a local type
@@ -261,6 +279,13 @@ type VisualEmbedDispatcher interface {
 type VisualEmbedInput struct {
 	AssetID       uuid.UUID
 	FileExtension string
+	// FileHash, Version and DB are set by an original replacement
+	// (#1596): the job carries the new bytes' hash, its idempotency key
+	// is scoped to the version, and it is inserted on the replacement's
+	// transaction. See visualembed.DispatchInput.
+	FileHash string
+	Version  int64
+	DB       jobs.DBTX
 }
 
 // SetVisualEmbedDispatcher injects the visualembed dispatcher for the
@@ -459,6 +484,23 @@ func (h *Handler) CreateAsset(
 		}, nil
 	}
 
+	// #1595 — the upload's receipt, which carries the base name its upload
+	// request sent as write-once provenance. Only its shape is checked
+	// here; it is consumed inside the transaction, where user, hash and
+	// expiry are checked together. Without one the asset's base name is
+	// unknown: metadata.original_filename is an editable claim and is
+	// never taken as provenance.
+	var receiptID pgtype.UUID
+	if in.UploadReceipt != nil {
+		rid, perr := uuid.Parse(*in.UploadReceipt)
+		if perr != nil || fileHashPtr == nil {
+			return openapi.CreateAsset400JSONResponse{
+				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: errUploadReceiptInvalid.Error()},
+			}, nil
+		}
+		receiptID = pgtype.UUID{Bytes: rid, Valid: true}
+	}
+
 	var thumbhashBytes []byte
 	if fileHashPtr != nil && isImageExt(in.FileExtension) {
 		hCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -510,6 +552,28 @@ func (h *Handler) CreateAsset(
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := New(tx)
 
+	// #1595 — use the receipt up in this transaction, so a create that
+	// fails or loses the dedup race (and rolls back) leaves it usable,
+	// and one that commits leaves it gone. A miss for any reason (another
+	// user's, another hash, expired, already used) is the same 400.
+	originalBasename, originalSource := (*string)(nil), string(provenance.SourceUnknown)
+	if receiptID.Valid {
+		rc, rerr := q.ConsumeUploadReceipt(ctx, ConsumeUploadReceiptParams{
+			ID:       receiptID,
+			UserRef:  id.UserRef,
+			FileHash: *fileHashPtr,
+		})
+		if errors.Is(rerr, pgx.ErrNoRows) {
+			return openapi.CreateAsset400JSONResponse{
+				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: errUploadReceiptInvalid.Error()},
+			}, nil
+		}
+		if rerr != nil {
+			return nil, fmt.Errorf("assets: consume upload receipt: %w", rerr)
+		}
+		originalBasename, originalSource = rc.OriginalBasename, rc.OriginalBasenameSource
+	}
+
 	row, err := q.CreateAsset(ctx, CreateAssetParams{
 		Title:            title,
 		Description:      strDefault(in.Description, ""),
@@ -527,6 +591,9 @@ func (h *Handler) CreateAsset(
 		TeamID:           teamID,
 		Mature:           mature,
 		AiProvenance:     aiProvenancePtr,
+		// #1595: write-once from here on (trigger, migration 00081).
+		OriginalBasename:       originalBasename,
+		OriginalBasenameSource: originalSource,
 	})
 	if err != nil {
 		// The team gate above already refused every team this caller
@@ -563,6 +630,23 @@ func (h *Handler) CreateAsset(
 		// path would have. Classified via SQLSTATE 23505 (same
 		// pattern as userkeys.backfill #155).
 		if isPgUniqueViolation(err) && fileHashPtr != nil {
+			// End the failed transaction BEFORE taking another
+			// connection: the re-fetch and dedupResponse each acquire
+			// from h.Pool, and a loser that still holds its own
+			// connection while it waits for a second one deadlocks a
+			// small pool. With the default MaxConns (4 on a 4-CPU
+			// host) four losers of one race held every connection
+			// while the winner waited for one for its AddPin (CI run
+			// 44425649344). The transaction is aborted by the 23505
+			// and has nothing to keep. pgxpool releases the
+			// connection even when the rollback itself fails (it
+			// closes it first), so a failure here is logged, not
+			// returned, and the deferred Rollback is a no-op.
+			if rbErr := tx.Rollback(ctx); rbErr != nil {
+				h.Logger.LogAttrs(ctx, slog.LevelWarn, "assets.create.race_loser.rollback_error",
+					slog.String("err", rbErr.Error()),
+				)
+			}
 			existing, fetchErr := New(h.Pool).GetAssetByOwnerHash(ctx, GetAssetByOwnerHashParams{
 				OwnerUserRef: &id.UserRef,
 				FileHash:     fileHashPtr,
@@ -674,7 +758,10 @@ func (h *Handler) CreateAsset(
 		// force=false: a brand-new asset has no variants to overwrite,
 		// and the skip check is what keeps a re-upload of identical
 		// bytes (same hash, same variants) nearly free.
-		payload := dispatch.NewPayload(newID, *fileHashPtr, in.FileExtension, false)
+		// The version the insert trigger assigned, so the job can only
+		// ever finish this draft (#1639).
+		payload := dispatch.NewPayload(newID, uuid.NullUUID{UUID: uuid.UUID(row.CurrentVersionID.Bytes), Valid: row.CurrentVersionID.Valid},
+			*fileHashPtr, in.FileExtension, false)
 		// Only enqueue when something can actually render this ext.
 		// Unroutable extensions fall through to preview.raster, which
 		// terminal-rejects them — a guaranteed dead job (#366). Skip
@@ -734,9 +821,12 @@ func (h *Handler) CreateAsset(
 		// when the asset isn't an image; guards live inside Dispatch
 		// so this call site stays uniform with ai.embed.
 		if h.visualEmbedDispatcher != nil {
-			h.visualEmbedDispatcher.Dispatch(ctx, VisualEmbedInput{
+			// Best effort, like the fanouts around it: the pool path
+			// logs its own enqueue failure and returns nil.
+			_ = h.visualEmbedDispatcher.Dispatch(ctx, VisualEmbedInput{
 				AssetID:       newID,
 				FileExtension: strDefault(in.FileExtension, ""),
+				FileHash:      *fileHashPtr,
 			})
 		}
 
@@ -910,6 +1000,13 @@ func (h *Handler) dedupResponse(ctx context.Context, behavior sysconfig.DedupBeh
 			Thumbhash:          full.Thumbhash,
 			Title:              full.Title,
 			UpdatedAt:          full.UpdatedAt,
+			// #1595: the EXISTING asset's provenance, unchanged by this
+			// duplicate upload (its receipt is left unused).
+			OriginalBasename: full.OriginalBasename,
+		}
+		if full.OriginalBasenameSource != nil {
+			s := openapi.AssetWithDedupOriginalBasenameSource(*full.OriginalBasenameSource)
+			out.OriginalBasenameSource = &s
 		}
 		out.DuplicateWarning.ExistingAssetId = existingID
 		out.DuplicateWarning.Message = "this file was already uploaded — returning the existing asset"
@@ -932,6 +1029,9 @@ func assetFromGetByOwnerHashRow(r GetAssetByOwnerHashRow) openapi.Asset {
 		FileSizeBytes:    r.FileSizeBytes,
 		OwnerUserRef:     r.OwnerUserRef,
 	}
+	// #1595: the existing asset's provenance, which a duplicate upload
+	// never rewrites.
+	out.OriginalBasename, out.OriginalBasenameSource = originalBasenameToAPI(r.OriginalBasename, r.OriginalBasenameSource)
 	if r.Description != "" {
 		s := r.Description
 		out.Description = &s
@@ -1125,6 +1225,16 @@ func (h *Handler) GetAsset(
 	out := rowToAssetWithDetails(row, tags, details)
 	if err := h.enrichAssetDerived(ctx, &out); err != nil {
 		return nil, err
+	}
+	// #1596: the version a replacement must name. Never on a withheld
+	// placeholder (its keys are an allow-list), and only for a local asset
+	// with a file (the query finds nothing otherwise).
+	if !out.Restricted {
+		if n, err := q.GetAssetCurrentVersionNumber(ctx, row.ID); err == nil {
+			out.CurrentVersion = &n
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("assets: current version: %w", err)
+		}
 	}
 	return openapi.GetAsset200JSONResponse(out), nil
 }
@@ -1723,6 +1833,26 @@ func (h *Handler) UpdateAsset(
 		aiProvenancePtr = v
 	}
 
+	// #1575: the flags before the edit, read under the row lock the
+	// UPDATE then holds, so a change is told to the peers holding the
+	// asset in this same transaction.
+	type assetFlags struct {
+		mature bool
+		ai     string
+	}
+	var flagsBefore *assetFlags
+	if h.flagUpdates != nil && (maturePtr != nil || aiProvenancePtr != nil || clearAI) {
+		var b assetFlags
+		err := tx.QueryRow(ctx, `SELECT mature, COALESCE(ai_provenance, '') FROM assets WHERE id = $1 FOR UPDATE`, pgID).
+			Scan(&b.mature, &b.ai)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("assets: read the flags: %w", err)
+		}
+		if err == nil {
+			flagsBefore = &b
+		}
+	}
+
 	row, err := q.UpdateAsset(ctx, UpdateAssetParams{
 		ID:                pgID,
 		Title:             titlePtr,
@@ -1740,6 +1870,17 @@ func (h *Handler) UpdateAsset(
 			}, nil
 		}
 		return nil, fmt.Errorf("assets: update: %w", err)
+	}
+	if flagsBefore != nil {
+		after := assetFlags{mature: row.Mature}
+		if row.AiProvenance != nil {
+			after.ai = *row.AiProvenance
+		}
+		if after != *flagsBefore {
+			if err := h.flagUpdates(ctx, tx, uuid.UUID(pgID.Bytes)); err != nil {
+				return nil, fmt.Errorf("assets: record the flag update: %w", err)
+			}
+		}
 	}
 
 	// Tag replacement when the client sends a tags array.
@@ -1793,6 +1934,17 @@ func (h *Handler) UpdateAsset(
 // ---------------------------------------------------------------------------
 // DeleteAsset
 // ---------------------------------------------------------------------------
+
+// SetWithdrawalRecorder wires the federation withdrawal recorder (#1575).
+func (h *Handler) SetWithdrawalRecorder(f func(ctx context.Context, tx pgx.Tx, assetID uuid.UUID) error) {
+	h.withdrawals = f
+}
+
+// SetFlagUpdateRecorder wires the federation recorder of an asset's flag
+// changes (#1575).
+func (h *Handler) SetFlagUpdateRecorder(f func(ctx context.Context, tx pgx.Tx, assetID uuid.UUID) error) {
+	h.flagUpdates = f
+}
 
 func (h *Handler) DeleteAsset(
 	ctx context.Context,
@@ -1848,12 +2000,24 @@ func (h *Handler) DeleteAsset(
 	// deleted_by_user_ref is what makes the delete undoable by the
 	// person who did it (#931) — see auth.CanRestoreDeleted.
 	deleter := caller.UserRef
-	if err := q.SoftDeleteAsset(ctx, SoftDeleteAssetParams{
-		ID:               pgID,
-		DeletedReason:    softDeleteReasonPtr(reason),
-		DeletedByUserRef: &deleter,
+	// The soft delete and its federation withdrawals (#1575) commit
+	// together: a deleted asset always has its withdrawals queued.
+	if err := pgx.BeginFunc(ctx, h.Pool, func(tx pgx.Tx) error {
+		if err := New(tx).SoftDeleteAsset(ctx, SoftDeleteAssetParams{
+			ID:               pgID,
+			DeletedReason:    softDeleteReasonPtr(reason),
+			DeletedByUserRef: &deleter,
+		}); err != nil {
+			return fmt.Errorf("assets: soft-delete: %w", err)
+		}
+		if h.withdrawals != nil {
+			if err := h.withdrawals(ctx, tx, uuid.UUID(pgID.Bytes)); err != nil {
+				return fmt.Errorf("assets: record withdrawals: %w", err)
+			}
+		}
+		return nil
 	}); err != nil {
-		return nil, fmt.Errorf("assets: soft-delete: %w", err)
+		return nil, err
 	}
 	if h.Audit != nil {
 		h.Audit.AdminAssetSoftDeleted(ctx, nil, uuid.UUID(pgID.Bytes).String(), caller.UserRef, reason)
@@ -2388,7 +2552,9 @@ func (h *Handler) RecreateAssetPreview(
 		return nil, fmt.Errorf("assets: jobs service not configured")
 	}
 	pgID := pgtype.UUID{Bytes: uuid.UUID(req.Id), Valid: true}
-	row, err := New(h.Pool).GetAsset(ctx, pgID)
+	// The bytes, extension and current version in one read (#1639): the
+	// job is bound to the version whose bytes it renders.
+	row, err := New(h.Pool).GetAssetPreviewBinding(ctx, pgID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return openapi.RecreateAssetPreview404JSONResponse{
@@ -2416,7 +2582,8 @@ func (h *Handler) RecreateAssetPreview(
 	if req.Params.Force != nil {
 		force = *req.Params.Force
 	}
-	payload := dispatch.NewPayload(uuid.UUID(req.Id), *row.FileHash, row.FileExtension, force)
+	payload := dispatch.NewPayload(uuid.UUID(req.Id), uuid.NullUUID{UUID: uuid.UUID(row.CurrentVersionID.Bytes), Valid: row.CurrentVersionID.Valid},
+		*row.FileHash, row.FileExtension, force)
 	priority := jobs.PriorityHigh
 
 	// A video plans two jobs (#818): the poster refreshes in seconds so
@@ -2617,6 +2784,9 @@ func rowToAssetWithDetails(row GetAssetRow, tags []string, details []ListAssetTa
 		// changes who receives the row.
 		AiProvenance: aiProvenanceToAPI(row.AiProvenance),
 	}
+	// #1595 — write-once ingest provenance, beside (never instead of) the
+	// editable metadata.original_filename claim.
+	a.OriginalBasename, a.OriginalBasenameSource = originalBasenameToAPI(row.OriginalBasename, row.OriginalBasenameSource)
 	if len(details) > 0 {
 		td := make([]openapi.AssetTagDetail, 0, len(details))
 		for _, d := range details {
@@ -2718,6 +2888,9 @@ func rowToAssetRow(r CreateAssetRow) GetAssetRow {
 		// they failed to disclose.
 		Mature:       r.Mature,
 		AiProvenance: r.AiProvenance,
+		// #1595: the create response states the provenance it just wrote.
+		OriginalBasename:       r.OriginalBasename,
+		OriginalBasenameSource: r.OriginalBasenameSource,
 	}
 }
 
@@ -2766,6 +2939,9 @@ func updateRowToGetRow(r UpdateAssetRow) GetAssetRow {
 		// the worst available answer: the artist retries, or worse,
 		// believes they failed to disclose.
 		AiProvenance: r.AiProvenance,
+		// #1595: an edit answers with the provenance it could not change.
+		OriginalBasename:       r.OriginalBasename,
+		OriginalBasenameSource: r.OriginalBasenameSource,
 	}
 }
 

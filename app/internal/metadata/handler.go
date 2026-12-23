@@ -33,11 +33,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/audit"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/richtext"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/richtext"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // Cache domain names. Stable strings used as NOTIFY targets — peer
@@ -374,8 +375,10 @@ func (h *Handler) CreateField(
 		}
 	}
 
-	q := New(h.Pool)
-	row, err := q.CreateFieldDefinition(ctx, CreateFieldDefinitionParams{
+	// One transaction under both display-condition graph locks: stored
+	// imported conditions that name this code are validated against the
+	// field being created before it is inserted (#1576, ADR 0099 §10).
+	row, conflict, err := h.createFieldSerialized(ctx, CreateFieldDefinitionParams{
 		Code:             code,
 		Label:            label,
 		Description:      strOr(in.Description, ""),
@@ -394,6 +397,9 @@ func (h *Handler) CreateField(
 		DefaultValue:     defaultJSON,
 		OpenVocabulary:   boolOr(in.OpenVocabulary, false),
 	})
+	if conflict != nil {
+		return openapi.CreateField409JSONResponse(*conflict), nil
+	}
 	if err != nil {
 		// Most likely a duplicate code violating the UNIQUE
 		// constraint. Surface that as a friendly 400.
@@ -539,6 +545,18 @@ func (h *Handler) UpdateField(
 				Error: "a field with a read capability cannot be shown on cards: the card renders on browse, where no per-field capability has been checked",
 			},
 		}, nil
+	}
+	// A mirrored field may not be gated at all (#1577): its column leaves
+	// through the asset's own surfaces, which consult no per-field gate.
+	// Only a gate this request SETS is refused; clearing one, or an
+	// unrelated edit, stays legal (a gate that predates the rule is the
+	// boot check's case, CheckMirroredFieldGates).
+	if in.ReadCapability != nil {
+		if msg := validateReadCapabilityConfig(cur, *in.ReadCapability); msg != "" {
+			return openapi.UpdateField400JSONResponse{
+				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: msg},
+			}, nil
+		}
 	}
 	if in.Status != nil {
 		s := string(*in.Status)
@@ -1136,6 +1154,27 @@ func (h *Handler) GetAssetFields(
 	if id == nil {
 		return openapi.GetAssetFields401JSONResponse{
 			UnauthorizedJSONResponse: openapi.UnauthorizedJSONResponse{Error: "authentication required"},
+		}, nil
+	}
+	// THE ASSET FIRST (#1577). Before any value is listed, the caller
+	// must be able to open this asset: visibility.AdmitAssetFields runs
+	// the EntityAsset row predicate and visibility.FieldsReadable, the
+	// rule GET /assets/{id} withholds by, with the caller's global
+	// capabilities and resolved team-scoped assets.admin set. Without it,
+	// a signed-in stranger read a restricted asset's mirrored title and
+	// description and every ungated value here, while GET /assets/{id}
+	// withheld them. Missing, soft-deleted and unopenable assets answer
+	// one uniform 404, so the answer does not confirm which.
+	caller := visibility.NewCaller(&id.UserRef)
+	can := func(code string) bool { return id.Can(code) }
+	_, admitted, err := visibility.AdmitAssetFields(ctx, h.Pool, caller, can,
+		visibility.ResolveAssetMutationCaps(can, id.ScopedTeams(visibility.AssetsAdmin)), uuid.UUID(req.Id))
+	if err != nil {
+		return nil, fmt.Errorf("metadata: asset admission: %w", err)
+	}
+	if !admitted {
+		return openapi.GetAssetFields404JSONResponse{
+			NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "asset not found"},
 		}, nil
 	}
 	q := New(h.Pool)
@@ -1921,6 +1960,7 @@ func (h *Handler) GetAssetFieldValueHistory(
 
 var _ interface {
 	ListFields(context.Context, openapi.ListFieldsRequestObject) (openapi.ListFieldsResponseObject, error)
+	ExportFieldSchema(context.Context, openapi.ExportFieldSchemaRequestObject) (openapi.ExportFieldSchemaResponseObject, error)
 	CreateField(context.Context, openapi.CreateFieldRequestObject) (openapi.CreateFieldResponseObject, error)
 	GetField(context.Context, openapi.GetFieldRequestObject) (openapi.GetFieldResponseObject, error)
 	UpdateField(context.Context, openapi.UpdateFieldRequestObject) (openapi.UpdateFieldResponseObject, error)

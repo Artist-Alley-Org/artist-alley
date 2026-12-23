@@ -12,17 +12,21 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/cmd/aa-directory/internal/store"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/cmd/aa-directory/internal/store"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 // newServerForTest wires a serverConfig + httptest.Server with
@@ -58,13 +62,7 @@ func newServerForTest(t *testing.T) (*httptest.Server, *serverConfig) {
 		bearerToken:  "test-bearer-token",
 		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/operator", cfg.handleGetOperator)
-	mux.HandleFunc("GET /v1/listing", cfg.handleGetListing)
-	mux.HandleFunc("POST /v1/challenge", cfg.handlePostChallenge)
-	mux.HandleFunc("POST /v1/register", cfg.handlePostRegister)
-	mux.HandleFunc("DELETE /v1/listings/", cfg.handleDeleteListing)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewServer(cfg.routes())
 	t.Cleanup(srv.Close)
 	return srv, cfg
 }
@@ -196,6 +194,52 @@ func TestFullFlow_ChallengeRegisterList(t *testing.T) {
 	}
 }
 
+// #1520: a directory with no listings answers GET /v1/listing with the
+// empty entries array (spec §3), never null, and signs exactly those
+// bytes: the transmitted signature verifies over [] against the
+// fixture's trusted operator key, not a key read from the response.
+func TestGetListing_EmptyIsASignedEmptyArray(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	resp, err := http.Get(srv.URL + "/v1/listing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("listing: got %d: %s", resp.StatusCode, raw)
+	}
+	var body struct {
+		Directory struct {
+			Signature string `json:"signature"`
+		} `json:"directory"`
+		Entries json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if string(body.Entries) != "[]" {
+		t.Fatalf("entries: got %s, want the empty array []", body.Entries)
+	}
+	canonical, err := federation.Canonicalize(body.Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(canonical) != "[]" {
+		t.Fatalf("canonical entries: got %s, want []", canonical)
+	}
+	sig, err := base64.StdEncoding.DecodeString(body.Directory.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed25519.Verify(cfg.signingKey.Public().(ed25519.PublicKey), canonical, sig) {
+		t.Fatal("the empty listing's signature does not verify over [] against the operator key")
+	}
+}
+
 func TestRegister_RejectsUnknownToken(t *testing.T) {
 	srv, _ := newServerForTest(t)
 	pub, _, _ := federation.GenerateActorKeyPair()
@@ -307,4 +351,433 @@ func TestStore_Roundtrip(t *testing.T) {
 	if err := json.Unmarshal(raw, &any); err != nil {
 		t.Errorf("on-disk file invalid JSON: %v", err)
 	}
+}
+
+// rootCount fetches GET / and returns the page body, checking the status
+// and the HTML content type.
+func rootCount(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /: status %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("GET /: Content-Type %q", ct)
+	}
+	return string(body)
+}
+
+// seedListings adds n listings straight through the store.
+func seedListings(t *testing.T, st *store.Store, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		if err := st.UpsertListing(store.Listing{
+			InstanceURL: fmt.Sprintf("https://server-%d.example", i),
+			DisplayName: fmt.Sprintf("Server %d", i),
+			VerifiedAt:  time.Now().UTC(),
+			VerifiedVia: "dns-txt",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// pageText is the page's visible sentence text: tags removed and runs of
+// whitespace collapsed, so a count reads the same whatever its markup.
+func pageText(body string) string {
+	return strings.Join(strings.Fields(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(body, " ")), " ")
+}
+
+// countHeading matches the page's statistic: the heading that names the
+// exact total and its label.
+var countHeading = regexp.MustCompile(`(?s)<h2 class="stat" id="count">(.*?)</h2>`)
+
+func wantCount(t *testing.T, body string, n int) {
+	t.Helper()
+	want := fmt.Sprintf("%s listed servers", groupDigits(n))
+	if n == 1 {
+		want = "1 listed server"
+	}
+	m := countHeading.FindAllStringSubmatch(body, -1)
+	if len(m) != 1 || pageText(m[0][1]) != want {
+		t.Fatalf("page does not show exactly %q:\n%s", want, body)
+	}
+}
+
+// #1520: the public root page shows how many servers are listed, and
+// nothing else changes.
+func TestRoot_ZeroListings(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	body := rootCount(t, srv)
+	wantCount(t, body, 0)
+	if !strings.Contains(body, "<title>Test Directory</title>") || !strings.Contains(body, `href="/v1/listing"`) {
+		t.Fatalf("page: %s", body)
+	}
+	// The directory's name is the one heading, named once on the page
+	// besides the title and the description.
+	if strings.Count(body, "<h1") != 1 || !strings.Contains(body, "<h1>Test Directory</h1>") || strings.Count(body, "Test Directory") != 3 {
+		t.Fatalf("page does not name the directory once in a single h1:\n%s", body)
+	}
+}
+
+func TestRoot_CountsMoreThanTheListingReadCap(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, 501)
+	wantCount(t, rootCount(t, srv), 501)
+	// /v1/listing still caps a page at 500 entries.
+	resp, err := http.Get(srv.URL + "/v1/listing?limit=1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var lr listingResponse
+	if err := json.NewDecoder(resp.Body).Decode(&lr); err != nil {
+		t.Fatal(err)
+	}
+	if len(lr.Entries) != 500 {
+		t.Fatalf("listing page: %d entries, want the 500 cap", len(lr.Entries))
+	}
+}
+
+func TestRoot_UpdatingAListingDoesNotCountItTwice(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, 1)
+	wantCount(t, rootCount(t, srv), 1)
+	if err := cfg.store.UpsertListing(store.Listing{
+		InstanceURL: "https://server-0.example", DisplayName: "Renamed", VerifiedAt: time.Now().UTC(), VerifiedVia: "dns-txt",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantCount(t, rootCount(t, srv), 1)
+}
+
+func TestRoot_DeleteAndReopenShowTheSavedCount(t *testing.T) {
+	_, base := newServerForTest(t)
+	path := filepath.Join(t.TempDir(), "store.json")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := *base
+	cfg.store = st
+	srv := httptest.NewServer(cfg.routes())
+	t.Cleanup(srv.Close)
+	seedListings(t, cfg.store, 3)
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/listings/"+url.PathEscape("https://server-1.example"), nil)
+	req.Header.Set("Authorization", "Bearer test-bearer-token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete: status %d", resp.StatusCode)
+	}
+	wantCount(t, rootCount(t, srv), 2)
+
+	// A server opened on the same file shows the saved count.
+	reopened, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := cfg
+	cfg2.store = reopened
+	srv2 := httptest.NewServer(cfg2.routes())
+	t.Cleanup(srv2.Close)
+	wantCount(t, rootCount(t, srv2), 2)
+}
+
+func TestRoot_OtherPathsAreUnchanged(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, 2)
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodGet, "/unknown", http.StatusNotFound},
+		{http.MethodGet, "/index.html", http.StatusNotFound},
+		{http.MethodGet, "/v1/", http.StatusNotFound},
+		{http.MethodGet, "/v1/unknown", http.StatusNotFound},
+		{http.MethodPost, "/", http.StatusMethodNotAllowed},
+		{http.MethodHead, "/", http.StatusOK},
+		{http.MethodGet, "/join", http.StatusOK},
+		{http.MethodHead, "/join", http.StatusOK},
+		{http.MethodPost, "/join", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/join/", http.StatusNotFound},
+		{http.MethodGet, "/healthz", http.StatusOK},
+		{http.MethodGet, "/v1/operator", http.StatusOK},
+		{http.MethodDelete, "/v1/listings/" + url.PathEscape("https://server-0.example"), http.StatusUnauthorized},
+	} {
+		req, _ := http.NewRequest(tc.method, srv.URL+tc.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s %s: status %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)
+		}
+	}
+	wantCount(t, rootCount(t, srv), 2)
+}
+
+// The pages' look (#1520) is served by this binary alone: each asset has
+// its exact type and bytes, and the pages load no other origin's resource
+// and run only the directory's own theme script.
+func TestRoot_PageAssetsAreSelfHosted(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	body := rootCount(t, srv)
+	join := getPage(t, srv, "/join")
+	// The font's license stays downloadable at its URL, byte for byte,
+	// though no page links it (the pages carry no font attribution).
+	for _, tc := range []struct {
+		path, file, contentType string
+		used                    bool
+	}{
+		{"/assets/artist-alley.svg", "public_assets/artist-alley.svg", "image/svg+xml", true},
+		{"/assets/limelight.woff2", "public_assets/limelight.woff2", "font/woff2", true},
+		{"/assets/Limelight-OFL.txt", "public_assets/Limelight-OFL.txt", "text/plain; charset=utf-8", false},
+		{"/assets/directory.css", "public_assets/directory.css", "text/css; charset=utf-8", true},
+		{"/assets/directory-theme.js", "public_assets/directory-theme.js", "text/javascript; charset=utf-8", true},
+	} {
+		if strings.Contains(body, tc.path) != tc.used || strings.Contains(join, tc.path) != tc.used {
+			t.Errorf("%s: used by the pages %v, want %v", tc.path, strings.Contains(body, tc.path) || strings.Contains(join, tc.path), tc.used)
+		}
+		want, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != tc.contentType ||
+			resp.Header.Get("X-Content-Type-Options") != "nosniff" || !bytes.Equal(got, want) {
+			t.Errorf("GET %s: status %d, type %q, nosniff %q, %d bytes (want %d)", tc.path, resp.StatusCode,
+				resp.Header.Get("Content-Type"), resp.Header.Get("X-Content-Type-Options"), len(got), len(want))
+		}
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, nil)
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("POST %s: status %d, want 405", tc.path, resp.StatusCode)
+		}
+	}
+	resp, err := http.Get(srv.URL + "/assets/other.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /assets/other.svg: status %d, want 404", resp.StatusCode)
+	}
+	for _, page := range []string{body, join} {
+		scripts := regexp.MustCompile(`(?i)<script[^>]*>`).FindAllString(page, -1)
+		if len(scripts) != 1 || scripts[0] != `<script src="/assets/directory-theme.js">` ||
+			!strings.Contains(page, `<script src="/assets/directory-theme.js"></script>`) {
+			t.Fatalf("a page runs another script than the directory's own theme script: %q", scripts)
+		}
+		// Only the project's own GitHub repository and license are linked
+		// off this origin; no resource is loaded from anywhere else.
+		for _, m := range regexp.MustCompile(`(?i)(src|href|url)\s*[=(]\s*["']?((https?:)?//[^"' )>]*)`).FindAllStringSubmatch(page, -1) {
+			if strings.ToLower(m[1]) != "href" || !strings.HasPrefix(m[2], "https://github.com/Artist-Alley-Org/artist-alley") {
+				t.Fatalf("a page names another origin: %s", m[0])
+			}
+		}
+	}
+	if !strings.Contains(body, `href="/v1/listing"`) {
+		t.Fatalf("page does not link the signed listing:\n%s", body)
+	}
+}
+
+// getPage is GET path's HTML body, which must be served as HTML.
+func getPage(t *testing.T, srv *httptest.Server, path string) string {
+	t.Helper()
+	resp, err := http.Get(srv.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/html; charset=utf-8" {
+		t.Fatalf("GET %s: status %d, Content-Type %q", path, resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	return string(body)
+}
+
+// The two public pages share one header, footer and stylesheet (#1520): the
+// brand lock-up links the directory home, the navigation and the home page
+// link the guide, the footer has the marketing footer's structure (the
+// brand column and three groups: Directory, Federation, Project) with the
+// directory's own routes and the project's repository and license, no font
+// attribution remains, and nothing links the project's marketing site.
+func TestPublicPages_SharedChromeAndNoMarketingLinks(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	home, join := rootCount(t, srv), getPage(t, srv, "/join")
+	chrome := func(page string) string {
+		h := regexp.MustCompile(`(?s)<header class="site-header">.*?</header>`).FindString(page)
+		f := regexp.MustCompile(`(?s)<footer class="site-footer">.*?</footer>`).FindString(page)
+		return h + f
+	}
+	if chrome(home) == "" || strings.ReplaceAll(chrome(home), ` aria-current="page"`, "") != strings.ReplaceAll(chrome(join), ` aria-current="page"`, "") {
+		t.Fatal("the two pages do not share one header and footer")
+	}
+	for name, page := range map[string]string{"/": home, "/join": join} {
+		for _, want := range []string{
+			`<a class="brand" href="/" aria-label="Directory home">`,
+			`<a href="/join"`, `>Add your server</a>`,
+			`<button type="button" class="theme-toggle" data-theme-toggle aria-label="Dark mode" aria-pressed="false" title="Switch to dark mode">`,
+			`<link rel="stylesheet" href="/assets/directory.css">`,
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("%s: missing %s", name, want)
+			}
+		}
+		footer := regexp.MustCompile(`(?s)<footer class="site-footer">.*?</footer>`).FindString(page)
+		groups := regexp.MustCompile(`(?s)<nav class="footer-col" aria-label="([^"]+)">\s*<h2>([^<]+)</h2>(.*?)</nav>`).FindAllStringSubmatch(footer, -1)
+		got := map[string][]string{}
+		var order []string
+		for _, g := range groups {
+			if g[1] != g[2] {
+				t.Errorf("%s: footer group %q is labelled %q", name, g[2], g[1])
+			}
+			order = append(order, g[2])
+			for _, a := range regexp.MustCompile(`<a href="([^"]+)"[^>]*>([^<]+)</a>`).FindAllStringSubmatch(g[3], -1) {
+				got[g[2]] = append(got[g[2]], a[1]+" "+a[2])
+			}
+		}
+		want := map[string][]string{
+			"Directory":  {"/ Directory home", "/join Add your server"},
+			"Federation": {"/v1/listing Signed listing", "/v1/operator Operator identity"},
+			"Project": {"https://github.com/Artist-Alley-Org/artist-alley GitHub",
+				"https://github.com/Artist-Alley-Org/artist-alley/blob/dev/LICENSE License (AGPL-3.0)"},
+		}
+		if strings.Join(order, ",") != "Directory,Federation,Project" || fmt.Sprint(got) != fmt.Sprint(want) ||
+			!strings.Contains(footer, `<div class="footer-brand">`) {
+			t.Errorf("%s: the footer is the brand and %v with %v, want Directory, Federation, Project with %v", name, order, got, want)
+		}
+		for _, gone := range []string{"Wordmark set in Limelight", "Limelight", "OFL", "Open Font License", "Font license", "this site is not"} {
+			if strings.Contains(pageText(page), gone) {
+				t.Errorf("%s: still says %q", name, gone)
+			}
+		}
+		if regexp.MustCompile(`(?i)(https?:)?//(www\.)?artist-alley\.org`).MatchString(page) {
+			t.Errorf("%s: links the marketing site", name)
+		}
+		if !strings.HasPrefix(page, "<!doctype html>") {
+			t.Errorf("%s: does not start with the doctype", name)
+		}
+	}
+	if !strings.Contains(home, `<a class="btn btn-ghost" href="/join">Add your server</a>`) {
+		t.Error("the home page does not link the guide")
+	}
+	if !strings.Contains(join, `<a href="/join" aria-current="page">Add your server</a>`) {
+		t.Error("the guide is not marked current in the navigation")
+	}
+}
+
+// GET /join is the read-only guide an instance administrator follows
+// (#1520): it names this directory by its configured operator URL and
+// fingerprint, never by the request's Host header, quotes the admin pages'
+// own labels in their order, and submits nothing.
+func TestJoin_GuideUsesTheConfiguredIdentity(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	op := cfg.store.GetOperator()
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/join", nil)
+	req.Host = "attacker.example"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	page := string(b)
+	if resp.StatusCode != http.StatusOK || strings.Contains(page, "attacker.example") {
+		t.Fatalf("GET /join with another Host: %d", resp.StatusCode)
+	}
+	if !strings.Contains(page, `<code class="copy">https://test-dir.example</code>`) ||
+		!strings.Contains(page, `<code class="copy">`+op.Fingerprint+`</code>`) {
+		t.Fatalf("the guide does not show the configured URL and fingerprint:\n%s", page)
+	}
+	if strings.Contains(page, `href="https://test-dir.example`) {
+		t.Fatal("the guide links the operator URL instead of showing it")
+	}
+	if strings.Count(page, "<h1") != 1 || !strings.Contains(page, "<h1>Add your server</h1>") ||
+		!strings.Contains(page, "<title>Add your server · Test Directory</title>") {
+		t.Fatalf("the guide's heading or title:\n%s", page)
+	}
+	if regexp.MustCompile(`(?i)<form|<input|method=`).MatchString(page) {
+		t.Fatal("the guide submits something")
+	}
+	text := pageText(page)
+	steps := []string{
+		"System → Site → Base URL", "Admin → Federation → Directories", "Subscribe to directory", "Subscribe",
+		"Fingerprint", "Publish here", "Display name (shown in the directory)", "Request DNS challenge",
+		"Add this DNS-TXT record", "name:", "value:", "Register listing", "expires:", "Re-issue challenge",
+		"shows Listed once registration succeeds", "find your server's URL in this directory's signed listing",
+		"Poll now and then Browse",
+		"One server can be listed in more than one directory.", "repeat Publish here and the DNS challenge on each directory's row",
+		"if two challenges use the same TXT record name, add each issued value as its own TXT record under that name, without replacing the others",
+		"What is public", "do not publish your server",
+	}
+	at := 0
+	for _, s := range steps {
+		i := strings.Index(text[at:], s)
+		if i < 0 {
+			t.Fatalf("the guide does not say %q after position %d:\n%s", s, at, text)
+		}
+		at += i
+	}
+	// No promise about the count: a registration (or a refresh of one) is
+	// not said to change it.
+	if strings.Contains(text, "goes up") || regexp.MustCompile(`(?i)\bcount\b`).MatchString(text) {
+		t.Errorf("the guide promises something about the listing count:\n%s", text)
+	}
+	// Another configured identity is shown as configured.
+	op.OperatorURL, op.Fingerprint = "https://other-dir.example", "SHA256:other"
+	if err := cfg.store.SetOperator(op); err != nil {
+		t.Fatal(err)
+	}
+	if page := getPage(t, srv, "/join"); !strings.Contains(page, "https://other-dir.example") || !strings.Contains(page, "SHA256:other") {
+		t.Fatal("the guide does not follow the configured identity")
+	}
+}
+
+// The operator's configured name is shown escaped, as before.
+func TestRoot_EscapesTheOperatorName(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	op := cfg.store.GetOperator()
+	op.Name = `<b>"Alley" & Co</b>`
+	if err := cfg.store.SetOperator(op); err != nil {
+		t.Fatal(err)
+	}
+	body := rootCount(t, srv)
+	if strings.Contains(body, "<b>") || !strings.Contains(body, "<title>&lt;b&gt;&#34;Alley&#34; &amp; Co&lt;/b&gt;</title>") ||
+		!strings.Contains(body, "<h1>&lt;b&gt;&#34;Alley&#34; &amp; Co&lt;/b&gt;</h1>") {
+		t.Fatalf("operator name not escaped:\n%s", body)
+	}
+}
+
+// A large count is exact and grouped by thousands.
+func TestRoot_LargeCountIsGrouped(t *testing.T) {
+	for n, want := range map[int]string{0: "0", 7: "7", 999: "999", 1000: "1,000", 12345: "12,345", 1234567: "1,234,567", -1000: "-1,000"} {
+		if got := groupDigits(n); got != want {
+			t.Errorf("groupDigits(%d) = %q, want %q", n, got, want)
+		}
+	}
+	var b bytes.Buffer
+	if err := publicPages.ExecuteTemplate(&b, "public_page.html", publicPageData{Name: "Test Directory", Count: 1234567, Page: "home"}); err != nil {
+		t.Fatal(err)
+	}
+	wantCount(t, b.String(), 1234567)
 }

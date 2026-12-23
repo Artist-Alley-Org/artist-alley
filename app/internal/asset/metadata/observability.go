@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/observability/healthhandler"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/observability/healthhandler"
 )
 
 // ExtractionResult names the per-event outcome the counter

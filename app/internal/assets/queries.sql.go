@@ -145,63 +145,104 @@ func (q *Queries) AssetExistsForAI(ctx context.Context, id pgtype.UUID) (bool, e
 	return exists, err
 }
 
+const consumeUploadReceipt = `-- name: ConsumeUploadReceipt :one
+DELETE FROM upload_receipts
+WHERE id = $1
+  AND user_ref = $2
+  AND file_hash = $3
+  AND expires_at > now()
+RETURNING original_basename, original_basename_source
+`
+
+type ConsumeUploadReceiptParams struct {
+	ID       pgtype.UUID
+	UserRef  int64
+	FileHash string
+}
+
+type ConsumeUploadReceiptRow struct {
+	OriginalBasename       *string
+	OriginalBasenameSource string
+}
+
+// #1595: use up an upload receipt inside the asset-create transaction.
+// It must have been issued to this user, for exactly this hash, and not
+// have expired; a miss for any reason is one answer, so the caller
+// cannot tell another user's receipt from a missing one. DELETE makes
+// it single-use, and a create that rolls back puts it back.
+func (q *Queries) ConsumeUploadReceipt(ctx context.Context, arg ConsumeUploadReceiptParams) (ConsumeUploadReceiptRow, error) {
+	row := q.db.QueryRow(ctx, consumeUploadReceipt, arg.ID, arg.UserRef, arg.FileHash)
+	var i ConsumeUploadReceiptRow
+	err := row.Scan(&i.OriginalBasename, &i.OriginalBasenameSource)
+	return i, err
+}
+
 const createAsset = `-- name: CreateAsset :one
 INSERT INTO assets (
     title, description, asset_type, owner_user_ref, status,
     file_hash, file_extension, file_size_bytes, metadata, origin_server_id,
     state_id, processing_status, thumbhash, team_id, mature,
-    ai_provenance
+    ai_provenance, original_basename, original_basename_source
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-    $11, $12, $13, $14, $15, $16
+    $11, $12, $13, $14, $15, $16, $17, $18
 )
 RETURNING id, title, description, asset_type, owner_user_ref, status,
           file_hash, file_extension, file_size_bytes, metadata,
           origin_server_id, state_id, processing_status, thumbhash,
-          created_at, updated_at, team_id, mature, ai_provenance
+          created_at, updated_at, team_id, mature, ai_provenance,
+          original_basename, original_basename_source, current_version_id
 `
 
 type CreateAssetParams struct {
-	Title            string
-	Description      string
-	AssetType        int64
-	OwnerUserRef     *int64
-	Status           string
-	FileHash         *string
-	FileExtension    *string
-	FileSizeBytes    *int64
-	Metadata         []byte
-	OriginServerID   pgtype.UUID
-	StateID          pgtype.UUID
-	ProcessingStatus string
-	Thumbhash        []byte
-	TeamID           pgtype.UUID
-	Mature           bool
-	AiProvenance     *string
+	Title                  string
+	Description            string
+	AssetType              int64
+	OwnerUserRef           *int64
+	Status                 string
+	FileHash               *string
+	FileExtension          *string
+	FileSizeBytes          *int64
+	Metadata               []byte
+	OriginServerID         pgtype.UUID
+	StateID                pgtype.UUID
+	ProcessingStatus       string
+	Thumbhash              []byte
+	TeamID                 pgtype.UUID
+	Mature                 bool
+	AiProvenance           *string
+	OriginalBasename       *string
+	OriginalBasenameSource string
 }
 
 type CreateAssetRow struct {
-	ID               pgtype.UUID
-	Title            string
-	Description      string
-	AssetType        int64
-	OwnerUserRef     *int64
-	Status           string
-	FileHash         *string
-	FileExtension    *string
-	FileSizeBytes    *int64
-	Metadata         []byte
-	OriginServerID   pgtype.UUID
-	StateID          pgtype.UUID
-	ProcessingStatus string
-	Thumbhash        []byte
-	CreatedAt        pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
-	TeamID           pgtype.UUID
-	Mature           bool
-	AiProvenance     *string
+	ID                     pgtype.UUID
+	Title                  string
+	Description            string
+	AssetType              int64
+	OwnerUserRef           *int64
+	Status                 string
+	FileHash               *string
+	FileExtension          *string
+	FileSizeBytes          *int64
+	Metadata               []byte
+	OriginServerID         pgtype.UUID
+	StateID                pgtype.UUID
+	ProcessingStatus       string
+	Thumbhash              []byte
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	TeamID                 pgtype.UUID
+	Mature                 bool
+	AiProvenance           *string
+	OriginalBasename       *string
+	OriginalBasenameSource string
+	CurrentVersionID       pgtype.UUID
 }
 
+// #1595: original_basename / original_basename_source are write-once
+// ingest provenance, set here and never by an UPDATE (trigger, migration
+// 00081). Every caller states the source; the CHECK refuses an empty one.
 func (q *Queries) CreateAsset(ctx context.Context, arg CreateAssetParams) (CreateAssetRow, error) {
 	row := q.db.QueryRow(ctx, createAsset,
 		arg.Title,
@@ -220,6 +261,8 @@ func (q *Queries) CreateAsset(ctx context.Context, arg CreateAssetParams) (Creat
 		arg.TeamID,
 		arg.Mature,
 		arg.AiProvenance,
+		arg.OriginalBasename,
+		arg.OriginalBasenameSource,
 	)
 	var i CreateAssetRow
 	err := row.Scan(
@@ -242,8 +285,48 @@ func (q *Queries) CreateAsset(ctx context.Context, arg CreateAssetParams) (Creat
 		&i.TeamID,
 		&i.Mature,
 		&i.AiProvenance,
+		&i.OriginalBasename,
+		&i.OriginalBasenameSource,
+		&i.CurrentVersionID,
 	)
 	return i, err
+}
+
+const createReplacementVersion = `-- name: CreateReplacementVersion :exec
+SELECT asset_version_create($1::UUID, $2::UUID, $3::BIGINT,
+                            $4::UUID, 'replacement', $5::TEXT,
+                            $6::TEXT, $7::TEXT,
+                            $8::TEXT, $9::BIGINT)
+`
+
+type CreateReplacementVersionParams struct {
+	AssetID                pgtype.UUID
+	VersionID              pgtype.UUID
+	Number                 int64
+	PredecessorID          pgtype.UUID
+	FileHash               string
+	FileExtension          *string
+	OriginalBasename       *string
+	OriginalBasenameSource string
+	CreatedBy              *int64
+}
+
+// #1596: version n+1 of a local asset, origin replacement, predecessor
+// its current version; the version's original is pinned by the version
+// insert trigger (migration 00084). Provenance from the upload receipt.
+func (q *Queries) CreateReplacementVersion(ctx context.Context, arg CreateReplacementVersionParams) error {
+	_, err := q.db.Exec(ctx, createReplacementVersion,
+		arg.AssetID,
+		arg.VersionID,
+		arg.Number,
+		arg.PredecessorID,
+		arg.FileHash,
+		arg.FileExtension,
+		arg.OriginalBasename,
+		arg.OriginalBasenameSource,
+		arg.CreatedBy,
+	)
+	return err
 }
 
 const deleteAITagsForAsset = `-- name: DeleteAITagsForAsset :exec
@@ -283,35 +366,97 @@ func (q *Queries) DeleteAssetCompanion(ctx context.Context, id pgtype.UUID) erro
 	return err
 }
 
+const dismissExtractionFailuresForReplacedBytes = `-- name: DismissExtractionFailuresForReplacedBytes :execrows
+UPDATE extraction_failure
+   SET dismissed_at = NOW()
+ WHERE asset_id = $1
+   AND dismissed_at IS NULL
+`
+
+// #1596: the replacement's counterpart of the re-extract path's
+// DismissExtractionFailuresForAsset (asset/metadata). The pending
+// failures describe the old file; soft-dismissing keeps every row as
+// admin history but takes them out of the current-asset queue.
+func (q *Queries) DismissExtractionFailuresForReplacedBytes(ctx context.Context, assetID pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, dismissExtractionFailuresForReplacedBytes, assetID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const explainPreviewStateRefusal = `-- name: ExplainPreviewStateRefusal :one
+SELECT a.file_hash,
+       a.current_version_id,
+       a.processing_status,
+       (SELECT count(*) FROM asset_versions v WHERE v.asset_id = a.id)::INTEGER AS versions,
+       (SELECT count(*) FROM asset_versions v
+         WHERE v.asset_id = a.id AND v.original_hash = $1::TEXT)::INTEGER AS versions_with_hash
+  FROM assets a
+ WHERE a.id = $2
+`
+
+type ExplainPreviewStateRefusalParams struct {
+	FileHash string
+	ID       pgtype.UUID
+}
+
+type ExplainPreviewStateRefusalRow struct {
+	FileHash         *string
+	CurrentVersionID pgtype.UUID
+	ProcessingStatus string
+	Versions         int32
+	VersionsWithHash int32
+}
+
+// #1639: why a processing-state transition matched no row, read in the
+// same transaction, under the same locks, right after it. The caller
+// maps it to a refusal reason; nothing is written.
+func (q *Queries) ExplainPreviewStateRefusal(ctx context.Context, arg ExplainPreviewStateRefusalParams) (ExplainPreviewStateRefusalRow, error) {
+	row := q.db.QueryRow(ctx, explainPreviewStateRefusal, arg.FileHash, arg.ID)
+	var i ExplainPreviewStateRefusalRow
+	err := row.Scan(
+		&i.FileHash,
+		&i.CurrentVersionID,
+		&i.ProcessingStatus,
+		&i.Versions,
+		&i.VersionsWithHash,
+	)
+	return i, err
+}
+
 const getAsset = `-- name: GetAsset :one
 SELECT id, title, description, asset_type, owner_user_ref, status,
        file_hash, file_extension, file_size_bytes, metadata,
        origin_server_id, state_id, processing_status, thumbhash,
-       created_at, updated_at, team_id, mature, ai_provenance
+       created_at, updated_at, team_id, mature, ai_provenance,
+       original_basename, original_basename_source
 FROM assets
 WHERE id = $1 AND deleted_at IS NULL
 `
 
 type GetAssetRow struct {
-	ID               pgtype.UUID
-	Title            string
-	Description      string
-	AssetType        int64
-	OwnerUserRef     *int64
-	Status           string
-	FileHash         *string
-	FileExtension    *string
-	FileSizeBytes    *int64
-	Metadata         []byte
-	OriginServerID   pgtype.UUID
-	StateID          pgtype.UUID
-	ProcessingStatus string
-	Thumbhash        []byte
-	CreatedAt        pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
-	TeamID           pgtype.UUID
-	Mature           bool
-	AiProvenance     *string
+	ID                     pgtype.UUID
+	Title                  string
+	Description            string
+	AssetType              int64
+	OwnerUserRef           *int64
+	Status                 string
+	FileHash               *string
+	FileExtension          *string
+	FileSizeBytes          *int64
+	Metadata               []byte
+	OriginServerID         pgtype.UUID
+	StateID                pgtype.UUID
+	ProcessingStatus       string
+	Thumbhash              []byte
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	TeamID                 pgtype.UUID
+	Mature                 bool
+	AiProvenance           *string
+	OriginalBasename       *string
+	OriginalBasenameSource string
 }
 
 // Pixel dimensions are deliberately NOT selected here (#640). sqlc types
@@ -343,6 +488,8 @@ func (q *Queries) GetAsset(ctx context.Context, id pgtype.UUID) (GetAssetRow, er
 		&i.TeamID,
 		&i.Mature,
 		&i.AiProvenance,
+		&i.OriginalBasename,
+		&i.OriginalBasenameSource,
 	)
 	return i, err
 }
@@ -410,7 +557,7 @@ const getAssetByOwnerHash = `-- name: GetAssetByOwnerHash :one
 SELECT id, title, description, asset_type, owner_user_ref, status,
        file_hash, file_extension, file_size_bytes, metadata,
        origin_server_id, state_id, processing_status, thumbhash,
-       created_at, updated_at
+       created_at, updated_at, original_basename, original_basename_source
 FROM assets
 WHERE owner_user_ref = $1 AND file_hash = $2 AND deleted_at IS NULL
 `
@@ -421,22 +568,24 @@ type GetAssetByOwnerHashParams struct {
 }
 
 type GetAssetByOwnerHashRow struct {
-	ID               pgtype.UUID
-	Title            string
-	Description      string
-	AssetType        int64
-	OwnerUserRef     *int64
-	Status           string
-	FileHash         *string
-	FileExtension    *string
-	FileSizeBytes    *int64
-	Metadata         []byte
-	OriginServerID   pgtype.UUID
-	StateID          pgtype.UUID
-	ProcessingStatus string
-	Thumbhash        []byte
-	CreatedAt        pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
+	ID                     pgtype.UUID
+	Title                  string
+	Description            string
+	AssetType              int64
+	OwnerUserRef           *int64
+	Status                 string
+	FileHash               *string
+	FileExtension          *string
+	FileSizeBytes          *int64
+	Metadata               []byte
+	OriginServerID         pgtype.UUID
+	StateID                pgtype.UUID
+	ProcessingStatus       string
+	Thumbhash              []byte
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	OriginalBasename       *string
+	OriginalBasenameSource string
 }
 
 // Phase 1.18.A-2 follow-up A — per-user dedup lookup. Returns the
@@ -466,6 +615,8 @@ func (q *Queries) GetAssetByOwnerHash(ctx context.Context, arg GetAssetByOwnerHa
 		&i.Thumbhash,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.OriginalBasename,
+		&i.OriginalBasenameSource,
 	)
 	return i, err
 }
@@ -522,6 +673,20 @@ func (q *Queries) GetAssetCompanionByPath(ctx context.Context, arg GetAssetCompa
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const getAssetCurrentVersionNumber = `-- name: GetAssetCurrentVersionNumber :one
+SELECT v.number
+  FROM assets a JOIN asset_versions v ON v.id = a.current_version_id
+ WHERE a.id = $1 AND a.origin_server_id IS NULL
+`
+
+// #1596: Asset.current_version for GET /assets/{id}; local assets only.
+func (q *Queries) GetAssetCurrentVersionNumber(ctx context.Context, id pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getAssetCurrentVersionNumber, id)
+	var number int64
+	err := row.Scan(&number)
+	return number, err
 }
 
 const getAssetDeletedBy = `-- name: GetAssetDeletedBy :one
@@ -646,6 +811,27 @@ func (q *Queries) GetAssetMutationSubject(ctx context.Context, id pgtype.UUID) (
 	return i, err
 }
 
+const getAssetPreviewBinding = `-- name: GetAssetPreviewBinding :one
+SELECT file_hash, file_extension, current_version_id
+  FROM assets
+ WHERE id = $1 AND deleted_at IS NULL
+`
+
+type GetAssetPreviewBindingRow struct {
+	FileHash         *string
+	FileExtension    *string
+	CurrentVersionID pgtype.UUID
+}
+
+// #1639: what a preview enqueue site puts in the payload: the asset's
+// bytes, extension and current version, read together.
+func (q *Queries) GetAssetPreviewBinding(ctx context.Context, id pgtype.UUID) (GetAssetPreviewBindingRow, error) {
+	row := q.db.QueryRow(ctx, getAssetPreviewBinding, id)
+	var i GetAssetPreviewBindingRow
+	err := row.Scan(&i.FileHash, &i.FileExtension, &i.CurrentVersionID)
+	return i, err
+}
+
 const getAssetSensitivity = `-- name: GetAssetSensitivity :one
 SELECT sensitivity
   FROM assets
@@ -662,6 +848,53 @@ func (q *Queries) GetAssetSensitivity(ctx context.Context, id pgtype.UUID) (stri
 	var sensitivity string
 	err := row.Scan(&sensitivity)
 	return sensitivity, err
+}
+
+const getAssetVersionNumber = `-- name: GetAssetVersionNumber :one
+SELECT number FROM asset_versions WHERE id = $1
+`
+
+func (q *Queries) GetAssetVersionNumber(ctx context.Context, id pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, getAssetVersionNumber, id)
+	var number int64
+	err := row.Scan(&number)
+	return number, err
+}
+
+const getAssetVersionView = `-- name: GetAssetVersionView :one
+SELECT id, number, predecessor_id, origin, created_at, original_hash, original_size_bytes,
+       original_media_type, original_extension
+  FROM asset_versions
+ WHERE id = $1
+`
+
+type GetAssetVersionViewRow struct {
+	ID                pgtype.UUID
+	Number            int64
+	PredecessorID     pgtype.UUID
+	Origin            string
+	CreatedAt         pgtype.Timestamptz
+	OriginalHash      string
+	OriginalSizeBytes int64
+	OriginalMediaType string
+	OriginalExtension *string
+}
+
+func (q *Queries) GetAssetVersionView(ctx context.Context, id pgtype.UUID) (GetAssetVersionViewRow, error) {
+	row := q.db.QueryRow(ctx, getAssetVersionView, id)
+	var i GetAssetVersionViewRow
+	err := row.Scan(
+		&i.ID,
+		&i.Number,
+		&i.PredecessorID,
+		&i.Origin,
+		&i.CreatedAt,
+		&i.OriginalHash,
+		&i.OriginalSizeBytes,
+		&i.OriginalMediaType,
+		&i.OriginalExtension,
+	)
+	return i, err
 }
 
 const insertAITagForAsset = `-- name: InsertAITagForAsset :exec
@@ -918,7 +1151,7 @@ func (q *Queries) ListAssetTagsDetailed(ctx context.Context, assetID pgtype.UUID
 }
 
 const listAssetsForBackfill = `-- name: ListAssetsForBackfill :many
-SELECT id, file_hash, file_extension
+SELECT id, file_hash, file_extension, current_version_id
   FROM assets
  WHERE deleted_at IS NULL
    AND file_hash  IS NOT NULL
@@ -934,9 +1167,10 @@ type ListAssetsForBackfillParams struct {
 }
 
 type ListAssetsForBackfillRow struct {
-	ID            pgtype.UUID
-	FileHash      *string
-	FileExtension *string
+	ID               pgtype.UUID
+	FileHash         *string
+	FileExtension    *string
+	CurrentVersionID pgtype.UUID
 }
 
 // Backfill helper. Returns asset rows whose extension is in the given
@@ -952,7 +1186,12 @@ func (q *Queries) ListAssetsForBackfill(ctx context.Context, arg ListAssetsForBa
 	var items []ListAssetsForBackfillRow
 	for rows.Next() {
 		var i ListAssetsForBackfillRow
-		if err := rows.Scan(&i.ID, &i.FileHash, &i.FileExtension); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.FileHash,
+			&i.FileExtension,
+			&i.CurrentVersionID,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1094,62 +1333,313 @@ func (q *Queries) ListAssetsPage(ctx context.Context, arg ListAssetsPageParams) 
 	return items, nil
 }
 
-const markAssetFailed = `-- name: MarkAssetFailed :exec
+const lockAssetForPreviewState = `-- name: LockAssetForPreviewState :one
+SELECT id FROM assets WHERE id = $1 FOR NO KEY UPDATE
+`
+
+// #1639: the second statement of a processing-state transition. The
+// asset row lock comes after the job claim lock (above) and before the
+// write, so the write below reads the asset's versions as committed
+// once no replacement can be holding the row; a replacement locks the
+// same row first (LockAssetForReplace).
+//
+// FOR NO KEY UPDATE, not FOR UPDATE (#1520): the transition writes only
+// processing columns, never the asset's key, so it needs no stronger
+// lock. It still excludes a replacement (FOR UPDATE), every other
+// writer and this same lock, but not the FOR KEY SHARE a foreign key
+// check takes: a post update naming this asset as its cover no longer
+// waits for the transition while the transition's derived post write
+// waits for the post (a deadlock, 40P01).
+func (q *Queries) LockAssetForPreviewState(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockAssetForPreviewState, id)
+	var id_2 pgtype.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const lockAssetForReplace = `-- name: LockAssetForReplace :one
+SELECT owner_user_ref, team_id, file_hash, file_extension, current_version_id, origin_server_id
+  FROM assets
+ WHERE id = $1 AND deleted_at IS NULL
+   FOR UPDATE
+`
+
+type LockAssetForReplaceRow struct {
+	OwnerUserRef     *int64
+	TeamID           pgtype.UUID
+	FileHash         *string
+	FileExtension    *string
+	CurrentVersionID pgtype.UUID
+	OriginServerID   pgtype.UUID
+}
+
+// #1596: the asset row a source replacement changes, locked for the
+// whole transaction: two replacements of one asset serialise here, and
+// the second then sees the first's version and answers 409.
+func (q *Queries) LockAssetForReplace(ctx context.Context, id pgtype.UUID) (LockAssetForReplaceRow, error) {
+	row := q.db.QueryRow(ctx, lockAssetForReplace, id)
+	var i LockAssetForReplaceRow
+	err := row.Scan(
+		&i.OwnerUserRef,
+		&i.TeamID,
+		&i.FileHash,
+		&i.FileExtension,
+		&i.CurrentVersionID,
+		&i.OriginServerID,
+	)
+	return i, err
+}
+
+const lockPreviewJobClaim = `-- name: LockPreviewJobClaim :one
+SELECT id
+  FROM jobs
+ WHERE id = $1::UUID
+   AND status = 'running'
+   AND claimed_by = $2::TEXT
+   AND attempts = $3::INTEGER
+   AND claimed_at = $4::TIMESTAMPTZ
+   AND lease_expires_at > clock_timestamp()
+   FOR SHARE
+`
+
+type LockPreviewJobClaimParams struct {
+	JobID     pgtype.UUID
+	ClaimedBy string
+	Attempt   int32
+	ClaimedAt pgtype.Timestamptz
+}
+
+// #1639: the first statement of a preview job's processing-state
+// transition (preview.setProcessingState). It holds the job row's claim
+// with FOR SHARE until the transition commits, so the lease watchdog,
+// a requeue, a completion or a new claim (each an UPDATE of the row)
+// waits for the transition instead of interleaving with it. No row:
+// this exact claim (row, worker id, attempt, claim time) is not the
+// row's live one, or its lease has expired.
+// The lease is compared with clock_timestamp(), the wall clock when the
+// row is checked, not now(), which is fixed at the start of the
+// transaction: a transition that waits on a lock must not carry an
+// earlier moment's lease into its write.
+func (q *Queries) LockPreviewJobClaim(ctx context.Context, arg LockPreviewJobClaimParams) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockPreviewJobClaim,
+		arg.JobID,
+		arg.ClaimedBy,
+		arg.Attempt,
+		arg.ClaimedAt,
+	)
+	var id pgtype.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
+const markAssetFailed = `-- name: MarkAssetFailed :execrows
 UPDATE assets
    SET processing_status      = 'failed',
-       processing_error       = $2::TEXT,
+       processing_error       = $1::TEXT,
        processing_finished_at = NOW(),
        updated_at             = NOW()
- WHERE id = $1
+ WHERE assets.id = $2
+   AND assets.file_hash = $3::TEXT
+   AND (
+         ($4::UUID IS NOT NULL
+          AND assets.current_version_id = $4::UUID)
+      OR ($4::UUID IS NULL
+          AND ((assets.current_version_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = assets.id))
+            OR (EXISTS (SELECT 1 FROM asset_versions v
+                         WHERE v.id = assets.current_version_id
+                           AND v.original_hash = $3::TEXT)
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v
+                                 WHERE v.asset_id = assets.id
+                                   AND v.original_hash = $3::TEXT
+                                   AND v.id <> assets.current_version_id))))
+       )
+   AND EXISTS (SELECT 1 FROM jobs j
+                WHERE j.id = $5::UUID
+                  AND j.status = 'running'
+                  AND j.claimed_by = $6::TEXT
+                  AND j.attempts = $7::INTEGER
+                  AND j.claimed_at = $8::TIMESTAMPTZ
+                  AND j.lease_expires_at > clock_timestamp())
 `
 
 type MarkAssetFailedParams struct {
-	ID              pgtype.UUID
 	ProcessingError string
+	ID              pgtype.UUID
+	FileHash        string
+	VersionID       pgtype.UUID
+	JobID           pgtype.UUID
+	ClaimedBy       string
+	Attempt         int32
+	ClaimedAt       pgtype.Timestamptz
 }
 
 // Variant generation hit a terminal error. The admin UI surfaces
 // processing_error and offers a retry that re-enqueues.
-func (q *Queries) MarkAssetFailed(ctx context.Context, arg MarkAssetFailedParams) error {
-	_, err := q.db.Exec(ctx, markAssetFailed, arg.ID, arg.ProcessingError)
-	return err
+// Guarded by file_hash like MarkAssetReady: an old job's late failure
+// must not fail (or seal) the newer version.
+func (q *Queries) MarkAssetFailed(ctx context.Context, arg MarkAssetFailedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markAssetFailed,
+		arg.ProcessingError,
+		arg.ID,
+		arg.FileHash,
+		arg.VersionID,
+		arg.JobID,
+		arg.ClaimedBy,
+		arg.Attempt,
+		arg.ClaimedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const markAssetProcessing = `-- name: MarkAssetProcessing :exec
+const markAssetProcessing = `-- name: MarkAssetProcessing :execrows
 
 UPDATE assets
    SET processing_status     = 'processing',
        processing_started_at = COALESCE(processing_started_at, NOW()),
        processing_attempts   = processing_attempts + 1,
        updated_at            = NOW()
- WHERE id = $1
-   AND processing_status <> 'ready'
+ WHERE assets.id = $1
+   AND assets.file_hash = $2::TEXT
+   AND assets.processing_status <> 'ready'
+   AND (
+         ($3::UUID IS NOT NULL
+          AND assets.current_version_id = $3::UUID)
+      OR ($3::UUID IS NULL
+          AND ((assets.current_version_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = assets.id))
+            OR (EXISTS (SELECT 1 FROM asset_versions v
+                         WHERE v.id = assets.current_version_id
+                           AND v.original_hash = $2::TEXT)
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v
+                                 WHERE v.asset_id = assets.id
+                                   AND v.original_hash = $2::TEXT
+                                   AND v.id <> assets.current_version_id))))
+       )
+   AND EXISTS (SELECT 1 FROM jobs j
+                WHERE j.id = $4::UUID
+                  AND j.status = 'running'
+                  AND j.claimed_by = $5::TEXT
+                  AND j.attempts = $6::INTEGER
+                  AND j.claimed_at = $7::TIMESTAMPTZ
+                  AND j.lease_expires_at > clock_timestamp())
 `
+
+type MarkAssetProcessingParams struct {
+	ID        pgtype.UUID
+	FileHash  string
+	VersionID pgtype.UUID
+	JobID     pgtype.UUID
+	ClaimedBy string
+	Attempt   int32
+	ClaimedAt pgtype.Timestamptz
+}
 
 // ---------------------------------------------------------------------------
 // Preview-pipeline state transitions (Phase 1.18.A)
 // ---------------------------------------------------------------------------
+//
+// #1639: each transition is written only for the preview job's own live
+// claim and the asset's current version, checked in the same statement
+// as the write:
+//   - the claim: the job row is still running under exactly this claim
+//     (worker id, attempt, claim time) with a lease unexpired by the wall
+//     clock at the moment of the write (clock_timestamp(), not the
+//     transaction's start), so a transition that waited on the asset row
+//     past its lease writes nothing;
+//   - the version: a payload naming a version needs that version to be
+//     the asset's current one. A payload without one (queued before
+//     version_id existed, or an asset without versions) binds only when
+//     the bytes are unambiguous: the asset has no versions at all, or its
+//     current version holds these bytes and no other version of the asset
+//     does. Two versions holding the same bytes (A to B to A) refuse it.
+//
+// Run through preview.setProcessingState, which takes the claim and asset
+// locks above first. A refusal changes nothing.
 // Worker claimed a preview job for this asset. Best-effort — failing
 // here just means the admin queue view shows the asset as pending a
 // moment longer.
-func (q *Queries) MarkAssetProcessing(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, markAssetProcessing, id)
-	return err
+// #1596: guarded by the file_hash the job was dispatched for. A job
+// for bytes the asset no longer shows (its original was replaced)
+// matches nothing, so it cannot stamp the newer version.
+func (q *Queries) MarkAssetProcessing(ctx context.Context, arg MarkAssetProcessingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markAssetProcessing,
+		arg.ID,
+		arg.FileHash,
+		arg.VersionID,
+		arg.JobID,
+		arg.ClaimedBy,
+		arg.Attempt,
+		arg.ClaimedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const markAssetReady = `-- name: MarkAssetReady :exec
+const markAssetReady = `-- name: MarkAssetReady :execrows
 UPDATE assets
    SET processing_status      = 'ready',
        processing_finished_at = NOW(),
        processing_error       = NULL,
        updated_at             = NOW()
- WHERE id = $1
+ WHERE assets.id = $1
+   AND assets.file_hash = $2::TEXT
+   AND (
+         ($3::UUID IS NOT NULL
+          AND assets.current_version_id = $3::UUID)
+      OR ($3::UUID IS NULL
+          AND ((assets.current_version_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v WHERE v.asset_id = assets.id))
+            OR (EXISTS (SELECT 1 FROM asset_versions v
+                         WHERE v.id = assets.current_version_id
+                           AND v.original_hash = $2::TEXT)
+                AND NOT EXISTS (SELECT 1 FROM asset_versions v
+                                 WHERE v.asset_id = assets.id
+                                   AND v.original_hash = $2::TEXT
+                                   AND v.id <> assets.current_version_id))))
+       )
+   AND EXISTS (SELECT 1 FROM jobs j
+                WHERE j.id = $4::UUID
+                  AND j.status = 'running'
+                  AND j.claimed_by = $5::TEXT
+                  AND j.attempts = $6::INTEGER
+                  AND j.claimed_at = $7::TIMESTAMPTZ
+                  AND j.lease_expires_at > clock_timestamp())
 `
 
+type MarkAssetReadyParams struct {
+	ID        pgtype.UUID
+	FileHash  string
+	VersionID pgtype.UUID
+	JobID     pgtype.UUID
+	ClaimedBy string
+	Attempt   int32
+	ClaimedAt pgtype.Timestamptz
+}
+
 // All configured variants are written; flip to steady state.
-func (q *Queries) MarkAssetReady(ctx context.Context, id pgtype.UUID) error {
-	_, err := q.db.Exec(ctx, markAssetReady, id)
-	return err
+// Guarded by file_hash like MarkAssetProcessing: an old job finishing
+// after a replacement must not mark the new version ready, because
+// ready is what requests the new version's seal (00085).
+func (q *Queries) MarkAssetReady(ctx context.Context, arg MarkAssetReadyParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markAssetReady,
+		arg.ID,
+		arg.FileHash,
+		arg.VersionID,
+		arg.JobID,
+		arg.ClaimedBy,
+		arg.Attempt,
+		arg.ClaimedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const mergeAssetMetadata = `-- name: MergeAssetMetadata :exec
@@ -1157,20 +1647,101 @@ UPDATE assets
 SET metadata   = COALESCE(metadata, '{}'::jsonb) || $1::jsonb,
     updated_at = NOW()
 WHERE id = $2 AND deleted_at IS NULL
+  AND file_hash = $3::TEXT
 `
 
 type MergeAssetMetadataParams struct {
 	Metadata []byte
 	ID       pgtype.UUID
+	FileHash string
 }
 
 // Shallow-merge an incoming JSONB blob into the existing metadata
 // column. Preview workers (audio / video / 3D) use this to stamp
 // their own namespace ({"audio": {...}}, {"video": {...}}) without
 // stomping previously-written keys.
+// #1596: guarded by the file_hash the job was dispatched for. A job
+// for bytes the asset no longer shows (its original was replaced)
+// matches nothing, so it cannot stamp the newer version. The compare
+// is in the same statement as the write: under READ COMMITTED an
+// UPDATE that waits on a replacement's row lock re-evaluates the
+// WHERE on the replaced row, so there is no check-then-write gap.
 func (q *Queries) MergeAssetMetadata(ctx context.Context, arg MergeAssetMetadataParams) error {
-	_, err := q.db.Exec(ctx, mergeAssetMetadata, arg.Metadata, arg.ID)
+	_, err := q.db.Exec(ctx, mergeAssetMetadata, arg.Metadata, arg.ID, arg.FileHash)
 	return err
+}
+
+const moveAssetToVersion = `-- name: MoveAssetToVersion :exec
+UPDATE assets
+   SET file_hash              = $1::TEXT,
+       file_extension         = $2::TEXT,
+       file_size_bytes        = (SELECT size_bytes FROM storage_objects WHERE hash = $1::TEXT),
+       thumbhash              = $3,
+       page_count             = NULL,
+       metadata               = metadata - COALESCE($4::TEXT[], '{}'::TEXT[]),
+       processing_status      = $5::TEXT,
+       processing_error       = NULL,
+       processing_started_at  = NULL,
+       processing_finished_at = NULL,
+       current_version_id     = $6::UUID,
+       updated_at             = NOW()
+ WHERE id = $7
+`
+
+type MoveAssetToVersionParams struct {
+	FileHash          string
+	FileExtension     *string
+	Thumbhash         []byte
+	PreviewNamespaces []string
+	ProcessingStatus  string
+	VersionID         pgtype.UUID
+	ID                pgtype.UUID
+}
+
+// #1596: the asset follows its new version: bytes, extension, size,
+// thumbhash, processing state. Setting processing_status (ready or
+// pending) is what the version triggers key on (migration 00085): ready
+// requests the reconcile at once, pending waits for processing to end.
+//
+// The facts the old bytes' workers wrote onto the asset row go with them:
+// page_count (written only by extraction) and the metadata namespaces
+// the preview workers own (preview_namespaces, assets.PreviewMetadataNamespaces).
+// Every other metadata key, including whatever a client stored, stays.
+// The new bytes' own jobs, queued in the same transaction, write them
+// again for the new file.
+func (q *Queries) MoveAssetToVersion(ctx context.Context, arg MoveAssetToVersionParams) error {
+	_, err := q.db.Exec(ctx, moveAssetToVersion,
+		arg.FileHash,
+		arg.FileExtension,
+		arg.Thumbhash,
+		arg.PreviewNamespaces,
+		arg.ProcessingStatus,
+		arg.VersionID,
+		arg.ID,
+	)
+	return err
+}
+
+const ownerHasLiveAssetWithHash = `-- name: OwnerHasLiveAssetWithHash :one
+SELECT EXISTS (SELECT 1 FROM assets
+                WHERE owner_user_ref = $1 AND file_hash = $2::TEXT
+                  AND deleted_at IS NULL AND id <> $3)::BOOLEAN AS value
+`
+
+type OwnerHasLiveAssetWithHashParams struct {
+	OwnerUserRef *int64
+	FileHash     string
+	ID           pgtype.UUID
+}
+
+// #1596: the per-owner unique index (migration 00016) as a pre-check, so
+// a replacement with bytes the owner already has elsewhere is a clean
+// 409 rather than a constraint error.
+func (q *Queries) OwnerHasLiveAssetWithHash(ctx context.Context, arg OwnerHasLiveAssetWithHashParams) (bool, error) {
+	row := q.db.QueryRow(ctx, ownerHasLiveAssetWithHash, arg.OwnerUserRef, arg.FileHash, arg.ID)
+	var value bool
+	err := row.Scan(&value)
+	return value, err
 }
 
 const removeAssetTag = `-- name: RemoveAssetTag :exec
@@ -1208,15 +1779,90 @@ func (q *Queries) ReplaceAssetTags(ctx context.Context, arg ReplaceAssetTagsPara
 	return err
 }
 
+const retireReplacedBytesFieldValues = `-- name: RetireReplacedBytesFieldValues :many
+WITH gone AS (
+    DELETE FROM asset_field_value
+     WHERE asset_id = $1
+       AND (set_by = ANY($2::TEXT[])
+            OR (set_by = 'computed'
+                AND field_id IN (SELECT id FROM field_definition
+                                  WHERE code = ANY($3::TEXT[]))))
+    RETURNING field_id, value_text, value_num, value_date, value_options, value_ref, set_by
+)
+SELECT gone.field_id, fd.type AS field_type, gone.value_text, gone.value_num, gone.value_date,
+       gone.value_options, gone.value_ref, gone.set_by
+  FROM gone
+  JOIN field_definition fd ON fd.id = gone.field_id
+`
+
+type RetireReplacedBytesFieldValuesParams struct {
+	AssetID        pgtype.UUID
+	ExtractedBy    []string
+	DimensionCodes []string
+}
+
+type RetireReplacedBytesFieldValuesRow struct {
+	FieldID      pgtype.UUID
+	FieldType    string
+	ValueText    *string
+	ValueNum     *float64
+	ValueDate    pgtype.Timestamptz
+	ValueOptions []string
+	ValueRef     pgtype.UUID
+	SetBy        string
+}
+
+// #1596: the field values the old bytes' workers derived, removed in the
+// replacement's transaction. Exactly two provenances qualify:
+//   - an extractor's: set_by in extracted_by (exif, iptc, xmp: the only
+//     extractor names the set_by CHECK admits);
+//   - the two measured dimensions: set_by 'computed' on the
+//     dimension_codes fields (pixel_width, pixel_height). Other computed
+//     values are not facts about the bytes and stay.
+//
+// A person's value ('manual'), an API or import value, an upload default
+// and every other field are untouched. RETURNING carries each removed row
+// so the caller writes its history entry (old value -> null).
+func (q *Queries) RetireReplacedBytesFieldValues(ctx context.Context, arg RetireReplacedBytesFieldValuesParams) ([]RetireReplacedBytesFieldValuesRow, error) {
+	rows, err := q.db.Query(ctx, retireReplacedBytesFieldValues, arg.AssetID, arg.ExtractedBy, arg.DimensionCodes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RetireReplacedBytesFieldValuesRow
+	for rows.Next() {
+		var i RetireReplacedBytesFieldValuesRow
+		if err := rows.Scan(
+			&i.FieldID,
+			&i.FieldType,
+			&i.ValueText,
+			&i.ValueNum,
+			&i.ValueDate,
+			&i.ValueOptions,
+			&i.ValueRef,
+			&i.SetBy,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const setAssetPageCount = `-- name: SetAssetPageCount :exec
 UPDATE assets
-   SET page_count = $2
- WHERE id = $1
+   SET page_count = $1
+ WHERE id = $2
+   AND file_hash = $3::TEXT
 `
 
 type SetAssetPageCountParams struct {
-	ID        pgtype.UUID
 	PageCount *int32
+	ID        pgtype.UUID
+	FileHash  string
 }
 
 // Idempotent page-count stamp from the metadata pipeline (PDF today;
@@ -1224,8 +1870,10 @@ type SetAssetPageCountParams struct {
 // same asset should converge to the current truth, not preserve a
 // stale value from an older extractor. Does not touch updated_at
 // because page_count is asset-intrinsic, not an editorial change.
+// Guarded by the file_hash that was extracted (#1596): an extraction
+// of replaced bytes must not stamp the newer version's page count.
 func (q *Queries) SetAssetPageCount(ctx context.Context, arg SetAssetPageCountParams) error {
-	_, err := q.db.Exec(ctx, setAssetPageCount, arg.ID, arg.PageCount)
+	_, err := q.db.Exec(ctx, setAssetPageCount, arg.PageCount, arg.ID, arg.FileHash)
 	return err
 }
 
@@ -1241,11 +1889,13 @@ type SetAssetSensitivityParams struct {
 	Sensitivity string
 }
 
-// Phase 1.22.I-i — admin / owner action. Does NOT retroactively
-// affect outstanding federation_shares (those resolve sensitivity
-// at dispatch time via GetAssetSensitivity, so the change DOES
-// propagate to in-flight emissions — see 00014 migration's
-// design comment for the chosen tradeoff vs. copy-at-grant).
+// Phase 1.22.I-i: admin / owner action. Shares store no copy of
+// the tier (see 00014 migration's design comment for the tradeoff
+// vs. copy-at-grant), so the new tier applies to activities
+// dispatched afterwards and, through the outbox Worker's
+// delivery-time recheck (#1525), to queued deliveries not yet
+// sent: a raised tier is refused or encrypted, a lowered one never
+// loosens a queued row. Nothing already delivered is recalled.
 func (q *Queries) SetAssetSensitivity(ctx context.Context, arg SetAssetSensitivityParams) error {
 	_, err := q.db.Exec(ctx, setAssetSensitivity, arg.ID, arg.Sensitivity)
 	return err
@@ -1253,14 +1903,16 @@ func (q *Queries) SetAssetSensitivity(ctx context.Context, arg SetAssetSensitivi
 
 const setAssetThumbhash = `-- name: SetAssetThumbhash :exec
 UPDATE assets
-   SET thumbhash  = $2,
+   SET thumbhash  = $1,
        updated_at = NOW()
- WHERE id = $1
+ WHERE id = $2
+   AND file_hash = $3::TEXT
 `
 
 type SetAssetThumbhashParams struct {
-	ID        pgtype.UUID
 	Thumbhash []byte
+	ID        pgtype.UUID
+	FileHash  string
 }
 
 // Overwrites unconditionally. The ONLY caller is a forced re-render
@@ -1269,30 +1921,35 @@ type SetAssetThumbhashParams struct {
 // makes a corrected card fade up from the stale image it just replaced.
 // Every other writer must keep using SetAssetThumbhashIfMissing, whose
 // NULL guard is what stops the worker racing CreateAsset's synchronous
-// compute and what makes the backfill safe to re-run.
+// compute and what makes the backfill safe to re-run. Guarded by
+// file_hash like the if-missing form (#1596).
 func (q *Queries) SetAssetThumbhash(ctx context.Context, arg SetAssetThumbhashParams) error {
-	_, err := q.db.Exec(ctx, setAssetThumbhash, arg.ID, arg.Thumbhash)
+	_, err := q.db.Exec(ctx, setAssetThumbhash, arg.Thumbhash, arg.ID, arg.FileHash)
 	return err
 }
 
 const setAssetThumbhashIfMissing = `-- name: SetAssetThumbhashIfMissing :exec
 UPDATE assets
-   SET thumbhash  = $2,
+   SET thumbhash  = $1,
        updated_at = NOW()
- WHERE id = $1
+ WHERE id = $2
+   AND file_hash = $3::TEXT
    AND thumbhash IS NULL
 `
 
 type SetAssetThumbhashIfMissingParams struct {
-	ID        pgtype.UUID
 	Thumbhash []byte
+	ID        pgtype.UUID
+	FileHash  string
 }
 
 // Only writes when the column is NULL — never overwrites an existing
 // thumbhash so the preview worker can backfill cheaply without
-// racing the synchronous compute in CreateAsset.
+// racing the synchronous compute in CreateAsset. Guarded by the
+// file_hash the pixels came from (#1596): a blur of replaced bytes
+// must not land on the newer version.
 func (q *Queries) SetAssetThumbhashIfMissing(ctx context.Context, arg SetAssetThumbhashIfMissingParams) error {
-	_, err := q.db.Exec(ctx, setAssetThumbhashIfMissing, arg.ID, arg.Thumbhash)
+	_, err := q.db.Exec(ctx, setAssetThumbhashIfMissing, arg.Thumbhash, arg.ID, arg.FileHash)
 	return err
 }
 
@@ -1345,7 +2002,8 @@ WHERE id = $8 AND deleted_at IS NULL
 RETURNING id, title, description, asset_type, owner_user_ref, status,
           file_hash, file_extension, file_size_bytes, metadata,
           origin_server_id, state_id, processing_status, thumbhash,
-          created_at, updated_at, team_id, mature, ai_provenance
+          created_at, updated_at, team_id, mature, ai_provenance,
+          original_basename, original_basename_source
 `
 
 type UpdateAssetParams struct {
@@ -1360,25 +2018,27 @@ type UpdateAssetParams struct {
 }
 
 type UpdateAssetRow struct {
-	ID               pgtype.UUID
-	Title            string
-	Description      string
-	AssetType        int64
-	OwnerUserRef     *int64
-	Status           string
-	FileHash         *string
-	FileExtension    *string
-	FileSizeBytes    *int64
-	Metadata         []byte
-	OriginServerID   pgtype.UUID
-	StateID          pgtype.UUID
-	ProcessingStatus string
-	Thumbhash        []byte
-	CreatedAt        pgtype.Timestamptz
-	UpdatedAt        pgtype.Timestamptz
-	TeamID           pgtype.UUID
-	Mature           bool
-	AiProvenance     *string
+	ID                     pgtype.UUID
+	Title                  string
+	Description            string
+	AssetType              int64
+	OwnerUserRef           *int64
+	Status                 string
+	FileHash               *string
+	FileExtension          *string
+	FileSizeBytes          *int64
+	Metadata               []byte
+	OriginServerID         pgtype.UUID
+	StateID                pgtype.UUID
+	ProcessingStatus       string
+	Thumbhash              []byte
+	CreatedAt              pgtype.Timestamptz
+	UpdatedAt              pgtype.Timestamptz
+	TeamID                 pgtype.UUID
+	Mature                 bool
+	AiProvenance           *string
+	OriginalBasename       *string
+	OriginalBasenameSource string
 }
 
 // Partial update via COALESCE: any field passed as NULL keeps its
@@ -1415,6 +2075,8 @@ func (q *Queries) UpdateAsset(ctx context.Context, arg UpdateAssetParams) (Updat
 		&i.TeamID,
 		&i.Mature,
 		&i.AiProvenance,
+		&i.OriginalBasename,
+		&i.OriginalBasenameSource,
 	)
 	return i, err
 }

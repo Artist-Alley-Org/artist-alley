@@ -12,7 +12,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/seed"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/seed"
 )
 
 // peerFlags collects repeated `--peer name=root` values.

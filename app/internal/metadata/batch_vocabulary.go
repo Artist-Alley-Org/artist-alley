@@ -46,7 +46,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // batchVocabulary is one batch's settled vocabulary verdict — the

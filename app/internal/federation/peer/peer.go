@@ -34,6 +34,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,8 +46,8 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 )
 
 const (
@@ -84,6 +88,15 @@ var (
 
 	// ErrEncryptionPolicyInvalid is the same for encryption_policy.
 	ErrEncryptionPolicyInvalid = errors.New("peer: encryption_policy not in the closed catalogue")
+
+	// ErrPeerBlocked is returned when an action needs a peer that is
+	// not blocked (#73): resuming, defederating, re-offering, accepting
+	// or renegotiating it. Unblocking it first is the way out.
+	ErrPeerBlocked = errors.New("peer: blocked; unblock it first")
+
+	// ErrPeerBlockConflict is returned for a PATCH that both blocks and
+	// resumes a peer. A block always pauses the peer.
+	ErrPeerBlockConflict = errors.New("peer: a block pauses the peer, so blocked and enabled cannot both be true")
 )
 
 // Peer is the in-memory representation of one row. Public so
@@ -121,6 +134,18 @@ type Peer struct {
 	// [Registry.ListPeersMissingCapabilities] for operator
 	// re-pairing.
 	CapabilitiesNegotiatedAt pgtype.Timestamptz
+
+	// Blocked is an administrator's persistent block (#73), distinct
+	// from pause. A blocked peer is never Enabled.
+	Blocked bool
+
+	// InboundMuted and InboundFilters are the administrator's inbound
+	// policy for the peer (#73): refused incoming social material, and
+	// the refused kinds of incoming material, from
+	// federation.KnownInboundFilters in catalogue order. A block still
+	// wins over both.
+	InboundMuted   bool
+	InboundFilters []string
 }
 
 // AddInput is the typed argument to Registry.Add.
@@ -153,7 +178,76 @@ type UpdateInput struct {
 	Enabled            *bool
 	Notes              *string
 	ShareInVisibleList *bool
+	// Blocked blocks (true) or unblocks (false) the peer (#73). A block
+	// also pauses it; an unblock leaves it paused.
+	Blocked *bool
+	// InboundMuted and InboundFilters set the peer's inbound policy
+	// (#73). A nil InboundFilters leaves the filters as they are; an
+	// empty one clears them. Values outside the catalogue are
+	// federation.ErrInboundFilterInvalid.
+	InboundMuted   *bool
+	InboundFilters *[]string
+	// ActorUserRef is the admin making the change, recorded when the
+	// peer's control state changes (#73). Zero when there is no acting
+	// user.
+	ActorUserRef int64
 }
+
+// ControlState is a peer's control state (#73): paused or resumed
+// (Enabled), and blocked or not.
+type ControlState struct {
+	Enabled, Blocked bool
+}
+
+// ControlChange is one real change of a peer's control state (#73): a
+// pause or resume, or a block or unblock. Note is the notes value the
+// same PATCH supplied, if any. RetiredOutbox is the number of queued
+// deliveries a block retired; RetiredInbound the stored inbound rows and
+// secondary claims of the peer a block or an unblock retired.
+type ControlChange struct {
+	ActorUserRef      int64
+	PeerID            uuid.UUID
+	InstanceURL       string
+	Previous, Current ControlState
+	Note              *string
+	RetiredOutbox     int64
+	RetiredInbound    int64
+}
+
+// BlockChanged reports whether the change blocked or unblocked the
+// peer, rather than only pausing or resuming it.
+func (c ControlChange) BlockChanged() bool { return c.Previous.Blocked != c.Current.Blocked }
+
+// InboundPolicy is a peer's inbound policy as an audit record keeps it
+// (#73): the social mute and the filtered kinds, in catalogue order.
+type InboundPolicy struct {
+	Muted   bool
+	Filters []string
+}
+
+// Equal reports whether p and o are the same policy.
+func (p InboundPolicy) Equal(o InboundPolicy) bool {
+	return p.Muted == o.Muted && slices.Equal(p.Filters, o.Filters)
+}
+
+// PolicyChange is one real change of a peer's inbound policy (#73), made
+// by ActorUserRef. Note is the notes value the same PATCH supplied.
+type PolicyChange struct {
+	ActorUserRef      int64
+	PeerID            uuid.UUID
+	InstanceURL       string
+	Previous, Current InboundPolicy
+	Note              *string
+}
+
+// PolicyChangeAudit records a PolicyChange inside tx, the transaction
+// that made it.
+type PolicyChangeAudit func(ctx context.Context, tx pgx.Tx, change PolicyChange)
+
+// ControlChangeAudit records a ControlChange inside tx, the
+// transaction that made it, so the record commits or rolls back with
+// the change.
+type ControlChangeAudit func(ctx context.Context, tx pgx.Tx, change ControlChange)
 
 // Registry is the package's central state. Constructed once at
 // boot; safe for concurrent use.
@@ -164,6 +258,13 @@ type Registry struct {
 	byURL           *cache.Cache[Peer]
 	enabledSnapshot *cache.Cache[enabledSnapshot]
 	visibleSnapshot *cache.Cache[enabledSnapshot]
+
+	// controlAudit, when set, records each real change of a peer's
+	// control state in the transaction that made it (#73).
+	controlAudit ControlChangeAudit
+	// policyAudit, when set, records each real change of a peer's
+	// inbound policy in the transaction that made it (#73).
+	policyAudit PolicyChangeAudit
 }
 
 // enabledSnapshot is the cached list of all enabled peers —
@@ -212,6 +313,23 @@ func (r *Registry) ByInstanceURL(ctx context.Context, url string) (*Peer, error)
 		r.byURL.Add(url, *p)
 	}
 	return p, nil
+}
+
+// CommittedByInstanceURL resolves a peer by its instance URL from its
+// committed row, never from this process's cache (#73). The by-URL cache
+// of another process drops an entry only when that process receives the
+// invalidation, after the writer committed, so a decision to admit
+// traffic from a peer or to answer its handshake reads this instead.
+// Returns ErrPeerNotFound when no row exists for the URL.
+func (r *Registry) CommittedByInstanceURL(ctx context.Context, url string) (*Peer, error) {
+	row, err := New(r.Pool).GetPeerByInstanceURL(ctx, url)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrPeerNotFound
+		}
+		return nil, err
+	}
+	return rowToPeer(row), nil
 }
 
 // ByID resolves a peer by primary key. Less hot than ByInstanceURL
@@ -334,9 +452,34 @@ func (r *Registry) Add(ctx context.Context, in AddInput) (*Peer, error) {
 	return p, nil
 }
 
+// SetControlChangeAudit installs the hook that records each real
+// change of a peer's control state (#73).
+func (r *Registry) SetControlChangeAudit(fn ControlChangeAudit) { r.controlAudit = fn }
+
+// SetPolicyChangeAudit installs the hook that records each real change of
+// a peer's inbound policy (#73).
+func (r *Registry) SetPolicyChangeAudit(fn PolicyChangeAudit) { r.policyAudit = fn }
+
 // Update applies a PATCH. Returns ErrPeerNotFound when the row
 // doesn't exist. Invalidates the cached row + the enabled
 // snapshot (since enabled/tier/policy may have changed).
+//
+// A PATCH that sets enabled or blocked runs in one transaction: the row
+// is locked, its previous control state read, the update applied and,
+// only when that state actually changed, the ControlChangeAudit hook
+// called in the same transaction (#73). Caches are invalidated after
+// commit.
+//
+// Blocking (#73) sets blocked and clears enabled together, and retires
+// every delivery still queued for the peer in the same transaction, after
+// the peer's row lock, and every stored inbound row and secondary claim of
+// it still pending, except one whose dispatch already began. Unblocking
+// retires the inbound work again: what reached the queue while the peer
+// was blocked was admitted before the block committed, and is never
+// applied either. A blocked peer cannot be resumed (ErrPeerBlocked);
+// unblocking clears only the block, so the peer stays paused until a
+// separate resume. Repeating a block or an unblock changes nothing and
+// records nothing.
 func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*Peer, error) {
 	// Validate the typed fields before hitting the DB — fail
 	// fast so the caller sees the right error class.
@@ -346,12 +489,29 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 	if in.EncryptionPolicy != nil && !in.EncryptionPolicy.Valid() {
 		return nil, fmt.Errorf("%w: %q", ErrEncryptionPolicyInvalid, *in.EncryptionPolicy)
 	}
+	blocking := in.Blocked != nil && *in.Blocked
+	if blocking && in.Enabled != nil && *in.Enabled {
+		return nil, ErrPeerBlockConflict
+	}
 	params := UpdatePeerParams{
 		ID:                 pgtype.UUID{Bytes: id, Valid: true},
 		DisplayName:        in.DisplayName,
 		Enabled:            in.Enabled,
 		Notes:              in.Notes,
 		ShareInVisibleList: in.ShareInVisibleList,
+		Blocked:            in.Blocked,
+		InboundMuted:       in.InboundMuted,
+	}
+	if in.InboundFilters != nil {
+		filters, err := federation.CanonicalInboundFilters(*in.InboundFilters)
+		if err != nil {
+			return nil, err
+		}
+		params.InboundFilters = filters // never nil: an empty list clears
+	}
+	if blocking {
+		paused := false
+		params.Enabled = &paused
 	}
 	if in.TrustTier != nil {
 		s := string(*in.TrustTier)
@@ -361,11 +521,84 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 		s := string(*in.EncryptionPolicy)
 		params.EncryptionPolicy = &s
 	}
-	row, err := New(r.Pool).UpdatePeer(ctx, params)
+	policy := params.InboundMuted != nil || params.InboundFilters != nil
+	if params.Enabled == nil && params.Blocked == nil && !policy {
+		row, err := New(r.Pool).UpdatePeer(ctx, params)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrPeerNotFound
+			}
+			return nil, err
+		}
+		p := rowToPeer(row)
+		r.invalidate(ctx, p.InstanceURL)
+		return p, nil
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := New(tx)
+	locked, err := q.LockPeerControl(ctx, pgtype.UUID{Bytes: id, Valid: true})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrPeerNotFound
 		}
+		return nil, err
+	}
+	if locked.Blocked && params.Enabled != nil && *params.Enabled {
+		return nil, ErrPeerBlocked
+	}
+	row, err := q.UpdatePeer(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	change := ControlChange{
+		ActorUserRef: in.ActorUserRef,
+		PeerID:       id,
+		InstanceURL:  row.InstanceUrl,
+		Previous:     ControlState{Enabled: locked.Enabled, Blocked: locked.Blocked},
+		Current:      ControlState{Enabled: row.Enabled, Blocked: row.Blocked},
+		Note:         in.Notes,
+	}
+	if row.Blocked && !locked.Blocked {
+		change.RetiredOutbox, err = q.RetireQueuedOutboxForBlockedPeer(ctx, row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("retire queued deliveries: %w", err)
+		}
+	}
+	if row.Blocked != locked.Blocked {
+		in, err := q.RetirePendingInboundForBlockedPeer(ctx, row.ID)
+		if err != nil {
+			return nil, fmt.Errorf("retire pending inbound work: %w", err)
+		}
+		change.RetiredInbound = in.InboxRows + in.Claims
+		if r.Logger != nil && (in.InboxRows+in.Claims+in.Waits) > 0 {
+			r.Logger.LogAttrs(ctx, slog.LevelInfo, "peer.block.retired_inbound",
+				slog.String("peer_id", id.String()),
+				slog.Bool("blocked", row.Blocked),
+				slog.Int64("inbox_rows", in.InboxRows),
+				slog.Int64("claims", in.Claims),
+				slog.Int64("waits", in.Waits),
+			)
+		}
+	}
+	if change.Previous != change.Current && r.controlAudit != nil {
+		r.controlAudit(ctx, tx, change)
+	}
+	pc := PolicyChange{
+		ActorUserRef: in.ActorUserRef,
+		PeerID:       id,
+		InstanceURL:  row.InstanceUrl,
+		Previous:     InboundPolicy{Muted: locked.InboundMuted, Filters: nonNil(locked.InboundFilters)},
+		Current:      InboundPolicy{Muted: row.InboundMuted, Filters: nonNil(row.InboundFilters)},
+		Note:         in.Notes,
+	}
+	if !pc.Previous.Equal(pc.Current) && r.policyAudit != nil {
+		r.policyAudit(ctx, tx, pc)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	p := rowToPeer(row)
@@ -378,16 +611,37 @@ func (r *Registry) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*P
 // audit row — those land with the federation outbox dispatcher
 // in 1.22.D. This method just removes the row + invalidates
 // caches.
+//
+// A blocked peer is not deleted (ErrPeerBlocked, #73): deleting it would
+// forget the block and let the same instance pair again. The check and
+// the delete run in one transaction under the peer's row lock, so a
+// block committed first is always seen.
 func (r *Registry) Delete(ctx context.Context, id uuid.UUID) error {
-	// Resolve the URL first so we can invalidate the right cache key.
-	p, err := r.ByID(ctx, id)
+	tx, err := r.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	if err := New(r.Pool).DeletePeer(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := New(tx)
+	pgID := pgtype.UUID{Bytes: id, Valid: true}
+	locked, err := q.LockPeerControl(ctx, pgID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrPeerNotFound
+		}
 		return err
 	}
-	r.invalidate(ctx, p.InstanceURL)
+	if locked.Blocked {
+		return ErrPeerBlocked
+	}
+	if err := q.DeletePeer(ctx, pgID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	// The URL comes from the locked row, so the right cache key drops.
+	r.invalidate(ctx, locked.InstanceUrl)
 	return nil
 }
 
@@ -423,11 +677,19 @@ func (r *Registry) SetCapabilities(ctx context.Context, id uuid.UUID, caps Capab
 		return fmt.Errorf("peer: marshal capabilities: %w", err)
 	}
 	q := New(r.Pool)
-	if err := q.SetPeerCapabilities(ctx, SetPeerCapabilitiesParams{
+	n, err := q.SetPeerCapabilities(ctx, SetPeerCapabilitiesParams{
 		ID:           pgtype.UUID{Bytes: id, Valid: true},
 		Capabilities: blob,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("peer: set capabilities: %w", err)
+	}
+	// #73: a blocked row keeps its intersection (the write refuses it, also
+	// when the block committed during the handshake that called this).
+	if n == 0 {
+		if p, err := r.ByID(ctx, id); err == nil && p.Blocked {
+			return ErrPeerBlocked
+		}
 	}
 	// Resolve the URL so the by-URL cache invalidation hits the
 	// right key. A read failure here doesn't propagate — the
@@ -521,6 +783,9 @@ func rowToPeer(r FederationPeer) *Peer {
 		Notes:                    r.Notes,
 		ShareInVisibleList:       r.ShareInVisibleList,
 		CapabilitiesNegotiatedAt: r.CapabilitiesNegotiatedAt,
+		Blocked:                  r.Blocked,
+		InboundMuted:             r.InboundMuted,
+		InboundFilters:           nonNil(r.InboundFilters),
 	}
 	// Capabilities JSONB → typed CapabilitySet. Unknown values
 	// preserve per ADR 0042. Malformed JSON falls through to an
@@ -581,7 +846,7 @@ func (r *Registry) setStatus(ctx context.Context, id uuid.UUID, status federatio
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrPeerNotFound
+			return nil, r.unchangedReason(ctx, id)
 		}
 		return nil, err
 	}
@@ -603,13 +868,31 @@ func (r *Registry) completeOutboundHandshake(ctx context.Context, id uuid.UUID, 
 	})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrPeerNotFound
+			return nil, r.unchangedReason(ctx, id)
 		}
 		return nil, err
 	}
 	p := rowToPeer(row)
 	r.invalidate(ctx, p.InstanceURL)
 	return p, nil
+}
+
+// nonNil is fs, or an empty list for nil.
+func nonNil(fs []string) []string {
+	if fs == nil {
+		return []string{}
+	}
+	return fs
+}
+
+// unchangedReason explains a handshake state write that matched no
+// row: ErrPeerBlocked when the peer exists and is blocked (#73; the
+// write refuses a blocked row), ErrPeerNotFound otherwise.
+func (r *Registry) unchangedReason(ctx context.Context, id uuid.UUID) error {
+	if p, err := r.ByID(ctx, id); err == nil && p.Blocked {
+		return ErrPeerBlocked
+	}
+	return ErrPeerNotFound
 }
 
 // appendNote appends a free-text line to the notes column so
@@ -651,28 +934,66 @@ func (r *Registry) listPendingInbound(ctx context.Context) ([]Peer, error) {
 // callers of the package don't see it.
 var nowUTC = func() time.Time { return time.Now().UTC() }
 
-// normalizeInstanceURL trims whitespace + rejects shapes the
-// rest of the federation stack doesn't accept (plain http, no
-// trailing slash, no path component beyond the root).
+// normalizeInstanceURL accepts an instance URL only as an https
+// origin, `https://host` or `https://host:port`, and returns it in
+// that form: surrounding whitespace and trailing slashes are dropped
+// (a convenience for pasted URLs), the host's case is kept.
 //
-// Note: the trailing-slash strip operates on the host portion
-// only — naively trimming "/" from the full string would eat
-// into the "https://" prefix for empty-host inputs (the bug the
-// peer_test "https://" case caught).
+// Everything else is ErrInstanceURLInvalid (#1592): plain http, a
+// path, userinfo, a query or a fragment (each would make
+// URL+HandshakePath address something other than the peer's
+// handshake endpoint), a port outside 1..65535 or not in canonical
+// decimal, an empty host, a malformed IPv6 literal or zone, and host
+// characters other than letters, digits, '-', '_' and '.'.
+//
+// Note: the trailing-slash strip applies to the path only; an empty
+// host stays invalid (the bug the peer_test "https://" case caught).
 func normalizeInstanceURL(in string) (string, error) {
 	s := strings.TrimSpace(in)
-	if !strings.HasPrefix(s, "https://") {
+	if !strings.HasPrefix(s, "https://") || strings.ContainsAny(s, "?#@\\") {
 		return "", ErrInstanceURLInvalid
 	}
-	rest := strings.TrimPrefix(s, "https://")
-	rest = strings.TrimRight(rest, "/")
-	if rest == "" {
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" ||
+		strings.Trim(u.Path, "/") != "" {
 		return "", ErrInstanceURLInvalid
 	}
-	if strings.Contains(rest, "/") {
+	host := u.Hostname()
+	if host == "" || strings.HasSuffix(u.Host, ":") {
 		return "", ErrInstanceURLInvalid
 	}
-	return "https://" + rest, nil
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != p {
+			return "", ErrInstanceURLInvalid
+		}
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		if strings.Contains(host, "%") || net.ParseIP(host) == nil {
+			return "", ErrInstanceURLInvalid
+		}
+	} else if !validHostName(host) {
+		return "", ErrInstanceURLInvalid
+	}
+	return "https://" + u.Host, nil
+}
+
+// validHostName: dot-separated labels of letters, digits, '-' and '_'
+// (the last for container names in dev setups), none empty and none
+// starting or ending with '-'. Covers IPv4 literals.
+func validHostName(h string) bool {
+	for _, label := range strings.Split(h, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validatePEMEd25519 confirms a PEM blob round-trips as an

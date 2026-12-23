@@ -38,7 +38,7 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/mscrnt/artist-alley/app/internal/abr"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/abr"
 )
 
 // manifestEntry is one row in manifest.json. We keep the schema tiny

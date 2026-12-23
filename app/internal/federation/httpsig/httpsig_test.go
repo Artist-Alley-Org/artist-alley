@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/httpsig"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/httpsig"
 )
 
 // --- helpers --------------------------------------------------------------

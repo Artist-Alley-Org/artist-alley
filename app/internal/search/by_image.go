@@ -17,10 +17,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pgvector/pgvector-go"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualprovider"
-	"github.com/mscrnt/artist-alley/app/internal/search/vector/visualstore"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualprovider"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/vector/visualstore"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // ByImageHandler serves POST /search/by-image.

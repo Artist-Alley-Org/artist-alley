@@ -28,10 +28,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/federation/peer"
-	"github.com/mscrnt/artist-alley/app/internal/testdb"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/testdb"
 )
 
 func openPool(t *testing.T) *pgxpool.Pool {
@@ -128,6 +128,12 @@ func TestAdd_RejectsBadURLs(t *testing.T) {
 		"ftp://peer.example",       // not https
 		"https://peer.example/api", // has path
 		"https://",                 // no host
+		// #1592: anything that would make URL+path address
+		// something other than the peer's origin.
+		"https://user@peer.example",  // userinfo
+		"https://peer.example?x=1",   // query
+		"https://peer.example#frag",  // fragment
+		"https://peer.example:99999", // port out of range
 	}
 	for _, u := range cases {
 		_, err := r.Add(ctx, peer.AddInput{

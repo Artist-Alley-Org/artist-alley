@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/mscrnt/artist-alley/app/internal/federation/userkeys"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/userkeys"
 )
 
 func TestEnsureCurrentForUser_CreatesKeyForKeylessUser(t *testing.T) {

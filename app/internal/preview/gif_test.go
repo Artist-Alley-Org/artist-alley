@@ -22,8 +22,8 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/mscrnt/artist-alley/app/internal/jobs"
-	"github.com/mscrnt/artist-alley/app/internal/preview/dispatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 )
 
 // ---------------------------------------------------------------------------
@@ -313,7 +313,7 @@ func buildGIF(t *testing.T, frames int) []byte {
 
 func runGifJob(t *testing.T, h *GifHandler, assetID uuid.UUID, hash string) GifResult {
 	t.Helper()
-	payload, err := json.Marshal(dispatch.NewPayload(assetID, hash, strPtr("gif"), false))
+	payload, err := json.Marshal(dispatch.NewPayload(assetID, uuid.NullUUID{}, hash, strPtr("gif"), false))
 	if err != nil {
 		t.Fatalf("marshal payload: %v", err)
 	}

@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/mscrnt/artist-alley/app/internal/memlimit"
-	"github.com/mscrnt/artist-alley/app/internal/memwatch"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memlimit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/memwatch"
 )
 
 // Config holds every knob the app reads. Add a field here when you need a
@@ -131,6 +131,34 @@ type Config struct {
 	// is enforced at the edge (nginx), not here. Off = zero footprint.
 	DemoMode bool
 
+	// FederationEventRetentionDays mirrors AA_FEDERATION_EVENT_RETENTION_DAYS
+	// (#1574): how long the receiver keeps its transfer and fixity event
+	// ledger (federation_transfer_events) before the daily sweep removes a
+	// row. Default 365; at least 30, which the database also enforces.
+	FederationEventRetentionDays int
+
+	// UpdateCheckLocked mirrors AA_UPDATE_CHECK (#1518, ADR 0107). True
+	// means the operator has locked the release update check off: it is
+	// never constructed and sends nothing, whatever the admin setting
+	// stored in system_config says. The variable can only lock the check
+	// off. Unset, empty or an "on" value leaves the decision to the
+	// admin's stored consent, which is itself off until an admin turns it
+	// on. An unrecognised value locks the check off rather than failing
+	// boot: a mistyped kill switch must still be a kill switch.
+	UpdateCheckLocked bool
+
+	// DirectorySuggestedURL mirrors AA_FEDERATION_DIRECTORY_SUGGESTED_URL
+	// (#1520, #74): the directory the admin directories page offers as a
+	// one-click subscription. Unset, it is the official Artist Alley
+	// directory (officialDirectoryURL); set, it is that value trimmed (envStr
+	// keeps an explicit empty value), so an empty or blank value offers none
+	// and another origin is offered instead. Suggesting contacts nothing:
+	// the URL is only shown to an admin, and the server talks to that
+	// directory only when an admin subscribes to it. It is checked with the
+	// directory package's subscription URL rule at boot; a value that fails
+	// it is logged and nothing is suggested.
+	DirectorySuggestedURL string
+
 	// Setup-wizard prefills. Pre-populating these via env makes it
 	// possible to script a deployment (Helm chart, Terraform, CI
 	// install test) without anyone typing into the browser form. None
@@ -187,6 +215,12 @@ func Load() (Config, error) {
 
 		DemoMode: envBool("AA_DEMO_MODE", false),
 
+		FederationEventRetentionDays: envInt("AA_FEDERATION_EVENT_RETENTION_DAYS", 365),
+
+		UpdateCheckLocked: updateCheckLocked(os.LookupEnv("AA_UPDATE_CHECK")),
+
+		DirectorySuggestedURL: strings.TrimSpace(envStr("AA_FEDERATION_DIRECTORY_SUGGESTED_URL", officialDirectoryURL)),
+
 		StorageBackend:        envStr("AA_STORAGE_BACKEND", "fs"),
 		StorageFSRoot:         envStr("AA_STORAGE_FS_ROOT", "/var/lib/artist-alley/storage"),
 		StorageS3Endpoint:     envStr("AA_STORAGE_S3_ENDPOINT", ""),
@@ -217,8 +251,35 @@ func Load() (Config, error) {
 	if c.ScrambleKey == "" {
 		return c, errors.New("config: AA_SCRAMBLE_KEY is required (must match the legacy $scramble_key)")
 	}
+	if c.FederationEventRetentionDays < 30 {
+		return c, fmt.Errorf("config: AA_FEDERATION_EVENT_RETENTION_DAYS=%d is below the 30-day minimum", c.FederationEventRetentionDays)
+	}
 	return c, nil
 }
+
+// updateCheckLocked interprets AA_UPDATE_CHECK. Only an explicit off
+// value or an unrecognised one locks the update check off; unset, empty
+// and on values return false, which defers to the stored admin consent
+// and never grants it. Unlike envBool it does not panic on a bad value,
+// because the safe reading of a mistyped kill switch is "off".
+func updateCheckLocked(v string, ok bool) bool {
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "1", "true", "yes", "y", "on":
+		return false
+	default:
+		// "0", "false", "no", "n", "off" and anything unrecognised.
+		return true
+	}
+}
+
+// officialDirectoryURL is the official Artist Alley federation directory
+// (#1520), suggested when AA_FEDERATION_DIRECTORY_SUGGESTED_URL is unset.
+// Listing on it stays opt-in: a server is listed only after its admin
+// requests it.
+const officialDirectoryURL = "https://directory.artist-alley.org"
 
 func envStr(key, def string) string {
 	if v, ok := os.LookupEnv(key); ok {

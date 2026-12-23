@@ -55,8 +55,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/mscrnt/artist-alley/app/internal/search/suggest"
-	"github.com/mscrnt/artist-alley/app/internal/visibility"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/search/suggest"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // Synthetic refs. Neither posts.author_user_ref nor assets.owner_user_ref

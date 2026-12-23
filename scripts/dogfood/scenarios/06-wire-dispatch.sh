@@ -8,8 +8,9 @@
 #
 # Why: scenarios 01-05 from ADR 0049 cover user-facing flows.
 # Several (02 share→mirror, 03 cascade, 04 restricted-refuse) need
-# product code that's stubbed today (aa:Share inbound is a stub
-# per app/internal/federation/inbox/handler_stub.go). Until those
+# product code that doesn't exist yet (an inbound aa:Share is
+# rejected as unsupported_activity: no handler in
+# app/internal/federation/inbox/registry.go, #1569). Until those
 # real handlers land, this scenario gives us an honest E2E test
 # of the WIRE — envelope construction, HTTP-Sig signing, transport,
 # inbox classification, LikeHandler dispatch, federation_inbox
@@ -80,7 +81,11 @@ admin_ref=$(docker compose exec -T postgres psql \
 [ -n "$admin_ref" ] || fail "studio-a admin user not found"
 
 # Studio-a federation actor URI for the admin user.
-actor_uri="http://studio-a.local/users/admin"
+# #1526: the actor URI must be studio-a's canonical origin (its
+# site.base_url, which is how studio-b registered it); checked
+# before anything is staged.
+actor_uri="$(studio_a_actor_uri admin)"
+assert_actor_bound_to_peer "$actor_uri"
 target_uri="https://studio-b.local:9443/posts/${post_id}"
 recipient_inbox="https://studio-b.local:9443/federation/inbox"
 
@@ -118,10 +123,13 @@ INSERT INTO activities (
     'local'
 );
 
+-- Stamp the tier the outbox dispatcher stamps for a post with public
+-- assets: a NULL tier is unresolved since #1525 and is refused
+-- unless it can be encrypted.
 INSERT INTO federation_outbox (
-    activity_id, peer_id, target_user_url, status
+    activity_id, peer_id, target_user_url, status, sensitivity
 )
-SELECT id, '${peer_id}'::uuid, '${recipient_inbox}', 'queued'
+SELECT id, '${peer_id}'::uuid, '${recipient_inbox}', 'queued', 'public'
 FROM activities
 WHERE activity_uri = '${activity_uri}';
 

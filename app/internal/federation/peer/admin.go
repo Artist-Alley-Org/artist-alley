@@ -13,14 +13,15 @@ package peer
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/federation"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
 // AdminHandler is the openapi-strict adapter for the four
@@ -206,6 +207,16 @@ func (h *AdminHandler) UpdateFederationPeer(
 		Enabled:            req.Body.Enabled,
 		Notes:              req.Body.Notes,
 		ShareInVisibleList: req.Body.ShareInVisibleList,
+		Blocked:            req.Body.Blocked,
+		InboundMuted:       req.Body.InboundMuted,
+		ActorUserRef:       id.UserRef,
+	}
+	if req.Body.InboundFilters != nil {
+		fs := make([]string, 0, len(*req.Body.InboundFilters))
+		for _, f := range *req.Body.InboundFilters {
+			fs = append(fs, string(f))
+		}
+		in.InboundFilters = &fs
 	}
 	if req.Body.TrustTier != nil {
 		v := federation.TrustTier(*req.Body.TrustTier)
@@ -223,10 +234,14 @@ func (h *AdminHandler) UpdateFederationPeer(
 				NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "peer not found"},
 			}, nil
 		case errors.Is(err, ErrTrustTierInvalid),
-			errors.Is(err, ErrEncryptionPolicyInvalid):
+			errors.Is(err, ErrEncryptionPolicyInvalid),
+			errors.Is(err, ErrPeerBlockConflict),
+			errors.Is(err, federation.ErrInboundFilterInvalid):
 			return openapi.UpdateFederationPeer400JSONResponse{
 				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: err.Error()},
 			}, nil
+		case errors.Is(err, ErrPeerBlocked):
+			return openapi.UpdateFederationPeer409JSONResponse{Error: "peer is blocked: unblock it before resuming it"}, nil
 		}
 		return nil, err
 	}
@@ -256,6 +271,9 @@ func (h *AdminHandler) DeleteFederationPeer(
 				NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "peer not found"},
 			}, nil
 		}
+		if errors.Is(err, ErrPeerBlocked) {
+			return openapi.DeleteFederationPeer409JSONResponse{Error: "peer is blocked: removing it would forget the block; unblock it first"}, nil
+		}
 		return nil, err
 	}
 	return openapi.DeleteFederationPeer204Response{}, nil
@@ -274,6 +292,9 @@ func peerToAPI(p Peer) openapi.FederationPeer {
 		TrustTier:          openapi.FederationPeerTrustTier(p.TrustTier),
 		EncryptionPolicy:   openapi.FederationPeerEncryptionPolicy(p.EncryptionPolicy),
 		Enabled:            p.Enabled,
+		Blocked:            p.Blocked,
+		InboundMuted:       p.InboundMuted,
+		InboundFilters:     inboundFiltersToAPI(p.InboundFilters),
 		HandshakeByUserRef: p.HandshakeByUserRef,
 		Notes:              p.Notes,
 		ShareInVisibleList: &share,
@@ -284,6 +305,16 @@ func peerToAPI(p Peer) openapi.FederationPeer {
 	if p.LastSeenAt.Valid {
 		t := p.LastSeenAt.Time
 		out.LastSeenAt = &t
+	}
+	return out
+}
+
+// inboundFiltersToAPI is the peer's filters as the API's enum values,
+// never null.
+func inboundFiltersToAPI(fs []string) []openapi.FederationInboundFilter {
+	out := make([]openapi.FederationInboundFilter, 0, len(fs))
+	for _, f := range fs {
+		out = append(out, openapi.FederationInboundFilter(f))
 	}
 	return out
 }
@@ -312,12 +343,25 @@ func isUniqueViolation(err error) bool {
 type AdminHandshakeHandler struct {
 	registry *Registry
 	engine   *Engine
+	// renegotiated, when set, records each renegotiation attempt
+	// (audit.Recorder.PeerRenegotiated).
+	renegotiated RenegotiationAudit
 }
+
+// RenegotiationAudit records one renegotiation attempt: the acting
+// admin, the peer, the outcome ("renegotiated", "refused", "failed"),
+// the reason for a refusal or failure, and the stored intersection
+// before and after.
+type RenegotiationAudit func(ctx context.Context, req *http.Request, actorUserRef int64,
+	peerID, outcome, reason string, previous, current []string)
 
 // NewAdminHandshakeHandler wires the admin handshake surface.
 func NewAdminHandshakeHandler(r *Registry, e *Engine) *AdminHandshakeHandler {
 	return &AdminHandshakeHandler{registry: r, engine: e}
 }
+
+// SetRenegotiationAudit installs the renegotiation audit hook.
+func (h *AdminHandshakeHandler) SetRenegotiationAudit(fn RenegotiationAudit) { h.renegotiated = fn }
 
 // InitiateFederationHandshake — POST /admin/federation/peers/initiate.
 func (h *AdminHandshakeHandler) InitiateFederationHandshake(
@@ -349,12 +393,16 @@ func (h *AdminHandshakeHandler) InitiateFederationHandshake(
 		// We always created the local row before the POST attempt,
 		// so a POST failure surfaces here AS WELL AS via the
 		// returned peer's notes. The HTTP shape returns 201 with
-		// the row + the failure detail in notes — the admin sees
-		// "pending_outbound, last error: …" and can retry later.
+		// the row and the failure in notes: the admin sees a
+		// pending_outbound row with the reason and can pair by URL
+		// again, which re-sends the offer on that row (#1592).
 		if errors.Is(err, ErrInstanceURLInvalid) {
 			return openapi.InitiateFederationHandshake400JSONResponse{
 				BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: err.Error()},
 			}, nil
+		}
+		if errors.Is(err, ErrPeerBlocked) {
+			return openapi.InitiateFederationHandshake409JSONResponse{Error: "peer is blocked: nothing was sent; unblock it first"}, nil
 		}
 		if p != nil {
 			return openapi.InitiateFederationHandshake201JSONResponse(peerToAPI(*p)), nil
@@ -417,18 +465,82 @@ func (h *AdminHandshakeHandler) AcceptFederationPeer(
 		return nil, err
 	}
 	if err := h.engine.AcceptInbound(ctx, *p); err != nil {
-		// AcceptInbound flips local status BEFORE the confirm
-		// POST. A POST failure is non-fatal for the admin response —
-		// the row IS now connected on our side; the engine recorded
-		// the failure to notes for the admin to see.
-		updated, _ := h.registry.ByID(ctx, uuid.UUID(req.Id))
-		if updated != nil {
-			return openapi.AcceptFederationPeer200JSONResponse(peerToAPI(*updated)), nil
+		if errors.Is(err, ErrPeerBlocked) {
+			return openapi.AcceptFederationPeer409JSONResponse{Error: "peer is blocked: nothing was sent; unblock it first"}, nil
 		}
+		// The row goes connected only after the peer accepts the
+		// confirm (#1592), so a failure leaves it pending_inbound,
+		// with the reason in its notes, and the admin can accept
+		// again. Report it; never a 200 with a connected row.
 		return openapi.AcceptFederationPeer400JSONResponse{
 			BadRequestJSONResponse: openapi.BadRequestJSONResponse{Error: err.Error()},
 		}, nil
 	}
 	updated, _ := h.registry.ByID(ctx, uuid.UUID(req.Id))
 	return openapi.AcceptFederationPeer200JSONResponse(peerToAPI(*updated)), nil
+}
+
+// RenegotiateFederationPeer: POST /admin/federation/peers/{id}/renegotiate
+// (spec v1 §16.2). system.admin only, checked before the peer is read or
+// anything is sent. Every attempt on an existing peer is audited, refused
+// and failed ones included; an unknown peer is a 404 with no audit row.
+func (h *AdminHandshakeHandler) RenegotiateFederationPeer(
+	ctx context.Context,
+	req openapi.RenegotiateFederationPeerRequestObject,
+) (openapi.RenegotiateFederationPeerResponseObject, error) {
+	id := auth.IdentityFromContext(ctx)
+	if id == nil {
+		return openapi.RenegotiateFederationPeer401JSONResponse{
+			UnauthorizedJSONResponse: openapi.UnauthorizedJSONResponse{Error: "authentication required"},
+		}, nil
+	}
+	if !id.Can(capAdmin) {
+		return openapi.RenegotiateFederationPeer403JSONResponse{
+			ForbiddenJSONResponse: openapi.ForbiddenJSONResponse{Error: "system.admin capability required"},
+		}, nil
+	}
+	peerID := uuid.UUID(req.Id)
+	res, err := h.engine.Renegotiate(ctx, peerID)
+	if errors.Is(err, ErrPeerNotFound) {
+		return openapi.RenegotiateFederationPeer404JSONResponse{
+			NotFoundJSONResponse: openapi.NotFoundJSONResponse{Error: "peer not found"},
+		}, nil
+	}
+	if res == nil {
+		return nil, err
+	}
+	outcome, reason := "renegotiated", ""
+	switch {
+	case errors.Is(err, ErrRenegotiateState):
+		outcome, reason = "refused", err.Error()
+	case err != nil:
+		outcome, reason = "failed", err.Error()
+	}
+	if h.renegotiated != nil {
+		h.renegotiated(ctx, nil, id.UserRef, peerID.String(), outcome, reason,
+			capabilityStrings(res.Previous), capabilityStrings(res.Current))
+	}
+	body := openapi.FederationPeerRenegotiation{
+		Peer:                 peerToAPI(*res.Peer),
+		PreviousCapabilities: capabilityStrings(res.Previous),
+		Capabilities:         capabilityStrings(res.Current),
+	}
+	switch outcome {
+	case "refused":
+		return openapi.RenegotiateFederationPeer409JSONResponse{Error: err.Error()}, nil
+	case "failed":
+		msg := err.Error()
+		body.Error = &msg
+		return openapi.RenegotiateFederationPeer502JSONResponse(body), nil
+	}
+	return openapi.RenegotiateFederationPeer200JSONResponse(body), nil
+}
+
+// capabilityStrings is a stored intersection as plain strings, never nil.
+func capabilityStrings(c CapabilitySet) []string {
+	out := make([]string, 0, len(c))
+	for _, t := range c {
+		out = append(out, string(t))
+	}
+	return out
 }

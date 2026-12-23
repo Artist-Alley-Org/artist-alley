@@ -45,15 +45,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
-	"github.com/mscrnt/artist-alley/app/internal/activities"
-	"github.com/mscrnt/artist-alley/app/internal/auth"
-	"github.com/mscrnt/artist-alley/app/internal/cache"
-	"github.com/mscrnt/artist-alley/app/internal/notifications"
-	"github.com/mscrnt/artist-alley/app/internal/openapi"
-	"github.com/mscrnt/artist-alley/app/internal/social"
-	"github.com/mscrnt/artist-alley/app/internal/social/mention"
-	"github.com/mscrnt/artist-alley/app/internal/userprefs"
-	"github.com/mscrnt/artist-alley/app/internal/users"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/notifications"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/social"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/social/mention"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/userprefs"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/users"
 )
 
 // activitiesFixture wires a minimal social.Handler with the same
@@ -69,7 +69,9 @@ type activitiesFixture struct {
 	username string
 }
 
-func setupActivitiesFixture(t *testing.T) *activitiesFixture {
+// setupActivitiesFixture wires the production handler stack on the test
+// database; maxConns, when given, caps the stack's one pool.
+func setupActivitiesFixture(t *testing.T, maxConns ...int32) *activitiesFixture {
 	t.Helper()
 	pwd := os.Getenv("AA_DB_PASSWORD")
 	if pwd == "" {
@@ -77,7 +79,7 @@ func setupActivitiesFixture(t *testing.T) *activitiesFixture {
 	}
 	ctx := t.Context()
 
-	pool := openPool(t, pwd)
+	pool := openPool(t, pwd, maxConns...)
 	t.Cleanup(pool.Close)
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))

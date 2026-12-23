@@ -59,6 +59,12 @@
   // drops the email channel; the other four are real cadence values.
   const CADENCE_OPTIONS = ['off', 'immediate', 'hourly', 'daily', 'weekly'] as const;
 
+  // Events delivered in the app only (#1608; userprefs.InAppOnlyEventTypes
+  // on the server, which refuses email and a cadence for them): their row
+  // offers the in-app toggle alone and says so where the email control
+  // would be.
+  const IN_APP_ONLY_EVENTS: ReadonlySet<string> = new Set(['received_post_comment']);
+
   // The select-options for the three view knobs. These mirror the
   // enums on UserPreferencesViews in openapi.yaml, which the server
   // now enforces on write and sanitizes on read (userprefs/prefs.go) —
@@ -382,7 +388,9 @@
                 </td>
                 {#each prefs.known_channels as ch (ch)}
                   <td class="whitespace-nowrap px-6 py-2.5 text-center">
-                    {#if ch === 'email'}
+                    {#if ch !== 'in_app' && IN_APP_ONLY_EVENTS.has(event)}
+                      <span class="text-xs text-fg-muted" data-testid="notif-in-app-only">{t('account.preferences.notif_in_app_only')}</span>
+                    {:else if ch === 'email'}
                       <select
                         class="rounded border border-border-strong bg-bg px-2 py-1 text-sm"
                         value={cadenceFor(event)}

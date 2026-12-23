@@ -65,7 +65,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/mscrnt/artist-alley/app/internal/preview/format3d"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/format3d"
 )
 
 // Seed profiles. ProfileFull is the demo path and the default: the whole
