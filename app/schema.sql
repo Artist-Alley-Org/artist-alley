@@ -1538,6 +1538,242 @@ $$;
 
 
 --
+-- Name: federation_field_mapping_approvals_history(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_field_mapping_approvals_history() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    -- What was decided never changes.
+    IF NEW.id IS DISTINCT FROM OLD.id OR NEW.peer_id IS DISTINCT FROM OLD.peer_id
+       OR NEW.field_code IS DISTINCT FROM OLD.field_code OR NEW.local_field_id IS DISTINCT FROM OLD.local_field_id
+       OR NEW.source_definition IS DISTINCT FROM OLD.source_definition OR NEW.source_digest IS DISTINCT FROM OLD.source_digest
+       OR NEW.receipt_id IS DISTINCT FROM OLD.receipt_id OR NEW.receipt_ordinal IS DISTINCT FROM OLD.receipt_ordinal
+       OR NEW.approved_at IS DISTINCT FROM OLD.approved_at OR NEW.predecessor_id IS DISTINCT FROM OLD.predecessor_id
+       OR (NEW.approved_by_user_ref IS DISTINCT FROM OLD.approved_by_user_ref AND NEW.approved_by_user_ref IS NOT NULL) THEN
+        RAISE EXCEPTION 'field mapping approval %: only its end is recorded (#1776)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    -- An ended approval never changes again; a removed account only clears
+    -- its reference (the user foreign keys' SET NULL).
+    IF OLD.state <> 'active' AND (NEW.state IS DISTINCT FROM OLD.state OR NEW.ended_at IS DISTINCT FROM OLD.ended_at
+       OR (NEW.ended_by_user_ref IS DISTINCT FROM OLD.ended_by_user_ref AND NEW.ended_by_user_ref IS NOT NULL)) THEN
+        RAISE EXCEPTION 'field mapping approval %: an ended approval never changes (#1776)', OLD.id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_asset_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_asset_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF public.federation_fields_carryable() THEN
+        INSERT INTO public.federation_field_work (kind, asset_id) VALUES ('asset', NEW.id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_carryable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_carryable() RETURNS boolean
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(17760, 0);
+    RETURN EXISTS (SELECT 1 FROM public.federation_peers p
+        WHERE p.enabled AND p.status = 'connected' AND NOT p.blocked AND jsonb_typeof(p.capabilities) = 'array'
+          AND p.capabilities ?& ARRAY['asset-fields-1', 'asset-metadata-1', 'archival-1', 'original-transfer-1']);
+END;
+$$;
+
+
+--
+-- Name: federation_fields_definition_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_definition_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (to_jsonb(OLD) - 'updated_at' - 'updated_by_user_ref') = (to_jsonb(NEW) - 'updated_at' - 'updated_by_user_ref') THEN
+        RETURN NULL;
+    END IF;
+    IF NOT public.federation_fields_carryable() THEN
+        RETURN NULL;
+    END IF;
+    IF public.federation_fields_opted_in(OLD.id) THEN
+        INSERT INTO public.federation_field_work (kind, field_id) VALUES ('field', OLD.id);
+    END IF;
+    IF NEW.id <> OLD.id AND public.federation_fields_opted_in(NEW.id) THEN
+        INSERT INTO public.federation_field_work (kind, field_id) VALUES ('field', NEW.id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_opted_in(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_opted_in(f uuid) RETURNS boolean
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(17760, hashtext(f::text));
+    RETURN EXISTS (SELECT 1 FROM public.federation_field_value_sharing s WHERE s.field_id = f);
+END;
+$$;
+
+
+--
+-- Name: federation_fields_peer_carryable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_peer_carryable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    tokens CONSTANT text[] := ARRAY['asset-fields-1', 'asset-metadata-1', 'archival-1', 'original-transfer-1'];
+    now_carryable boolean := NEW.enabled AND NEW.status = 'connected' AND NOT NEW.blocked
+        AND jsonb_typeof(NEW.capabilities) = 'array' AND NEW.capabilities ?& tokens;
+BEGIN
+    IF NOT now_carryable THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP = 'UPDATE' AND OLD.enabled AND OLD.status = 'connected' AND NOT OLD.blocked
+       AND jsonb_typeof(OLD.capabilities) = 'array' AND OLD.capabilities ?& tokens THEN
+        RETURN NULL;
+    END IF;
+    PERFORM pg_advisory_xact_lock(17760, 0);
+    INSERT INTO public.federation_field_work (kind, peer_id) VALUES ('all', NEW.id);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_share_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_share_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE'
+       AND OLD.object_kind IS NOT DISTINCT FROM NEW.object_kind
+       AND OLD.object_id IS NOT DISTINCT FROM NEW.object_id
+       AND OLD.peer_id IS NOT DISTINCT FROM NEW.peer_id AND OLD.target_user_url IS NOT DISTINCT FROM NEW.target_user_url
+       AND OLD.scope IS NOT DISTINCT FROM NEW.scope AND OLD.allow_original IS NOT DISTINCT FROM NEW.allow_original
+       AND OLD.revoked_at IS NOT DISTINCT FROM NEW.revoked_at AND OLD.expires_at IS NOT DISTINCT FROM NEW.expires_at
+       AND OLD.granted_activity_id IS NOT DISTINCT FROM NEW.granted_activity_id THEN
+        RETURN NULL;
+    END IF;
+    IF NOT ((TG_OP <> 'INSERT' AND OLD.object_kind = 'asset') OR (TG_OP <> 'DELETE' AND NEW.object_kind = 'asset')) THEN
+        RETURN NULL;
+    END IF;
+    IF NOT public.federation_fields_carryable() THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' AND OLD.object_kind = 'asset' THEN
+        INSERT INTO public.federation_field_work (kind, asset_id, peer_id) VALUES ('asset', OLD.object_id, OLD.peer_id);
+    END IF;
+    IF TG_OP <> 'DELETE' AND NEW.object_kind = 'asset'
+       AND NOT (TG_OP = 'UPDATE' AND OLD.object_kind = 'asset' AND OLD.object_id = NEW.object_id AND OLD.peer_id = NEW.peer_id) THEN
+        INSERT INTO public.federation_field_work (kind, asset_id, peer_id) VALUES ('asset', NEW.object_id, NEW.peer_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_sharing_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_sharing_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    carryable boolean := public.federation_fields_carryable();
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM pg_advisory_xact_lock(17760, hashtext(OLD.field_id::text));
+        IF carryable THEN
+            INSERT INTO public.federation_field_work (kind, field_id) VALUES ('field', OLD.field_id);
+        END IF;
+    END IF;
+    IF TG_OP <> 'DELETE' AND NOT (TG_OP = 'UPDATE' AND OLD.field_id = NEW.field_id) THEN
+        PERFORM pg_advisory_xact_lock(17760, hashtext(NEW.field_id::text));
+        IF carryable THEN
+            INSERT INTO public.federation_field_work (kind, field_id) VALUES ('field', NEW.field_id);
+        END IF;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_value_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_value_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.asset_id = NEW.asset_id AND OLD.field_id = NEW.field_id
+       AND OLD.value_text IS NOT DISTINCT FROM NEW.value_text AND OLD.value_num IS NOT DISTINCT FROM NEW.value_num
+       AND OLD.value_date IS NOT DISTINCT FROM NEW.value_date AND OLD.value_options IS NOT DISTINCT FROM NEW.value_options
+       AND OLD.value_ref IS NOT DISTINCT FROM NEW.value_ref THEN
+        RETURN NULL;
+    END IF;
+    IF NOT public.federation_fields_carryable() THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT'
+       AND (public.federation_fields_opted_in(OLD.field_id)
+            OR NOT EXISTS (SELECT 1 FROM public.field_definition d WHERE d.id = OLD.field_id)) THEN
+        INSERT INTO public.federation_field_work (kind, asset_id) VALUES ('asset', OLD.asset_id);
+    END IF;
+    IF TG_OP <> 'DELETE' AND NOT (TG_OP = 'UPDATE' AND OLD.asset_id = NEW.asset_id AND OLD.field_id = NEW.field_id)
+       AND public.federation_fields_opted_in(NEW.field_id) THEN
+        INSERT INTO public.federation_field_work (kind, asset_id) VALUES ('asset', NEW.asset_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_fields_version_sealed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_fields_version_sealed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF public.federation_fields_carryable() THEN
+        INSERT INTO public.federation_field_work (kind, asset_id) VALUES ('asset', NEW.asset_id);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
 -- Name: federation_inbox_dispatch_notify(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1712,6 +1948,88 @@ $$;
 
 
 --
+-- Name: federation_origin_fixity_cutoff_fixed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_fixity_cutoff_fixed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'origin fixity cutoff: it never changes (#1776)'
+        USING ERRCODE = 'integrity_constraint_violation';
+END;
+$$;
+
+
+--
+-- Name: federation_origin_fixity_enqueue(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_fixity_enqueue() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF NEW.occurred_at <= (SELECT c.cutoff FROM public.federation_origin_fixity_cutoff c) THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.federation_origin_fixity_work
+        (preservation_event_id, peer_id, asset_id, owner_user_ref, share_id, share_activity_id, announcement_activity_id, announced_at)
+    SELECT NEW.id, pe.id, a.id, a.owner_user_ref, sh.id, sh.granted_activity_id, ann.activity_id, ann.sent_at
+      FROM public.assets a
+      JOIN public.federation_peers pe
+        ON pe.enabled AND pe.status = 'connected' AND NOT pe.blocked AND jsonb_typeof(pe.capabilities) = 'array'
+       AND pe.capabilities ?& ARRAY['archival-1', 'original-transfer-1']
+      JOIN LATERAL (
+            SELECT s.id, s.granted_activity_id
+              FROM public.federation_shares s
+             WHERE s.peer_id = pe.id AND s.object_kind = 'asset' AND s.object_id = a.id AND s.allow_original
+               AND s.target_user_url IS NULL AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > now())
+               AND s.granted_activity_id IS NOT NULL
+             ORDER BY s.created_at, s.id
+             LIMIT 1) sh ON TRUE
+      JOIN LATERAL (
+            SELECT c.activity_id, o.sent_at
+              FROM public.federation_asset_announcement_claims c
+              JOIN public.activities act ON act.id = c.activity_id AND act.activity_type = 'aa:AssetVersion' AND act.source = 'local'
+                                        AND act.object_kind = 'asset' AND act.object_local_id = a.id::text
+              JOIN public.federation_outbox o ON o.activity_id = c.activity_id AND o.peer_id = c.peer_id AND o.target_user_url IS NULL
+                                             AND o.status = 'sent' AND o.sent_at IS NOT NULL AND o.sent_at < NEW.occurred_at
+             WHERE c.peer_id = pe.id AND c.asset_id = a.id
+               AND c.files @> jsonb_build_array(jsonb_build_object('role', 'original', 'sha256', NEW.object_hash))
+             ORDER BY c.version_number DESC, o.sent_at DESC, c.activity_id
+             LIMIT 1) ann ON TRUE
+     WHERE a.id = NEW.asset_id AND a.origin_server_id IS NULL AND a.deleted_at IS NULL AND a.owner_user_ref IS NOT NULL
+       AND a.sensitivity = ANY (ARRAY['public'::text, 'team'::text]);
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_origin_fixity_work_decided(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_origin_fixity_work_decided() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF OLD.state <> 'pending' THEN
+        RAISE EXCEPTION 'origin fixity work % %: a decided row never changes (#1776)', OLD.preservation_event_id, OLD.peer_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    IF (NEW.preservation_event_id, NEW.peer_id, NEW.asset_id, NEW.owner_user_ref, NEW.share_id, NEW.share_activity_id,
+        NEW.announcement_activity_id, NEW.announced_at, NEW.created_at)
+       IS DISTINCT FROM (OLD.preservation_event_id, OLD.peer_id, OLD.asset_id, OLD.owner_user_ref, OLD.share_id, OLD.share_activity_id,
+        OLD.announcement_activity_id, OLD.announced_at, OLD.created_at) THEN
+        RAISE EXCEPTION 'origin fixity work % %: the eligible authority never changes (#1776)', OLD.preservation_event_id, OLD.peer_id
+            USING ERRCODE = 'integrity_constraint_violation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+
+--
 -- Name: federation_origin_provenance_work_decided(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1752,6 +2070,20 @@ CREATE FUNCTION public.federation_outbox_dispatch_notify() RETURNS trigger
 BEGIN
     PERFORM pg_notify('federation_outbox_pending', NEW.id::text);
     RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_received_asset_fields_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_received_asset_fields_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'received asset fields %: a snapshot is immutable (#1776)', OLD.revision_id
+        USING ERRCODE = 'integrity_constraint_violation';
 END;
 $$;
 
@@ -4111,6 +4443,88 @@ COMMENT ON TABLE public.federation_dispatch_work IS 'Local activities still to b
 
 
 --
+-- Name: federation_field_mapping_approvals; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_field_mapping_approvals (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    field_code text NOT NULL,
+    local_field_id uuid NOT NULL,
+    source_definition text NOT NULL,
+    source_digest text NOT NULL,
+    receipt_id uuid NOT NULL,
+    receipt_ordinal smallint NOT NULL,
+    state text DEFAULT 'active'::text NOT NULL,
+    approved_at timestamp with time zone DEFAULT now() NOT NULL,
+    approved_by_user_ref bigint,
+    ended_at timestamp with time zone,
+    ended_by_user_ref bigint,
+    predecessor_id uuid,
+    CONSTRAINT federation_field_mapping_approvals_code_check CHECK ((field_code ~ '^[a-z][a-z0-9_]*$'::text)),
+    CONSTRAINT federation_field_mapping_approvals_digest_check CHECK ((source_digest = ('sha256:'::text || encode(sha256(convert_to(source_definition, 'UTF8'::name)), 'hex'::text)))),
+    CONSTRAINT federation_field_mapping_approvals_ended_by_check CHECK (((ended_by_user_ref IS NULL) OR (ended_at IS NOT NULL))),
+    CONSTRAINT federation_field_mapping_approvals_ended_check CHECK (((state = 'active'::text) = (ended_at IS NULL))),
+    CONSTRAINT federation_field_mapping_approvals_predecessor_check CHECK (((predecessor_id IS NULL) OR (predecessor_id <> id))),
+    CONSTRAINT federation_field_mapping_approvals_state_check CHECK ((state = ANY (ARRAY['active'::text, 'revoked'::text, 'replaced'::text])))
+);
+
+
+--
+-- Name: federation_field_send_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_field_send_state (
+    asset_id uuid NOT NULL,
+    pages bigint DEFAULT 1 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE federation_field_send_state; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_field_send_state IS 'One row per asset the fields work processor paged (#1776), bumped by every page so two REPEATABLE READ pages of one asset serialize. No values; no foreign key, on purpose.';
+
+
+--
+-- Name: federation_field_value_sharing; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_field_value_sharing (
+    field_id uuid NOT NULL,
+    shared_at timestamp with time zone DEFAULT now() NOT NULL,
+    shared_by_user_ref bigint
+);
+
+
+--
+-- Name: federation_field_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_field_work (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    asset_id uuid,
+    field_id uuid,
+    peer_id uuid,
+    asset_cursor uuid,
+    peer_cursor uuid,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT federation_field_work_kind_check CHECK ((kind = ANY (ARRAY['asset'::text, 'field'::text, 'all'::text]))),
+    CONSTRAINT federation_field_work_shape_check CHECK ((((kind = 'asset'::text) AND (asset_id IS NOT NULL) AND (field_id IS NULL) AND (asset_cursor IS NULL) AND ((peer_id IS NULL) OR (peer_cursor IS NULL))) OR ((kind = 'field'::text) AND (asset_id IS NULL) AND (field_id IS NOT NULL) AND (peer_id IS NULL) AND (peer_cursor IS NULL)) OR ((kind = 'all'::text) AND (asset_id IS NULL) AND (field_id IS NULL) AND (peer_id IS NOT NULL) AND (peer_cursor IS NULL))))
+);
+
+
+--
+-- Name: TABLE federation_field_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_field_work IS 'Durable local obligations to send asset fields Updates (#1776, spec v1 §19): ''asset'' rows (send asset_id''s current custom values to its peers from peer_cursor on, or to peer_id only), ''field'' rows (add an ''asset'' row for every local asset holding a value of field_id) and ''all'' rows (add an ''asset'' row for peer_id for every local asset). UUID references and cursors only, no values. Deleted when its last page commits. No foreign keys, on purpose.';
+
+
+--
 -- Name: federation_inbound_grants; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -4444,6 +4858,63 @@ CREATE TABLE public.federation_metadata_work (
 --
 
 COMMENT ON TABLE public.federation_metadata_work IS 'Durable local obligations to send asset metadata Updates (#1577, spec v1 §18.3): ''asset'' rows (send asset_id''s current metadata to its peers, from peer_cursor on) and ''all'' rows (add an ''asset'' row for every local asset, from asset_cursor on). UUID references and cursors only, no metadata values. A new row per change; deleted when its last page commits. No foreign keys, on purpose.';
+
+
+--
+-- Name: federation_origin_fixity_cutoff; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_origin_fixity_cutoff (
+    singleton boolean DEFAULT true NOT NULL,
+    cutoff timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT federation_origin_fixity_cutoff_singleton_check CHECK (singleton)
+);
+
+
+--
+-- Name: TABLE federation_origin_fixity_cutoff; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_origin_fixity_cutoff IS 'archival-1 origin (#1776, ADR 0110 §6): the one instant (written by migration 00147) a fixity check must be strictly after to travel to a peer: no earlier history is ever broadcast. Never changes.';
+
+
+--
+-- Name: federation_origin_fixity_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_origin_fixity_work (
+    preservation_event_id uuid NOT NULL,
+    peer_id uuid NOT NULL,
+    asset_id uuid NOT NULL,
+    owner_user_ref bigint NOT NULL,
+    share_id uuid NOT NULL,
+    share_activity_id uuid NOT NULL,
+    announcement_activity_id uuid NOT NULL,
+    announced_at timestamp with time zone NOT NULL,
+    state text DEFAULT 'pending'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    last_reason text,
+    activity_id uuid,
+    reason text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp with time zone,
+    CONSTRAINT federation_origin_fixity_work_attempts_check CHECK ((attempts >= 0)),
+    CONSTRAINT federation_origin_fixity_work_decision_check CHECK (
+CASE state
+    WHEN 'pending'::text THEN ((decided_at IS NULL) AND (activity_id IS NULL) AND (reason IS NULL))
+    WHEN 'recorded'::text THEN ((decided_at IS NOT NULL) AND (activity_id IS NOT NULL) AND (reason IS NULL))
+    ELSE ((decided_at IS NOT NULL) AND (activity_id IS NULL) AND (reason IS NOT NULL) AND (reason <> ''::text))
+END),
+    CONSTRAINT federation_origin_fixity_work_state_check CHECK ((state = ANY (ARRAY['pending'::text, 'recorded'::text, 'declined'::text])))
+);
+
+
+--
+-- Name: TABLE federation_origin_fixity_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_origin_fixity_work IS 'archival-1 origin (#1776, ADR 0110 §6, spec v1 §17.4): the obligation to send one aa:Provenance for one local fixity check of an asset original to one peer, written with the check for exactly the peers then eligible (delivered an announcement listing those bytes strictly before the check, after the cutoff); pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send.';
 
 
 --
@@ -5009,6 +5480,38 @@ COMMENT ON COLUMN public.federation_received_access_work.last_reason IS 'The las
 
 
 --
+-- Name: federation_received_asset_fields; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_received_asset_fields (
+    revision_id uuid NOT NULL,
+    profile_token text NOT NULL,
+    member text NOT NULL,
+    snapshot jsonb NOT NULL,
+    published_seconds bigint NOT NULL,
+    published_nanos integer NOT NULL,
+    published_text text NOT NULL,
+    origin_signer_key_id text NOT NULL,
+    origin_signature_algorithm text NOT NULL,
+    origin_signature_value text NOT NULL,
+    recipient_signer_key_id text NOT NULL,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_received_asset_fields_member_check CHECK (((octet_length(member) <= 65536) AND (snapshot = (member)::jsonb))),
+    CONSTRAINT federation_received_asset_fields_nanos_check CHECK (((published_nanos >= 0) AND (published_nanos <= 999999999))),
+    CONSTRAINT federation_received_asset_fields_profile_check CHECK ((profile_token = 'asset-fields-1'::text)),
+    CONSTRAINT federation_received_asset_fields_signers_check CHECK (((origin_signer_key_id <> ''::text) AND (origin_signature_algorithm <> ''::text) AND (origin_signature_value <> ''::text) AND (recipient_signer_key_id <> ''::text))),
+    CONSTRAINT federation_received_asset_fields_snapshot_check CHECK (((jsonb_typeof(snapshot) = 'object'::text) AND ((snapshot - 'fields'::text) = '{}'::jsonb) AND (jsonb_typeof((snapshot -> 'fields'::text)) = 'array'::text) AND (jsonb_array_length((snapshot -> 'fields'::text)) <= 64)))
+);
+
+
+--
+-- Name: TABLE federation_received_asset_fields; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_received_asset_fields IS 'The complete custom-value snapshot of an asset-fields-1 Update as this instance received it (#1776, spec v1 §19.6): one immutable row per accepted aa:fields member, linked to its revision, in its RFC 8785 form, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance''s recipient identity. The peer''s claims: no local definition, value or permission is created from it, which snapshot is current and whether a claim may be shown are derived when read, and nothing that decides access reads it.';
+
+
+--
 -- Name: federation_received_access_work federation_received_access_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -5017,6 +5520,14 @@ ALTER TABLE ONLY public.federation_received_access_work
 
 
 --
+
+
+--
+-- Name: federation_received_asset_fields federation_received_asset_fields_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_fields
+    ADD CONSTRAINT federation_received_asset_fields_pkey PRIMARY KEY (revision_id);
 
 
 --
@@ -5042,6 +5553,14 @@ CREATE INDEX federation_received_asset_files_access_unattempted_idx ON public.fe
 
 ALTER TABLE ONLY public.federation_received_access_work
     ADD CONSTRAINT federation_received_access_work_file_fkey FOREIGN KEY (received_asset_id, "position") REFERENCES public.federation_received_asset_files(received_asset_id, "position") ON DELETE CASCADE;
+
+
+--
+-- Name: federation_received_asset_fields federation_received_asset_fields_revision_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_received_asset_fields
+    ADD CONSTRAINT federation_received_asset_fields_revision_id_fkey FOREIGN KEY (revision_id) REFERENCES public.federation_received_asset_revisions(id) ON DELETE CASCADE;
 
 
 --
@@ -8186,6 +8705,54 @@ ALTER TABLE ONLY public.federation_dispatch_work
 
 
 --
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_predecessor_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_predecessor_key UNIQUE (predecessor_id);
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_scope_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_scope_key UNIQUE (id, peer_id, field_code);
+
+
+--
+-- Name: federation_field_send_state federation_field_send_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_send_state
+    ADD CONSTRAINT federation_field_send_state_pkey PRIMARY KEY (asset_id);
+
+
+--
+-- Name: federation_field_value_sharing federation_field_value_sharing_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_value_sharing
+    ADD CONSTRAINT federation_field_value_sharing_pkey PRIMARY KEY (field_id);
+
+
+--
+-- Name: federation_field_work federation_field_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_work
+    ADD CONSTRAINT federation_field_work_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: federation_inbox federation_inbox_activity_uri_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8207,6 +8774,30 @@ ALTER TABLE ONLY public.federation_inbox
 
 ALTER TABLE ONLY public.federation_metadata_work
     ADD CONSTRAINT federation_metadata_work_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: federation_origin_fixity_cutoff federation_origin_fixity_cutoff_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_origin_fixity_cutoff
+    ADD CONSTRAINT federation_origin_fixity_cutoff_pkey PRIMARY KEY (singleton);
+
+
+--
+-- Name: federation_origin_fixity_work federation_origin_fixity_work_activity_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_origin_fixity_work
+    ADD CONSTRAINT federation_origin_fixity_work_activity_key UNIQUE (activity_id);
+
+
+--
+-- Name: federation_origin_fixity_work federation_origin_fixity_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_origin_fixity_work
+    ADD CONSTRAINT federation_origin_fixity_work_pkey PRIMARY KEY (preservation_event_id, peer_id);
 
 
 --
@@ -9433,6 +10024,55 @@ CREATE INDEX federation_dispatch_work_order_idx ON public.federation_dispatch_wo
 
 
 --
+-- Name: federation_field_mapping_approvals_active_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_field_mapping_approvals_active_key ON public.federation_field_mapping_approvals USING btree (peer_id, field_code) WHERE (state = 'active'::text);
+
+
+--
+-- Name: federation_field_mapping_approvals_field_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_field_mapping_approvals_field_idx ON public.federation_field_mapping_approvals USING btree (local_field_id);
+
+
+--
+-- Name: federation_field_mapping_approvals_first_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX federation_field_mapping_approvals_first_key ON public.federation_field_mapping_approvals USING btree (peer_id, field_code) WHERE (predecessor_id IS NULL);
+
+
+--
+-- Name: federation_field_mapping_approvals_history_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_field_mapping_approvals_history_idx ON public.federation_field_mapping_approvals USING btree (peer_id, field_code, approved_at DESC, id DESC);
+
+
+--
+-- Name: federation_field_mapping_approvals_receipt_item_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_field_mapping_approvals_receipt_item_idx ON public.federation_field_mapping_approvals USING btree (receipt_id, receipt_ordinal);
+
+
+--
+-- Name: federation_field_work_oldest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_field_work_oldest_idx ON public.federation_field_work USING btree (created_at, id);
+
+
+--
+-- Name: federation_field_work_target_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_field_work_target_idx ON public.federation_field_work USING btree (kind, asset_id, field_id, peer_id);
+
+
+--
 -- Name: federation_inbound_grants_authz_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9486,6 +10126,13 @@ CREATE INDEX federation_inbox_pending_idx ON public.federation_inbox USING btree
 --
 
 CREATE INDEX federation_metadata_work_oldest_idx ON public.federation_metadata_work USING btree (created_at, id);
+
+
+--
+-- Name: federation_origin_fixity_work_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_origin_fixity_work_due_idx ON public.federation_origin_fixity_work USING btree (next_attempt_at, preservation_event_id, peer_id) WHERE (state = 'pending'::text);
 
 
 --
@@ -10917,6 +11564,62 @@ CREATE TRIGGER federation_dispatch_work_schedule_trg AFTER INSERT ON public.acti
 
 
 --
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_history_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_field_mapping_approvals_history_trg BEFORE UPDATE ON public.federation_field_mapping_approvals FOR EACH ROW EXECUTE FUNCTION public.federation_field_mapping_approvals_history();
+
+
+--
+-- Name: assets federation_fields_asset_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_asset_changed AFTER UPDATE ON public.assets FOR EACH ROW WHEN ((((old.origin_server_id IS NULL) OR (new.origin_server_id IS NULL)) AND ((old.origin_server_id IS DISTINCT FROM new.origin_server_id) OR (old.deleted_at IS DISTINCT FROM new.deleted_at) OR (old.sensitivity IS DISTINCT FROM new.sensitivity) OR (old.owner_user_ref IS DISTINCT FROM new.owner_user_ref) OR (old.asset_type IS DISTINCT FROM new.asset_type)))) EXECUTE FUNCTION public.federation_fields_asset_changed();
+
+
+--
+-- Name: field_definition federation_fields_definition_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_definition_changed AFTER UPDATE ON public.field_definition FOR EACH ROW EXECUTE FUNCTION public.federation_fields_definition_changed();
+
+
+--
+-- Name: federation_peers federation_fields_peer_carryable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_peer_carryable AFTER INSERT OR UPDATE ON public.federation_peers FOR EACH ROW EXECUTE FUNCTION public.federation_fields_peer_carryable();
+
+
+--
+-- Name: federation_shares federation_fields_share_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_share_changed AFTER INSERT OR DELETE OR UPDATE ON public.federation_shares FOR EACH ROW EXECUTE FUNCTION public.federation_fields_share_changed();
+
+
+--
+-- Name: federation_field_value_sharing federation_fields_sharing_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_sharing_changed AFTER INSERT OR DELETE OR UPDATE ON public.federation_field_value_sharing FOR EACH ROW EXECUTE FUNCTION public.federation_fields_sharing_changed();
+
+
+--
+-- Name: asset_field_value federation_fields_value_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_value_changed AFTER INSERT OR DELETE OR UPDATE ON public.asset_field_value FOR EACH ROW EXECUTE FUNCTION public.federation_fields_value_changed();
+
+
+--
+-- Name: asset_versions federation_fields_version_sealed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_fields_version_sealed AFTER UPDATE OF sealed_at ON public.asset_versions FOR EACH ROW WHEN (((old.sealed_at IS NULL) AND (new.sealed_at IS NOT NULL))) EXECUTE FUNCTION public.federation_fields_version_sealed();
+
+
+--
 -- Name: federation_asset_annotation_changes federation_asset_annotation_changes_append_only_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -10973,6 +11676,27 @@ CREATE TRIGGER federation_metadata_value_changed AFTER INSERT OR DELETE OR UPDAT
 
 
 --
+-- Name: federation_origin_fixity_cutoff federation_origin_fixity_cutoff_fixed_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_fixity_cutoff_fixed_trg BEFORE DELETE OR UPDATE ON public.federation_origin_fixity_cutoff FOR EACH ROW EXECUTE FUNCTION public.federation_origin_fixity_cutoff_fixed();
+
+
+--
+-- Name: asset_preservation_events federation_origin_fixity_enqueue_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_fixity_enqueue_trg AFTER INSERT ON public.asset_preservation_events FOR EACH ROW WHEN (((new.source = 'local'::text) AND (new.event_type = 'fixity-check'::text) AND (new.variant_key = 'original'::text))) EXECUTE FUNCTION public.federation_origin_fixity_enqueue();
+
+
+--
+-- Name: federation_origin_fixity_work federation_origin_fixity_work_decided_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_origin_fixity_work_decided_trg BEFORE UPDATE ON public.federation_origin_fixity_work FOR EACH ROW EXECUTE FUNCTION public.federation_origin_fixity_work_decided();
+
+
+--
 -- Name: federation_origin_provenance_work federation_origin_provenance_work_decided_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -10991,6 +11715,13 @@ CREATE TRIGGER federation_origin_transfer_events_immutable_trg BEFORE UPDATE ON 
 --
 
 CREATE TRIGGER federation_outbox_dispatch_notify_trg AFTER INSERT ON public.federation_outbox FOR EACH ROW EXECUTE FUNCTION public.federation_outbox_dispatch_notify();
+
+
+--
+-- Name: federation_received_asset_fields federation_received_asset_fields_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_received_asset_fields_immutable_trg BEFORE UPDATE ON public.federation_received_asset_fields FOR EACH ROW EXECUTE FUNCTION public.federation_received_asset_fields_immutable();
 
 
 --
@@ -11629,6 +12360,70 @@ ALTER TABLE ONLY public.federation_dispatch_work
 
 
 --
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_approved_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_approved_by_fkey FOREIGN KEY (approved_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_ended_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_ended_by_fkey FOREIGN KEY (ended_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_field_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_field_fkey FOREIGN KEY (local_field_id) REFERENCES public.field_definition(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_peer_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_peer_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_predecessor_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_predecessor_fkey FOREIGN KEY (predecessor_id, peer_id, field_code) REFERENCES public.federation_field_mapping_approvals(id, peer_id, field_code) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_field_mapping_approvals federation_field_mapping_approvals_receipt_item_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_mapping_approvals
+    ADD CONSTRAINT federation_field_mapping_approvals_receipt_item_fkey FOREIGN KEY (receipt_id, receipt_ordinal) REFERENCES public.field_schema_import_receipt_item(receipt_id, ordinal) ON DELETE RESTRICT;
+
+
+--
+-- Name: federation_field_value_sharing federation_field_value_sharing_field_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_value_sharing
+    ADD CONSTRAINT federation_field_value_sharing_field_fkey FOREIGN KEY (field_id) REFERENCES public.field_definition(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_field_value_sharing federation_field_value_sharing_shared_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_field_value_sharing
+    ADD CONSTRAINT federation_field_value_sharing_shared_by_fkey FOREIGN KEY (shared_by_user_ref) REFERENCES public."user"(ref) ON DELETE SET NULL;
+
+
+--
 -- Name: federation_inbox federation_inbox_correlation_activity_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -11642,6 +12437,22 @@ ALTER TABLE ONLY public.federation_inbox
 
 ALTER TABLE ONLY public.federation_inbox
     ADD CONSTRAINT federation_inbox_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_origin_fixity_work federation_origin_fixity_work_event_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_origin_fixity_work
+    ADD CONSTRAINT federation_origin_fixity_work_event_fkey FOREIGN KEY (preservation_event_id) REFERENCES public.asset_preservation_events(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_origin_fixity_work federation_origin_fixity_work_peer_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_origin_fixity_work
+    ADD CONSTRAINT federation_origin_fixity_work_peer_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
 
 
 --

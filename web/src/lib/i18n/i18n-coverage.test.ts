@@ -168,6 +168,17 @@ const TRACKED_FILES = [
   // description is theirs and not verified here.
   'src/lib/received/ReceivedAssetView.svelte',
   'src/lib/received/ReceivedMetadata.svelte',
+  // #1776 the received custom values and preservation history (the only
+  // place the app says which preservation events are the origin's claims
+  // and which were checked here), and the operator mapping, claims review
+  // and sharing surfaces.
+  'src/lib/received/ReceivedFields.svelte',
+  'src/lib/received/ReceivedPreservation.svelte',
+  'src/lib/admin/FieldMappingApprove.svelte',
+  'src/lib/admin/FieldSharingPanel.svelte',
+  'src/lib/admin/MappingPeerChooser.svelte',
+  'src/routes/admin/fields/federation-mappings/+page.svelte',
+  'src/routes/admin/federation/received/[id]/field-claims/+page.svelte',
   // Deferred to the SHOULD/NICE follow-up (still carry non-MUST
   // hardcoded strings — do NOT add until their arc lands):
   //   src/lib/components/AssetPlaylist.svelte  (viewer hotkey rail)

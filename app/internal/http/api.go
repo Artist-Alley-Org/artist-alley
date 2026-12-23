@@ -213,7 +213,9 @@ type apiServer struct {
 	outboxDispatcher  *outbox.Dispatcher
 	outboxDelivery    *outbox.Worker
 	metadataWork      *assetsend.MetadataWorkRunner   // #1577: processes queued metadata work under Server.Run
+	fieldsWork        *assetsend.FieldsWorkRunner     // #1776: processes queued custom-value work under Server.Run
 	provenanceWork    *assetsend.ProvenanceWorkRunner // #1577: decides origin transfer provenance obligations under Server.Run
+	fixityWork        *assetsend.FixityWorkRunner     // #1776: decides origin fixity-check provenance obligations under Server.Run
 	outboxAdmin       *outbox.AdminHandler
 	userKeysSweeper   *userkeys.Sweeper
 	keyHistorySweeper *remote.KeyHistorySweeper // #1581 stale-lifetime sweep (ADR 0105 proposed); inert unless the history switch is JSON true
@@ -1660,6 +1662,18 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		Origin: baseURLFn,
 		Logger: logger,
 	}
+	// #1776: a fields Update's aa:asset and aa:fields, built from the
+	// recorded capture after the last-boundary re-check, and the local
+	// processor of the work migration 00145's triggers queue. Both act only
+	// toward a peer whose stored intersection holds asset-fields-1 and its
+	// three prerequisites (peer.CapAssetFields1 is advertised; a pairing
+	// holds all four only after its real handshake stored them).
+	s.outboxDelivery.SetAssetFieldsUpdateMembers(assetsend.Source{Pool: pool}.FieldsUpdateMembers)
+	s.fieldsWork = &assetsend.FieldsWorkRunner{
+		Work:   assetsend.FieldsWork{Pool: pool, Writer: s.activities},
+		Origin: baseURLFn,
+		Logger: logger,
+	}
 	// #1577: an aa:Provenance's aa:event, built at send from the origin's
 	// transfer event after every live check, for its one peer; and the
 	// local processor of the obligations the CAS route writes with each
@@ -1674,6 +1688,16 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.outboxDelivery.SetCanvasAnnotationCheck(receivedassets.AnnotationSendCheck{Pool: pool}.Check)
 	s.provenanceWork = &assetsend.ProvenanceWorkRunner{
 		Work:   assetsend.ProvenanceWork{Pool: pool, Writer: s.activities},
+		Origin: baseURLFn,
+		Logger: logger,
+	}
+	// #1776: this instance's own fixity checks of an announced original,
+	// for exactly the peers the migration 00147 trigger found eligible when
+	// the check was recorded; the same aa:Provenance member source and
+	// delivery checks (assetsend fixity_provenance.go). Only toward a peer
+	// with archival-1 and original-transfer-1; no new token.
+	s.fixityWork = &assetsend.FixityWorkRunner{
+		Work:   assetsend.FixityWork{Pool: pool, Writer: s.activities},
 		Origin: baseURLFn,
 		Logger: logger,
 	}
@@ -1740,6 +1764,11 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 	s.inboxDispatcher.SetAssetWithdrawer(s.assetIngest)
 	// #1575: an origin's Update of its asset's mature and aiProvenance.
 	s.inboxDispatcher.SetAssetFlagUpdater(s.assetIngest)
+	// #1776: that receiver keeps an Update's aa:fields (assetingest
+	// fields.go), so both member checks (receipt and dispatch) apply
+	// asset-fields-1, still only under all four stored tokens of the peer.
+	s.inboxDispatcher.SetAssetFieldsApplied(true)
+	s.inboxHandler.SetAssetFieldsApplied(true)
 	// #1577: an origin's aa:Provenance, kept as that peer's claim about the
 	// exact received record (assetingest.Service.ApplyProvenance).
 	s.inboxDispatcher.SetAssetProvenanceReceiver(s.assetIngest)
@@ -3708,6 +3737,18 @@ func (s *apiServer) ListAdminReceivedAssets(ctx context.Context, req openapi.Lis
 	return s.receivedAssets.ListAdminReceivedAssets(ctx, req)
 }
 
+// #1776: a received record's preservation history, the origin's reports
+// and this instance's own checks kept apart (receivedassets preservation.go).
+func (s *apiServer) GetReceivedAssetPreservation(ctx context.Context, req openapi.GetReceivedAssetPreservationRequestObject) (openapi.GetReceivedAssetPreservationResponseObject, error) {
+	return s.receivedAssets.GetReceivedAssetPreservation(ctx, req)
+}
+
+// #1776: the operators' review of a received asset's custom-value claims
+// (fields.admin or system.admin, receivedassets fields.go).
+func (s *apiServer) GetReceivedAssetFieldClaims(ctx context.Context, req openapi.GetReceivedAssetFieldClaimsRequestObject) (openapi.GetReceivedAssetFieldClaimsResponseObject, error) {
+	return s.receivedAssets.GetReceivedAssetFieldClaims(ctx, req)
+}
+
 // #1608 received posts (federation/receivedposts, proposed conversation-1).
 func (s *apiServer) ListReceivedPosts(ctx context.Context, req openapi.ListReceivedPostsRequestObject) (openapi.ListReceivedPostsResponseObject, error) {
 	return s.receivedPosts.ListReceivedPosts(ctx, req)
@@ -4032,6 +4073,41 @@ func (s *apiServer) ListFieldSchemaImportReceipts(ctx context.Context, _ openapi
 
 func (s *apiServer) GetFieldSchemaImportReceipt(ctx context.Context, _ openapi.GetFieldSchemaImportReceiptRequestObject) (openapi.GetFieldSchemaImportReceiptResponseObject, error) {
 	return nil, errors.New("getFieldSchemaImportReceipt is served by the raw route")
+}
+
+// The four field mapping operations (#1776) are never reached: server.go
+// registers the raw metadata.Handler routes over them, which authorize
+// before reading the query, path or body. Kept only to satisfy the
+// generated interface; they refuse rather than decoding.
+func (s *apiServer) ListFieldMappingApprovals(ctx context.Context, _ openapi.ListFieldMappingApprovalsRequestObject) (openapi.ListFieldMappingApprovalsResponseObject, error) {
+	return nil, errors.New("listFieldMappingApprovals is served by the raw route")
+}
+
+func (s *apiServer) ApproveFieldMapping(ctx context.Context, _ openapi.ApproveFieldMappingRequestObject) (openapi.ApproveFieldMappingResponseObject, error) {
+	return nil, errors.New("approveFieldMapping is served by the raw route")
+}
+
+func (s *apiServer) GetFieldMappingApproval(ctx context.Context, _ openapi.GetFieldMappingApprovalRequestObject) (openapi.GetFieldMappingApprovalResponseObject, error) {
+	return nil, errors.New("getFieldMappingApproval is served by the raw route")
+}
+
+func (s *apiServer) RevokeFieldMapping(ctx context.Context, _ openapi.RevokeFieldMappingRequestObject) (openapi.RevokeFieldMappingResponseObject, error) {
+	return nil, errors.New("revokeFieldMapping is served by the raw route")
+}
+
+// The three field value sharing operations (#1776) are never reached
+// either: server.go registers the raw metadata.Handler routes over them,
+// which authorize before reading the query, path or body.
+func (s *apiServer) ListFieldValueSharing(ctx context.Context, _ openapi.ListFieldValueSharingRequestObject) (openapi.ListFieldValueSharingResponseObject, error) {
+	return nil, errors.New("listFieldValueSharing is served by the raw route")
+}
+
+func (s *apiServer) GetFieldValueSharing(ctx context.Context, _ openapi.GetFieldValueSharingRequestObject) (openapi.GetFieldValueSharingResponseObject, error) {
+	return nil, errors.New("getFieldValueSharing is served by the raw route")
+}
+
+func (s *apiServer) SetFieldValueSharing(ctx context.Context, _ openapi.SetFieldValueSharingRequestObject) (openapi.SetFieldValueSharingResponseObject, error) {
+	return nil, errors.New("setFieldValueSharing is served by the raw route")
 }
 
 // ApplyFieldSchemaImport is never reached either: server.go registers

@@ -151,6 +151,10 @@ const (
 	// placement, does not match asset-metadata-1 (spec v1 §18). A domain
 	// reason only: no running inbox status maps to it yet.
 	ReasonMetadataInvalid = "metadata_invalid"
+	// ReasonFieldsInvalid (#1776): an Update's aa:fields member, or its
+	// placement, does not match asset-fields-1 (spec v1 §19). The inbox
+	// maps it to its own fields_invalid status.
+	ReasonFieldsInvalid = "fields_invalid"
 	// ReasonActivityConflict: an activity id already recorded arrived
 	// with another actor, object, version, file set or claim. Nothing is
 	// written; the record of the first delivery stands.

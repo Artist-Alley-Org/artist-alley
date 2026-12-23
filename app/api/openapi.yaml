@@ -1636,7 +1636,10 @@ paths:
         `current_metadata` is the asset's current `asset-metadata-1`
         snapshot (#1577), read only after the record itself is allowed
         and rechecked against the same rule before it is shown; a view
-        grant suffices. Every
+        grant suffices. `current_fields` (#1776, asset-fields-1) is the
+        part of the asset's current custom-value snapshot this caller may
+        read, decided on this
+        request (see `ReceivedAssetCurrentFields`). Every
         refusal is the same 404, whether the record does not exist, is
         pending or rejected, is an earlier version a later one replaced
         (#1575), is a `team` record, or is not granted to the caller.
@@ -2681,6 +2684,99 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
+
+  /federation/received-assets/{id}/preservation:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getReceivedAssetPreservation
+      summary: The preservation history of a received asset record (#1776)
+      description: |
+        Two separate sources for one record, never merged:
+        `reported_by_origin` lists the preservation events the record's
+        sending peer reported about it (aa:Provenance, spec v1 §17.4:
+        its transfers and its own fixity checks), kept as that peer's
+        claims; `checked_here` is this instance's own verification of the
+        record's files: each file's current state and when it was
+        verified, and this instance's arrival checks of them. A report
+        never changes, overrides or improves anything checked here: not a
+        file's state, its availability or any permission.
+
+        Under the detail's rule, decided on this request in one snapshot:
+        signed in, the record complete and `public`, its peer enabled and
+        connected, a live grant of the asset that is peer-wide or names
+        the caller, and no tombstone kept. Every refusal is the same 404;
+        a withdrawn record answers the detail's 410 notice to a caller who
+        could view it. Only the record's own claims are listed, and a
+        claim's bytes and file position only when they are this record's.
+        The reports and the checks are each a window of the newest 1000,
+        newest first, each with its own `..._truncated` flag saying that
+        older entries exist; nothing is ever removed from either history.
+        Nothing else of an event (its id, agents, detail text, software
+        or the origin's local data) and nothing of this instance's ledger
+        beyond the listed fields is served. Every answer is
+        `Cache-Control: no-store`.
+      tags: [federation, account]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The record's two preservation sources.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetPreservation" }
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: The origin withdrew this asset; the detail's notice, to a caller who could view it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetWithdrawal" }
+
+  /federation/received-assets/{id}/field-claims:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getReceivedAssetFieldClaims
+      summary: Review the custom-value claims of a received asset (#1776, operators)
+      description: |
+        Every claim of the asset's current `asset-fields-1` snapshot, each
+        with its verdict decided on this request, so an operator can see
+        what is unmapped and why
+        before approving a mapping (ADR 0110 §3). Needs `fields.admin` or
+        `system.admin`, and the record must be viewable by the caller under
+        the detail's rule, with the snapshot's bound version held here as
+        `public` and verified. Reading it changes nothing: no approval,
+        value or permission is created. Every refusal, a missing capability
+        included, is the same 404. Every answer is `Cache-Control:
+        no-store`.
+      tags: [federation, metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The claims and their verdicts.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceivedAssetFieldClaims" }
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /federation/received-assets/{id}/originals/{position}:
     parameters:
@@ -8219,6 +8315,425 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /fields/federation-mappings:
+    get:
+      operationId: listFieldMappingApprovals
+      summary: List one peer's field mapping approvals (admin)
+      description: |
+        The decisions that a peer's custom values for a field code map
+        onto a local field definition (ADR 0110, #1776), ordered by code
+        and then newest first. Read-only. `state` is `active` (default),
+        the one approval in force per code, or `all`, which adds every
+        revoked and replaced approval as history. The decisions of one
+        code form a chain through `predecessor_id`; the code's current
+        decision is the one whose `successor_id` is `null`, and it is what
+        an approve request's `expected` must name.
+
+        Requires `fields.admin` or `system.admin`, checked before the
+        query is read. `peer_id` is required and must name a stored
+        peer (404 otherwise). Pages are keyset pages; `limit` is 1 to
+        100, default 25, and `cursor` is the previous page's
+        `next_cursor`, passed back unchanged. A malformed parameter, or
+        any other parameter, is 400.
+
+        The received-asset detail, its IIIF manifest and the claims review
+        read the active approvals on every request to decide whether a
+        peer's value may be shown (#1776); an approval grants no access.
+        A peer sends values only while its stored intersection holds
+        `asset-fields-1` and its three prerequisites.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: peer_id
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+        - name: state
+          in: query
+          required: false
+          schema: { type: string, enum: [active, all], default: active }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string, maxLength: 512 }
+      responses:
+        "200":
+          description: A page of approvals
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingApprovalPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: approveFieldMapping
+      summary: Approve a peer's field mapping (admin)
+      description: |
+        Records that a peer's values for one field code map onto the
+        local definition with that code (ADR 0110 §1 to §3). The request
+        names the peer, the schema import receipt and the code reviewed
+        in it, and the full source definition as `aa-field-schema/1`
+        carries it. In one transaction the server checks that:
+        - the peer is stored (404 `peer_not_found`);
+        - the receipt has exactly one item for the code (404
+          `receipt_item_not_found`), whose outcome is `created` or
+          `matched` (422 `receipt_not_adopted`) and whose recorded digest
+          is the digest of the supplied definition (422
+          `digest_mismatch`);
+        - the local definition is still the one the receipt names and
+          gives a value of that field the same meaning
+          (`metadata.ClassifyFieldValueSource`; 422 `incompatible`, with
+          its `classification`).
+
+        A receipt's source label or URI is not proof of the peer: the
+        peer is the operator's explicit choice. A receipt by itself
+        approves nothing.
+
+        `expected` is the decision the operator saw as current for the
+        peer and code, and the request acts only on exactly that state:
+        - `{"state":"none","approval_id":null}`: no decision was ever
+          recorded; this records the first one;
+        - `{"state":"active","approval_id":...}`: that approval is in
+          force; this replaces it;
+        - `{"state":"revoked","approval_id":...}`: that approval was
+          revoked and is still the latest decision; this approves again
+          after it.
+
+        Any other current state is 409 `approval_changed`, and nothing
+        changes: a delayed first request after a revocation, a delayed
+        replacement of an approval revoked since, or a delayed
+        reapproval after a newer decision. The same request again, while
+        the approval it recorded is still current and still follows the
+        decision `expected` names, returns that approval with `replayed`
+        set (200) and writes nothing. A refusal never changes the
+        approval already in force.
+
+        Requires `fields.admin` or `system.admin`, checked before the
+        body is read. The body is read under a 2,162,688-byte cap (413)
+        and decoded strictly: an unknown, repeated or case-variant
+        member is 400 `request_invalid`, and a source definition that
+        breaks `aa-field-schema/1` is 422 `source_invalid`.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FieldMappingApprovalRequest" }
+      responses:
+        "200":
+          description: The same request again; its approval is still active and nothing was written
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingApprovalResult" }
+        "201":
+          description: The approval was recorded after the decision `expected` named, if any
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingApprovalResult" }
+        "400":
+          description: The request is not valid JSON or breaks the envelope contract
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such peer, or no single item for the code in the receipt
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "409":
+          description: The current decision is not the one `expected` names
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "413":
+          description: The request body is larger than 2,162,688 bytes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: The source definition, the receipt item or the local definition does not support the mapping
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /fields/federation-mappings/{approval_id}:
+    get:
+      operationId: getFieldMappingApproval
+      summary: Read one field mapping approval (admin)
+      description: |
+        One approval as it was decided, in any state: active, revoked or
+        replaced (with the approval that replaced it). Read-only.
+        Requires `fields.admin` or `system.admin`, checked before the id
+        is read. An id that is not a lower-case UUID is 400, an unknown
+        one 404.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: approval_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The approval
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingApproval" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /fields/federation-mappings/{approval_id}/revoke:
+    post:
+      operationId: revokeFieldMapping
+      summary: Revoke a field mapping approval (admin)
+      description: |
+        Ends the named approval, and only it. Revoking an approval that
+        is already revoked, and is still the latest decision for its
+        code, returns it with `replayed` set (200) and writes nothing. An
+        approval that was replaced, or revoked and then followed by a new
+        approval, is not touched: a newer decision is current (409
+        `approval_changed`). An unknown id is 404 `approval_not_found`.
+
+        Requires `fields.admin` or `system.admin`, checked before the
+        body is read. The body is empty or `{}`; anything else is 400,
+        and a body over 1,024 bytes 413.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: approval_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The approval, revoked
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingApprovalResult" }
+        "400":
+          description: A malformed id or body
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such approval
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "409":
+          description: The approval was replaced by a newer one
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldMappingRefusal" }
+        "413":
+          description: The request body is larger than 1,024 bytes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /fields/federation-sharing:
+    get:
+      operationId: listFieldValueSharing
+      summary: List the fields whose values may be offered to peers (admin)
+      description: |
+        The local field definitions an operator opted in to share their
+        values with peers (ADR 0110 §5, #1776), by code in byte order.
+        Read-only. A definition with no opt-in is not shared: that is the
+        default for every definition, existing or created later.
+
+        An opt-in is only the operator's choice and never enough by
+        itself. A value is offered to a peer only while its field is also
+        active, not mirrored, without a read capability, of a carried type
+        and applicable to the asset, and while the asset, the peer and its
+        grant qualify. A value is sent only to a peer whose stored
+        intersection holds `asset-fields-1` and its three prerequisites
+        (`asset-metadata-1`, `archival-1`, `original-transfer-1`); a
+        pairing made before both sides advertised it gains it only by
+        negotiating again.
+
+        Requires `fields.admin` or `system.admin`, checked before the
+        query is read. Pages are keyset pages; `limit` is 1 to 100,
+        default 25, and `cursor` is the previous page's `next_cursor`,
+        passed back unchanged. A malformed parameter, or any other
+        parameter, is 400.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string, maxLength: 512 }
+      responses:
+        "200":
+          description: A page of opted-in fields
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldValueSharingPage" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /fields/federation-sharing/{field_id}:
+    get:
+      operationId: getFieldValueSharing
+      summary: Read one field's sharing opt-in (admin)
+      description: |
+        Whether the definition is opted in to share its values with peers,
+        and whether it could be. `supported` is false, with
+        `unsupported_reason`, for a definition whose values can never
+        travel: a type the profile does not carry (`reference`,
+        `rich_text`), a collection field, a field that mirrors an asset
+        column, a code over 128 bytes, or stored data that does not decode.
+        Read-only.
+
+        Requires `fields.admin` or `system.admin`, checked before the id
+        is read. An id that is not a lower-case UUID is 400, an unknown
+        one 404.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: field_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The field's opt-in
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldValueSharing" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: setFieldValueSharing
+      summary: Opt a field in or out of sharing its values with peers (admin)
+      description: |
+        `{"shared":true}` opts the definition in and `{"shared":false}`
+        opts it out. Setting the state it already has changes nothing and
+        returns `changed: false`; an existing opt-in keeps its time and
+        author. Opting in a definition that is not `supported` is 422
+        `unsupported`, with its `unsupported_reason`, and changes nothing.
+        Opting out is always accepted, whatever the definition is now.
+
+        The setting is this server's own: it is not part of the
+        definition's `aa-field-schema/1` projection, so no export, import
+        or schema digest carries or depends on it. Each change writes one
+        audit event after commit (`metadata.field_sharing.enabled` or
+        `metadata.field_sharing.disabled`).
+
+        Requires `fields.admin` or `system.admin`, checked before the id
+        or the body is read. The body is exactly one object with the one
+        member `shared`, a boolean, decoded strictly; anything else is 400
+        `request_invalid`, and a body over 1,024 bytes is 413. An unknown
+        id is 404 `field_not_found`.
+      tags: [metadata]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: field_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FieldValueSharingUpdate" }
+      responses:
+        "200":
+          description: The field's opt-in after the request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldValueSharingResult" }
+        "400":
+          description: A malformed id or body
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldValueSharingRefusal" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: No such field definition
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldValueSharingRefusal" }
+        "413":
+          description: The request body is larger than 1,024 bytes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: The definition's values can never travel
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FieldValueSharingRefusal" }
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -20093,6 +20608,181 @@ components:
       properties:
         path: { type: string }
         problem: { type: string }
+    FieldMappingApprovalRequest:
+      type: object
+      description: No other member is accepted.
+      required: [peer_id, receipt_id, code, source, expected]
+      properties:
+        peer_id:
+          type: string
+          format: uuid
+          description: The stored peer whose values the approval is for (lower case).
+        receipt_id:
+          type: string
+          format: uuid
+          description: The schema import receipt that reviewed the source definition (lower case).
+        code:
+          type: string
+          description: The field code; the receipt's item for it, and the supplied definition's code.
+        source:
+          $ref: "#/components/schemas/FieldSchemaExportField"
+        expected: { $ref: "#/components/schemas/FieldMappingExpectation" }
+    FieldMappingExpectation:
+      type: object
+      description: |
+        The decision the operator saw as current for the peer and code.
+        No other member is accepted.
+      required: [state, approval_id]
+      properties:
+        state:
+          type: string
+          enum: [none, active, revoked]
+          description: "`none` when no decision was ever recorded; otherwise the state of the current decision."
+        approval_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: "`null` exactly when `state` is `none`; otherwise the current decision's id (lower case)."
+    FieldMappingApproval:
+      type: object
+      description: |
+        One decision. `source` is the reviewed definition, and
+        `source_digest` the SHA-256 of its exact bytes (spec §19.2).
+        `approved_by` and `ended_by` are `null` when the operator's
+        account was removed.
+      required: [approval_id, peer_id, code, state, local_field_id, source_digest, source, receipt_id,
+        receipt_ordinal, approved_at, approved_by, ended_at, ended_by, predecessor_id, successor_id]
+      properties:
+        approval_id: { type: string, format: uuid }
+        peer_id: { type: string, format: uuid }
+        code: { type: string }
+        state:
+          type: string
+          enum: [active, revoked, replaced]
+        local_field_id: { type: string, format: uuid }
+        source_digest: { type: string }
+        source: { $ref: "#/components/schemas/FieldSchemaExportField" }
+        receipt_id: { type: string, format: uuid }
+        receipt_ordinal: { type: integer }
+        approved_at: { type: string, format: date-time }
+        approved_by: { type: integer, format: int64, nullable: true }
+        ended_at: { type: string, format: date-time, nullable: true }
+        ended_by: { type: integer, format: int64, nullable: true }
+        predecessor_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The decision this one followed for the same peer and code (the approval it replaced, or the revoked approval it was approved after); `null` for the first.
+        successor_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The decision that followed this one; `null` while this is the current decision.
+    FieldMappingApprovalResult:
+      type: object
+      required: [approval, replayed]
+      properties:
+        approval: { $ref: "#/components/schemas/FieldMappingApproval" }
+        replayed:
+          type: boolean
+          description: True when the request repeated a decision already recorded and nothing was written.
+    FieldMappingApprovalPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FieldMappingApproval" }
+        next_cursor: { type: string, nullable: true }
+    FieldMappingRefusal:
+      type: object
+      description: Why a mapping request was refused. Nothing was recorded or changed.
+      required: [error, reason, problems, classification]
+      properties:
+        error: { type: string }
+        reason:
+          type: string
+          description: |
+            `request_invalid` (400); `peer_not_found`,
+            `receipt_item_not_found`, `approval_not_found` (404);
+            `approval_changed` (409); `source_invalid`,
+            `receipt_not_adopted`, `digest_mismatch`, `incompatible`
+            (422).
+        problems:
+          type: array
+          description: Every problem found, with its JSON path. At most 100.
+          items: { $ref: "#/components/schemas/FieldSchemaImportProblem" }
+        classification:
+          type: string
+          nullable: true
+          description: With `incompatible`, the classifier's reason (ADR 0110 §2).
+    FieldValueSharing:
+      type: object
+      description: |
+        One local field definition's opt-in to share its values with peers
+        (ADR 0110 §5). Local only: never exported, imported or digested.
+      required: [field_id, code, shared, shared_at, shared_by, supported, unsupported_reason]
+      properties:
+        field_id: { type: string, format: uuid }
+        code: { type: string }
+        shared:
+          type: boolean
+          description: An operator opted the field in. Necessary, never sufficient.
+        shared_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the field was opted in; null when it is not shared.
+        shared_by:
+          type: integer
+          format: int64
+          nullable: true
+          description: Who opted it in; null when it is not shared or the account was removed.
+        supported:
+          type: boolean
+          description: Whether the definition could be opted in now.
+        unsupported_reason:
+          type: string
+          nullable: true
+          description: |
+            When `supported` is false: `type_not_carried`,
+            `not_asset_field`, `mirrored`, `code_too_long` or
+            `definition_unreadable`.
+    FieldValueSharingPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FieldValueSharing" }
+        next_cursor: { type: string, nullable: true }
+    FieldValueSharingUpdate:
+      type: object
+      additionalProperties: false
+      required: [shared]
+      properties:
+        shared: { type: boolean }
+    FieldValueSharingResult:
+      type: object
+      required: [sharing, changed]
+      properties:
+        sharing: { $ref: "#/components/schemas/FieldValueSharing" }
+        changed:
+          type: boolean
+          description: False when the field already had the requested state.
+    FieldValueSharingRefusal:
+      type: object
+      description: Why a sharing change was refused. Nothing changed.
+      required: [error, reason, unsupported_reason]
+      properties:
+        error: { type: string }
+        reason:
+          type: string
+          description: "`request_invalid` (400); `field_not_found` (404); `unsupported` (422)."
+        unsupported_reason:
+          type: string
+          nullable: true
+          description: With `unsupported`, why the definition's values can never travel.
     DisplayConditionConflict:
       type: object
       description: Why a field was not created. Nothing was created.
@@ -25424,6 +26114,8 @@ components:
           description: Whether the caller may receive the original now.
         current_metadata:
           $ref: "#/components/schemas/ReceivedAssetCurrentMetadata"
+        current_fields:
+          $ref: "#/components/schemas/ReceivedAssetCurrentFields"
         can_comment:
           type: boolean
           description: |
@@ -25504,6 +26196,205 @@ components:
         origin_signature_value: { type: string }
         recipient_signer_key_id: { type: string, description: "This instance's identity the grant named when the snapshot was kept; not the origin's." }
         received_at: { type: string, format: date-time }
+    ReceivedAssetCurrentFields:
+      type: object
+      additionalProperties: false
+      description: |
+        The custom values of the asset's current `asset-fields-1` snapshot
+        (#1776, spec v1 §19.6, ADR 0110 §5) that this caller may read now,
+        mapped onto this instance's own field definitions. The snapshot is
+        chosen as `current_metadata`'s is (the newest by signed published,
+        then activity URI, among those bound to a version held here and
+        verified; none while a tombstone is kept), and is shown only when
+        the record is viewable by the caller and its bound version is held
+        here as `public` and verified. A value is listed only when, on this
+        request: an operator's mapping approval for the origin peer and the
+        declared code is active, the declared type and schema digest are the
+        approved ones, the local definition with that code is the approved
+        one and still compatible (`ClassifyFieldValueSource`), every option
+        code the value names is a term of the approved source, and the local
+        definition's own read capability admits the caller. Every other
+        claim is omitted here, unnamed and uncounted (operators review them
+        through `getReceivedAssetFieldClaims`). The object is omitted when
+        no value is listed, so it never says whether unmapped claims exist.
+        Neither the values nor any approval change who may see the record
+        or anything else on this instance; nothing here is a local value.
+      required: [profile, revision_id, activity_uri, actor_uri, version_uri, file_set_sha256, published,
+        published_seconds, published_nanos, fields]
+      properties:
+        profile: { type: string, enum: [asset-fields-1] }
+        revision_id: { type: string, format: uuid, description: "The kept revision that carried the snapshot." }
+        activity_uri: { type: string, description: "The Update that carried the snapshot." }
+        actor_uri: { type: string, description: "That activity's actor on the origin." }
+        version_uri: { type: string, description: "The version the snapshot was bound to." }
+        file_set_sha256: { type: string, description: "That version's file set." }
+        published:
+          type: string
+          format: date-time
+          description: The activity's signed `published`, to the nanosecond.
+        published_seconds: { type: integer, format: int64 }
+        published_nanos: { type: integer, format: int32, minimum: 0, maximum: 999999999 }
+        fields:
+          type: array
+          minItems: 1
+          maxItems: 64
+          description: The listed values, by code.
+          items: { $ref: "#/components/schemas/ReceivedAssetFieldValue" }
+    ReceivedAssetFieldValue:
+      type: object
+      additionalProperties: false
+      description: |
+        One received custom value, presented through this instance's own
+        definition: `field_id`, `label` and `option_labels` are local;
+        `code`, `type` and `value` are the peer's claim as received
+        (spec v1 §19.3: text, a finite number, a boolean, a `YYYY-MM-DD`
+        date, a UTC date-time, one option code, or option codes in byte
+        order).
+      required: [field_id, code, type, label, value]
+      properties:
+        field_id: { type: string, format: uuid, description: "The local definition the value is shown under." }
+        code: { type: string }
+        type:
+          type: string
+          description: "The declared type: `text`, `longtext`, `number`, `boolean`, `date`, `datetime`, `select`, `multi_select` or `tree` (spec v1 §19.3). Not an enum here, so it renames no other generated constant."
+        label: { type: string, description: "The local definition's label." }
+        value:
+          description: The value as received, in the representation of its type.
+        option_labels:
+          type: array
+          items: { type: string }
+          description: For a vocabulary value, the local term labels of its codes, in the value's order.
+    ReceivedAssetPreservation:
+      type: object
+      additionalProperties: false
+      description: |
+        A received record's preservation history from two sources kept
+        apart (#1776, ADR 0110 §6): what its origin reported, and what this
+        instance checked itself.
+      required: [record_id, reported_by_origin, reported_by_origin_truncated, checked_here]
+      properties:
+        record_id: { type: string, format: uuid }
+        reported_by_origin:
+          type: array
+          maxItems: 1000
+          description: |
+            The sending peer's reported events about this record: the most
+            recent window, newest received first (then by the report's own
+            id), at most 1000. Claims, not checks made here.
+          items: { $ref: "#/components/schemas/ReceivedAssetReportedEvent" }
+        reported_by_origin_truncated:
+          type: boolean
+          description: True when older reports exist beyond this window; the list then holds only the newest 1000.
+        checked_here: { $ref: "#/components/schemas/ReceivedAssetCheckedHere" }
+    ReceivedAssetReportedEvent:
+      type: object
+      additionalProperties: false
+      description: |
+        One event the record's origin reported (a claim). `event_type` is a
+        spec v1 §17.4 token (for example `transfer` or `fixity-check`) and
+        `outcome` is `success`, `warning` or `failure`, as reported.
+        `sha256` and `file_position` are present only when the event names
+        bytes of this record's files.
+      required: [event_type, outcome, date_time, received_at]
+      properties:
+        event_type: { type: string }
+        outcome: { type: string }
+        date_time: { type: string, format: date-time, description: "When the origin says the event happened." }
+        sha256: { type: string }
+        file_position: { type: integer }
+        received_at: { type: string, format: date-time, description: "When this instance received the report." }
+    ReceivedAssetCheckedHere:
+      type: object
+      additionalProperties: false
+      description: This instance's own verification of the record's files.
+      required: [files, events, events_truncated]
+      properties:
+        files:
+          type: array
+          description: Every file of the record, by position (a record has at most 256).
+          items: { $ref: "#/components/schemas/ReceivedAssetCheckedFile" }
+        events:
+          type: array
+          maxItems: 1000
+          description: |
+            This instance's arrival checks of the record's files: the most
+            recent window, newest first (then by the check's own id), at
+            most 1000.
+          items: { $ref: "#/components/schemas/ReceivedAssetCheckedEvent" }
+        events_truncated:
+          type: boolean
+          description: True when older checks exist beyond this window; the list then holds only the newest 1000.
+    ReceivedAssetCheckedFile:
+      type: object
+      additionalProperties: false
+      description: One file of the record as this instance holds it now; `state` is this instance's own.
+      required: [position, role, sha256, state]
+      properties:
+        position: { type: integer }
+        role: { type: string }
+        sha256: { type: string }
+        state: { type: string, description: "This instance's state of the file (for example `verified`)." }
+        verified_at: { type: string, format: date-time }
+    ReceivedAssetCheckedEvent:
+      type: object
+      additionalProperties: false
+      description: |
+        One check this instance made when the file arrived: `event_type`
+        is `transfer`, `fixity-check` or `ingestion`, `outcome` `success`,
+        `warning` or `failure`, and `reason` this instance's closed reason
+        code for a failure.
+      required: [event_type, outcome, occurred_at]
+      properties:
+        event_type: { type: string }
+        outcome: { type: string }
+        reason: { type: string }
+        occurred_at: { type: string, format: date-time }
+        file_position: { type: integer }
+        sha256: { type: string }
+    ReceivedAssetFieldClaims:
+      type: object
+      additionalProperties: false
+      description: |
+        The operator's review of every claim in the asset's current
+        `asset-fields-1` snapshot (#1776, ADR 0110 §3), with its verdict on
+        this request. `claims` is empty for a clear or when no snapshot is
+        current.
+      required: [claims]
+      properties:
+        revision_id: { type: string, format: uuid }
+        activity_uri: { type: string }
+        published: { type: string, format: date-time }
+        claims:
+          type: array
+          maxItems: 64
+          items: { $ref: "#/components/schemas/ReceivedAssetFieldClaim" }
+    ReceivedAssetFieldClaim:
+      type: object
+      additionalProperties: false
+      description: |
+        One claim as received, with its verdict: `compatible`, a
+        `ClassifyFieldValueSource` reason, or `option_unmapped` (a code the
+        approved source does not hold). `field_id` is the local definition
+        a compatible claim maps onto.
+      required: [code, type, schema, value, verdict]
+      properties:
+        code: { type: string }
+        type: { type: string }
+        schema: { type: string, description: "The declared schema digest." }
+        value:
+          description: The value as received.
+        verdict:
+          type: string
+          description: |
+            One of a closed list: `compatible`, `option_unmapped`,
+            `source_invalid`, `type_not_interoperable`, `not_approved`,
+            `approval_invalid`, `approval_conflict`, `approval_stale`,
+            `source_contradiction`, `local_missing`, `local_retired`,
+            `local_mirrored`, `local_unreadable`, `type_mismatch`,
+            `subject_mismatch`, `option_mismatch`, `pattern_mismatch` (the
+            reasons of ADR 0110 §2). Not an enum in this contract, so its
+            values never rename another schema's generated constants.
+        field_id: { type: string, format: uuid }
     ReceivedAssetMetadataSnapshot:
       type: object
       additionalProperties: false
@@ -25556,6 +26447,19 @@ components:
           type: string
           enum: [Manifest]
         label: { $ref: "#/components/schemas/ReceivedAssetMetadataLanguageMap" }
+        metadata:
+          type: array
+          maxItems: 64
+          description: |
+            The detail's `current_fields` for this caller (#1776), as IIIF
+            label and value pairs: the local definition's label, and the
+            value as text (a vocabulary value as its local term labels).
+            Decided by the same rules on this request; omitted when none is
+            listed. Values stay plain text: one whose first character is
+            `<` and last is `>` gets one trailing space, as IIIF
+            Presentation 3.0 §4.5 recommends; the detail keeps the exact
+            string.
+          items: { $ref: "#/components/schemas/ReceivedAssetMetadataLabelValue" }
         items:
           type: array
           minItems: 1

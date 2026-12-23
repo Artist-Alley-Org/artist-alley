@@ -645,8 +645,14 @@ func (h *Handler) applyImport(ctx context.Context, actor int64, req applyRequest
 	for _, code := range codes {
 		f := incoming[code]
 		d := req.decisions[code]
-		fb, _ := json.Marshal(f)
-		it := item{code: code, decision: d, digest: sha256Hex(fb)}
+		// The receipt's incoming_field_digest: the one definition of a
+		// portable field's digest, shared with the custom-value mapping
+		// (federation_values.go, ADR 0110, spec §19.2).
+		fd, err := PortableFieldDigest(f)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		it := item{code: code, decision: d, digest: fd}
 		if r, ok := local[code]; ok {
 			it.fieldID = r.FieldDefinition.ID
 		}

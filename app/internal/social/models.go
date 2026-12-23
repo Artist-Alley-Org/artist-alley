@@ -704,6 +704,48 @@ type FederationDispatchWork struct {
 	ActivityCreatedAt pgtype.Timestamptz
 }
 
+type FederationFieldMappingApproval struct {
+	ID                pgtype.UUID
+	PeerID            pgtype.UUID
+	FieldCode         string
+	LocalFieldID      pgtype.UUID
+	SourceDefinition  string
+	SourceDigest      string
+	ReceiptID         pgtype.UUID
+	ReceiptOrdinal    int16
+	State             string
+	ApprovedAt        pgtype.Timestamptz
+	ApprovedByUserRef *int64
+	EndedAt           pgtype.Timestamptz
+	EndedByUserRef    *int64
+	PredecessorID     pgtype.UUID
+}
+
+// One row per asset the fields work processor paged (#1776), bumped by every page so two REPEATABLE READ pages of one asset serialize. No values; no foreign key, on purpose.
+type FederationFieldSendState struct {
+	AssetID   pgtype.UUID
+	Pages     int64
+	UpdatedAt pgtype.Timestamptz
+}
+
+type FederationFieldValueSharing struct {
+	FieldID         pgtype.UUID
+	SharedAt        pgtype.Timestamptz
+	SharedByUserRef *int64
+}
+
+// Durable local obligations to send asset fields Updates (#1776, spec v1 §19): 'asset' rows (send asset_id's current custom values to its peers from peer_cursor on, or to peer_id only), 'field' rows (add an 'asset' row for every local asset holding a value of field_id) and 'all' rows (add an 'asset' row for peer_id for every local asset). UUID references and cursors only, no values. Deleted when its last page commits. No foreign keys, on purpose.
+type FederationFieldWork struct {
+	ID          pgtype.UUID
+	Kind        string
+	AssetID     pgtype.UUID
+	FieldID     pgtype.UUID
+	PeerID      pgtype.UUID
+	AssetCursor pgtype.UUID
+	PeerCursor  pgtype.UUID
+	CreatedAt   pgtype.Timestamptz
+}
+
 // Grants a paired peer gave this instance (#1571), one row per applied aa:Share under share-lifecycle-1. Live or ended; ordered only by the signed aa:supersedes / aa:revokes references. Tuple (peer, grantor, object, recipient) has at most one live grant. Read on every authorisation (no positive cache), with expiry by this database clock and the peer enabled and connected. Ending a grant stops new access; it recalls nothing already delivered.
 type FederationInboundGrant struct {
 	ID               pgtype.UUID
@@ -838,6 +880,32 @@ type FederationMetadataWork struct {
 	AssetCursor pgtype.UUID
 	PeerCursor  pgtype.UUID
 	CreatedAt   pgtype.Timestamptz
+}
+
+// archival-1 origin (#1776, ADR 0110 §6): the one instant (written by migration 00147) a fixity check must be strictly after to travel to a peer: no earlier history is ever broadcast. Never changes.
+type FederationOriginFixityCutoff struct {
+	Singleton bool
+	Cutoff    pgtype.Timestamptz
+}
+
+// archival-1 origin (#1776, ADR 0110 §6, spec v1 §17.4): the obligation to send one aa:Provenance for one local fixity check of an asset original to one peer, written with the check for exactly the peers then eligible (delivered an announcement listing those bytes strictly before the check, after the cutoff); pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send.
+type FederationOriginFixityWork struct {
+	PreservationEventID    pgtype.UUID
+	PeerID                 pgtype.UUID
+	AssetID                pgtype.UUID
+	OwnerUserRef           int64
+	ShareID                pgtype.UUID
+	ShareActivityID        pgtype.UUID
+	AnnouncementActivityID pgtype.UUID
+	AnnouncedAt            pgtype.Timestamptz
+	State                  string
+	Attempts               int32
+	NextAttemptAt          pgtype.Timestamptz
+	LastReason             *string
+	ActivityID             pgtype.UUID
+	Reason                 *string
+	CreatedAt              pgtype.Timestamptz
+	DecidedAt              pgtype.Timestamptz
 }
 
 // archival-1 origin (#1577, spec v1 §17.4, ADR 0101): the obligation to send one aa:Provenance for one origin transfer event, inserted with the event; pending, then recorded once (activity_id) or declined (reason), never changed after. Local work, not authority to send: the live peer, share, asset and announcement are checked again.
@@ -980,6 +1048,22 @@ type FederationReceivedAsset struct {
 	PredecessorID pgtype.UUID
 	// When a verified successor replaced this complete version (#1575). A superseded record keeps its originals verified and pinned.
 	SupersededAt pgtype.Timestamptz
+}
+
+// The complete custom-value snapshot of an asset-fields-1 Update as this instance received it (#1776, spec v1 §19.6): one immutable row per accepted aa:fields member, linked to its revision, in its RFC 8785 form, with the signed published to the nanosecond, the first accepted origin signature as declared, and this instance's recipient identity. The peer's claims: no local definition, value or permission is created from it, which snapshot is current and whether a claim may be shown are derived when read, and nothing that decides access reads it.
+type FederationReceivedAssetField struct {
+	RevisionID               pgtype.UUID
+	ProfileToken             string
+	Member                   string
+	Snapshot                 []byte
+	PublishedSeconds         int64
+	PublishedNanos           int32
+	PublishedText            string
+	OriginSignerKeyID        string
+	OriginSignatureAlgorithm string
+	OriginSignatureValue     string
+	RecipientSignerKeyID     string
+	ReceivedAt               pgtype.Timestamptz
 }
 
 // The file set of a received asset record (#1574, spec v1 §17.2.2). Originals are fetched and verified (state verified only on a complete record); preservation and access entries are declared claims (not_transferred, #1597). declared_* are untrusted sender claims, never a path.

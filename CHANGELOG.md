@@ -12,39 +12,62 @@ where applicable, otherwise note "no-spec-impact."
 ### Added
 
 - **Paired instances can keep each other's shared work (#1574, #72, #1571, #1583).** v0.12.0
-  advertises `share-lifecycle-1`, `conversation-1`, `archival-1`, `original-transfer-1` and
-  `asset-metadata-1` in its normal handshake. A profile is used only where both instances' stored
-  lists hold it: a new pairing between two v0.12.0 instances negotiates them, and an existing pairing
-  picks them up with **Negotiate again** once both are upgraded (#1574). Grants and their ends now
-  reach the peer: a share is sent as an `aa:Share`, and a revocation or an expiry as an `aa:Unshare`.
-  The receiving instance keeps its own record of what it was granted and checks it before it fetches
-  or shows anything. A peer without `share-lifecycle-1` is sent neither, and the skipped delivery is
-  recorded (#1583). When a share of an asset to the peer as a whole grants the original file, the
-  origin announces the asset's current sealed version, and then each new one. The receiving instance
-  fetches every original file with a signed request, checks its size and SHA-256, and only then makes
-  the asset available. Its signed-in users whose grant allows it see it under **Received from other
-  studios** on their account. Its operators see every record, in any state, and the transfer ledger
-  on **Admin > Federation > Received assets**. **Scope:** only a share of an asset to a peer as a
-  whole announces anything; a share to one person on the other instance, and a collection share, do
-  not. Only public and team assets are announced (a team asset is kept but shown to nobody, because
-  the receiver has no matching team), and restricted and embargoed material is never sent this way.
-  Asset announcements are sent unsealed to the peer as a whole (spec v1 §17.9, erratum E8); sealed
-  announcements addressed to one recipient are not part of this release. Access copies
-  (`derived-transfer-1`, #1597) are implemented but not advertised, so only original files move.
+  advertises `share-lifecycle-1`, `conversation-1`, `archival-1`, `original-transfer-1`,
+  `asset-metadata-1` and `asset-fields-1` in its normal handshake. A profile is used only where both
+  instances' stored lists hold it: a new pairing between two v0.12.0 instances negotiates them, and
+  an existing pairing picks them up with **Negotiate again** once both are upgraded (#1574). Grants
+  and their ends now reach the peer: a share is sent as an `aa:Share`, and a revocation or an expiry
+  as an `aa:Unshare`. The receiving instance keeps its own record of what it was granted and checks
+  it before it fetches or shows anything. A peer without `share-lifecycle-1` is sent neither, and
+  the skipped delivery is recorded (#1583). When a share of an asset to the peer as a whole grants
+  the original file, the origin announces the asset's current sealed version, and then each new one.
+  The receiving instance fetches every original file with a signed request, checks its size and
+  SHA-256, and only then makes the asset available. Its signed-in users whose grant allows it see it
+  under **Received from other studios** on their account. Its operators see every record, in any
+  state, and the transfer ledger on **Admin > Federation > Received assets**. **Scope:** only a
+  share of an asset to a peer as a whole announces anything; a share to one person on the other
+  instance, and a collection share, do not. Only public and team assets are announced (a team asset
+  is kept but shown to nobody, because the receiver has no matching team), and restricted and
+  embargoed material is never sent this way. Asset announcements are sent unsealed to the peer as a
+  whole (spec v1 §17.9, erratum E8); sealed announcements addressed to one recipient are not part of
+  this release. Access copies (`derived-transfer-1`, #1597) are implemented but not advertised, so
+  only original files move.
 - **Four descriptive claims follow a shared asset (#1577).** Under `asset-metadata-1`, with
   `archival-1` and `original-transfer-1`, the origin sends an asset's title, description, rights URI
   and required statement with each announcement, and again whenever an authorized change alters
   them, to every peer that holds a live original-file grant of the asset. The receiving instance
   applies each complete snapshot at once, orders snapshots by their signed time, treats an explicit
   `null` as "no longer supplied", and shows the current claims as the latest received metadata,
-  apart from the original record's declared details, which never change. Values are shown as
-  escaped text, and the rights URI is never fetched and grants nothing. A value that becomes private
-  or ineligible at the origin is never sent; a queued update carrying it is refused whole and a clear
+  apart from the original record's declared details, which never change. Values are shown as escaped
+  text, and the rights URI is never fetched and grants nothing. A value that becomes private or
+  ineligible at the origin is never sent; a queued update carrying it is refused whole and a clear
   is sent instead, and nothing is sent once the asset is restricted or embargoed or the grant ends.
   The origin also sends the record of each completed transfer as an `aa:Provenance` event, which the
-  receiver keeps as the origin's claim beside its own ledger. **Scope:** custom field values,
-  identifiers and preservation events other than transfers are not sent, and the profile defines no
-  member for them. Revocation cannot remove copies a peer already received.
+  receiver keeps as the origin's claim beside its own ledger. **Scope:** `asset-metadata-1` carries
+  only these four claims and transfer events: it has no member for custom field values, identifiers
+  or other preservation events. Custom field values and the origin's own fixity checks follow under
+  `asset-fields-1` (#1776, the next entry); identifiers and other preservation event types are not
+  sent. Revocation cannot remove copies a peer already received.
+- **Custom field values and the origin's fixity checks follow a shared asset (#1776).** Under
+  `asset-fields-1`, with `asset-metadata-1`, `archival-1` and `original-transfer-1`, the origin
+  sends the complete set of an asset's values for the fields an operator opted in to share on each
+  field's detail page, to every peer that holds a live original-file grant of the asset, and again
+  after each change. Asset fields of the text, long text, number, boolean, date, date and time,
+  select, multi-select and tree types can be opted in; a reference, rich-text, mirrored or
+  collection field cannot, and a value is withheld while its field is retired, gated by a read
+  capability or does not apply to the asset. The receiving instance keeps each set as the origin's
+  claims. It shows a value, under its own field's name, only after its operator imported that
+  field's definition and approved the mapping for that peer from the reviewed import receipt
+  (**Admin > Fields > Peer field mappings**), only while its own field still gives the value the
+  same meaning, and only to readers who may view the record and that field. A matching field code
+  alone maps nothing. A revoked or no longer compatible mapping hides the value again, and operators
+  see every claim and why it is or is not shown on the record's claims review. The origin also
+  reports its own fixity checks of the original as `aa:Provenance` events, and the received asset's
+  **Preservation history** shows what the origin reported apart from what this instance checked
+  itself; a reported failure changes nothing checked here. **Scope:** a pairing made before both
+  instances supported the profile gains it with **Negotiate again**. Identifiers and other
+  preservation event types are not sent, and revocation cannot remove values a peer already
+  received.
 - **People on a paired instance can annotate a shared image (#1578).** A holder with a grant at
   `annotate` scope can annotate a received public or team image: the whole canvas, or an `xywh=` region inside the
   image's measured size. Time selectors (`t=`) are refused. Each annotation names the exact version

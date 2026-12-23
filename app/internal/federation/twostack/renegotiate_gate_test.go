@@ -388,14 +388,14 @@ func TestTwoStack_RenegotiatePeer(t *testing.T) {
 	}
 }
 
-// TestTwoStack_RenegotiatePeer_ArchivalProfiles (#1574, #1577, spec v1
-// §16.2, ADR 0109): the normal set of this private candidate adds
-// archival-1, original-transfer-1 and asset-metadata-1. A pairing made
-// while both instances advertised the set before them holds none of the
-// three. That earlier set is the harness's controlled old negotiated set
-// (this process's KnownCapabilities without the three tokens), not the
-// published v0.11.1 binary, whose image rehearsal is #1582. Both instances
-// then advertise the three, and the pairing still gains none by itself,
+// TestTwoStack_RenegotiatePeer_ArchivalProfiles (#1574, #1577, #1776, spec
+// v1 §16.2, ADR 0109, ADR 0110): the normal set of this private candidate
+// adds archival-1, original-transfer-1, asset-metadata-1 and
+// asset-fields-1. A pairing made while both instances advertised the set
+// before them holds none of the four. That earlier set is the harness's
+// controlled old negotiated set (this process's KnownCapabilities without
+// the four tokens), not the published v0.11.1 binary, whose image
+// rehearsal is #1582. Both instances then advertise the four, and the pairing still gains none by itself,
 // even while a new grant flows. An operator negotiates again (Admin,
 // Federation, Peers, "Negotiate again": B's POST
 // /admin/federation/peers/{id}/renegotiate), and both sides then hold each
@@ -405,14 +405,14 @@ func TestTwoStack_RenegotiatePeer(t *testing.T) {
 func TestTwoStack_RenegotiatePeer_ArchivalProfiles(t *testing.T) {
 	prod := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
 	var older peer.CapabilitySet
-	opted := []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1, peer.CapAssetMetadata1}
+	opted := []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1, peer.CapAssetMetadata1, peer.CapAssetFields1}
 	for _, c := range prod {
 		if !slices.Contains(opted, c) {
 			older = append(older, c)
 		}
 	}
 	if len(older) != len(prod)-len(opted) {
-		t.Fatalf("archival-1, original-transfer-1 and asset-metadata-1 are not each in the normal set once: %v", prod)
+		t.Fatalf("archival-1, original-transfer-1, asset-metadata-1 and asset-fields-1 are not each in the normal set once: %v", prod)
 	}
 	peer.KnownCapabilities = older
 	t.Cleanup(func() { peer.KnownCapabilities = prod })

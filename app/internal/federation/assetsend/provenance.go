@@ -305,6 +305,20 @@ func refusedProvenance(format string, args ...any) error {
 // activityID to peerID (file header), or the reason it is not sent now
 // (ErrNotReady) or ever (federation.ErrNotFederated).
 func (s Source) ProvenanceMember(ctx context.Context, activityID, peerID uuid.UUID, objectURI string, rawPayload []byte) (json.RawMessage, error) {
+	// #1776: a record naming a fixity check is a fixity event
+	// (fixity_provenance.go), with its own checks; a record naming both
+	// events, or neither, is refused below.
+	var kind map[string]json.RawMessage
+	if json.Unmarshal(rawPayload, &kind) == nil {
+		_, fixity := kind[emit.ProvenanceFixityEventKey]
+		_, transfer := kind[emit.ProvenanceTransferEventKey]
+		if fixity && transfer {
+			return nil, refusedProvenance("the local record names both a transfer and a fixity check")
+		}
+		if fixity {
+			return s.fixityMember(ctx, activityID, peerID, objectURI, rawPayload)
+		}
+	}
 	var p provenancePayload
 	if err := json.Unmarshal(rawPayload, &p); err != nil || p.TransferEventID == uuid.Nil || p.AssetID == uuid.Nil ||
 		p.PeerID == uuid.Nil || p.ShareID == uuid.Nil || p.ShareActivityID == uuid.Nil || p.AnnouncementID == uuid.Nil ||

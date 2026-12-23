@@ -266,6 +266,7 @@ func TestInboxStatusValid_AllSentinelsRegistered(t *testing.T) {
 		federation.InboxStatusReplay, federation.InboxStatusError,
 		federation.InboxStatusProfileNotNegotiated, federation.InboxStatusArchivalInvalid,
 		federation.InboxStatusMetadataInvalid,
+		federation.InboxStatusFieldsInvalid,
 		federation.InboxStatusFixityMismatch,
 		federation.InboxStatusInvalidMember,
 		federation.InboxStatusPeerMuted, federation.InboxStatusContentFiltered,

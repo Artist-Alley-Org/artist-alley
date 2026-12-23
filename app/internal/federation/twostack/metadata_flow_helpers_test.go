@@ -46,17 +46,17 @@ func flowDirections(t *testing.T, body func(t *testing.T, g *flowGate)) {
 }
 
 // newFlowGate pairs a new cluster through the real handshake from the
-// normal capability set alone, which holds asset-metadata-1 (#1577) beside
-// archival-1 and original-transfer-1 (#1574), with nothing appended for
-// the test; it requires both stored intersections to hold all three, and
-// orients the cluster.
+// normal capability set alone, which holds asset-metadata-1 (#1577) and
+// asset-fields-1 (#1776) beside archival-1 and original-transfer-1
+// (#1574), with nothing appended for the test; it requires both stored
+// intersections to hold all four, and orients the cluster.
 func newFlowGate(t *testing.T, dir string) *flowGate {
 	t.Helper()
 	base := archivalGate(t)
 	c := base.cluster
 	for _, side := range []struct{ in, other *instance }{{c.a, c.b}, {c.b, c.a}} {
 		caps := c.capabilities(side.in, side.other)
-		for _, p := range []string{federation.ProfileAssetMetadata1, federation.ProfileArchival1, federation.ProfileOriginalTransfer1} {
+		for _, p := range federation.AssetFieldsProfiles {
 			if !slices.Contains(caps, p) {
 				t.Fatalf("%s did not negotiate %s with %s: %v", side.in.name, p, side.other.name, caps)
 			}
@@ -488,10 +488,12 @@ func (g *flowGate) countOnSrc(sql string, args ...any) int {
 }
 
 // settle waits until this asset's work has run its course: no metadata
-// work for it (nor any 'all' row) is pending on the source; every
-// metadata Update and announcement of it has a source outbox row to this
-// destination that is no longer queued, except the held ones; and the
-// destination has no pending inbox row about it. Equal-value refreshes
+// or fields work for it (nor any 'all' row, nor a fields 'field' row) is
+// pending on the source; every metadata Update, fields Update (#1776:
+// asset-fields-1 is in the normal set, so a grant, a seal or a
+// renegotiation also records one) and announcement of it has a source
+// outbox row to this destination that is no longer queued, except the held
+// ones; and the destination has no pending inbox row about it. Equal-value refreshes
 // from the grant or the bootstrap are legitimate; this is where they
 // end, so a later identity can be taken as stable.
 func (g *flowGate) settle(o original, held ...uuid.UUID) {
@@ -505,9 +507,10 @@ func (g *flowGate) settle(o original, held ...uuid.UUID) {
 	// before the Fatal. Success does no extra work.
 	var work, unrouted, queued, pending int
 	cond := func() bool {
-		work = g.countOnSrc(`SELECT count(*) FROM federation_metadata_work WHERE asset_id = $1 OR kind = 'all'`, o.asset)
+		work = g.countOnSrc(`SELECT (SELECT count(*) FROM federation_metadata_work WHERE asset_id = $1 OR kind = 'all')
+			+ (SELECT count(*) FROM federation_field_work WHERE asset_id = $1 OR kind IN ('field', 'all'))`, o.asset)
 		unrouted = g.countOnSrc(`SELECT count(*) FROM activities a WHERE a.object_local_id = $1
-			AND (a.activity_type = 'aa:AssetVersion' OR (a.activity_type = 'Update' AND a.payload ? 'metadata_capture'))
+			AND (a.activity_type = 'aa:AssetVersion' OR (a.activity_type = 'Update' AND (a.payload ? 'metadata_capture' OR a.payload ? 'fields_capture')))
 			AND NOT EXISTS (SELECT 1 FROM federation_outbox ob WHERE ob.activity_id = a.id AND ob.peer_id = $2)`, o.asset.String(), g.peerBonA)
 		queued = g.countOnSrc(`SELECT count(*) FROM federation_outbox ob JOIN activities a ON a.id = ob.activity_id
 			WHERE ob.peer_id = $1 AND ob.status = 'queued' AND a.object_local_id = $2 AND NOT (ob.activity_id = ANY ($3))`,
@@ -620,6 +623,7 @@ type observed struct {
 	Object   string          `json:"object"`
 	Metadata json.RawMessage `json:"aa:metadata"`
 	Asset    json.RawMessage `json:"aa:asset"`
+	Fields   json.RawMessage `json:"aa:fields"` // #1776
 }
 
 // observeInbox decodes an inbox request body once into its envelopes:

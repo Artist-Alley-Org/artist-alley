@@ -324,9 +324,11 @@ func TestCapDerivedTransfer1_NotAdvertised(t *testing.T) {
 // TestConversation1_Advertised pins the private review candidate's exact
 // normal capability set: conversation-1 (#1608), the exact
 // federation.ProfileConversation1, once with a dispatch purpose, the two
-// archive profiles of #1574 after it, and asset-metadata-1 (#1577), the
-// exact federation.ProfileAssetMetadata1, once after them with a dispatch
-// purpose. derived-transfer-1 stays unadvertised.
+// archive profiles of #1574 after it, asset-metadata-1 (#1577), the exact
+// federation.ProfileAssetMetadata1, once after them with a dispatch
+// purpose, and asset-fields-1 (#1776), the exact
+// federation.ProfileAssetFields1, once last with a dispatch purpose.
+// derived-transfer-1 stays unadvertised.
 func TestConversation1_Advertised(t *testing.T) {
 	if CapConversation1 != "conversation-1" || string(CapConversation1) != federation.ProfileConversation1 {
 		t.Fatalf("token drifted: %q", CapConversation1)
@@ -334,12 +336,21 @@ func TestConversation1_Advertised(t *testing.T) {
 	if CapAssetMetadata1 != "asset-metadata-1" || string(CapAssetMetadata1) != federation.ProfileAssetMetadata1 {
 		t.Fatalf("token drifted: %q", CapAssetMetadata1)
 	}
+	if CapAssetFields1 != "asset-fields-1" || string(CapAssetFields1) != federation.ProfileAssetFields1 {
+		t.Fatalf("token drifted: %q", CapAssetFields1)
+	}
 	want := CapabilitySet{CapE2EEncrypted, CapNaClBox, CapX25519, CapEd25519EnvelopeSig, CapHTTP2BatchedInbox, CapShareLifecycle1, CapConversation1,
-		CapArchival1, CapOriginalTransfer1, CapAssetMetadata1}
+		CapArchival1, CapOriginalTransfer1, CapAssetMetadata1, CapAssetFields1}
+	// Every dependency of asset-fields-1 is advertised with it (§19.1).
+	for _, tok := range federation.AssetFieldsProfiles {
+		if !KnownCapabilities.Has(PeerCapability(tok)) {
+			t.Errorf("%s is not advertised beside %s", tok, CapAssetFields1)
+		}
+	}
 	if !slices.Equal(KnownCapabilities, want) {
 		t.Fatalf("KnownCapabilities = %v, want %v", KnownCapabilities, want)
 	}
-	for _, c := range []PeerCapability{CapConversation1, CapAssetMetadata1} {
+	for _, c := range []PeerCapability{CapConversation1, CapAssetMetadata1, CapAssetFields1} {
 		if purposeOf(c) == "" {
 			t.Errorf("%s has no dispatch purpose", c)
 		}

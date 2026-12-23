@@ -150,6 +150,13 @@ type MemberContext struct {
 	// skips that check here; the share handler re-checks it against the
 	// real base URL before applying anything.
 	LocalOrigin string
+	// AssetFields reports whether this receiver applies asset-fields-1
+	// (§19, #1776). False, the default, refuses every aa:fields member
+	// with ErrProfileNotNegotiated whatever the peer negotiated. The inbox
+	// sets it only where the receiver's storage is wired
+	// (SetAssetFieldsApplied), and even then a member is admitted only
+	// under all four stored tokens.
+	AssetFields bool
 }
 
 // ValidateMembers checks env's non-base members against the v1
@@ -173,6 +180,13 @@ type MemberContext struct {
 //     (ErrProfileNotNegotiated), only on an asset Update with its
 //     aa:asset and no descriptive member in it, and a complete valid
 //     snapshot (ErrMetadataInvalid). Steps 2, 3 and 5 still apply after.
+//     An aa:fields member (asset-fields-1, #1776) is checked the same
+//     way, right after, by ValidateAssetFieldsMembers: the receiver
+//     applies the profile (mc.AssetFields) and all four profiles are
+//     negotiated (ErrProfileNotNegotiated), only on an asset Update with
+//     its aa:asset, no descriptive member in it and no aa:metadata beside
+//     it, and a complete valid snapshot (ErrFieldsInvalid). Without the
+//     member nothing here changes.
 //  5. Every member must be defined for the type (ErrUnknownField) and
 //     well formed (ErrInvalidMember).
 //  6. An asset-state announcement (isAssetStateAnnouncement, §17.9) is
@@ -272,6 +286,16 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 			return err
 		}
 	}
+	// #1776 (§19.1, §19.5): aa:fields likewise, after aa:metadata.
+	_, hasFields := env.Extra[MemberAssetFields]
+	if hasFields {
+		if !applied(env.Type) {
+			return fmt.Errorf("%w: %s", ErrUnsupportedActivity, env.Type)
+		}
+		if err := ValidateAssetFieldsMembers(env, mc); err != nil {
+			return err
+		}
+	}
 	if err := ValidateArchivalMembers(env, negotiated); err != nil {
 		return err
 	}
@@ -282,6 +306,9 @@ func ValidateMembers(env *Envelope, mc MemberContext) error {
 	allowed := map[string]bool{PropEncryptionPublicKey: true}
 	if hasMetadata {
 		allowed[MemberAssetMetadata] = true
+	}
+	if hasFields {
+		allowed[MemberAssetFields] = true
 	}
 	switch env.Type {
 	case ActivityLike:
@@ -1355,6 +1382,18 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 			}
 		}
 	}
+	// #1776: likewise a local record never holds a wire aa:fields, and only
+	// an asset Update carries a fields capture or its built member.
+	if _, ok := local[MemberAssetFields]; ok {
+		return nil, fmt.Errorf("%w: %s: a local record holds a wire %s", ErrNotFederated, t, MemberAssetFields)
+	}
+	if !(t == ActivityUpdate && objectKind == "asset") {
+		for _, k := range []string{FieldsCaptureKey, AssetFieldsMemberKey} {
+			if _, ok := local[k]; ok {
+				return nil, fmt.Errorf("%w: %s of %q carries a fields capture", ErrNotFederated, t, objectKind)
+			}
+		}
+	}
 	// #1608: only a post Update carries a revision capture, and only a
 	// post Delete a retraction route.
 	if _, ok := local[PostRevisionCaptureKey]; ok && !(t == ActivityUpdate && objectKind == "post") {
@@ -1508,6 +1547,26 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 				}
 				out[MemberAssetMetadata] = built
 			}
+			// #1776 (§19.1): a fields Update carries its aa:fields, built by
+			// the delivery worker (AssetFieldsMemberKey) from the capture its
+			// local record holds (FieldsCaptureKey), both or neither, under
+			// all four stored tokens, and never beside aa:metadata.
+			_, fieldsCaptured := local[FieldsCaptureKey]
+			fieldsBuilt, hasFieldsBuilt := local[AssetFieldsMemberKey]
+			if fieldsCaptured != hasFieldsBuilt {
+				return nil, fmt.Errorf("%w: %s: a fields Update without both its capture and its built %s", ErrNotFederated, t, MemberAssetFields)
+			}
+			if fieldsCaptured {
+				if captured {
+					return nil, fmt.Errorf("%w: %s: %s is never sent beside %s", ErrNotFederated, t, MemberAssetFields, MemberAssetMetadata)
+				}
+				for _, token := range AssetFieldsProfiles {
+					if !has(token) {
+						return nil, fmt.Errorf("%w: %w: %s is sent only with %s", ErrNotFederated, ErrProfileNotNegotiated, MemberAssetFields, token)
+					}
+				}
+				out[MemberAssetFields] = fieldsBuilt
+			}
 			break
 		}
 		if objectKind == "post" {
@@ -1631,6 +1690,9 @@ func WireMembers(t ActivityType, objectKind string, payload []byte, negotiated f
 			_, err = ParseArchivalAsset(out[MemberArchivalAsset])
 			if metadata, ok := out[MemberAssetMetadata]; ok && err == nil {
 				err = checkMetadataUpdateMembers(out[MemberArchivalAsset], metadata)
+			}
+			if fields, ok := out[MemberAssetFields]; ok && err == nil {
+				err = checkFieldsUpdateMembers(out[MemberArchivalAsset], fields)
 			}
 		} else if objectKind == "post" {
 			err = checkHTTPSURI(out[MemberAudience], MemberAudience)
@@ -1770,6 +1832,40 @@ const MetadataCaptureKey = "metadata_capture"
 // metadata Update's built aa:metadata member under before WireMembers
 // projects it (#1577). The stored local record never holds it.
 const AssetMetadataMemberKey = "asset_metadata"
+
+// FieldsCaptureKey is the local record key of a fields Update's captured
+// snapshot (#1776, assetsend.RecordFieldsUpdate): the capture's JSON as one
+// string. It is local only and never projected; its presence marks the
+// record as a fields Update.
+const FieldsCaptureKey = "fields_capture"
+
+// AssetFieldsMemberKey is the payload key the delivery worker puts a fields
+// Update's built aa:fields member under before WireMembers projects it
+// (#1776). The stored local record never holds it.
+const AssetFieldsMemberKey = "asset_fields"
+
+// checkFieldsUpdateMembers checks a fields Update's projected members as
+// §19 has a receiver check them: a valid aa:fields, and an aa:asset
+// companion with no descriptive member, not even null or in another case.
+// ValidateAssetFieldsMembers, which also needs the envelope, runs again on
+// the built envelope.
+func checkFieldsUpdateMembers(asset, fields json.RawMessage) error {
+	if _, err := ParseAssetFields(fields); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(asset, &keys); err != nil {
+		return fmt.Errorf("%w: %s is not an object", ErrArchivalInvalid, MemberArchivalAsset)
+	}
+	for name := range keys {
+		for _, forbidden := range metadataForbiddenCompanion {
+			if strings.EqualFold(name, forbidden) {
+				return fieldsInvalid(MemberArchivalAsset, "must not carry a descriptive member beside "+MemberAssetFields)
+			}
+		}
+	}
+	return nil
+}
 
 // checkMetadataUpdateMembers checks a metadata Update's projected members
 // as §18.2 has a receiver check them: a complete, valid aa:metadata, and
