@@ -31,8 +31,10 @@
 #      asset grant (rpa_bob's stays live); runs phase 2;
 #   4. on any exit (failure and interrupt included) removes only what this
 #      run created: first its browser containers (they attach to the project
-#      network), then its Compose project (compose down -v), its image and
-#      the throwaway directory; an incomplete cleanup fails the run.
+#      network), then its Compose project (compose down, never -v: the
+#      database and the storage are tmpfs, so the project creates no volume
+#      at all), its image and the throwaway directory; any residue, a
+#      volume included, fails the run.
 #
 # It never adopts or removes another project's resources, a configured
 # database, an owner account or a live peer. Exit status: 0 when both
@@ -40,7 +42,7 @@
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-  sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 fi
 
@@ -100,7 +102,7 @@ cleanup() {
     dk rm -f "$c" >/dev/null 2>&1 || failed="${failed} browser-container"
   done
   if [ "${COMPOSE_READY}" = 1 ]; then
-    dc down -v --remove-orphans >"${WORK}/down.log" 2>&1 || { failed="${failed} compose-down"; tail -5 "${WORK}/down.log" >&2; }
+    dc down --remove-orphans >"${WORK}/down.log" 2>&1 || { failed="${failed} compose-down"; tail -5 "${WORK}/down.log" >&2; }
   fi
   if [ "${IMAGE_BUILT}" = 1 ] && [ -n "$(dk image ls -q "${IMAGE}")" ]; then
     dk image rm "${IMAGE}" >/dev/null 2>&1 || failed="${failed} image"
@@ -142,9 +144,25 @@ cat > "${WORK}/override.yml" <<YML
 # Disposable received-post action gate: this run's image tag; Compose labels
 # its containers with the project. The CI resources file already clears every
 # published port.
+# The database and the storage live in tmpfs: the project creates no volume,
+# so teardown never has to delete one.
 services:
   app:
     image: ${IMAGE}
+    volumes: !override
+      # The app runs as a non-root user: a world-writable, sticky tmpfs.
+      - type: tmpfs
+        target: /var/lib/aa-storage
+        tmpfs:
+          mode: 01777
+  postgres:
+    volumes: !override
+      - type: bind
+        source: ${WORK}/app/infra/postgres/init.sql
+        target: /docker-entrypoint-initdb.d/00-init.sql
+        read_only: true
+      - type: tmpfs
+        target: /var/lib/postgresql/data
 YML
 COMPOSE_READY=1
 IMAGE_BUILT=1

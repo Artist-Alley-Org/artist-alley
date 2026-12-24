@@ -490,6 +490,14 @@ var nonReferenceKindColumns = map[string]string{
 	// design (migration 00099); a row whose asset is gone completes as a
 	// no-op, so a content reset orphans nothing that matters.
 	"federation_metadata_work.kind": "work row shape (asset / all); asset_id is always an asset, unenforced by design",
+	// #1776: the shape of a fields work row ('asset', 'field' or 'all'),
+	// not a reference. Each shape sets one fixed-target column, asset_id
+	// (always an asset), field_id (always a field definition) or peer_id
+	// (always a peer), none with a foreign key, by design (migration
+	// 00145). A row whose target is gone records nothing and is deleted
+	// by the processor (assetsend.FieldsWork), so a content reset orphans
+	// nothing that matters.
+	"federation_field_work.kind": "work row shape (asset / field / all); asset_id, field_id and peer_id are fixed targets, unenforced by design",
 }
 
 // sweepStmt is one orphan-delete: the SQL plus the kind value it is
