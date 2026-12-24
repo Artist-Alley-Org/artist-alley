@@ -18,6 +18,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -68,9 +69,10 @@ var publicFiles embed.FS
 // publicPages are the directory's two public pages (#1520), one template
 // set so they share the head, header and footer public_page.html defines:
 //
-//   - public_page.html, GET /: how many servers have listed themselves, from
-//     the same store as /v1/listing (only the total; the entries are on the
-//     signed listing);
+//   - public_page.html, GET /: how many servers have listed themselves, and
+//     the most recently verified of them as readable cards, from the same
+//     store as /v1/listing (the signed listing stays the machine-readable
+//     source);
 //   - public_join.html, GET /join: the guide an instance administrator
 //     follows to list a server, read-only.
 var publicPages = template.Must(template.New("public_page.html").
@@ -80,13 +82,56 @@ var publicPages = template.Must(template.New("public_page.html").
 // publicPageData is what both public pages show. OperatorURL and
 // Fingerprint are the configured operator's (the same identity
 // /v1/operator serves), never anything from the request. Page names the
-// current page for the navigation.
+// current page for the navigation. Servers is filled on the home page only:
+// the most recently verified listings, at most homeServerLimit of them.
 type publicPageData struct {
 	Name        string
 	Count       int
 	OperatorURL string
 	Fingerprint string
 	Page        string
+	Servers     []serverCard
+}
+
+// homeServerLimit is how many listings the home page shows as cards. The
+// count above them is always the full total; past this many, the page says
+// so and points to the signed listing, which pages through every entry.
+const homeServerLimit = 100
+
+// serverCard is one listing as the home page shows it. Every field is text
+// the listing's own administrator supplied at registration, so the template
+// escapes all of it; URL is only set for an absolute http(s) address, and is
+// otherwise left empty so no link is drawn.
+type serverCard struct {
+	Name        string
+	URL         string
+	Host        string
+	Region      string
+	Description string
+	Tags        []string
+	Verified    string
+	VerifiedISO string
+}
+
+// serverCards turns listings into the home page's cards, in the store's
+// order (most recently verified first).
+func serverCards(ls []store.Listing) []serverCard {
+	out := make([]serverCard, 0, len(ls))
+	for _, l := range ls {
+		c := serverCard{Name: l.DisplayName, Region: l.Region, Description: l.Description, Tags: l.Tags, Host: l.InstanceURL}
+		if u, err := url.Parse(l.InstanceURL); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+			c.URL, c.Host = u.String(), u.Host
+		}
+		if c.Name == "" {
+			c.Name = c.Host
+		}
+		if !l.VerifiedAt.IsZero() {
+			c.Verified = l.VerifiedAt.UTC().Format("2 January 2006")
+			c.VerifiedISO = l.VerifiedAt.UTC().Format(time.RFC3339)
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // groupDigits writes n with a comma between each group of three digits,
@@ -159,10 +204,14 @@ func (s *serverConfig) servePublicPage(w http.ResponseWriter, page, current stri
 	if name == "" {
 		name = "Artist Alley directory"
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = publicPages.ExecuteTemplate(w, page, publicPageData{
+	data := publicPageData{
 		Name: name, Count: s.store.CountListings(), OperatorURL: op.OperatorURL, Fingerprint: op.Fingerprint, Page: current,
-	})
+	}
+	if current == "home" {
+		data.Servers = serverCards(s.store.ListListings(homeServerLimit))
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = publicPages.ExecuteTemplate(w, page, data)
 }
 
 // --- GET /v1/operator ----------------------------------------------------
