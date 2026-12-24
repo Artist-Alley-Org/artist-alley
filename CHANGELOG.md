@@ -7,7 +7,7 @@ where applicable, otherwise note "no-spec-impact."
 
 ## [Unreleased]
 
-## [v0.12.0] - Sharing between studios
+## [v0.12.0] - 2026-12-24 - Sharing between studios
 
 ### Added
 
