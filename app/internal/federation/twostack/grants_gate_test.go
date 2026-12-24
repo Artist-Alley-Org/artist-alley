@@ -13,12 +13,12 @@
 //
 // Test-only, labelled where installed: the httptest trust root
 // (main_test.go), and, in TestTwoStack_InboundGrants, an advertised set
-// without archival-1 and asset-metadata-1. This gate predates automatic
+// without archival-1, asset-metadata-1 and asset-fields-1. This gate predates automatic
 // archival intake (#1574, #1577): with archival-1 negotiated, A also
 // announces a shared asset's version and B's archival importer fetches
 // the original by itself, so the gate's own first fetch could find the
-// bytes already held. asset-metadata-1 is in effect only with archival-1,
-// so it goes too. share-lifecycle-1 and original-transfer-1 stay in the
+// bytes already held. asset-metadata-1 and asset-fields-1 are in effect
+// only with archival-1, so they go too. share-lifecycle-1 and original-transfer-1 stay in the
 // production KnownCapabilities and are negotiated by the production
 // handshake; the archive path itself is the UploadToView gate's.
 
@@ -150,14 +150,14 @@ func (g *casGate) recordClient(grants *inboundgrants.Store) *casfetch.Client {
 }
 
 func TestTwoStack_InboundGrants(t *testing.T) {
-	// TEST-ONLY: advertise the production set without archival-1 and
-	// asset-metadata-1 before the handshake (see the file comment), on a
-	// copied backing slice. Registered before the cluster, so it is
-	// restored after the workers have stopped.
+	// TEST-ONLY: advertise the production set without archival-1,
+	// asset-metadata-1 and asset-fields-1 before the handshake (see the
+	// file comment), on a copied backing slice. Registered before the
+	// cluster, so it is restored after the workers have stopped.
 	prev := append(peer.CapabilitySet(nil), peer.KnownCapabilities...)
 	var without peer.CapabilitySet
 	for _, c := range prev {
-		if c != peer.CapArchival1 && c != peer.CapAssetMetadata1 {
+		if c != peer.CapArchival1 && c != peer.CapAssetMetadata1 && c != peer.CapAssetFields1 {
 			without = append(without, c)
 		}
 	}
@@ -172,7 +172,7 @@ func TestTwoStack_InboundGrants(t *testing.T) {
 				t.Fatalf("%s did not negotiate %s with %s through the handshake: %v", side.in.name, want, side.other.name, caps)
 			}
 		}
-		for _, absent := range []string{federation.ProfileArchival1, federation.ProfileAssetMetadata1} {
+		for _, absent := range []string{federation.ProfileArchival1, federation.ProfileAssetMetadata1, federation.ProfileAssetFields1} {
 			if contains(caps, absent) {
 				t.Fatalf("%s negotiated %s with %s: %v", side.in.name, absent, side.other.name, caps)
 			}

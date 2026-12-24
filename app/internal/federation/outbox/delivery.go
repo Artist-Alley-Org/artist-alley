@@ -197,6 +197,10 @@ type Worker struct {
 	// assetsend.Source.MetadataUpdateMembers). Unwired, no metadata
 	// Update is sent.
 	assetMetadataUpdateMembers AssetMetadataUpdateMembersFunc
+	// assetFieldsUpdateMembers builds a fields Update's aa:asset and
+	// aa:fields (#1776, assetsend.Source.FieldsUpdateMembers). Unwired, no
+	// fields Update is sent.
+	assetFieldsUpdateMembers AssetFieldsUpdateMembersFunc
 	// assetProvenanceMember builds an aa:Provenance's aa:event at send time
 	// from the origin's transfer event (#1577, assetsend.Source.
 	// ProvenanceMember). Unwired, no aa:Provenance is sent.
@@ -286,6 +290,18 @@ type AssetMetadataUpdateMembersFunc func(ctx context.Context, activityID, peerID
 
 // SetAssetProvenanceMember wires the aa:Provenance aa:event source (#1577).
 func (w *Worker) SetAssetProvenanceMember(f AssetVersionMemberFunc) { w.assetProvenanceMember = f }
+
+// AssetFieldsUpdateMembersFunc returns the aa:asset and aa:fields members
+// of one fields Update delivery to peerID, or the reason not to send it now
+// (ErrNotReady) or ever (federation.ErrNotFederated). Production wires
+// assetsend.Source.FieldsUpdateMembers.
+type AssetFieldsUpdateMembersFunc func(ctx context.Context, activityID, peerID uuid.UUID, objectURI string, payload []byte) (asset, fields json.RawMessage, err error)
+
+// SetAssetFieldsUpdateMembers wires the source of a fields Update's
+// members (#1776).
+func (w *Worker) SetAssetFieldsUpdateMembers(f AssetFieldsUpdateMembersFunc) {
+	w.assetFieldsUpdateMembers = f
+}
 
 // SetAssetMetadataUpdateMembers wires the source of a metadata Update's
 // members (#1577).
@@ -1320,6 +1336,7 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 	// null or malformed) is a metadata Update. It is built by its own
 	// source or refused; it never falls back to a flags-only Update.
 	isMetadataUpdate := false
+	isFieldsUpdate := false
 	if isAssetFlagUpdate {
 		local := map[string]json.RawMessage{}
 		if len(payload) > 0 {
@@ -1333,6 +1350,34 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			if _, ok := local[k]; ok && isMetadataUpdate {
 				return nil, false, fmt.Errorf("%w: metadata Update: the local record holds a built or wire member (%s)", federation.ErrNotFederated, k)
 			}
+		}
+		// #1776: a local record holding a fields capture is a fields Update,
+		// built by its own source or refused, never beside a metadata
+		// capture (§19.1) and never downgraded to a flags-only Update.
+		_, isFieldsUpdate = local[federation.FieldsCaptureKey]
+		if isFieldsUpdate {
+			if isMetadataUpdate {
+				return nil, false, fmt.Errorf("%w: fields Update: the local record also holds a metadata capture", federation.ErrNotFederated)
+			}
+			for _, k := range []string{federation.AssetVersionMemberKey, federation.AssetFieldsMemberKey,
+				federation.MemberArchivalAsset, federation.MemberAssetFields} {
+				if _, ok := local[k]; ok {
+					return nil, false, fmt.Errorf("%w: fields Update: the local record holds a built or wire member (%s)", federation.ErrNotFederated, k)
+				}
+			}
+			if w.assetFieldsUpdateMembers == nil {
+				return nil, false, fmt.Errorf("%w: fields Update: no member source wired", federation.ErrNotFederated)
+			}
+			asset, fields, err := w.assetFieldsUpdateMembers(ctx, activityID, peerID, env.Object, payload)
+			if err != nil {
+				return nil, false, err
+			}
+			local[federation.AssetVersionMemberKey] = asset
+			local[federation.AssetFieldsMemberKey] = fields
+			if payload, err = json.Marshal(local); err != nil {
+				return nil, false, err
+			}
+			isAssetFlagUpdate = false
 		}
 		if isMetadataUpdate {
 			if w.assetMetadataUpdateMembers == nil {
@@ -1504,10 +1549,25 @@ func (w *Worker) buildEnvelope(ctx context.Context, activityID, outboxID, peerID
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}
-	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate || isAssetProvenance || isCanvasAnnotation {
+	if isAssetVersion || isAssetWithdrawal || isAssetFlagUpdate || isMetadataUpdate || isFieldsUpdate || isAssetProvenance || isCanvasAnnotation {
 		// The member names the envelope object and matches §17.2 (or
 		// §17.3, or §17.4, or §17.5), as the receiver will check (§17.1).
 		if err := federation.ValidateArchivalMembers(env, true); err != nil {
+			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
+		}
+	}
+	if isFieldsUpdate {
+		// #1776: the placement a receiver applying asset-fields-1 checks
+		// (§19.1 to §19.5), on the plaintext envelope with its real actor and
+		// object, under the peer's stored profiles, before anything is
+		// signed. AssetFields is set for this check only: it names the rules
+		// to apply, and admits nothing: Negotiated is the peer's stored
+		// intersection.
+		// The Update has no recipient user, so it is sent in clear (§17.9).
+		if err := federation.ValidateAssetFieldsMembers(env, federation.MemberContext{
+			Negotiated:  func(token string) bool { return slices.Contains(peerCaps, token) },
+			AssetFields: true,
+		}); err != nil {
 			return nil, false, fmt.Errorf("%w: %w", federation.ErrNotFederated, err)
 		}
 	}

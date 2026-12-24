@@ -161,10 +161,11 @@ func (s *senderGate) metadataActivities() []string {
 }
 
 // flagsOnlyAfter counts the source's Updates of the asset without a
-// metadata capture published after t.
+// metadata capture published after t. A fields Update (#1776) carries its
+// own capture and is not a flags-only Update.
 func (s *senderGate) flagsOnlyAfter(t0 time.Time) int {
 	return s.countOnSrc(`SELECT count(*) FROM activities WHERE activity_type = 'Update' AND object_local_id = $1
-		AND NOT payload ? 'metadata_capture' AND published_at > $2`, s.o.asset.String(), t0)
+		AND NOT payload ? 'metadata_capture' AND NOT payload ? 'fields_capture' AND published_at > $2`, s.o.asset.String(), t0)
 }
 
 // activityRow is a source activity's full row, as text.

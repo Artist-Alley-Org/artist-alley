@@ -604,17 +604,22 @@ func TestTwoStack_MetadataFlow_BeforeVersion(t *testing.T) {
 		// The whole kept history at the failure: every earlier revision
 		// still there with an identical row, and only version 2's own
 		// announcement revision added (kept when it was bound, before its
-		// fetch); version 1's complete current projection unchanged.
+		// fetch), with the source's fields Update of version 2 beside it
+		// (#1776: the seal records one for a peer holding asset-fields-1,
+		// kept pending as §19.6 says; its content is the fields gates');
+		// version 1's complete current projection unchanged.
 		g.settle(o)
 		history1 := g.fullHistory(o)
 		if history1[annV2] == "" {
 			t.Fatalf("version 2's announcement revision %s was not kept before its fetch", annV2)
 		}
+		fieldsUpdates := g.fieldsUpdates(o)
 		before := map[string]string{}
 		for uri, row := range history1 {
-			if uri != annV2 {
-				before[uri] = row
+			if _, earlier := history0[uri]; uri == annV2 || (!earlier && slices.Contains(fieldsUpdates, uri)) {
+				continue
 			}
+			before[uri] = row
 		}
 		g.sameHistory("at the failed fetch", history0, before)
 		if view.currentJSON() != current1 {

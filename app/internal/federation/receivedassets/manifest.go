@@ -57,6 +57,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/iiif/presentation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
@@ -160,6 +161,21 @@ func (h *Handler) GetReceivedAssetManifest(ctx context.Context, req openapi.GetR
 		}
 		return openapi.GetReceivedAssetManifest404JSONResponse{NotFoundJSONResponse: notFound()}, nil
 	}
+	// The custom values this caller may read (#1776, fields.go), as the
+	// detail's current_fields: a record no longer viewable is the same 404.
+	var peerID uuid.UUID
+	var assetURI string
+	if err := h.Pool.QueryRow(ctx, `SELECT peer_id, origin_asset_uri FROM federation_received_assets WHERE id = $1`, id).
+		Scan(&peerID, &assetURI); err != nil {
+		return nil, fmt.Errorf("receivedassets: manifest record: %w", err)
+	}
+	fv, visible, err := h.fieldsProjection(ctx, auth.IdentityFromContext(ctx), id, peerID, assetURI)
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		return openapi.GetReceivedAssetManifest404JSONResponse{NotFoundJSONResponse: notFound()}, nil
+	}
 	var configured string
 	if h.SiteBaseURL != nil {
 		configured = h.SiteBaseURL(ctx)
@@ -170,11 +186,12 @@ func (h *Handler) GetReceivedAssetManifest(ctx context.Context, req openapi.GetR
 	}
 	record := base + PathPrefix + "/" + id.String()
 	m := openapi.ReceivedAssetManifest{
-		Context: presentation.PresentationContext,
-		Id:      record + "/manifest",
-		Type:    openapi.Manifest,
-		Label:   openapi.ReceivedAssetMetadataLanguageMap{"en": {"Received asset"}},
-		Items:   make([]openapi.ReceivedAssetCanvas, 0, len(canvases)),
+		Context:  presentation.PresentationContext,
+		Id:       record + "/manifest",
+		Type:     openapi.Manifest,
+		Label:    openapi.ReceivedAssetMetadataLanguageMap{"en": {"Received asset"}},
+		Metadata: fv.manifestMetadata(),
+		Items:    make([]openapi.ReceivedAssetCanvas, 0, len(canvases)),
 	}
 	for _, c := range canvases {
 		canvas := openapi.ReceivedAssetCanvas{

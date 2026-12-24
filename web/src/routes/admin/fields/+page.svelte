@@ -111,6 +111,7 @@
     <nav class="ml-auto flex items-center gap-3 text-sm" data-testid="admin-fields-exchange-links">
       <a href="/admin/fields/schema-exchange" class="text-accent hover:underline" data-testid="admin-fields-link-exchange">{t('admin.fields.link_schema_exchange')}</a>
       <a href="/admin/fields/import-history" class="text-accent hover:underline" data-testid="admin-fields-link-history">{t('admin.fields.link_import_history')}</a>
+      <a href="/admin/fields/federation-mappings" class="text-accent hover:underline" data-testid="admin-fields-link-mappings">{t('admin.fields.link_mappings')}</a>
     </nav>
   {/if}
   <button

@@ -8,6 +8,7 @@
 package remote_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -572,21 +573,28 @@ func TestSigningKeyWithList_FetcherCapturesAMatchingList(t *testing.T) {
 	noLedger(t, pool, actor)
 }
 
+// A list that is absent or malformed is no list at all. A valid list read
+// with the history switch off is still captured, with token 0: it is never
+// recorded (no token, no ledger) and serves only first-contact key
+// adoption (ADR 0105 O4). Neither ever changes the signing key.
 func TestSigningKeyWithList_OptionalListNeverChangesSigning(t *testing.T) {
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
-	for _, c := range []struct{ name, extra, sw string }{
-		{"absent member", "", `true`},
-		{"null member", `"aa:encryptionPublicKeys":null`, `true`},
-		{"not an array", `"aa:encryptionPublicKeys":{"type":"aa:X25519PublicKey"}`, `true`},
-		{"empty list", `"aa:encryptionPublicKeys":[]`, `true`},
-		{"unsupported entry type", strings.Replace(listMember(2), "aa:X25519PublicKey", "aa:Ed25519PublicKey", 1), `true`},
-		{"ascending versions", listMember(1, 2), `true`},
-		{"33 entries", listMember(33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1), `true`},
-		{"duplicate list member", listMember(2) + "," + listMember(5), `true`},
-		{"duplicate member elsewhere", listMember(2) + `,"type":"Service"`, `true`},
-		{"switch absent", listMember(2), ""},
-		{"switch false", listMember(2), `false`},
-		{"switch string true", listMember(2), `"true"`},
+	for _, c := range []struct {
+		name, extra, sw string
+		adoptOnly       bool
+	}{
+		{"absent member", "", `true`, false},
+		{"null member", `"aa:encryptionPublicKeys":null`, `true`, false},
+		{"not an array", `"aa:encryptionPublicKeys":{"type":"aa:X25519PublicKey"}`, `true`, false},
+		{"empty list", `"aa:encryptionPublicKeys":[]`, `true`, false},
+		{"unsupported entry type", strings.Replace(listMember(2), "aa:X25519PublicKey", "aa:Ed25519PublicKey", 1), `true`, false},
+		{"ascending versions", listMember(1, 2), `true`, false},
+		{"33 entries", listMember(33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1), `true`, false},
+		{"duplicate list member", listMember(2) + "," + listMember(5), `true`, false},
+		{"duplicate member elsewhere", listMember(2) + `,"type":"Service"`, `true`, false},
+		{"switch absent", listMember(2), "", true},
+		{"switch false", listMember(2), `false`, true},
+		{"switch string true", listMember(2), `"true"`, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fp, r, pool := newSigningFixture(t)
@@ -597,8 +605,13 @@ func TestSigningKeyWithList_OptionalListNeverChangesSigning(t *testing.T) {
 			actor := fp.srv.URL + "/users/alice"
 			before := tokenPos(t, pool)
 			got, p, err := r.SigningKeyWithList(context.Background(), fp.peer, actor)
-			if err != nil || p != nil || !got.PublicKey.Equal(key) || got.Lifetime != rowLifetime(t, pool, actor) {
+			if err != nil || !got.PublicKey.Equal(key) || got.Lifetime != rowLifetime(t, pool, actor) {
 				t.Fatalf("key=%v pending=%v err=%v", got.PublicKey.Equal(key), p != nil, err)
+			}
+			if c.adoptOnly {
+				wantAdoptionOnly(t, p, actor, key, got.Lifetime, 2)
+			} else if p != nil {
+				t.Fatalf("a malformed or absent list was captured: %+v", p)
 			}
 			if after := tokenPos(t, pool); after != before {
 				t.Fatalf("a token was allocated: %d -> %d", before, after)
@@ -608,6 +621,24 @@ func TestSigningKeyWithList_OptionalListNeverChangesSigning(t *testing.T) {
 	}
 }
 
+// wantAdoptionOnly checks a list captured without a token (ADR 0105 O4):
+// bound to the actor and the pin it was read with, token 0, the parsed
+// entries current first.
+func wantAdoptionOnly(t *testing.T, p *inbox.PendingKeyList, actor string, pin ed25519.PublicKey, lifetime int64, versions ...int32) {
+	t.Helper()
+	if p == nil || p.Token != 0 || p.ActorURI != actor || !bytes.Equal(p.Capture.SigningKey, pin) || p.Capture.Lifetime != lifetime ||
+		p.Capture.ReceivedAt.IsZero() || len(p.Entries) != len(versions) {
+		t.Fatalf("want an adoption-only list for %s, got %+v", actor, p)
+	}
+	for i, v := range versions {
+		if p.Entries[i].Version != v || len(p.Entries[i].PublicKey) != 32 {
+			t.Fatalf("entry %d: %+v, want version %d", i, p.Entries[i], v)
+		}
+	}
+}
+
+// An unreadable switch or a failed token allocation keeps the list for
+// adoption only (token 0, never recorded); a cancellation drops it.
 func TestSigningKeyWithList_UnreadableSwitchTokenFailureAndCancellationDropOnlyTheList(t *testing.T) {
 	key, _, _ := ed25519.GenerateKey(rand.Reader)
 
@@ -628,9 +659,11 @@ func TestSigningKeyWithList_UnreadableSwitchTokenFailureAndCancellationDropOnlyT
 		actor := fp.srv.URL + "/users/alice"
 		before := tokenPos(t, pool)
 		got, p, err := r.SigningKeyWithList(context.Background(), fp.peer, actor)
-		if err != nil || p != nil || !got.PublicKey.Equal(key) {
+		if err != nil || !got.PublicKey.Equal(key) {
 			t.Fatalf("key=%v pending=%v err=%v", got.PublicKey.Equal(key), p != nil, err)
 		}
+		// The list is kept for adoption only: no token, so never recorded.
+		wantAdoptionOnly(t, p, actor, key, got.Lifetime, 2)
 		// A signing-only caller never reads the switch.
 		other := fp.srv.URL + "/users/bob"
 		if got, err := r.SigningKey(context.Background(), fp.peer, other); err != nil || !got.PublicKey.Equal(key) {
@@ -660,9 +693,11 @@ func TestSigningKeyWithList_UnreadableSwitchTokenFailureAndCancellationDropOnlyT
 		fp.setServe(docWithList(key, listMember(2)))
 		actor := fp.srv.URL + "/users/alice"
 		got, p, err := r.SigningKeyWithList(context.Background(), fp.peer, actor)
-		if err != nil || p != nil || !got.PublicKey.Equal(key) || got.Lifetime != rowLifetime(t, pool, actor) {
+		if err != nil || !got.PublicKey.Equal(key) || got.Lifetime != rowLifetime(t, pool, actor) {
 			t.Fatalf("key=%v pending=%v err=%v", got.PublicKey.Equal(key), p != nil, err)
 		}
+		// The list is kept for adoption only: no token, so never recorded.
+		wantAdoptionOnly(t, p, actor, key, got.Lifetime, 2)
 		if after := tokenPos(t, pool); after != cur {
 			t.Fatalf("token position %d, want %d", after, cur)
 		}

@@ -1,0 +1,317 @@
+{
+ "description": "Conformance vectors for asset-fields-1 aa:fields (docs/spec/federation/v1.md section 19, #1776). member is the raw member bytes; canonical is the RFC 8785 form a sender writes; path is the member path an invalid vector's refusal names. Read by asset_fields_test.go.",
+ "valid": [
+  {
+   "name": "empty snapshot clears every value",
+   "member": "{ \"fields\" : [ ] }",
+   "canonical": "{\"fields\":[]}"
+  },
+  {
+   "name": "every type, any member order and whitespace",
+   "member": "{\"fields\": [\n {\"value\": true, \"type\": \"boolean\", \"code\": \"approved\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\"},\n {\"code\": \"budget\", \"type\": \"number\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": 1250.5},\n {\"code\": \"deadline\", \"type\": \"date\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": \"2027-01-15\"},\n {\"code\": \"notes\", \"type\": \"longtext\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": \"Line one\\nLine two\\twith a tab\"},\n {\"code\": \"regions\", \"type\": \"multi_select\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": [\"emea\", \"na\"]},\n {\"code\": \"reviewed_at\", \"type\": \"datetime\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": \"2026-12-22T18:30:05.25Z\"},\n {\"code\": \"shot_code\", \"type\": \"text\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": \"SQ010_SH0040\"},\n {\"code\": \"stage\", \"type\": \"tree\", \"schema\": \"sha256:1111111111111111111111111111111111111111111111111111111111111111\", \"value\": \"anim_block\"},\n {\"code\": \"status\", \"type\": \"select\", \"schema\": \"sha256:2222222222222222222222222222222222222222222222222222222222222222\", \"value\": \"approved\"}\n]}",
+   "canonical": "{\"fields\":[{\"code\":\"approved\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"boolean\",\"value\":true},{\"code\":\"budget\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1250.5},{\"code\":\"deadline\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"date\",\"value\":\"2027-01-15\"},{\"code\":\"notes\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"longtext\",\"value\":\"Line one\\nLine two\\twith a tab\"},{\"code\":\"regions\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[\"emea\",\"na\"]},{\"code\":\"reviewed_at\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05.25Z\"},{\"code\":\"shot_code\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"SQ010_SH0040\"},{\"code\":\"stage\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"tree\",\"value\":\"anim_block\"},{\"code\":\"status\",\"schema\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"type\":\"select\",\"value\":\"approved\"}]}"
+  },
+  {
+   "name": "numbers take their RFC 8785 form",
+   "member": "{\"fields\":[{\"code\":\"a_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1.0e2},{\"code\":\"b_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":-0.5},{\"code\":\"c_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1e21},{\"code\":\"d_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":0.000001},{\"code\":\"e_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1E-7},{\"code\":\"f_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":0}]}",
+   "canonical": "{\"fields\":[{\"code\":\"a_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":100},{\"code\":\"b_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":-0.5},{\"code\":\"c_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1e+21},{\"code\":\"d_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":0.000001},{\"code\":\"e_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1e-7},{\"code\":\"f_num\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":0}]}"
+  },
+  {
+   "name": "text is kept exactly, escapes become characters",
+   "member": "{\"fields\":[{\"code\":\"caption\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"Caf\\u00e9 \\u6771\\u4eac <b>&amp; \\\"q\\\"\"}]}",
+   "canonical": "{\"fields\":[{\"code\":\"caption\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"Café 東京 <b>&amp; \\\"q\\\"\"}]}"
+  },
+  {
+   "name": "datetimes in UTC to the microsecond, and a leap day",
+   "member": "{\"fields\":[{\"code\":\"a_at\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05Z\"},{\"code\":\"b_at\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05.123456Z\"},{\"code\":\"c_on\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"date\",\"value\":\"2024-02-29\"}]}",
+   "canonical": "{\"fields\":[{\"code\":\"a_at\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05Z\"},{\"code\":\"b_at\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05.123456Z\"},{\"code\":\"c_on\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"date\",\"value\":\"2024-02-29\"}]}"
+  },
+  {
+   "name": "multi_select sorted in byte order, upper case first",
+   "member": "{\"fields\":[{\"code\":\"tags\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[\"Zeta\",\"alpha\",\"b-2\"]}]}",
+   "canonical": "{\"fields\":[{\"code\":\"tags\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[\"Zeta\",\"alpha\",\"b-2\"]}]}"
+  }
+ ],
+ "invalid": [
+  {
+   "name": "not an object",
+   "member": "[]",
+   "path": "aa:fields"
+  },
+  {
+   "name": "trailing value",
+   "member": "{\"fields\":[]} {}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "repeated top-level name",
+   "member": "{\"fields\":[],\"fields\":[]}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "repeated entry name",
+   "member": "{\"fields\":[{\"code\":\"f\",\"code\":\"g\",\"type\":\"text\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"value\":\"x\"}]}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "unpaired surrogate",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"\\ud800\"}]}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "extra top-level member",
+   "member": "{\"fields\":[],\"version\":1}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "case-variant key",
+   "member": "{\"Fields\":[]}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "missing fields",
+   "member": "{}",
+   "path": "aa:fields.fields"
+  },
+  {
+   "name": "fields null",
+   "member": "{\"fields\":null}",
+   "path": "aa:fields.fields"
+  },
+  {
+   "name": "fields an object",
+   "member": "{\"fields\":{}}",
+   "path": "aa:fields.fields"
+  },
+  {
+   "name": "65 entries",
+   "member": "{\"fields\":[{\"code\":\"f00\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f01\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f02\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f03\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f04\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f05\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f06\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f07\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f08\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f09\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f10\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f11\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f12\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f13\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f14\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f15\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f16\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f17\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f18\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f19\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f20\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f21\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f22\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f23\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f24\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f25\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f26\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f27\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f28\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f29\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f30\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f31\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f32\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f33\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f34\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f35\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f36\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f37\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f38\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f39\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f40\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f41\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f42\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f43\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f44\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f45\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f46\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f47\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f48\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f49\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f50\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f51\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f52\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f53\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f54\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f55\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f56\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f57\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f58\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f59\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f60\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f61\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f62\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f63\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"f64\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields"
+  },
+  {
+   "name": "codes out of order",
+   "member": "{\"fields\":[{\"code\":\"b\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"a\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[1].code"
+  },
+  {
+   "name": "repeated code",
+   "member": "{\"fields\":[{\"code\":\"a\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"},{\"code\":\"a\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"y\"}]}",
+   "path": "aa:fields.fields[1].code"
+  },
+  {
+   "name": "entry not an object",
+   "member": "{\"fields\":[\"f\"]}",
+   "path": "aa:fields.fields[0]"
+  },
+  {
+   "name": "entry missing value",
+   "member": "{\"fields\":[{\"code\":\"f\",\"type\":\"text\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "entry with a label",
+   "member": "{\"fields\":[{\"code\":\"f\",\"type\":\"text\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"value\":\"x\",\"label\":\"F\"}]}",
+   "path": "aa:fields.fields[0]"
+  },
+  {
+   "name": "value null",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":null}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "code upper case",
+   "member": "{\"fields\":[{\"code\":\"Shot\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].code"
+  },
+  {
+   "name": "code too long",
+   "member": "{\"fields\":[{\"code\":\"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].code"
+  },
+  {
+   "name": "code a number",
+   "member": "{\"fields\":[{\"code\":1,\"type\":\"text\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].code"
+  },
+  {
+   "name": "reference values",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"reference\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].type"
+  },
+  {
+   "name": "rich text values",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"rich_text\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].type"
+  },
+  {
+   "name": "unknown type",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"colour\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].type"
+  },
+  {
+   "name": "schema without prefix",
+   "member": "{\"fields\":[{\"code\":\"f\",\"type\":\"text\",\"schema\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].schema"
+  },
+  {
+   "name": "schema upper-case hex",
+   "member": "{\"fields\":[{\"code\":\"f\",\"type\":\"text\",\"schema\":\"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"value\":\"x\"}]}",
+   "path": "aa:fields.fields[0].schema"
+  },
+  {
+   "name": "empty text",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "control character in text",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"a\\u0001b\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "text over 4096 bytes",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "longtext over 16384 bytes",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"longtext\",\"value\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "text as a number",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":12}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "text as an object",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"text\",\"value\":{\"en\":\"x\"}}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "number as a string",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":\"12\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "number out of range (refused by the RFC 8785 stage)",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":1e400}]}",
+   "path": "aa:fields"
+  },
+  {
+   "name": "number as true",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"number\",\"value\":true}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "boolean as 1",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"boolean\",\"value\":1}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "boolean as a string",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"boolean\",\"value\":\"true\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "date without padding",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"date\",\"value\":\"2026-2-01\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "date that does not exist",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"date\",\"value\":\"2026-02-30\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "date with a time",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"date\",\"value\":\"2026-02-01T00:00:00Z\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "datetime with an offset",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05+00:00\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "datetime lower-case z",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05z\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "datetime with 7 fraction digits",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05.1234567Z\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "datetime with a trailing zero",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05.50Z\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "datetime without a zone",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"datetime\",\"value\":\"2026-12-22T18:30:05\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "select empty",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"select\",\"value\":\"\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "select with a leading space",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"select\",\"value\":\" layout\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "select as an array",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"select\",\"value\":[\"layout\"]}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "tree as a path object",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"tree\",\"value\":{\"path\":[\"anim\",\"anim_block\"]}}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "select over 256 bytes",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"select\",\"value\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "multi_select empty",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[]}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "multi_select unsorted",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[\"b\",\"a\"]}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "multi_select repeated",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[\"a\",\"a\"]}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "multi_select nested array",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[[\"a\"]]}]}",
+   "path": "aa:fields.fields[0].value[0]"
+  },
+  {
+   "name": "multi_select a number",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[1]}]}",
+   "path": "aa:fields.fields[0].value[0]"
+  },
+  {
+   "name": "multi_select as a string",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":\"a\"}]}",
+   "path": "aa:fields.fields[0].value"
+  },
+  {
+   "name": "multi_select 65 codes",
+   "member": "{\"fields\":[{\"code\":\"f\",\"schema\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"type\":\"multi_select\",\"value\":[\"c00\",\"c01\",\"c02\",\"c03\",\"c04\",\"c05\",\"c06\",\"c07\",\"c08\",\"c09\",\"c10\",\"c11\",\"c12\",\"c13\",\"c14\",\"c15\",\"c16\",\"c17\",\"c18\",\"c19\",\"c20\",\"c21\",\"c22\",\"c23\",\"c24\",\"c25\",\"c26\",\"c27\",\"c28\",\"c29\",\"c30\",\"c31\",\"c32\",\"c33\",\"c34\",\"c35\",\"c36\",\"c37\",\"c38\",\"c39\",\"c40\",\"c41\",\"c42\",\"c43\",\"c44\",\"c45\",\"c46\",\"c47\",\"c48\",\"c49\",\"c50\",\"c51\",\"c52\",\"c53\",\"c54\",\"c55\",\"c56\",\"c57\",\"c58\",\"c59\",\"c60\",\"c61\",\"c62\",\"c63\",\"c64\"]}]}",
+   "path": "aa:fields.fields[0].value"
+  }
+ ]
+}

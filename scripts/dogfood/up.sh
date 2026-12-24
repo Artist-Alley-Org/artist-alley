@@ -14,7 +14,9 @@
 # compose profile. Idempotent — safe to re-run.
 #
 # After the default mode returns, studio-b is reachable at
-# https://studio-b.local:9443 with a trusted cert.
+# https://studio-b.local:9443 and studio-a's federation origin at
+# https://studio-a.local:8443 (Docker DNS only), both with certs from
+# one CA that app and app-b trust.
 
 set -euo pipefail
 
@@ -68,6 +70,8 @@ fail() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 if [ "$mode" = "full" ]; then
     if [ -f "${CERT_DIR}/studio-b.local.pem" ] && \
        [ -f "${CERT_DIR}/studio-b.local-key.pem" ] && \
+       [ -f "${CERT_DIR}/studio-a.local.pem" ] && \
+       [ -f "${CERT_DIR}/studio-a.local-key.pem" ] && \
        [ -f "${CERT_DIR}/mkcert-rootCA.pem" ]; then
         tls_source="pre-existing"
     elif command -v mkcert >/dev/null 2>&1; then
@@ -75,7 +79,9 @@ if [ "$mode" = "full" ]; then
     else
         fail "No TLS prereqs available. Either:
        (a) Drop studio-b.local.pem + studio-b.local-key.pem +
-           mkcert-rootCA.pem into ${CERT_DIR}/, or
+           studio-a.local.pem + studio-a.local-key.pem +
+           mkcert-rootCA.pem into ${CERT_DIR}/ (scripts/ci/
+           ephemeral-studio-b-tls.sh writes all five), or
        (b) Install mkcert
            (https://github.com/FiloSottile/mkcert#installation)
        and re-run this script."
@@ -119,13 +125,17 @@ if [ "$tls_source" = "mkcert" ]; then
     step "Provisioning mkcert root CA (idempotent)"
     mkcert -install
 
-    step "Issuing studio-b.local cert into ${CERT_DIR}/"
-    if [ ! -f "${CERT_DIR}/studio-b.local.pem" ] || \
-       [ ! -f "${CERT_DIR}/studio-b.local-key.pem" ]; then
-        ( cd "$CERT_DIR" && mkcert studio-b.local )
-    else
-        echo "  cert already present; skipping issuance"
-    fi
+    # studio-a.local is studio-a's https federation origin (nginx-a):
+    # the v0.12.0 handshake accepts only https peer origins (#1592).
+    for host in studio-b.local studio-a.local; do
+        step "Issuing ${host} cert into ${CERT_DIR}/"
+        if [ ! -f "${CERT_DIR}/${host}.pem" ] || \
+           [ ! -f "${CERT_DIR}/${host}-key.pem" ]; then
+            ( cd "$CERT_DIR" && mkcert "$host" )
+        else
+            echo "  cert already present; skipping issuance"
+        fi
+    done
 
     # Copy the mkcert root CA into the certs dir so the dogfood
     # compose override can bind-mount it into the app + app-b
@@ -138,7 +148,7 @@ if [ "$tls_source" = "mkcert" ]; then
     echo "  mkcert root CA copied into ${CERT_DIR}/mkcert-rootCA.pem"
 else
     step "Using pre-existing TLS prereqs at ${CERT_DIR}/"
-    echo "  studio-b.local cert + key + mkcert root CA all present"
+    echo "  studio-b.local + studio-a.local certs + keys + root CA all present"
 fi
 
 # --- 2. studio-b.local resolution -------------------------------------------
@@ -238,8 +248,8 @@ export COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}:infra/docker/dogfood/do
 # images: after the old two-service recreate, studio-b.local:9443
 # served studio-a's fingerprint.
 #
-# depends_on already orders app before nginx and app-b before
-# nginx-b, so naming all four recreates the proxies after their
+# depends_on already orders app before nginx and nginx-a, and app-b
+# before nginx-b, so naming all five recreates the proxies after their
 # upstreams settle, and each re-resolves the new address.
 #
 # The alternative — teaching nginx to re-resolve at runtime — was
@@ -251,7 +261,7 @@ export COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.yml}:infra/docker/dogfood/do
 # semantics. That's a prod-shape nginx change to fix a dev-stack
 # script bug. The script caused it; the script fixes it.
 docker compose --profile dogfood up -d --build
-docker compose --profile dogfood up -d --force-recreate app app-b nginx nginx-b
+docker compose --profile dogfood up -d --force-recreate app app-b nginx nginx-a nginx-b
 
 # --- 5. wait for studio-b ready --------------------------------------------
 
@@ -273,7 +283,7 @@ cat <<EOF
 
   Dev (= studio-a):  http://localhost:5173    (Vite)
                      http://localhost:8080    (nginx prod-shape)
-                     internal alias: studio-a.local (no TLS)
+                     federation origin: https://studio-a.local:8443 (nginx-a, Docker DNS only)
 
   Studio B:          https://studio-b.local:9443
 

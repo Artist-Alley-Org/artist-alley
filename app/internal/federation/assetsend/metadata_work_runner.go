@@ -55,39 +55,61 @@ type MetadataWorkRunner struct {
 
 // Run processes work until ctx ends.
 func (r *MetadataWorkRunner) Run(ctx context.Context) {
-	burst := orInt(r.Burst, DefaultMetadataWorkBurst)
-	idle := orDuration(r.Idle, DefaultMetadataWorkIdle)
-	yield := orDuration(r.Yield, DefaultMetadataWorkYield)
-	base := orDuration(r.Backoff, DefaultMetadataWorkBackoff)
+	runWorkPages(ctx, workPacing{burst: r.Burst, idle: r.Idle, yield: r.Yield, backoff: r.Backoff}, "metadata_work", r.Origin, r.log,
+		func(ctx context.Context, origin string) (bool, error) {
+			m := r.Work
+			m.BaseURL = origin
+			return m.RunOnce(ctx, r.Page)
+		})
+}
+
+// workPacing is a work runner's pacing; zero values mean the defaults of
+// MetadataWorkRunner.
+type workPacing struct {
+	burst                int
+	idle, yield, backoff time.Duration
+}
+
+// runWorkPages is the loop every local work runner shares (the metadata
+// and the fields ledger, fields_work.go): bursts of pages, a yield after a
+// full burst, an idle wait once a page finds nothing, an origin read
+// before every page, and a doubling backoff after a failed page. It logs
+// the constant events "<prefix>.origin_unavailable",
+// "<prefix>.origin_available" and "<prefix>.page_failed" only, never an
+// error's text.
+func runWorkPages(ctx context.Context, pacing workPacing, prefix string, originOf func(context.Context) string,
+	log func(context.Context, slog.Level, string), page func(ctx context.Context, origin string) (bool, error)) {
+	burst := orInt(pacing.burst, DefaultMetadataWorkBurst)
+	idle := orDuration(pacing.idle, DefaultMetadataWorkIdle)
+	yield := orDuration(pacing.yield, DefaultMetadataWorkYield)
+	base := orDuration(pacing.backoff, DefaultMetadataWorkBackoff)
 	backoff := base
 	originOK := true
 	for {
 		wait := yield
 		for i := 0; i < burst; i++ {
 			origin := ""
-			if r.Origin != nil {
-				origin = r.Origin(ctx)
+			if originOf != nil {
+				origin = originOf(ctx)
 			}
 			if !validOrigin(origin) {
 				if originOK {
-					r.log(ctx, slog.LevelWarn, "metadata_work.origin_unavailable")
+					log(ctx, slog.LevelWarn, prefix+".origin_unavailable")
 				}
 				originOK = false
 				wait = base
 				break
 			}
 			if !originOK {
-				r.log(ctx, slog.LevelInfo, "metadata_work.origin_available")
+				log(ctx, slog.LevelInfo, prefix+".origin_available")
 				originOK = true
 			}
-			m := r.Work
-			m.BaseURL = origin
-			worked, err := m.RunOnce(ctx, r.Page)
+			worked, err := page(ctx, origin)
 			if ctx.Err() != nil {
 				return
 			}
 			if err != nil {
-				r.log(ctx, slog.LevelWarn, "metadata_work.page_failed")
+				log(ctx, slog.LevelWarn, prefix+".page_failed")
 				wait = backoff
 				backoff = min(backoff*2, maxMetadataWorkBackoff)
 				break

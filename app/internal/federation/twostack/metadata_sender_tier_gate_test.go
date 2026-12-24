@@ -164,6 +164,12 @@ func senderSourceTier(t *testing.T, g *flowGate, tier string) {
 	}
 	sent := false
 	for _, e := range seen {
+		if e.Type == "Update" && len(e.Fields) > 0 && len(e.Metadata) == 0 && !slices.Contains(known, e.ID) {
+			// #1776: the asset's fields snapshot, sent again with the
+			// restore to a peer holding asset-fields-1 (its content is the
+			// fields gates').
+			continue
+		}
 		if e.Type != "Update" || len(e.Metadata) == 0 || slices.Contains(known, e.ID) {
 			t.Fatalf("%s: after the restore the source sent %s %s", g.dir, e.Type, e.ID)
 		}

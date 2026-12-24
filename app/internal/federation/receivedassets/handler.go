@@ -275,6 +275,16 @@ func (h *Handler) GetReceivedAsset(ctx context.Context, req openapi.GetReceivedA
 		return openapi.GetReceivedAsset404JSONResponse{NotFoundJSONResponse: notFound()}, nil
 	}
 	d.CurrentMetadata = current
+	// The custom values this caller may read (#1776, fields.go), decided
+	// on the same terms as the snapshot above, plus each claim's mapping.
+	fv, visible, err := h.fieldsProjection(ctx, auth.IdentityFromContext(ctx), uuid.UUID(req.Id), uuid.UUID(a.PeerId), a.OriginAssetUri)
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		return openapi.GetReceivedAsset404JSONResponse{NotFoundJSONResponse: notFound()}, nil
+	}
+	d.CurrentFields = fv.currentFields()
 	// The comment composer's affordance (#1608), decided last in its own
 	// snapshot: a record lost by then answers false (comment.go canComment).
 	can, err := h.canComment(ctx, uuid.UUID(req.Id))

@@ -45,39 +45,67 @@ type ProvenanceWorkRunner struct {
 
 // Run decides obligations until ctx ends.
 func (r *ProvenanceWorkRunner) Run(ctx context.Context) {
-	burst := orInt(r.Burst, DefaultProvenanceWorkBurst)
-	idle := orDuration(r.Idle, DefaultProvenanceWorkIdle)
-	yield := orDuration(r.Yield, DefaultProvenanceWorkYield)
-	base := orDuration(r.Backoff, DefaultProvenanceWorkBackoff)
+	runProvenanceLoop(ctx, provenancePacing{burst: r.Burst, idle: r.Idle, yield: r.Yield, backoff: r.Backoff}, "provenance_work",
+		r.Origin, r.Logger, func(ctx context.Context, origin string) (bool, error) {
+			w := r.Work
+			w.BaseURL = origin
+			out, worked, err := w.RunOnce(ctx)
+			if err == nil && worked && r.Logger != nil {
+				r.Logger.LogAttrs(ctx, slog.LevelInfo, "provenance_work.decided", slog.String("transfer_event_id", out.EventID.String()),
+					slog.String("state", out.State), slog.String("reason", out.Reason))
+			}
+			return worked, err
+		})
+}
+
+// provenancePacing is a provenance runner's pacing; zero values mean the
+// defaults above.
+type provenancePacing struct {
+	burst                int
+	idle, yield, backoff time.Duration
+}
+
+// runProvenanceLoop is the loop of the provenance runners (the
+// ProvenanceWorkRunner header): once decides one row with the origin read
+// just before it; events are logged under prefix.
+func runProvenanceLoop(ctx context.Context, p provenancePacing, prefix string, originOf func(context.Context) string, logger *slog.Logger,
+	once func(ctx context.Context, origin string) (worked bool, err error)) {
+	log := func(level slog.Level, event string) {
+		if logger != nil {
+			logger.LogAttrs(ctx, level, prefix+"."+event)
+		}
+	}
+	burst := orInt(p.burst, DefaultProvenanceWorkBurst)
+	idle := orDuration(p.idle, DefaultProvenanceWorkIdle)
+	yield := orDuration(p.yield, DefaultProvenanceWorkYield)
+	base := orDuration(p.backoff, DefaultProvenanceWorkBackoff)
 	backoff := base
 	originOK := true
 	for {
 		wait := yield
 		for i := 0; i < burst; i++ {
 			origin := ""
-			if r.Origin != nil {
-				origin = r.Origin(ctx)
+			if originOf != nil {
+				origin = originOf(ctx)
 			}
 			if !validOrigin(origin) {
 				if originOK {
-					r.log(ctx, slog.LevelWarn, "provenance_work.origin_unavailable")
+					log(slog.LevelWarn, "origin_unavailable")
 				}
 				originOK = false
 				wait = base
 				break
 			}
 			if !originOK {
-				r.log(ctx, slog.LevelInfo, "provenance_work.origin_available")
+				log(slog.LevelInfo, "origin_available")
 				originOK = true
 			}
-			w := r.Work
-			w.BaseURL = origin
-			out, worked, err := w.RunOnce(ctx)
+			worked, err := once(ctx, origin)
 			if ctx.Err() != nil {
 				return
 			}
 			if err != nil {
-				r.log(ctx, slog.LevelWarn, "provenance_work.failed")
+				log(slog.LevelWarn, "failed")
 				wait = backoff
 				backoff = min(backoff*2, maxMetadataWorkBackoff)
 				break
@@ -86,10 +114,6 @@ func (r *ProvenanceWorkRunner) Run(ctx context.Context) {
 			if !worked {
 				wait = idle
 				break
-			}
-			if r.Logger != nil {
-				r.Logger.LogAttrs(ctx, slog.LevelInfo, "provenance_work.decided", slog.String("transfer_event_id", out.EventID.String()),
-					slog.String("state", out.State), slog.String("reason", out.Reason))
 			}
 		}
 		t := time.NewTimer(wait)
@@ -102,8 +126,33 @@ func (r *ProvenanceWorkRunner) Run(ctx context.Context) {
 	}
 }
 
-func (r *ProvenanceWorkRunner) log(ctx context.Context, level slog.Level, event string) {
-	if r.Logger != nil {
-		r.Logger.LogAttrs(ctx, level, event)
-	}
+// FixityWorkRunner decides fixity obligations locally (#1776): the
+// provenance runner's loop (runProvenanceLoop) around FixityWork.RunOnce,
+// started under the server's lifecycle, logging "fixity_work.*" events and
+// each decision (the check and peer ids, state and reason, all closed or
+// opaque values), never an error's text.
+type FixityWorkRunner struct {
+	Work   FixityWork
+	Origin func(ctx context.Context) string
+	Logger *slog.Logger
+
+	Burst   int
+	Idle    time.Duration
+	Yield   time.Duration
+	Backoff time.Duration
+}
+
+// Run decides rows until ctx ends.
+func (r *FixityWorkRunner) Run(ctx context.Context) {
+	runProvenanceLoop(ctx, provenancePacing{burst: r.Burst, idle: r.Idle, yield: r.Yield, backoff: r.Backoff}, "fixity_work",
+		r.Origin, r.Logger, func(ctx context.Context, origin string) (bool, error) {
+			w := r.Work
+			w.BaseURL = origin
+			out, worked, err := w.RunOnce(ctx)
+			if err == nil && worked && r.Logger != nil {
+				r.Logger.LogAttrs(ctx, slog.LevelInfo, "fixity_work.decided", slog.String("fixity_event_id", out.EventID.String()),
+					slog.String("peer_id", out.PeerID.String()), slog.String("state", out.State), slog.String("reason", out.Reason))
+			}
+			return worked, err
+		})
 }

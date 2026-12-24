@@ -1380,6 +1380,11 @@ func (*PanicShim) CreateReceivedAssetComment(context.Context, openapi.CreateRece
 	panic("PanicShim: CreateReceivedAssetComment called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// GetReceivedAssetFieldClaims panics by default; test shims override.
+func (*PanicShim) GetReceivedAssetFieldClaims(context.Context, openapi.GetReceivedAssetFieldClaimsRequestObject) (openapi.GetReceivedAssetFieldClaimsResponseObject, error) {
+	panic("PanicShim: GetReceivedAssetFieldClaims called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // UnlikeReceivedAsset panics by default; test shims override.
 func (*PanicShim) UnlikeReceivedAsset(context.Context, openapi.UnlikeReceivedAssetRequestObject) (openapi.UnlikeReceivedAssetResponseObject, error) {
 	panic("PanicShim: UnlikeReceivedAsset called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
@@ -1408,6 +1413,11 @@ func (*PanicShim) DownloadReceivedAssetOriginal(context.Context, openapi.Downloa
 // GetReceivedAssetOriginalAtPosition panics by default; test shims override.
 func (*PanicShim) GetReceivedAssetOriginalAtPosition(context.Context, openapi.GetReceivedAssetOriginalAtPositionRequestObject) (openapi.GetReceivedAssetOriginalAtPositionResponseObject, error) {
 	panic("PanicShim: GetReceivedAssetOriginalAtPosition called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetReceivedAssetPreservation panics by default; test shims override.
+func (*PanicShim) GetReceivedAssetPreservation(context.Context, openapi.GetReceivedAssetPreservationRequestObject) (openapi.GetReceivedAssetPreservationResponseObject, error) {
+	panic("PanicShim: GetReceivedAssetPreservation called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
 // ReportReceivedAsset panics by default; test shims override.
@@ -1493,6 +1503,41 @@ func (*PanicShim) CreateField(context.Context, openapi.CreateFieldRequestObject)
 // ExportFieldSchema panics by default; test shims override.
 func (*PanicShim) ExportFieldSchema(context.Context, openapi.ExportFieldSchemaRequestObject) (openapi.ExportFieldSchemaResponseObject, error) {
 	panic("PanicShim: ExportFieldSchema called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// ListFieldMappingApprovals panics by default; test shims override.
+func (*PanicShim) ListFieldMappingApprovals(context.Context, openapi.ListFieldMappingApprovalsRequestObject) (openapi.ListFieldMappingApprovalsResponseObject, error) {
+	panic("PanicShim: ListFieldMappingApprovals called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// ApproveFieldMapping panics by default; test shims override.
+func (*PanicShim) ApproveFieldMapping(context.Context, openapi.ApproveFieldMappingRequestObject) (openapi.ApproveFieldMappingResponseObject, error) {
+	panic("PanicShim: ApproveFieldMapping called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetFieldMappingApproval panics by default; test shims override.
+func (*PanicShim) GetFieldMappingApproval(context.Context, openapi.GetFieldMappingApprovalRequestObject) (openapi.GetFieldMappingApprovalResponseObject, error) {
+	panic("PanicShim: GetFieldMappingApproval called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// RevokeFieldMapping panics by default; test shims override.
+func (*PanicShim) RevokeFieldMapping(context.Context, openapi.RevokeFieldMappingRequestObject) (openapi.RevokeFieldMappingResponseObject, error) {
+	panic("PanicShim: RevokeFieldMapping called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// ListFieldValueSharing panics by default; test shims override.
+func (*PanicShim) ListFieldValueSharing(context.Context, openapi.ListFieldValueSharingRequestObject) (openapi.ListFieldValueSharingResponseObject, error) {
+	panic("PanicShim: ListFieldValueSharing called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetFieldValueSharing panics by default; test shims override.
+func (*PanicShim) GetFieldValueSharing(context.Context, openapi.GetFieldValueSharingRequestObject) (openapi.GetFieldValueSharingResponseObject, error) {
+	panic("PanicShim: GetFieldValueSharing called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// SetFieldValueSharing panics by default; test shims override.
+func (*PanicShim) SetFieldValueSharing(context.Context, openapi.SetFieldValueSharingRequestObject) (openapi.SetFieldValueSharingResponseObject, error) {
+	panic("PanicShim: SetFieldValueSharing called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
 // ApplyFieldSchemaImport panics by default; test shims override.

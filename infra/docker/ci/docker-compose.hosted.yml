@@ -9,21 +9,23 @@
 # opposite case: the runner and the daemon share one host, there is no runner container to attach, and
 # a published port IS reachable from the runner.
 #
-# So this override publishes the three endpoints the runner uses, on loopback only and at the SAME port
+# So this override publishes the endpoints the runner uses, on loopback only and at the SAME port
 # number as inside the network, and the workflow maps the same service names to 127.0.0.1 in the VM's
 # /etc/hosts. Every URL then means the same thing from the runner and from a container:
 #
 #   http://app.aa:8080             runner: 127.0.0.1:8080 -> app       containers: Docker DNS -> app
 #   http://nginx:80                runner: 127.0.0.1:80   -> nginx     containers: Docker DNS -> nginx
 #   https://studio-b.local:9443    runner: 127.0.0.1:9443 -> nginx-b   containers: Docker DNS -> nginx-b
+#   https://studio-a.local:8443    runner: 127.0.0.1:8443 -> nginx-a   containers: Docker DNS -> nginx-a
 #
 # The Host header a client sends is therefore unchanged (federation HTTP signatures sign it verbatim),
-# and the URLs pair.sh registers (http://nginx, https://studio-b.local:9443) are the ones the apps dial
-# over Docker DNS, exactly as before.
+# and the canonical peer origins pair.sh pairs (https://studio-a.local:8443, https://studio-b.local:9443)
+# are the ones the apps dial over Docker DNS. studio-a's origin is published too, although the runner
+# drives studio-a through http://nginx, so an absolute URL under it means the same thing from the runner.
 #
 # resources.yml empties every inherited `ports:` list with `!reset []`; a later file's list is merged
 # onto that empty list, so only these loopback bindings exist. 127.0.0.1 keeps them off the VM's
-# network interfaces. Profile-gated or unstarted services (nginx, nginx-b on ui-pr) bind nothing.
+# network interfaces. Profile-gated or unstarted services (nginx, nginx-a, nginx-b on ui-pr) bind nothing.
 
 services:
   app:
@@ -33,6 +35,10 @@ services:
   nginx:
     ports:
       - "127.0.0.1:80:80"
+
+  nginx-a:
+    ports:
+      - "127.0.0.1:8443:8443"
 
   nginx-b:
     ports:

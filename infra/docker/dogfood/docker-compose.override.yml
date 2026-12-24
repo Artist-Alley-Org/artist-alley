@@ -8,8 +8,9 @@
 #
 # and the outbox delivery worker retries forever.
 #
-# Mounted into the dev `app` (which dials studio-b over HTTPS) AND
-# `app-b` (for symmetry; harmless since app-b → dev uses plain HTTP).
+# Mounted into the dev `app` (which dials studio-b at
+# https://studio-b.local:9443) AND `app-b` (which dials studio-a's
+# federation origin, nginx-a, at https://studio-a.local:8443).
 #
 # Apply via:
 #   docker compose -f docker-compose.yml -f infra/docker/dogfood/docker-compose.override.yml --profile dogfood up -d

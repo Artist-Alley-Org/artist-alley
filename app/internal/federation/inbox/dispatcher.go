@@ -208,6 +208,9 @@ type Dispatcher struct {
 	assetWithdrawer AssetWithdrawer
 	// assetFlagUpdater applies asset Updates with aa:asset (#1575).
 	assetFlagUpdater AssetFlagUpdater
+	// assetFields: this receiver applies asset-fields-1 (#1776,
+	// SetAssetFieldsApplied).
+	assetFields bool
 	// assetProvenance keeps aa:Provenance events as peer claims (#1577).
 	// See handler_provenance.go.
 	assetProvenance AssetProvenanceReceiver
@@ -608,7 +611,9 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, row FederationInbox, liste
 		_, ok := d.registry[normalizeVerb(t)]
 		return ok && profileAllows(t, peer.Capabilities)
 	}
-	if err := federation.ValidateMembers(env, MemberContext(peer.Capabilities, applies, d.localOrigin(ctx))); err != nil {
+	mc := MemberContext(peer.Capabilities, applies, d.localOrigin(ctx))
+	mc.AssetFields = d.assetFields
+	if err := federation.ValidateMembers(env, mc); err != nil {
 		status, _ := MemberReason(err)
 		if _, merr := d.pool.MarkInboxRejected(ctx, MarkInboxRejectedParams{
 			ID:           row.ID,
