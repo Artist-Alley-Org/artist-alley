@@ -458,7 +458,22 @@ jobs:
 
       - name: Install codegen tools
         run: |
-          docker pull sqlc/sqlc:latest
+          # sqlc is pinned in scripts/generate.sh (SQLC_IMAGE, a release tag
+          # and its multi-arch index digest) and read from there, exactly as
+          # the oapi-codegen pin below: `sqlc/sqlc:latest` here moved
+          # v1.31.1 -> v1.32.0 and failed this drift check on PRs that
+          # changed no query (#1780). Upgrade it in generate.sh only.
+          sqlc_image=$(sed -n 's/^SQLC_IMAGE=//p' scripts/generate.sh)
+          case "$sqlc_image" in
+            sqlc/sqlc:*@sha256:*) ;;
+            *)
+              echo "::error::couldn't read a tag@digest SQLC_IMAGE from scripts/generate.sh"
+              exit 1
+              ;;
+          esac
+          echo "sqlc pinned to ${sqlc_image} (from scripts/generate.sh)"
+          docker pull "$sqlc_image"
+          echo "SQLC_IMAGE=${sqlc_image}" >> "$GITHUB_ENV"
           # Pin oapi-codegen to the SAME version scripts/generate.sh uses,
           # sourced from that file so the two can't drift. `@latest` here
           # (the old value) is exactly what generate.sh's own comment
@@ -476,7 +491,7 @@ jobs:
 
       - name: Regenerate Go specs (sqlc + oapi-codegen)
         run: |
-          docker run --rm -v "${PWD}/app":/src -w /src sqlc/sqlc:latest generate
+          docker run --rm -v "${PWD}/app":/src -w /src "$SQLC_IMAGE" generate
           (cd app/api && "$HOME/go/bin/oapi-codegen" -config oapi-codegen.yaml openapi.yaml)
 
       # The embedded site-text catalogue (#794) is a generated artifact
