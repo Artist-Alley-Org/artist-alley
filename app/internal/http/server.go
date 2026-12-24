@@ -566,6 +566,26 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 		r.Get("/fields/import/receipts/{receipt_id}", func(w http.ResponseWriter, req *http.Request) {
 			impl.metadata.ServeImportReceipt(w, req, chi.URLParam(req, "receipt_id"))
 		})
+		// Federated field mapping approvals (#1776, ADR 0110), raw for the
+		// same reason: fields.admin before the query, path or body is read,
+		// a capped body and a strict decoder.
+		r.Get("/fields/federation-mappings", impl.metadata.ServeFieldMappingApprovals)
+		r.Post("/fields/federation-mappings", impl.metadata.ServeFieldMappingApprove)
+		r.Get("/fields/federation-mappings/{approval_id}", func(w http.ResponseWriter, req *http.Request) {
+			impl.metadata.ServeFieldMappingApproval(w, req, chi.URLParam(req, "approval_id"))
+		})
+		r.Post("/fields/federation-mappings/{approval_id}/revoke", func(w http.ResponseWriter, req *http.Request) {
+			impl.metadata.ServeFieldMappingRevoke(w, req, chi.URLParam(req, "approval_id"))
+		})
+		// Field value sharing opt-ins (#1776, ADR 0110 §5), raw for the same
+		// reason.
+		r.Get("/fields/federation-sharing", impl.metadata.ServeFieldValueSharingList)
+		r.Get("/fields/federation-sharing/{field_id}", func(w http.ResponseWriter, req *http.Request) {
+			impl.metadata.ServeFieldValueSharing(w, req, chi.URLParam(req, "field_id"))
+		})
+		r.Put("/fields/federation-sharing/{field_id}", func(w http.ResponseWriter, req *http.Request) {
+			impl.metadata.ServeFieldValueSharingSet(w, req, chi.URLParam(req, "field_id"))
+		})
 
 		// Phase 1.18.A-2 follow-up B (commit 2) — generic
 		// /admin/{subsystem}/health pattern. First user:
@@ -1173,11 +1193,25 @@ func (s *Server) Run(ctx context.Context) error {
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "metadata_work.start")
 	}
 
+	// Federation custom-value work (#1776): records the fields Updates the
+	// migration 00145 triggers queued, a bounded page at a time.
+	if s.api != nil && s.api.fieldsWork != nil {
+		go s.api.fieldsWork.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "fields_work.start")
+	}
+
 	// Federation provenance work (#1577): decides the obligation each
 	// completed origin transfer wrote, one row at a time.
 	if s.api != nil && s.api.provenanceWork != nil {
 		go s.api.provenanceWork.Run(runCtx)
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "provenance_work.start")
+	}
+
+	// Federation fixity provenance work (#1776): decides the obligations
+	// a local fixity check of an announced original wrote, one at a time.
+	if s.api != nil && s.api.fixityWork != nil {
+		go s.api.fixityWork.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "fixity_work.start")
 	}
 
 	// Federation user-keys retained-row sweeper (Phase 1.22.I-h).

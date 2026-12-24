@@ -9,21 +9,12 @@
 #   appear in each other's federation_peers, and the public
 #   instance endpoint returns the right shape on both ends.
 #
-# What needs aa:Share + post-mirror wiring (1.22.C-tail):
-#   Phase B — the actual cross-instance Like.
-#   For alice on studio-a to Like bob's studio-b post she
-#   needs a LOCAL referent — a mirrored post stub on studio-a
-#   carrying origin_server_id pointing at studio-b. The
-#   mirror is created by accepting an aa:Share from studio-b,
-#   which lives in scenario 02. The like dispatcher then
-#   detects the mirror's origin_server_id and emits the
-#   aa:Like outbox activity per the federation outbox path
-#   shipped in 1.22.D.
-#
-# The dogfood week will exercise Phase B by running scenario
-# 02 (share) first then a like-by-mirror follow-up. Keeping
-# this script Phase-A-only avoids baking the share dependency
-# into the wire test.
+# Phase B, the actual cross-instance Like, is exercised by scenarios 06,
+# 07, 09 and 11 on the production path: studio-b shares a post with
+# studio-a (aa:Share with its snapshot), studio-a holds it as a received
+# post, and studio-a's user Likes it through POST
+# /federation/received-posts/{id}/like. Keeping this script Phase-A-only
+# keeps the pairing check independent of that path.
 
 set -euo pipefail
 
@@ -54,7 +45,7 @@ a_sees_b=$(docker compose exec -T postgres psql \
 b_sees_a=$(docker compose exec -T postgres-b psql \
     -U artist_alley -d artist_alley -tAc \
     "SELECT count(*) FROM federation_peers
-     WHERE instance_url = 'http://nginx' AND enabled = TRUE")
+     WHERE instance_url = 'https://studio-a.local:8443' AND enabled = TRUE")
 [ "$a_sees_b" -ge 1 ] || fail "studio-a doesn't have studio-b as a peer"
 [ "$b_sees_a" -ge 1 ] || fail "studio-b doesn't have studio-a as a peer"
 pass "studio-a sees studio-b as peer (enabled)"
@@ -64,11 +55,6 @@ pass "studio-b sees studio-a as peer (enabled)"
 
 printf '\n%sScenario 01 Phase A PASS%s — pairing + instance endpoints healthy.\n' \
     "$GREEN" "$RESET"
-printf '\n%sPhase B (cross-instance Like) requires:%s\n' "$YELLOW" "$RESET"
-info "  - studio-b shares bob's post with studio-a via aa:Share (scenario 02)"
-info "  - studio-a receives the share + creates a local mirror with origin_server_id"
-info "  - alice Likes the mirror via POST /posts/{id}/like"
-info "  - studio-a's like dispatcher emits aa:Like to studio-b's inbox"
-info ""
-info "Scaffold scenario 02 first; the like-by-mirror follow-up is a 5-line"
-info "addition once a mirror exists."
+printf '\n%sPhase B (cross-instance Like):%s covered by scenarios 06, 07, 09 and 11,\n' "$YELLOW" "$RESET"
+info "which share a post from studio-b, hold it as a received post on studio-a, and"
+info "Like it through POST /federation/received-posts/{id}/like."

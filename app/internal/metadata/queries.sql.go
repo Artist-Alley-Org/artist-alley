@@ -458,6 +458,55 @@ func (q *Queries) DeleteFieldSchemaImportPreview(ctx context.Context, id pgtype.
 	return err
 }
 
+const deleteFieldValueSharing = `-- name: DeleteFieldValueSharing :one
+DELETE FROM federation_field_value_sharing WHERE field_id = $1 RETURNING field_id, shared_at, shared_by_user_ref
+`
+
+// Opts a definition out (no row returned when it was not opted in).
+func (q *Queries) DeleteFieldValueSharing(ctx context.Context, fieldID pgtype.UUID) (FederationFieldValueSharing, error) {
+	row := q.db.QueryRow(ctx, deleteFieldValueSharing, fieldID)
+	var i FederationFieldValueSharing
+	err := row.Scan(&i.FieldID, &i.SharedAt, &i.SharedByUserRef)
+	return i, err
+}
+
+const endFieldMappingApproval = `-- name: EndFieldMappingApproval :one
+UPDATE federation_field_mapping_approvals
+   SET state = $1, ended_at = now(), ended_by_user_ref = $2
+ WHERE id = $3 AND state = 'active'
+RETURNING id, peer_id, field_code, local_field_id, source_definition, source_digest, receipt_id, receipt_ordinal, state, approved_at, approved_by_user_ref, ended_at, ended_by_user_ref, predecessor_id
+`
+
+type EndFieldMappingApprovalParams struct {
+	State          string
+	EndedByUserRef *int64
+	ID             pgtype.UUID
+}
+
+// Ends an approval that is still active, and only then: a row already
+// ended matches nothing, so a stale decision changes nothing.
+func (q *Queries) EndFieldMappingApproval(ctx context.Context, arg EndFieldMappingApprovalParams) (FederationFieldMappingApproval, error) {
+	row := q.db.QueryRow(ctx, endFieldMappingApproval, arg.State, arg.EndedByUserRef, arg.ID)
+	var i FederationFieldMappingApproval
+	err := row.Scan(
+		&i.ID,
+		&i.PeerID,
+		&i.FieldCode,
+		&i.LocalFieldID,
+		&i.SourceDefinition,
+		&i.SourceDigest,
+		&i.ReceiptID,
+		&i.ReceiptOrdinal,
+		&i.State,
+		&i.ApprovedAt,
+		&i.ApprovedByUserRef,
+		&i.EndedAt,
+		&i.EndedByUserRef,
+		&i.PredecessorID,
+	)
+	return i, err
+}
+
 const expandPostsToAssets = `-- name: ExpandPostsToAssets :many
 
 SELECT DISTINCT pa.asset_id
@@ -512,6 +561,17 @@ func (q *Queries) ExpandPostsToAssets(ctx context.Context, arg ExpandPostsToAsse
 		return nil, err
 	}
 	return items, nil
+}
+
+const federationPeerExistsForFieldMapping = `-- name: FederationPeerExistsForFieldMapping :one
+SELECT EXISTS (SELECT 1 FROM federation_peers WHERE id = $1)
+`
+
+func (q *Queries) FederationPeerExistsForFieldMapping(ctx context.Context, id pgtype.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, federationPeerExistsForFieldMapping, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const fieldSchemaImportPreviewDeadline = `-- name: FieldSchemaImportPreviewDeadline :one
@@ -854,6 +914,80 @@ func (q *Queries) GetFieldDefinitionByID(ctx context.Context, id pgtype.UUID) (F
 	return i, err
 }
 
+const getFieldMappingApproval = `-- name: GetFieldMappingApproval :one
+SELECT a.id, a.peer_id, a.field_code, a.local_field_id, a.source_definition, a.source_digest, a.receipt_id, a.receipt_ordinal, a.state, a.approved_at, a.approved_by_user_ref, a.ended_at, a.ended_by_user_ref, a.predecessor_id, s.id AS successor_id
+  FROM federation_field_mapping_approvals a
+  LEFT JOIN federation_field_mapping_approvals s ON s.predecessor_id = a.id
+ WHERE a.id = $1
+`
+
+type GetFieldMappingApprovalRow struct {
+	ID                pgtype.UUID
+	PeerID            pgtype.UUID
+	FieldCode         string
+	LocalFieldID      pgtype.UUID
+	SourceDefinition  string
+	SourceDigest      string
+	ReceiptID         pgtype.UUID
+	ReceiptOrdinal    int16
+	State             string
+	ApprovedAt        pgtype.Timestamptz
+	ApprovedByUserRef *int64
+	EndedAt           pgtype.Timestamptz
+	EndedByUserRef    *int64
+	PredecessorID     pgtype.UUID
+	SuccessorID       pgtype.UUID
+}
+
+func (q *Queries) GetFieldMappingApproval(ctx context.Context, id pgtype.UUID) (GetFieldMappingApprovalRow, error) {
+	row := q.db.QueryRow(ctx, getFieldMappingApproval, id)
+	var i GetFieldMappingApprovalRow
+	err := row.Scan(
+		&i.ID,
+		&i.PeerID,
+		&i.FieldCode,
+		&i.LocalFieldID,
+		&i.SourceDefinition,
+		&i.SourceDigest,
+		&i.ReceiptID,
+		&i.ReceiptOrdinal,
+		&i.State,
+		&i.ApprovedAt,
+		&i.ApprovedByUserRef,
+		&i.EndedAt,
+		&i.EndedByUserRef,
+		&i.PredecessorID,
+		&i.SuccessorID,
+	)
+	return i, err
+}
+
+const getFieldMappingApprovalForUpdate = `-- name: GetFieldMappingApprovalForUpdate :one
+SELECT id, peer_id, field_code, local_field_id, source_definition, source_digest, receipt_id, receipt_ordinal, state, approved_at, approved_by_user_ref, ended_at, ended_by_user_ref, predecessor_id FROM federation_field_mapping_approvals WHERE id = $1 FOR UPDATE
+`
+
+func (q *Queries) GetFieldMappingApprovalForUpdate(ctx context.Context, id pgtype.UUID) (FederationFieldMappingApproval, error) {
+	row := q.db.QueryRow(ctx, getFieldMappingApprovalForUpdate, id)
+	var i FederationFieldMappingApproval
+	err := row.Scan(
+		&i.ID,
+		&i.PeerID,
+		&i.FieldCode,
+		&i.LocalFieldID,
+		&i.SourceDefinition,
+		&i.SourceDigest,
+		&i.ReceiptID,
+		&i.ReceiptOrdinal,
+		&i.State,
+		&i.ApprovedAt,
+		&i.ApprovedByUserRef,
+		&i.EndedAt,
+		&i.EndedByUserRef,
+		&i.PredecessorID,
+	)
+	return i, err
+}
+
 const getFieldMirrorColumn = `-- name: GetFieldMirrorColumn :one
 SELECT mirrors_column FROM field_definition WHERE id = $1
 `
@@ -948,6 +1082,63 @@ func (q *Queries) GetFieldSchemaImportReceiptByPreview(ctx context.Context, prev
 		&i.SourceLabel,
 		&i.SourceUri,
 		&i.Changed,
+	)
+	return i, err
+}
+
+const getFieldValueSharing = `-- name: GetFieldValueSharing :one
+SELECT field_definition.id, field_definition.code, field_definition.label, field_definition.description, field_definition.type, field_definition.options, field_definition.required, field_definition.searchable, field_definition.applies_to, field_definition.read_capability, field_definition.write_capability, field_definition.display_order, field_definition.display_group, field_definition.status, field_definition.deprecated_replacement_id, field_definition.origin_server_id, field_definition.created_at, field_definition.updated_at, field_definition.created_by_user_ref, field_definition.updated_by_user_ref, field_definition.subject_kind, field_definition.extraction_source, field_definition.extraction_mode, field_definition.default_value, field_definition.open_vocabulary, field_definition.mirrors_column, field_definition.show_on_card, field_definition.show_in_advanced_search, field_definition.show_on_upload, field_definition.edit_tab, field_definition.read_only, field_definition.regexp_filter, field_definition.display_condition, s.shared_at, s.shared_by_user_ref
+  FROM field_definition
+  LEFT JOIN federation_field_value_sharing s ON s.field_id = field_definition.id
+ WHERE field_definition.id = $1
+`
+
+type GetFieldValueSharingRow struct {
+	FieldDefinition FieldDefinition
+	SharedAt        pgtype.Timestamptz
+	SharedByUserRef *int64
+}
+
+// One definition and its opt-in, if any (shared_at NULL: not shared).
+func (q *Queries) GetFieldValueSharing(ctx context.Context, id pgtype.UUID) (GetFieldValueSharingRow, error) {
+	row := q.db.QueryRow(ctx, getFieldValueSharing, id)
+	var i GetFieldValueSharingRow
+	err := row.Scan(
+		&i.FieldDefinition.ID,
+		&i.FieldDefinition.Code,
+		&i.FieldDefinition.Label,
+		&i.FieldDefinition.Description,
+		&i.FieldDefinition.Type,
+		&i.FieldDefinition.Options,
+		&i.FieldDefinition.Required,
+		&i.FieldDefinition.Searchable,
+		&i.FieldDefinition.AppliesTo,
+		&i.FieldDefinition.ReadCapability,
+		&i.FieldDefinition.WriteCapability,
+		&i.FieldDefinition.DisplayOrder,
+		&i.FieldDefinition.DisplayGroup,
+		&i.FieldDefinition.Status,
+		&i.FieldDefinition.DeprecatedReplacementID,
+		&i.FieldDefinition.OriginServerID,
+		&i.FieldDefinition.CreatedAt,
+		&i.FieldDefinition.UpdatedAt,
+		&i.FieldDefinition.CreatedByUserRef,
+		&i.FieldDefinition.UpdatedByUserRef,
+		&i.FieldDefinition.SubjectKind,
+		&i.FieldDefinition.ExtractionSource,
+		&i.FieldDefinition.ExtractionMode,
+		&i.FieldDefinition.DefaultValue,
+		&i.FieldDefinition.OpenVocabulary,
+		&i.FieldDefinition.MirrorsColumn,
+		&i.FieldDefinition.ShowOnCard,
+		&i.FieldDefinition.ShowInAdvancedSearch,
+		&i.FieldDefinition.ShowOnUpload,
+		&i.FieldDefinition.EditTab,
+		&i.FieldDefinition.ReadOnly,
+		&i.FieldDefinition.RegexpFilter,
+		&i.FieldDefinition.DisplayCondition,
+		&i.SharedAt,
+		&i.SharedByUserRef,
 	)
 	return i, err
 }
@@ -1223,6 +1414,61 @@ func (q *Queries) InsertCollectionFieldValueWhenAbsent(ctx context.Context, arg 
 	return i, err
 }
 
+const insertFieldMappingApproval = `-- name: InsertFieldMappingApproval :one
+INSERT INTO federation_field_mapping_approvals
+       (id, peer_id, field_code, local_field_id, source_definition, source_digest,
+        receipt_id, receipt_ordinal, approved_by_user_ref, predecessor_id)
+VALUES ($1, $2, $3, $4, $5, $6,
+        $7, $8, $9, $10::uuid)
+RETURNING id, peer_id, field_code, local_field_id, source_definition, source_digest, receipt_id, receipt_ordinal, state, approved_at, approved_by_user_ref, ended_at, ended_by_user_ref, predecessor_id
+`
+
+type InsertFieldMappingApprovalParams struct {
+	ID                pgtype.UUID
+	PeerID            pgtype.UUID
+	FieldCode         string
+	LocalFieldID      pgtype.UUID
+	SourceDefinition  string
+	SourceDigest      string
+	ReceiptID         pgtype.UUID
+	ReceiptOrdinal    int16
+	ApprovedByUserRef *int64
+	PredecessorID     pgtype.UUID
+}
+
+func (q *Queries) InsertFieldMappingApproval(ctx context.Context, arg InsertFieldMappingApprovalParams) (FederationFieldMappingApproval, error) {
+	row := q.db.QueryRow(ctx, insertFieldMappingApproval,
+		arg.ID,
+		arg.PeerID,
+		arg.FieldCode,
+		arg.LocalFieldID,
+		arg.SourceDefinition,
+		arg.SourceDigest,
+		arg.ReceiptID,
+		arg.ReceiptOrdinal,
+		arg.ApprovedByUserRef,
+		arg.PredecessorID,
+	)
+	var i FederationFieldMappingApproval
+	err := row.Scan(
+		&i.ID,
+		&i.PeerID,
+		&i.FieldCode,
+		&i.LocalFieldID,
+		&i.SourceDefinition,
+		&i.SourceDigest,
+		&i.ReceiptID,
+		&i.ReceiptOrdinal,
+		&i.State,
+		&i.ApprovedAt,
+		&i.ApprovedByUserRef,
+		&i.EndedAt,
+		&i.EndedByUserRef,
+		&i.PredecessorID,
+	)
+	return i, err
+}
+
 const insertFieldSchemaImportPreview = `-- name: InsertFieldSchemaImportPreview :one
 INSERT INTO field_schema_import_preview (
     actor_ref, created_at, expires_at, state, document, document_digest,
@@ -1344,6 +1590,27 @@ func (q *Queries) InsertFieldSchemaImportReceiptItem(ctx context.Context, arg In
 		arg.IncomingFieldDigest,
 	)
 	return err
+}
+
+const insertFieldValueSharing = `-- name: InsertFieldValueSharing :one
+INSERT INTO federation_field_value_sharing (field_id, shared_by_user_ref)
+VALUES ($1, $2)
+ON CONFLICT (field_id) DO NOTHING
+RETURNING field_id, shared_at, shared_by_user_ref
+`
+
+type InsertFieldValueSharingParams struct {
+	FieldID         pgtype.UUID
+	SharedByUserRef *int64
+}
+
+// Opts a definition in. An existing opt-in is kept as it is (no row
+// returned).
+func (q *Queries) InsertFieldValueSharing(ctx context.Context, arg InsertFieldValueSharingParams) (FederationFieldValueSharing, error) {
+	row := q.db.QueryRow(ctx, insertFieldValueSharing, arg.FieldID, arg.SharedByUserRef)
+	var i FederationFieldValueSharing
+	err := row.Scan(&i.FieldID, &i.SharedAt, &i.SharedByUserRef)
+	return i, err
 }
 
 const insertImportedFieldDefinition = `-- name: InsertImportedFieldDefinition :one
@@ -2675,6 +2942,144 @@ func (q *Queries) ListFieldDefinitionsForImportPreview(ctx context.Context, code
 	return items, nil
 }
 
+const listFieldMappingApprovals = `-- name: ListFieldMappingApprovals :many
+SELECT a.id, a.peer_id, a.field_code, a.local_field_id, a.source_definition, a.source_digest, a.receipt_id, a.receipt_ordinal, a.state, a.approved_at, a.approved_by_user_ref, a.ended_at, a.ended_by_user_ref, a.predecessor_id, s.id AS successor_id
+  FROM federation_field_mapping_approvals a
+  LEFT JOIN federation_field_mapping_approvals s ON s.predecessor_id = a.id
+ WHERE a.peer_id = $1
+   AND ($2::boolean OR a.state = 'active')
+   AND ($3::text IS NULL
+        OR a.field_code > $3::text
+        OR (a.field_code = $3::text
+            AND (a.approved_at, a.id) < ($4::timestamptz, $5::uuid)))
+ ORDER BY a.field_code ASC, a.approved_at DESC, a.id DESC
+ LIMIT $6
+`
+
+type ListFieldMappingApprovalsParams struct {
+	PeerID    pgtype.UUID
+	AllStates bool
+	AfterCode *string
+	AfterAt   pgtype.Timestamptz
+	AfterID   pgtype.UUID
+	Lim       int32
+}
+
+type ListFieldMappingApprovalsRow struct {
+	ID                pgtype.UUID
+	PeerID            pgtype.UUID
+	FieldCode         string
+	LocalFieldID      pgtype.UUID
+	SourceDefinition  string
+	SourceDigest      string
+	ReceiptID         pgtype.UUID
+	ReceiptOrdinal    int16
+	State             string
+	ApprovedAt        pgtype.Timestamptz
+	ApprovedByUserRef *int64
+	EndedAt           pgtype.Timestamptz
+	EndedByUserRef    *int64
+	PredecessorID     pgtype.UUID
+	SuccessorID       pgtype.UUID
+}
+
+// One peer's approvals by code, then newest first; keyset on
+// (field_code, approved_at, id). Ended approvals only when asked for. The
+// order is for reading only: a scope's current decision is the one with no
+// successor (successor_id NULL).
+func (q *Queries) ListFieldMappingApprovals(ctx context.Context, arg ListFieldMappingApprovalsParams) ([]ListFieldMappingApprovalsRow, error) {
+	rows, err := q.db.Query(ctx, listFieldMappingApprovals,
+		arg.PeerID,
+		arg.AllStates,
+		arg.AfterCode,
+		arg.AfterAt,
+		arg.AfterID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFieldMappingApprovalsRow
+	for rows.Next() {
+		var i ListFieldMappingApprovalsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PeerID,
+			&i.FieldCode,
+			&i.LocalFieldID,
+			&i.SourceDefinition,
+			&i.SourceDigest,
+			&i.ReceiptID,
+			&i.ReceiptOrdinal,
+			&i.State,
+			&i.ApprovedAt,
+			&i.ApprovedByUserRef,
+			&i.EndedAt,
+			&i.EndedByUserRef,
+			&i.PredecessorID,
+			&i.SuccessorID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFieldMappingHeadsForUpdate = `-- name: ListFieldMappingHeadsForUpdate :many
+SELECT a.id, a.peer_id, a.field_code, a.local_field_id, a.source_definition, a.source_digest, a.receipt_id, a.receipt_ordinal, a.state, a.approved_at, a.approved_by_user_ref, a.ended_at, a.ended_by_user_ref, a.predecessor_id FROM federation_field_mapping_approvals a
+ WHERE a.peer_id = $1 AND a.field_code = $2
+   AND NOT EXISTS (SELECT 1 FROM federation_field_mapping_approvals s WHERE s.predecessor_id = a.id)
+   FOR UPDATE OF a
+`
+
+type ListFieldMappingHeadsForUpdateParams struct {
+	PeerID    pgtype.UUID
+	FieldCode string
+}
+
+// The scope's current decision: the approval no other approval follows.
+// The chain allows at most one; a second row is an integrity failure the
+// caller reports. Locked until commit.
+func (q *Queries) ListFieldMappingHeadsForUpdate(ctx context.Context, arg ListFieldMappingHeadsForUpdateParams) ([]FederationFieldMappingApproval, error) {
+	rows, err := q.db.Query(ctx, listFieldMappingHeadsForUpdate, arg.PeerID, arg.FieldCode)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FederationFieldMappingApproval
+	for rows.Next() {
+		var i FederationFieldMappingApproval
+		if err := rows.Scan(
+			&i.ID,
+			&i.PeerID,
+			&i.FieldCode,
+			&i.LocalFieldID,
+			&i.SourceDefinition,
+			&i.SourceDigest,
+			&i.ReceiptID,
+			&i.ReceiptOrdinal,
+			&i.State,
+			&i.ApprovedAt,
+			&i.ApprovedByUserRef,
+			&i.EndedAt,
+			&i.EndedByUserRef,
+			&i.PredecessorID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listFieldSchemaImportReceiptItems = `-- name: ListFieldSchemaImportReceiptItems :many
 SELECT code, decision, outcome, field_id, incoming_field_digest
   FROM field_schema_import_receipt_item
@@ -2700,6 +3105,48 @@ func (q *Queries) ListFieldSchemaImportReceiptItems(ctx context.Context, receipt
 	for rows.Next() {
 		var i ListFieldSchemaImportReceiptItemsRow
 		if err := rows.Scan(
+			&i.Code,
+			&i.Decision,
+			&i.Outcome,
+			&i.FieldID,
+			&i.IncomingFieldDigest,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFieldSchemaImportReceiptItemsForCode = `-- name: ListFieldSchemaImportReceiptItemsForCode :many
+SELECT receipt_id, ordinal, code, decision, outcome, field_id, incoming_field_digest FROM field_schema_import_receipt_item
+ WHERE receipt_id = $1 AND code = $2
+ ORDER BY ordinal
+   FOR KEY SHARE
+`
+
+type ListFieldSchemaImportReceiptItemsForCodeParams struct {
+	ReceiptID pgtype.UUID
+	Code      string
+}
+
+// A receipt's items for one code, with their ordinals; exactly one is
+// expected (a document's codes are unique). Held until commit.
+func (q *Queries) ListFieldSchemaImportReceiptItemsForCode(ctx context.Context, arg ListFieldSchemaImportReceiptItemsForCodeParams) ([]FieldSchemaImportReceiptItem, error) {
+	rows, err := q.db.Query(ctx, listFieldSchemaImportReceiptItemsForCode, arg.ReceiptID, arg.Code)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FieldSchemaImportReceiptItem
+	for rows.Next() {
+		var i FieldSchemaImportReceiptItem
+		if err := rows.Scan(
+			&i.ReceiptID,
+			&i.Ordinal,
 			&i.Code,
 			&i.Decision,
 			&i.Outcome,
@@ -2903,6 +3350,171 @@ func (q *Queries) ListRequiredCollectionFields(ctx context.Context) ([]ListRequi
 	return items, nil
 }
 
+const listSharedFieldDefinitions = `-- name: ListSharedFieldDefinitions :many
+SELECT field_definition.id, field_definition.code, field_definition.label, field_definition.description, field_definition.type, field_definition.options, field_definition.required, field_definition.searchable, field_definition.applies_to, field_definition.read_capability, field_definition.write_capability, field_definition.display_order, field_definition.display_group, field_definition.status, field_definition.deprecated_replacement_id, field_definition.origin_server_id, field_definition.created_at, field_definition.updated_at, field_definition.created_by_user_ref, field_definition.updated_by_user_ref, field_definition.subject_kind, field_definition.extraction_source, field_definition.extraction_mode, field_definition.default_value, field_definition.open_vocabulary, field_definition.mirrors_column, field_definition.show_on_card, field_definition.show_in_advanced_search, field_definition.show_on_upload, field_definition.edit_tab, field_definition.read_only, field_definition.regexp_filter, field_definition.display_condition, s.shared_at, s.shared_by_user_ref
+  FROM federation_field_value_sharing s
+  JOIN field_definition ON field_definition.id = s.field_id
+ WHERE ($1::text IS NULL OR field_definition.code COLLATE "C" > $1::text COLLATE "C")
+ ORDER BY field_definition.code COLLATE "C"
+ LIMIT $2
+`
+
+type ListSharedFieldDefinitionsParams struct {
+	AfterCode *string
+	Lim       int32
+}
+
+type ListSharedFieldDefinitionsRow struct {
+	FieldDefinition FieldDefinition
+	SharedAt        pgtype.Timestamptz
+	SharedByUserRef *int64
+}
+
+// The opted-in definitions by code in byte order; keyset on the code, which
+// is unique.
+func (q *Queries) ListSharedFieldDefinitions(ctx context.Context, arg ListSharedFieldDefinitionsParams) ([]ListSharedFieldDefinitionsRow, error) {
+	rows, err := q.db.Query(ctx, listSharedFieldDefinitions, arg.AfterCode, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSharedFieldDefinitionsRow
+	for rows.Next() {
+		var i ListSharedFieldDefinitionsRow
+		if err := rows.Scan(
+			&i.FieldDefinition.ID,
+			&i.FieldDefinition.Code,
+			&i.FieldDefinition.Label,
+			&i.FieldDefinition.Description,
+			&i.FieldDefinition.Type,
+			&i.FieldDefinition.Options,
+			&i.FieldDefinition.Required,
+			&i.FieldDefinition.Searchable,
+			&i.FieldDefinition.AppliesTo,
+			&i.FieldDefinition.ReadCapability,
+			&i.FieldDefinition.WriteCapability,
+			&i.FieldDefinition.DisplayOrder,
+			&i.FieldDefinition.DisplayGroup,
+			&i.FieldDefinition.Status,
+			&i.FieldDefinition.DeprecatedReplacementID,
+			&i.FieldDefinition.OriginServerID,
+			&i.FieldDefinition.CreatedAt,
+			&i.FieldDefinition.UpdatedAt,
+			&i.FieldDefinition.CreatedByUserRef,
+			&i.FieldDefinition.UpdatedByUserRef,
+			&i.FieldDefinition.SubjectKind,
+			&i.FieldDefinition.ExtractionSource,
+			&i.FieldDefinition.ExtractionMode,
+			&i.FieldDefinition.DefaultValue,
+			&i.FieldDefinition.OpenVocabulary,
+			&i.FieldDefinition.MirrorsColumn,
+			&i.FieldDefinition.ShowOnCard,
+			&i.FieldDefinition.ShowInAdvancedSearch,
+			&i.FieldDefinition.ShowOnUpload,
+			&i.FieldDefinition.EditTab,
+			&i.FieldDefinition.ReadOnly,
+			&i.FieldDefinition.RegexpFilter,
+			&i.FieldDefinition.DisplayCondition,
+			&i.SharedAt,
+			&i.SharedByUserRef,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSharedFieldSourcesForAsset = `-- name: ListSharedFieldSourcesForAsset :many
+SELECT field_definition.id, field_definition.code, field_definition.label, field_definition.description, field_definition.type, field_definition.options, field_definition.required, field_definition.searchable, field_definition.applies_to, field_definition.read_capability, field_definition.write_capability, field_definition.display_order, field_definition.display_group, field_definition.status, field_definition.deprecated_replacement_id, field_definition.origin_server_id, field_definition.created_at, field_definition.updated_at, field_definition.created_by_user_ref, field_definition.updated_by_user_ref, field_definition.subject_kind, field_definition.extraction_source, field_definition.extraction_mode, field_definition.default_value, field_definition.open_vocabulary, field_definition.mirrors_column, field_definition.show_on_card, field_definition.show_in_advanced_search, field_definition.show_on_upload, field_definition.edit_tab, field_definition.read_only, field_definition.regexp_filter, field_definition.display_condition, s.shared_at,
+       (v.field_id IS NOT NULL)::boolean AS has_value,
+       v.value_text, v.value_num, v.value_date, v.value_options, v.value_ref
+  FROM federation_field_value_sharing s
+  JOIN field_definition ON field_definition.id = s.field_id
+  LEFT JOIN asset_field_value v ON v.field_id = s.field_id AND v.asset_id = $1
+ ORDER BY field_definition.code COLLATE "C"
+`
+
+type ListSharedFieldSourcesForAssetRow struct {
+	FieldDefinition FieldDefinition
+	SharedAt        pgtype.Timestamptz
+	HasValue        bool
+	ValueText       *string
+	ValueNum        *float64
+	ValueDate       pgtype.Timestamptz
+	ValueOptions    []string
+	ValueRef        pgtype.UUID
+}
+
+// Every opted-in definition, with this asset's stored value of it when it
+// has one (has_value), in ONE statement. The sender's capture and re-check
+// (federation/assetsend, asset_fields.go) read it inside one repeatable read
+// transaction with the asset, peer and grant, so the authority, the
+// definitions, the opt-ins and the values are one snapshot.
+func (q *Queries) ListSharedFieldSourcesForAsset(ctx context.Context, assetID pgtype.UUID) ([]ListSharedFieldSourcesForAssetRow, error) {
+	rows, err := q.db.Query(ctx, listSharedFieldSourcesForAsset, assetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSharedFieldSourcesForAssetRow
+	for rows.Next() {
+		var i ListSharedFieldSourcesForAssetRow
+		if err := rows.Scan(
+			&i.FieldDefinition.ID,
+			&i.FieldDefinition.Code,
+			&i.FieldDefinition.Label,
+			&i.FieldDefinition.Description,
+			&i.FieldDefinition.Type,
+			&i.FieldDefinition.Options,
+			&i.FieldDefinition.Required,
+			&i.FieldDefinition.Searchable,
+			&i.FieldDefinition.AppliesTo,
+			&i.FieldDefinition.ReadCapability,
+			&i.FieldDefinition.WriteCapability,
+			&i.FieldDefinition.DisplayOrder,
+			&i.FieldDefinition.DisplayGroup,
+			&i.FieldDefinition.Status,
+			&i.FieldDefinition.DeprecatedReplacementID,
+			&i.FieldDefinition.OriginServerID,
+			&i.FieldDefinition.CreatedAt,
+			&i.FieldDefinition.UpdatedAt,
+			&i.FieldDefinition.CreatedByUserRef,
+			&i.FieldDefinition.UpdatedByUserRef,
+			&i.FieldDefinition.SubjectKind,
+			&i.FieldDefinition.ExtractionSource,
+			&i.FieldDefinition.ExtractionMode,
+			&i.FieldDefinition.DefaultValue,
+			&i.FieldDefinition.OpenVocabulary,
+			&i.FieldDefinition.MirrorsColumn,
+			&i.FieldDefinition.ShowOnCard,
+			&i.FieldDefinition.ShowInAdvancedSearch,
+			&i.FieldDefinition.ShowOnUpload,
+			&i.FieldDefinition.EditTab,
+			&i.FieldDefinition.ReadOnly,
+			&i.FieldDefinition.RegexpFilter,
+			&i.FieldDefinition.DisplayCondition,
+			&i.SharedAt,
+			&i.HasValue,
+			&i.ValueText,
+			&i.ValueNum,
+			&i.ValueDate,
+			&i.ValueOptions,
+			&i.ValueRef,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockBatchAssetTier = `-- name: LockBatchAssetTier :many
 SELECT id, owner_user_ref, team_id, asset_type, deleted_at
   FROM assets
@@ -3007,6 +3619,18 @@ func (q *Queries) LockBatchAssetTier(ctx context.Context, assetIds []pgtype.UUID
 	return items, nil
 }
 
+const lockFederationPeerForFieldMapping = `-- name: LockFederationPeerForFieldMapping :one
+SELECT id FROM federation_peers WHERE id = $1 FOR KEY SHARE
+`
+
+// The peer must exist, and cannot be removed until the decision commits.
+func (q *Queries) LockFederationPeerForFieldMapping(ctx context.Context, id pgtype.UUID) (pgtype.UUID, error) {
+	row := q.db.QueryRow(ctx, lockFederationPeerForFieldMapping, id)
+	var id_2 pgtype.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const lockFieldDefinitionForBatch = `-- name: LockFieldDefinitionForBatch :one
 SELECT id, code, label, type, subject_kind, applies_to, required, status,
        options, open_vocabulary, mirrors_column, read_only, regexp_filter,
@@ -3072,6 +3696,107 @@ func (q *Queries) LockFieldDefinitionForBatch(ctx context.Context, id pgtype.UUI
 		&i.RegexpFilter,
 		&i.ReadCapability,
 		&i.WriteCapability,
+		&i.DisplayCondition,
+	)
+	return i, err
+}
+
+const lockFieldDefinitionForFieldMapping = `-- name: LockFieldDefinitionForFieldMapping :one
+SELECT id, code, label, description, type, options, required, searchable, applies_to, read_capability, write_capability, display_order, display_group, status, deprecated_replacement_id, origin_server_id, created_at, updated_at, created_by_user_ref, updated_by_user_ref, subject_kind, extraction_source, extraction_mode, default_value, open_vocabulary, mirrors_column, show_on_card, show_in_advanced_search, show_on_upload, edit_tab, read_only, regexp_filter, display_condition FROM field_definition WHERE code = $1 FOR SHARE
+`
+
+// The local definition the mapping is checked against, held until commit
+// so it cannot change between the check and the record.
+func (q *Queries) LockFieldDefinitionForFieldMapping(ctx context.Context, code string) (FieldDefinition, error) {
+	row := q.db.QueryRow(ctx, lockFieldDefinitionForFieldMapping, code)
+	var i FieldDefinition
+	err := row.Scan(
+		&i.ID,
+		&i.Code,
+		&i.Label,
+		&i.Description,
+		&i.Type,
+		&i.Options,
+		&i.Required,
+		&i.Searchable,
+		&i.AppliesTo,
+		&i.ReadCapability,
+		&i.WriteCapability,
+		&i.DisplayOrder,
+		&i.DisplayGroup,
+		&i.Status,
+		&i.DeprecatedReplacementID,
+		&i.OriginServerID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.CreatedByUserRef,
+		&i.UpdatedByUserRef,
+		&i.SubjectKind,
+		&i.ExtractionSource,
+		&i.ExtractionMode,
+		&i.DefaultValue,
+		&i.OpenVocabulary,
+		&i.MirrorsColumn,
+		&i.ShowOnCard,
+		&i.ShowInAdvancedSearch,
+		&i.ShowOnUpload,
+		&i.EditTab,
+		&i.ReadOnly,
+		&i.RegexpFilter,
+		&i.DisplayCondition,
+	)
+	return i, err
+}
+
+const lockFieldDefinitionForSharing = `-- name: LockFieldDefinitionForSharing :one
+
+SELECT id, code, label, description, type, options, required, searchable, applies_to, read_capability, write_capability, display_order, display_group, status, deprecated_replacement_id, origin_server_id, created_at, updated_at, created_by_user_ref, updated_by_user_ref, subject_kind, extraction_source, extraction_mode, default_value, open_vocabulary, mirrors_column, show_on_card, show_in_advanced_search, show_on_upload, edit_tab, read_only, regexp_filter, display_condition FROM field_definition WHERE id = $1 FOR NO KEY UPDATE
+`
+
+// ---------------------------------------------------------------------------
+// Federated field value sharing (#1776, ADR 0110 §5, migration 00144)
+// ---------------------------------------------------------------------------
+// The definition whose opt-in changes, locked FOR NO KEY UPDATE until commit:
+// it cannot change between the structural check and the write, and every
+// other change of the same definition's opt-in waits for this one to
+// commit, so each write and the state it reports see every earlier change.
+// It does not block the FOR KEY SHARE that a foreign key check takes.
+func (q *Queries) LockFieldDefinitionForSharing(ctx context.Context, id pgtype.UUID) (FieldDefinition, error) {
+	row := q.db.QueryRow(ctx, lockFieldDefinitionForSharing, id)
+	var i FieldDefinition
+	err := row.Scan(
+		&i.ID,
+		&i.Code,
+		&i.Label,
+		&i.Description,
+		&i.Type,
+		&i.Options,
+		&i.Required,
+		&i.Searchable,
+		&i.AppliesTo,
+		&i.ReadCapability,
+		&i.WriteCapability,
+		&i.DisplayOrder,
+		&i.DisplayGroup,
+		&i.Status,
+		&i.DeprecatedReplacementID,
+		&i.OriginServerID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.CreatedByUserRef,
+		&i.UpdatedByUserRef,
+		&i.SubjectKind,
+		&i.ExtractionSource,
+		&i.ExtractionMode,
+		&i.DefaultValue,
+		&i.OpenVocabulary,
+		&i.MirrorsColumn,
+		&i.ShowOnCard,
+		&i.ShowInAdvancedSearch,
+		&i.ShowOnUpload,
+		&i.EditTab,
+		&i.ReadOnly,
+		&i.RegexpFilter,
 		&i.DisplayCondition,
 	)
 	return i, err
@@ -3226,6 +3951,26 @@ type LockFieldDisplayConditionGraphParams struct {
 // hashed, so the value in pg_locks is readable by a person debugging one.
 func (q *Queries) LockFieldDisplayConditionGraph(ctx context.Context, arg LockFieldDisplayConditionGraphParams) error {
 	_, err := q.db.Exec(ctx, lockFieldDisplayConditionGraph, arg.LockSpace, arg.SubjectKey)
+	return err
+}
+
+const lockFieldMappingScope = `-- name: LockFieldMappingScope :exec
+
+SELECT pg_advisory_xact_lock(1776, hashtext($1::uuid::text || ':' || $2::text))
+`
+
+type LockFieldMappingScopeParams struct {
+	PeerID    pgtype.UUID
+	FieldCode string
+}
+
+// ---------------------------------------------------------------------------
+// Federated field mapping approvals (#1776, ADR 0110, migration 00143)
+// ---------------------------------------------------------------------------
+// Serializes every decision for one (peer, code): approve, replace and
+// revoke take it before reading the active approval.
+func (q *Queries) LockFieldMappingScope(ctx context.Context, arg LockFieldMappingScopeParams) error {
+	_, err := q.db.Exec(ctx, lockFieldMappingScope, arg.PeerID, arg.FieldCode)
 	return err
 }
 

@@ -99,6 +99,13 @@ type AssetFlagUpdater interface {
 // without being applied.
 func (d *Dispatcher) SetAssetFlagUpdater(u AssetFlagUpdater) { d.assetFlagUpdater = u }
 
+// SetAssetFieldsApplied says whether the dispatcher applies asset-fields-1
+// (#1776): the member check it makes again after any decryption admits
+// aa:fields only then, and only under all four stored tokens
+// (Handler.SetAssetFieldsApplied). Set it only with an asset flag updater
+// that keeps aa:fields (assetingest.Worker).
+func (d *Dispatcher) SetAssetFieldsApplied(on bool) { d.assetFields = on }
+
 // isAssetFlagUpdate: an Update carrying aa:asset (ValidateMembers admitted
 // it only as an asset's flag Update under archival-1).
 func isAssetFlagUpdate(env *federation.Envelope) bool {
@@ -251,6 +258,8 @@ func AssetRejectStatus(reason string) federation.InboxStatus {
 		return federation.InboxStatusArchivalInvalid
 	case string(federation.InboxStatusMetadataInvalid):
 		return federation.InboxStatusMetadataInvalid
+	case string(federation.InboxStatusFieldsInvalid):
+		return federation.InboxStatusFieldsInvalid
 	case string(federation.InboxStatusUnsupportedActivity):
 		return federation.InboxStatusUnsupportedActivity
 	case "foreign_origin":

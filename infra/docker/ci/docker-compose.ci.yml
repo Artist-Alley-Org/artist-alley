@@ -15,7 +15,8 @@
 # ui-pr starts `app postgres` only. ui-nightly layers the dogfood
 # override on top for the studio-a + studio-b federation pair; the
 # two compose cleanly — `app` ends up as the prod image WITH the
-# mkcert CA mount, and `nginx` keeps its `studio-a.local` alias.
+# mkcert CA mount, and studio-a's `studio-a.local` origin is the
+# dogfood-profile `nginx-a` TLS proxy onto that same `app`.
 #
 # Why the prod image instead of the dev image:
 #   1. Cuts a ~5 min Vite cold-start out of every run. `vite dev`

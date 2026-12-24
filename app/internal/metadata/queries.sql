@@ -1611,3 +1611,138 @@ SELECT id, preview_id, actor_ref, applied_at, format, document_digest, decisions
        decisions, source_label, source_uri, changed
   FROM field_schema_import_receipt
  WHERE id = $1;
+
+-- ---------------------------------------------------------------------------
+-- Federated field mapping approvals (#1776, ADR 0110, migration 00143)
+-- ---------------------------------------------------------------------------
+
+-- name: LockFieldMappingScope :exec
+-- Serializes every decision for one (peer, code): approve, replace and
+-- revoke take it before reading the active approval.
+SELECT pg_advisory_xact_lock(1776, hashtext(sqlc.arg('peer_id')::uuid::text || ':' || sqlc.arg('field_code')::text));
+
+-- name: ListFieldSchemaImportReceiptItemsForCode :many
+-- A receipt's items for one code, with their ordinals; exactly one is
+-- expected (a document's codes are unique). Held until commit.
+SELECT * FROM field_schema_import_receipt_item
+ WHERE receipt_id = $1 AND code = $2
+ ORDER BY ordinal
+   FOR KEY SHARE;
+
+-- name: FederationPeerExistsForFieldMapping :one
+SELECT EXISTS (SELECT 1 FROM federation_peers WHERE id = $1);
+
+-- name: LockFederationPeerForFieldMapping :one
+-- The peer must exist, and cannot be removed until the decision commits.
+SELECT id FROM federation_peers WHERE id = $1 FOR KEY SHARE;
+
+-- name: LockFieldDefinitionForFieldMapping :one
+-- The local definition the mapping is checked against, held until commit
+-- so it cannot change between the check and the record.
+SELECT * FROM field_definition WHERE code = $1 FOR SHARE;
+
+-- name: ListFieldMappingHeadsForUpdate :many
+-- The scope's current decision: the approval no other approval follows.
+-- The chain allows at most one; a second row is an integrity failure the
+-- caller reports. Locked until commit.
+SELECT a.* FROM federation_field_mapping_approvals a
+ WHERE a.peer_id = $1 AND a.field_code = $2
+   AND NOT EXISTS (SELECT 1 FROM federation_field_mapping_approvals s WHERE s.predecessor_id = a.id)
+   FOR UPDATE OF a;
+
+-- name: GetFieldMappingApprovalForUpdate :one
+SELECT * FROM federation_field_mapping_approvals WHERE id = $1 FOR UPDATE;
+
+-- name: GetFieldMappingApproval :one
+SELECT a.*, s.id AS successor_id
+  FROM federation_field_mapping_approvals a
+  LEFT JOIN federation_field_mapping_approvals s ON s.predecessor_id = a.id
+ WHERE a.id = $1;
+
+-- name: InsertFieldMappingApproval :one
+INSERT INTO federation_field_mapping_approvals
+       (id, peer_id, field_code, local_field_id, source_definition, source_digest,
+        receipt_id, receipt_ordinal, approved_by_user_ref, predecessor_id)
+VALUES (@id, @peer_id, @field_code, @local_field_id, @source_definition, @source_digest,
+        @receipt_id, @receipt_ordinal, @approved_by_user_ref, sqlc.narg('predecessor_id')::uuid)
+RETURNING *;
+
+-- name: EndFieldMappingApproval :one
+-- Ends an approval that is still active, and only then: a row already
+-- ended matches nothing, so a stale decision changes nothing.
+UPDATE federation_field_mapping_approvals
+   SET state = @state, ended_at = now(), ended_by_user_ref = @ended_by_user_ref
+ WHERE id = @id AND state = 'active'
+RETURNING *;
+
+-- name: ListFieldMappingApprovals :many
+-- One peer's approvals by code, then newest first; keyset on
+-- (field_code, approved_at, id). Ended approvals only when asked for. The
+-- order is for reading only: a scope's current decision is the one with no
+-- successor (successor_id NULL).
+SELECT a.*, s.id AS successor_id
+  FROM federation_field_mapping_approvals a
+  LEFT JOIN federation_field_mapping_approvals s ON s.predecessor_id = a.id
+ WHERE a.peer_id = @peer_id
+   AND (@all_states::boolean OR a.state = 'active')
+   AND (sqlc.narg('after_code')::text IS NULL
+        OR a.field_code > sqlc.narg('after_code')::text
+        OR (a.field_code = sqlc.narg('after_code')::text
+            AND (a.approved_at, a.id) < (sqlc.narg('after_at')::timestamptz, sqlc.narg('after_id')::uuid)))
+ ORDER BY a.field_code ASC, a.approved_at DESC, a.id DESC
+ LIMIT @lim;
+
+-- ---------------------------------------------------------------------------
+-- Federated field value sharing (#1776, ADR 0110 §5, migration 00144)
+-- ---------------------------------------------------------------------------
+
+-- name: LockFieldDefinitionForSharing :one
+-- The definition whose opt-in changes, locked FOR NO KEY UPDATE until commit:
+-- it cannot change between the structural check and the write, and every
+-- other change of the same definition's opt-in waits for this one to
+-- commit, so each write and the state it reports see every earlier change.
+-- It does not block the FOR KEY SHARE that a foreign key check takes.
+SELECT * FROM field_definition WHERE id = $1 FOR NO KEY UPDATE;
+
+-- name: GetFieldValueSharing :one
+-- One definition and its opt-in, if any (shared_at NULL: not shared).
+SELECT sqlc.embed(field_definition), s.shared_at, s.shared_by_user_ref
+  FROM field_definition
+  LEFT JOIN federation_field_value_sharing s ON s.field_id = field_definition.id
+ WHERE field_definition.id = $1;
+
+-- name: InsertFieldValueSharing :one
+-- Opts a definition in. An existing opt-in is kept as it is (no row
+-- returned).
+INSERT INTO federation_field_value_sharing (field_id, shared_by_user_ref)
+VALUES (@field_id, @shared_by_user_ref)
+ON CONFLICT (field_id) DO NOTHING
+RETURNING *;
+
+-- name: DeleteFieldValueSharing :one
+-- Opts a definition out (no row returned when it was not opted in).
+DELETE FROM federation_field_value_sharing WHERE field_id = $1 RETURNING *;
+
+-- name: ListSharedFieldDefinitions :many
+-- The opted-in definitions by code in byte order; keyset on the code, which
+-- is unique.
+SELECT sqlc.embed(field_definition), s.shared_at, s.shared_by_user_ref
+  FROM federation_field_value_sharing s
+  JOIN field_definition ON field_definition.id = s.field_id
+ WHERE (sqlc.narg('after_code')::text IS NULL OR field_definition.code COLLATE "C" > sqlc.narg('after_code')::text COLLATE "C")
+ ORDER BY field_definition.code COLLATE "C"
+ LIMIT @lim;
+
+-- name: ListSharedFieldSourcesForAsset :many
+-- Every opted-in definition, with this asset's stored value of it when it
+-- has one (has_value), in ONE statement. The sender's capture and re-check
+-- (federation/assetsend, asset_fields.go) read it inside one repeatable read
+-- transaction with the asset, peer and grant, so the authority, the
+-- definitions, the opt-ins and the values are one snapshot.
+SELECT sqlc.embed(field_definition), s.shared_at,
+       (v.field_id IS NOT NULL)::boolean AS has_value,
+       v.value_text, v.value_num, v.value_date, v.value_options, v.value_ref
+  FROM federation_field_value_sharing s
+  JOIN field_definition ON field_definition.id = s.field_id
+  LEFT JOIN asset_field_value v ON v.field_id = s.field_id AND v.asset_id = @asset_id
+ ORDER BY field_definition.code COLLATE "C";

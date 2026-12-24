@@ -87,6 +87,17 @@
   // offered only with the verified original's own measured size, and only
   // while that original is readable here (original_available); otherwise it
   // takes the whole canvas.
+  //
+  // The asset's custom values from its origin (#1776, `current_fields`) are
+  // ReceivedFields', shown only as the server lists them: values it maps
+  // onto this instance's own definitions for this caller. Unmapped claims
+  // are never shown here; a field administrator gets a link to the claims
+  // review instead (the server checks that page's capability itself).
+  //
+  // The preservation history (#1776, ReceivedPreservation) is read when
+  // asked for, bound to the read that showed the record (commentCtx and
+  // ownsRecord): a 404 or 410 hides the record and reads it again once, as
+  // a Like refused 404 does, and a 401 hides it.
   import { untrack } from 'svelte';
   import { api } from '$api/client';
   import type { components } from '$api/schema';
@@ -95,6 +106,8 @@
   import ReceivedMetadata from '$lib/received/ReceivedMetadata.svelte';
   import ReceivedAssetCommentComposer from '$lib/received/ReceivedAssetCommentComposer.svelte';
   import ReceivedAssetAnnotationComposer from '$lib/received/ReceivedAssetAnnotationComposer.svelte';
+  import ReceivedFields from '$lib/received/ReceivedFields.svelte';
+  import ReceivedPreservation from '$lib/received/ReceivedPreservation.svelte';
   import {
     declaredEntries,
     formatBytes,
@@ -487,6 +500,39 @@
     void load(ctx.id, ctx.viewer);
   }
 
+  /**
+   * Whether the read `ctx` still owns the page, read now: the record shown
+   * is the one that read loaded, for the current id and the signed-in
+   * account, and no later read replaced it. The preservation history needs
+   * nothing more than the record's own rule.
+   */
+  function ownsRecord(ctx: { id: string; viewer: number; read: number }): boolean {
+    return (
+      detail !== null &&
+      ctx.read === detailKey &&
+      ctx.id === id &&
+      ctx.id === loadedId &&
+      ctx.viewer === loadedViewer &&
+      ctx.viewer === currentViewer()
+    );
+  }
+
+  /** The preservation read for `ctx` answered 404 or 410: hide the record now and read it again, once. */
+  function preservationGone(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsRecord(ctx)) return;
+    void load(ctx.id, ctx.viewer, { mayRecheck: false, notice: null });
+  }
+
+  /** The preservation read for `ctx` answered 401: hide the record. */
+  function preservationSignedOut(ctx: { id: string; viewer: number; read: number }): void {
+    if (!ownsRecord(ctx)) return;
+    hideRecord();
+  }
+
+  // A field administrator may open the claims review of this record; the
+  // server decides whether it answers.
+  const canReviewClaims = $derived(viewer !== null && auth.can('fields.admin'));
+
   const likeShown = $derived(likeLoadFailed || (likeLoaded && (liked || canLike || likeRefused || likeNotice !== null)));
 
   function stateLabel(state: string): string {
@@ -701,8 +747,31 @@
     </tbody>
   </table>
 
+  {#if commentCtx !== null}
+    {#key detailKey}
+      <ReceivedPreservation
+        ctx={commentCtx}
+        peerName={detail.asset.peer_name ?? detail.asset.peer_url}
+        owns={ownsRecord}
+        onGone={preservationGone}
+        onSignedOut={preservationSignedOut}
+      />
+    {/key}
+  {/if}
+
   {#if current}
     <ReceivedMetadata metadata={current} peerName={detail.asset.peer_name ?? detail.asset.peer_url} />
+  {/if}
+
+  {#if detail.current_fields}
+    <ReceivedFields fields={detail.current_fields} peerName={detail.asset.peer_name ?? detail.asset.peer_url} />
+  {/if}
+  {#if canReviewClaims}
+    <p class="mb-6 text-xs" data-testid="received-field-claims-link">
+      <a href={`/admin/federation/received/${encodeURIComponent(detail.asset.id)}/field-claims`} class="text-accent hover:underline">
+        {t('account.received.fields.review_link')}
+      </a>
+    </p>
   {/if}
 
   <h3 class="mb-1 text-lg font-semibold" data-testid="received-claims-title">{current ? t('account.received.metadata.original_title') : t('account.received.declared_claims')}</h3>

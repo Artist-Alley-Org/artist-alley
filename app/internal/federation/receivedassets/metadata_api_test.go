@@ -36,6 +36,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
@@ -839,6 +840,14 @@ func TestCurrentMetadata_ReadsWriteNothing(t *testing.T) {
 	f.withdraw(gone, nil)
 	none := f.complete(f.peerA, "public")
 	f.grant(none, true, "", "")
+	// #1776: a measured record with a kept fields snapshot, so the detail,
+	// the manifest and the claims review all run the fields projection.
+	fielded := f.complete(f.peerA, "public", 10, 10)
+	f.grant(fielded, true, "", "")
+	f.keep(fielded, "Update", "h-"+uuid.NewString(), v1(fielded), fileSet0, t0, snap)
+	f.keepFields(fielded, v1(fielded), fileSet0, t0.Add(time.Second), `{"fields":[{"code":"guard_note","schema":"sha256:`+
+		strings.Repeat("3", 64)+`","type":"text","value":"<b>kept</b>"}]}`)
+	h.SiteBaseURL = func(context.Context) string { return localBase }
 
 	fingerprint := func() string {
 		t.Helper()
@@ -854,6 +863,8 @@ func TestCurrentMetadata_ReadsWriteNothing(t *testing.T) {
 			   WHERE s.pin_subject_type = 'federation_received_asset' AND s.pin_subject_id IN (SELECT id::text FROM federation_received_assets WHERE peer_id = $1)),
 			(SELECT md5(coalesce(string_agg(row_to_json(g)::text, ',' ORDER BY g.id), '')) FROM federation_inbound_grants g WHERE g.peer_id = $1),
 			(SELECT md5(coalesce(string_agg(row_to_json(t)::text, ','), '')) FROM federation_received_tombstones t WHERE t.peer_id = $1),
+			(SELECT md5(coalesce(string_agg(row_to_json(m)::text, ',' ORDER BY m.revision_id), '')) FROM federation_received_asset_fields m
+			   JOIN federation_received_asset_revisions v ON v.id = m.revision_id WHERE v.peer_id = $1),
 			(SELECT md5(row_to_json(p)::text) FROM federation_peers p WHERE p.id = $1))`, f.peerA.id).Scan(&out); err != nil {
 			t.Fatal(err)
 		}
@@ -864,8 +875,24 @@ func TestCurrentMetadata_ReadsWriteNothing(t *testing.T) {
 	for _, c := range []struct {
 		caller int64
 		r      record
-	}{{f.u1, shown}, {f.u2, shown}, {0, shown}, {f.u1, hidden}, {f.u1, gone}, {f.u1, none}} {
+	}{{f.u1, shown}, {f.u2, shown}, {0, shown}, {f.u1, hidden}, {f.u1, gone}, {f.u1, none}, {f.u1, fielded}} {
 		f.wireOf(h, as(c.caller), c.r.id)
+	}
+	// The manifest and the operators' review of the same record.
+	if _, err := h.GetReceivedAssetManifest(as(f.u1), openapi.GetReceivedAssetManifestRequestObject{Id: fielded.id}); err != nil {
+		t.Fatal(err)
+	}
+	reviewer := auth.WithIdentity(ctx, &auth.Identity{UserRef: f.u1, Capabilities: []string{"fields.admin"}})
+	if r, err := h.GetReceivedAssetFieldClaims(reviewer, openapi.GetReceivedAssetFieldClaimsRequestObject{Id: fielded.id}); err != nil {
+		t.Fatal(err)
+	} else if _, ok := r.(openapi.GetReceivedAssetFieldClaims200JSONResponse); !ok {
+		t.Fatalf("review: %T", r)
+	}
+	// #1776: the record's preservation history.
+	if r, err := h.GetReceivedAssetPreservation(as(f.u1), openapi.GetReceivedAssetPreservationRequestObject{Id: fielded.id}); err != nil {
+		t.Fatal(err)
+	} else if _, ok := r.(openapi.GetReceivedAssetPreservation200JSONResponse); !ok {
+		t.Fatalf("preservation: %T", r)
 	}
 	tr.mu.Lock()
 	stmts := slices.Clone(tr.sql)
@@ -873,10 +900,9 @@ func TestCurrentMetadata_ReadsWriteNothing(t *testing.T) {
 	if len(stmts) == 0 {
 		t.Fatal("no statement was traced")
 	}
-	for _, s := range stmts {
-		if !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(s)), "SELECT") {
-			t.Errorf("the detail ran a statement that is not a SELECT: %s", s)
-		}
+	frames := checkReadOnlyFraming(t, "the detail, manifest, review and preservation", stmts)
+	if frames == 0 {
+		t.Fatal("the fields projection ran outside its read-only snapshot")
 	}
 	if after := fingerprint(); after != before {
 		t.Fatalf("reads changed the kept rows:\n before %s\n after  %s", before, after)

@@ -171,6 +171,10 @@ type Handler struct {
 	// SetKeyListApplier; nil keeps stage 10b signing-only.
 	keyLists        KeyListApplier
 	keyListConflict KeyListConflictAudit
+	// keyAdopt adopts a first-contact document's current encryption key
+	// for an actor that has none (ADR 0105 O4, v0.12.0). Set with
+	// SetKeyAdopter; nil adopts nothing.
+	keyAdopt KeyAdopter
 	// sealed opens a sealed conversation-1 post record at receipt
 	// (#1608, sealed_post_receipt.go). Set with SetSealedPostOpener; nil
 	// stores every sealed envelope as before, for dispatch to open.
@@ -180,6 +184,10 @@ type Handler struct {
 	// pendingBound is the pending bound on dependent conversation work per
 	// peer (conversation_pending.go); 0 is DefaultConversationPendingBound.
 	pendingBound int
+
+	// assetFields: this receiver applies asset-fields-1 (#1776,
+	// SetAssetFieldsApplied).
+	assetFields bool
 }
 
 // HandlerDeps bundles the constructor inputs. Required for the
@@ -1057,9 +1065,19 @@ func (h *Handler) memberContext(ctx context.Context, peer PeerInfo) federation.M
 	if h.localBaseURL != nil {
 		origin = federation.OriginOf(h.localBaseURL(ctx))
 	}
-	return MemberContext(peer.Capabilities,
+	mc := MemberContext(peer.Capabilities,
 		func(t federation.ActivityType) bool { return Applies(t, peer.Capabilities) }, origin)
+	mc.AssetFields = h.assetFields
+	return mc
 }
+
+// SetAssetFieldsApplied says whether this receiver applies asset-fields-1
+// (#1776, spec v1 §19): set only where the receiver's storage is wired
+// (the asset receiver keeps aa:fields with its Update). Unset, every
+// aa:fields is refused profile_not_negotiated, as before. It admits
+// nothing by itself: ValidateAssetFieldsMembers still requires all four
+// tokens in the peer's stored intersection.
+func (h *Handler) SetAssetFieldsApplied(on bool) { h.assetFields = on }
 
 // isShareVerb: aa:Share, aa:Unshare and the aa:RevokeShare alias.
 func isShareVerb(t federation.ActivityType) bool {
@@ -1113,6 +1131,8 @@ func MemberReason(err error) (federation.InboxStatus, int) {
 		return federation.InboxStatusArchivalInvalid, http.StatusBadRequest
 	case errors.Is(err, federation.ErrMetadataInvalid):
 		return federation.InboxStatusMetadataInvalid, http.StatusBadRequest
+	case errors.Is(err, federation.ErrFieldsInvalid):
+		return federation.InboxStatusFieldsInvalid, http.StatusBadRequest
 	case errors.Is(err, federation.ErrUnsupportedActivity):
 		return federation.InboxStatusUnsupportedActivity, http.StatusUnprocessableEntity
 	case errors.Is(err, federation.ErrConversationInvalid):

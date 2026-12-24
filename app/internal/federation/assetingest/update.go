@@ -46,8 +46,10 @@
 // An Update that also carries aa:metadata (asset-metadata-1, #1577,
 // spec v1 §18) is admitted by the same steps, with the member validated
 // first, the peer row re-read under the locks, and its snapshot kept with
-// the revision in the same transaction (metadata.go). An Update without
-// it is the flags-only Update above, unchanged.
+// the revision in the same transaction (metadata.go). An Update carrying
+// aa:fields (asset-fields-1, #1776, spec v1 §19; never beside aa:metadata)
+// is admitted the same way under all four tokens (fields.go). An Update
+// without either is the flags-only Update above, unchanged.
 package assetingest
 
 import (
@@ -118,6 +120,17 @@ func (s *Service) ApplyFlagUpdate(ctx context.Context, a Announcement) (FlagUpda
 	if meta != nil {
 		metaSnapshot, metaSeconds, metaNanos = meta.snapshot, meta.seconds, meta.nanos
 	}
+	// #1776: an aa:fields member likewise, kept in its RFC 8785 form.
+	fields, err := s.validateFields(an)
+	if err != nil {
+		return FlagUpdate{}, s.refuseUpdate(ctx, a, err)
+	}
+	var fieldsMember string
+	var fieldsSeconds int64
+	var fieldsNanos int32
+	if fields != nil {
+		fieldsMember, fieldsSeconds, fieldsNanos = string(fields.snapshot), fields.seconds, fields.nanos
+	}
 	var out FlagUpdate
 	err = pgx.BeginFunc(ctx, s.d.Pool, func(tx pgx.Tx) error {
 		for _, key := range []string{"activity " + an.peer.ID.String() + " " + an.env.ID,
@@ -128,21 +141,27 @@ func (s *Service) ApplyFlagUpdate(ctx context.Context, a Announcement) (FlagUpda
 		}
 		// The same activity is a duplicate only with the same aa:asset and,
 		// when either delivery carries aa:metadata, the same snapshot and
-		// published to the nanosecond (#1577). Its first revision, snapshot
-		// and signature stay as kept.
-		var same, hasMeta, sameMeta bool
+		// published to the nanosecond (#1577), and likewise for aa:fields,
+		// compared in its kept RFC 8785 form (#1776). Its first revision,
+		// snapshot and signature stay as kept.
+		var same, hasMeta, sameMeta, hasFields, sameFields bool
 		var id uuid.UUID
 		err := tx.QueryRow(ctx, `SELECT r.id, (r.activity_type = $3 AND r.actor_uri = $4 AND r.origin_asset_uri = $5
 		        AND r.published = $6 AND r.record = $7::jsonb),
 		        m.revision_id IS NOT NULL,
-		        COALESCE(m.snapshot = $8::jsonb AND m.published_seconds = $9 AND m.published_nanos = $10, FALSE)
+		        COALESCE(m.snapshot = $8::jsonb AND m.published_seconds = $9 AND m.published_nanos = $10, FALSE),
+		        fl.revision_id IS NOT NULL,
+		        COALESCE(fl.member = $11 AND fl.published_seconds = $12 AND fl.published_nanos = $13, FALSE)
 		  FROM federation_received_asset_revisions r
 		  LEFT JOIN federation_received_asset_metadata m ON m.revision_id = r.id
+		  LEFT JOIN federation_received_asset_fields fl ON fl.revision_id = r.id
 		 WHERE r.peer_id = $1 AND r.activity_uri = $2`,
 			an.peer.ID, an.env.ID, string(federation.ActivityUpdate), an.env.Actor, an.env.Object, an.env.Published,
-			[]byte(an.raw), metaSnapshot, metaSeconds, metaNanos).Scan(&id, &same, &hasMeta, &sameMeta)
+			[]byte(an.raw), metaSnapshot, metaSeconds, metaNanos, fieldsMember, fieldsSeconds, fieldsNanos).
+			Scan(&id, &same, &hasMeta, &sameMeta, &hasFields, &sameFields)
 		if err == nil {
-			same = same && hasMeta == (meta != nil) && (meta == nil || sameMeta)
+			same = same && hasMeta == (meta != nil) && (meta == nil || sameMeta) &&
+				hasFields == (fields != nil) && (fields == nil || sameFields)
 		}
 		switch {
 		case err == nil && same:
@@ -174,6 +193,11 @@ func (s *Service) ApplyFlagUpdate(ctx context.Context, a Announcement) (FlagUpda
 				return err
 			}
 		}
+		if fields != nil {
+			if err := recheckFieldsPeer(ctx, tx, an); err != nil {
+				return err
+			}
+		}
 		if _, err := s.d.Grants.AllowsTx(ctx, tx, s.grantQuery(an)); err != nil {
 			if errors.Is(err, inboundgrants.ErrNoGrant) {
 				return &Error{Reason: casfetch.ReasonNoInboundGrant, Err: err}
@@ -197,12 +221,15 @@ func (s *Service) ApplyFlagUpdate(ctx context.Context, a Announcement) (FlagUpda
 		// The revision and its snapshot are one admission: a snapshot is
 		// attached only to the revision this INSERT wrote, and a failed
 		// snapshot insert rolls both back.
-		if meta != nil && !inserted {
+		if (meta != nil || fields != nil) && !inserted {
 			return &Error{Reason: ReasonActivityConflict, Err: errors.New("the revision for the activity was not written by this delivery")}
 		}
 		if err := tx.QueryRow(ctx, `SELECT id FROM federation_received_asset_revisions WHERE peer_id = $1 AND activity_uri = $2`,
 			an.peer.ID, an.env.ID).Scan(&out.RevisionID); err != nil {
 			return err
+		}
+		if fields != nil {
+			return insertFields(ctx, tx, out.RevisionID, fields)
 		}
 		if meta == nil {
 			return nil

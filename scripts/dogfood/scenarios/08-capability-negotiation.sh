@@ -51,12 +51,12 @@ a_neg_b=$(docker compose exec -T postgres psql \
 b_caps_a=$(docker compose exec -T postgres-b psql \
     -U artist_alley -d artist_alley -tAc \
     "SELECT capabilities::text FROM federation_peers
-     WHERE instance_url ~ '^http://nginx'" | tr -d ' \r\n')
+     WHERE instance_url = 'https://studio-a.local:8443'" | tr -d ' \r\n')
 
 b_neg_a=$(docker compose exec -T postgres-b psql \
     -U artist_alley -d artist_alley -tAc \
     "SELECT capabilities_negotiated_at IS NOT NULL FROM federation_peers
-     WHERE instance_url ~ '^http://nginx'" | tr -d ' \r\n')
+     WHERE instance_url = 'https://studio-a.local:8443'" | tr -d ' \r\n')
 
 if [ "$a_neg_b" != "t" ]; then
     warn "studio-a's row for studio-b has NULL negotiated_at — re-pair.sh to advance to I-d"

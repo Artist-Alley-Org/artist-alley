@@ -30,6 +30,7 @@
   import ExtractionConfigPicker from '$components/ExtractionConfigPicker.svelte';
   import FieldEditor from '$components/FieldEditor.svelte';
   import FieldDefaultEditor from '$components/FieldDefaultEditor.svelte';
+  import FieldSharingPanel from '$lib/admin/FieldSharingPanel.svelte';
   import { typeSupportsDefault, type FieldDefault } from '$lib/fieldDefaults';
 
   interface Field {
@@ -248,6 +249,9 @@
       />
     </section>
   {/if}
+
+  <!-- #1776: the outgoing opt-in and the way to the incoming mappings. -->
+  <FieldSharingPanel fieldId={field.id} code={field.code} />
 
   <section
     class="mt-4 rounded border border-border bg-bg-soft p-3 text-sm"

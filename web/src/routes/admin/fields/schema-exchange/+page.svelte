@@ -29,6 +29,11 @@
   //     and ignores every answer still in flight. An unknown outcome is
   //     never retried under another account; it is reported as possibly
   //     applied by the operator who sent it.
+  //
+  // Once a receipt is shown, an adopted item (created or matched) can be
+  // the review a peer field mapping is approved from (#1776, ADR 0110 §1):
+  // "Map for a peer" opens FieldMappingApprove with the definition exactly
+  // as this preview showed it. Applying the import approves nothing.
   import { onDestroy, onMount, untrack } from 'svelte';
   import { site } from '$stores/site.svelte';
   import { auth } from '$stores/auth.svelte';
@@ -54,6 +59,7 @@
     type Receipt,
     type Refusal,
   } from '$lib/admin/schemaExchange';
+  import FieldMappingApprove from '$lib/admin/FieldMappingApprove.svelte';
 
   const x = (k: string, v?: Record<string, string | number>) => t(`admin.fields.exchange.${k}`, v);
 
@@ -190,6 +196,8 @@
   let applyProblems = $state<Problem[]>([]);
   let previewDead = $state(false);
   let receipt = $state<Receipt | null>(null);
+  // The adopted receipt item a mapping panel is open for.
+  let mapCode = $state<string | null>(null);
   // An unknown outcome that a change of account cut off.
   let lostUnknown = $state<{ operator: string } | null>(null);
 
@@ -239,6 +247,7 @@
     applyProblems = [];
     previewDead = false;
     receipt = null;
+    mapCode = null;
   }
 
   $effect.pre(() => {
@@ -739,7 +748,7 @@
         <a href={'/admin/fields/import-history?receipt=' + receipt.receipt_id} class="text-accent hover:underline">{x('view_in_history')}</a>
       </p>
       <table class="w-full text-sm">
-        <thead class="text-fg-muted"><tr><th class="text-left">{x('code')}</th><th class="text-left">{x('decision_col')}</th><th class="text-left">{x('outcome_col')}</th><th class="text-left">{x('field_id_col')}</th></tr></thead>
+        <thead class="text-fg-muted"><tr><th class="text-left">{x('code')}</th><th class="text-left">{x('decision_col')}</th><th class="text-left">{x('outcome_col')}</th><th class="text-left">{x('field_id_col')}</th><th><span class="sr-only">{x('map_col')}</span></th></tr></thead>
         <tbody>
           {#each receipt.fields as it (it.code)}
             <tr data-testid="schema-receipt-item" data-outcome={it.outcome}>
@@ -747,10 +756,21 @@
               <td><code>{it.decision}</code></td>
               <td><code>{it.outcome}</code> <span class="text-xs text-fg-muted">{x('outcome.' + it.outcome)}</span></td>
               <td><code class="text-xs">{it.field_id ?? x('none')}</code></td>
+              <td>
+                {#if (it.outcome === 'created' || it.outcome === 'matched') && it.field_id !== null}
+                  <button type="button" onclick={() => (mapCode = mapCode === it.code ? null : it.code)} class="rounded border border-border px-2 py-1 text-xs hover:bg-bg" aria-expanded={mapCode === it.code} data-testid="schema-receipt-map">{x('map')}</button>
+                {/if}
+              </td>
             </tr>
           {/each}
         </tbody>
       </table>
+      {#if mapCode !== null}
+        {@const reviewed = preview?.fields.find((f) => f.code === mapCode)?.incoming ?? null}
+        {#key `${receipt.receipt_id}:${mapCode}`}
+          <FieldMappingApprove receiptId={receipt.receipt_id} code={mapCode} source={reviewed} />
+        {/key}
+      {/if}
     </section>
   {/if}
 {/if}

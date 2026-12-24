@@ -171,13 +171,13 @@ func (g *casGate) ledgerOnB(recordID string) []string {
 }
 
 func TestTwoStack_UploadToView(t *testing.T) {
-	// #1574, #1577: discovery through the normal set alone. This process
-	// advertises archival-1, original-transfer-1 and asset-metadata-1 once
-	// each and not derived-transfer-1, with nothing appended for the test;
-	// the pairing's real handshake then stores each of the three once on
-	// both sides, and never derived-transfer-1.
+	// #1574, #1577, #1776: discovery through the normal set alone. This
+	// process advertises archival-1, original-transfer-1, asset-metadata-1
+	// and asset-fields-1 once each and not derived-transfer-1, with nothing
+	// appended for the test; the pairing's real handshake then stores each
+	// of the four once on both sides, and never derived-transfer-1.
 	known := strs(peer.KnownCapabilities)
-	opted := []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1, peer.CapAssetMetadata1}
+	opted := []peer.PeerCapability{peer.CapArchival1, peer.CapOriginalTransfer1, peer.CapAssetMetadata1, peer.CapAssetFields1}
 	for _, c := range opted {
 		if countOf(known, string(c)) != 1 {
 			t.Fatalf("the normal capability set %v does not hold %s once", known, c)

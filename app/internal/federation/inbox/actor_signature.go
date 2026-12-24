@@ -112,7 +112,10 @@ type PendingKeyList struct {
 	// pin, Lifetime the lifetime read with it, PeerID the peer that served
 	// the document, and ReceivedAt the local receipt time of its body.
 	Capture VerifiedKeySnapshot
-	// Token is the list token allocated for this list.
+	// Token is the list token allocated for this list, or 0 when the
+	// history switch is off (or the token could not be allocated): such a
+	// list is never applied to the ledger and serves only key adoption
+	// (KeyAdopter).
 	Token int64
 	// Entries is the parsed list, current first, versions strictly
 	// decreasing (federation.ParseEncryptionPublicKeys).
@@ -150,6 +153,17 @@ type KeyListApplyResult struct {
 // not import remote. A returned error is classified in the result; the
 // inbox never logs its text.
 type KeyListApplier func(ctx context.Context, p PendingKeyList) (KeyListApplyResult, error)
+
+// KeyAdopter adopts the current key of one pending list (its first entry)
+// as the actor's current encryption key, in its own transaction under ctx,
+// only when the actor has no current key and its row still holds the pin,
+// lifetime and peer the list was captured under (ADR 0105 O4 for v0.12.0:
+// bootstrap only). It never replaces, advances or rolls back a current key;
+// inline advertisements keep doing that. adopted reports whether the key
+// was written. Production wires remote.Handler.AdoptDocumentKey at the
+// composition root, so inbox does not import remote. The inbox never logs
+// a returned error's text.
+type KeyAdopter func(ctx context.Context, p PendingKeyList) (adopted bool, err error)
 
 // KeyListConflictAudit records a list conflict: actorURI's list named a
 // version the ledger holds with other bytes, so nothing was applied. It is
@@ -190,6 +204,16 @@ const (
 func (h *Handler) SetKeyListApplier(apply KeyListApplier, conflict KeyListConflictAudit) {
 	h.keyLists = apply
 	h.keyListConflict = conflict
+}
+
+// SetKeyAdopter enables first-contact key adoption (ADR 0105 O4, v0.12.0):
+// a list captured at first contact, once the envelope that caused the
+// fetch passed stage 10b, gives an actor with no current encryption key
+// the list's current key. With adopt nil nothing is adopted. Adoption does
+// not depend on the history switch: a list captured with the switch off
+// (Token 0) is adopted but never recorded.
+func (h *Handler) SetKeyAdopter(adopt KeyAdopter) {
+	h.keyAdopt = adopt
 }
 
 // ErrActorUnknown is the resolver's "this actor has no usable key on
@@ -316,7 +340,7 @@ func (h *Handler) verifyActorSignature(ctx context.Context, peer PeerInfo, env *
 // resolver only when a list applier is set; otherwise, and for a
 // signing-only resolver, it is SigningKey with no pending list.
 func (h *Handler) resolveActorKey(ctx context.Context, peer PeerInfo, actorURI string) (VerifiedActorKey, *PendingKeyList, error) {
-	if h.keyLists != nil {
+	if h.keyLists != nil || h.keyAdopt != nil {
 		if c, ok := h.actorKeys.(CapturingActorKeyResolver); ok {
 			return c.SigningKeyWithList(ctx, peer, actorURI)
 		}
@@ -328,11 +352,13 @@ func (h *Handler) resolveActorKey(ctx context.Context, peer PeerInfo, actorURI s
 // applyPendingKeyList applies the list stage 10b captured for this
 // envelope (#1581), at most once: the caller passes this request's own
 // pending list and calls it once, right after stage 10b succeeded and
-// before stage 10a. It returns nothing because nothing about the
-// envelope may depend on it: the envelope is answered, validated and
-// stored exactly as without a list.
+// before stage 10a. A list with a token is recorded in the ledger first;
+// then, for any list, the actor's current encryption key is adopted from
+// it when the actor has none (KeyAdopter, ADR 0105 O4). It returns
+// nothing because nothing about the envelope may depend on it: the
+// envelope is answered, validated and stored exactly as without a list.
 func (h *Handler) applyPendingKeyList(ctx context.Context, peer PeerInfo, actorURI string, verified VerifiedActorKey, p *PendingKeyList) {
-	if p == nil || h.keyLists == nil {
+	if p == nil || (h.keyLists == nil && h.keyAdopt == nil) {
 		return
 	}
 	if ctx.Err() != nil {
@@ -348,10 +374,25 @@ func (h *Handler) applyPendingKeyList(ctx context.Context, peer PeerInfo, actorU
 	// child context, with what the write left of it, in one attempt.
 	actx, cancel := context.WithTimeout(ctx, keyListApplyTimeout)
 	defer cancel()
-	res, _ := h.keyLists(actx, *p)
-	h.logKeyList(ctx, res)
-	if res.Outcome == keyListConflictOutcome && h.keyListConflict != nil {
-		h.keyListConflict(actx, actorURI, peer.ID.String(), res.ConflictVersion)
+	if h.keyLists != nil && p.Token > 0 {
+		res, _ := h.keyLists(actx, *p)
+		h.logKeyList(ctx, res)
+		if res.Outcome == keyListConflictOutcome && h.keyListConflict != nil {
+			h.keyListConflict(actx, actorURI, peer.ID.String(), res.ConflictVersion)
+		}
+	}
+	if h.keyAdopt != nil && len(p.Entries) > 0 {
+		adopted, err := h.keyAdopt(actx, *p)
+		if h.logger != nil {
+			outcome, level := "kept", slog.LevelDebug
+			switch {
+			case err != nil:
+				outcome, level = keyListFailed, slog.LevelWarn
+			case adopted:
+				outcome, level = "adopted", slog.LevelInfo
+			}
+			h.logger.LogAttrs(ctx, level, "inbox.remote_actor.key_adoption", slog.String("outcome", outcome))
+		}
 	}
 }
 

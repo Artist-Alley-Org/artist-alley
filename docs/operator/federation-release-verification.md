@@ -41,13 +41,24 @@ in [Upgrading federation peers](federation-upgrade.md).
    committed HEAD in a disposable stack and runs
    `scripts/dogfood/ui/tests/received-post-actions/named-actions.spec.ts`
    in a real browser.
-3. **The live four-field metadata gate (#1577).**
+3. **The received preservation and custom-value browser gate (#1776).**
+   `./scripts/dogfood/run-received-preservation-fields.sh` builds the
+   committed HEAD in a disposable stack (its database and storage in
+   tmpfs, so teardown deletes no volume) and runs
+   `scripts/dogfood/ui/tests/received-preservation-fields/preservation-fields.spec.ts`
+   in a real browser: an import and mapping approvals through the
+   operator pages, then a kept custom-value snapshot (one stack has no peer
+   to send one, so the runner keeps it as the receiver would; the
+   two-instance gates cover the negotiated send), the
+   reader's values and preservation history, the claims review, a revoke
+   and a local field change.
+4. **The live four-field metadata gate (#1577).**
    `scripts/dogfood/ui/tests/metadata-live/ui-01-asset-metadata-live.spec.ts`
    with `scripts/dogfood/ui/playwright.metadata-live.config.ts` runs
    only against two separately deployed instances of the candidate,
    paired by URL over verified TLS. It is not part of the normal UI
    suite.
-4. **The cross-release refusal check (#1582).** Pair the published
+5. **The cross-release refusal check (#1582).** Pair the published
    v0.11.1 image and the candidate's image by URL, once in each
    direction, in fresh instances, and read both peers' records, as in
    [When one side still runs v0.11.1](federation-upgrade.md#when-one-side-still-runs-v0111).
@@ -55,16 +66,16 @@ in [Upgrading federation peers](federation-upgrade.md).
 **Negotiation in the twostack gates.** Each gate pairs through the
 normal handshake with the normal capability set, which includes
 `share-lifecycle-1`, `conversation-1`, `archival-1`,
-`original-transfer-1` and `asset-metadata-1`, and most gates check the
-stored lists. The exceptions are stated in the tests: the access-copy
+`original-transfer-1`, `asset-metadata-1` and `asset-fields-1`, and most
+gates check the stored lists. The exceptions are stated in the tests: the access-copy
 gates add `derived-transfer-1`, which v0.12.0 does not advertise;
 `TestTwoStack_RenegotiatePeer_ArchivalProfiles`,
 `TestTwoStack_InboundGrants`,
 `TestTwoStack_InboundGrants_OlderPeerGetsNothing` and
 `TestTwoStack_ConversationQuietWithoutProfile` start from a reduced
 set to model a pairing made before the newer profiles; and
-`TestTwoStack_MetadataSender_Renegotiation` removes and restores
-profiles. A reduced set models an older pairing of the same build, not
+`TestTwoStack_MetadataSender_Renegotiation` and
+`TestTwoStack_AssetFields_Renegotiation` remove and restore profiles. A reduced set models an older pairing of the same build, not
 an older release.
 
 ## The matrix
@@ -122,5 +133,6 @@ federation verified.
 | `./scripts/test.sh`, all packages, twostack time within its bound | the command, its outcome, package counts and the twostack time |
 | CI "Integration tests (full compose stack)" on the candidate | the CI run link and its outcome |
 | `run-received-post-actions.sh` | the command and its outcome |
+| `run-received-preservation-fields.sh` | the command and its outcome |
 | Live four-field metadata gate | the command, its outcome and the build it ran on |
 | Cross-release refusal check, both directions | the images used and the answers in each direction |

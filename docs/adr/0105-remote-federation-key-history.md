@@ -124,6 +124,38 @@ excerpt: >-
 > This is a policy for this instance's own keys only: peer retention,
 > sender selection (current version only, the O1 note above) and the
 > history ledger are unchanged. O1, O2, O4, O6b, O8 and O9 stay open.
+>
+> **Status note (2026-12-23): O4 for v0.12.0, bootstrap only.** The
+> owner decided O4 narrowly on 2026-12-23. Without it, two freshly
+> paired instances could never exchange a first encryption key. A Like,
+> comment, Undo or edit of a received object has no local tier, so it is
+> sealed to the recipient's current key or refused (#1525). That key
+> was only ever learned from an inline advertisement on such an already
+> sealed activity. Every recipient action on a received post was
+> therefore refused (`encryption_required_but_unavailable`), as the
+> nightly dogfood run 51358506309 and a fresh two-instance stack showed.
+> The two-instance gates had hidden this with a TEST-ONLY key seed.
+>
+> The rule: the actor document fetched at an actor's first contact,
+> whose signing key equals the effective pin, gives an actor that has
+> **no** current encryption key its first entry (the current key, spec
+> §8.3) as the current key. This happens once the envelope that caused
+> the fetch has passed stage 10b, and only while the actor row still
+> holds that pin, lifetime and peer. It is one conditional statement
+> (`AdoptRemoteActorEncryptionKey`), audited as a first advertisement
+> (`federation.remote_actor.key_updated`, previous version 0).
+>
+> - **It never replaces, advances or rolls back a current key.** Inline
+>   advertisements keep that role under the monotonic rule. A document
+>   observation of a higher version still does not advance the current
+>   key, so the rest of O4 stays open.
+> - **It does not depend on the history switch.** A list captured with
+>   the switch off has no token and is never recorded. Nothing in the
+>   ledger, decryption or the O1 sender selection changes.
+>
+> Code: `app/internal/federation/remote/key_document_adoption.go` and
+> `inbox.Handler.SetKeyAdopter`. O1, O2, O6b, O8 and O9 stay open, and
+> so does the advance half of O4.
 
 ## Context
 
@@ -1023,7 +1055,10 @@ settled by this record:
 - **O4, current key from a document.** Whether a document observation
   of a higher version may advance the current key that outbound
   sealing and the forecast read. Inline observations already advance
-  it through the monotonic rule.
+  it through the monotonic rule. *Decided in part on 2026-12-23 for
+  v0.12.0 (status note above): the first-contact document's current key
+  becomes the current key of an actor that has none (bootstrap only).
+  The advance of an existing key stays open.*
 - **O5, key-id checks.** When to enforce
   `sender_key_id == <actor>#encryption-key` and
   `recipient_key_id == <recipient>#encryption-key`, and with which

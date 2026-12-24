@@ -53,6 +53,25 @@ UPDATE federation_remote_actors
        encryption_public_key_updated_at = NOW()
  WHERE actor_uri = $1;
 
+-- name: AdoptRemoteActorEncryptionKey :execrows
+-- First-contact key adoption (ADR 0105 O4 for v0.12.0, bootstrap only):
+-- gives an actor with NO current encryption key the current key of the
+-- actor document fetched at its first contact, and only while the row
+-- still holds the pin, lifetime and peer that document was captured
+-- under. One statement: a concurrent SetEncryptionKey holding the row
+-- lock is waited for and the WHERE is re-evaluated against its result,
+-- so an existing current key is never replaced, advanced or rolled back.
+-- 0 rows: the actor has a key already, or the binding moved.
+UPDATE federation_remote_actors
+   SET encryption_public_key            = @encryption_public_key,
+       encryption_public_key_version    = @encryption_public_key_version,
+       encryption_public_key_updated_at = NOW()
+ WHERE actor_uri = @actor_uri
+   AND encryption_public_key IS NULL
+   AND peer_id = @peer_id
+   AND key_lifetime = @key_lifetime
+   AND signing_public_key = @signing_public_key;
+
 -- name: LockRemoteActorEncryptionKey :one
 -- Handler.SetEncryptionKey's write decision (#1581). Reads the
 -- stored key block from the actor row itself, never the LRU, and

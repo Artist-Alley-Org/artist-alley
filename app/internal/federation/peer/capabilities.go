@@ -135,6 +135,23 @@ const CapDerivedTransfer1 PeerCapability = "derived-transfer-1"
 // (§16.2).
 const CapAssetMetadata1 = PeerCapability(federation.ProfileAssetMetadata1)
 
+// CapAssetFields1 is the asset-fields-1 profile token, exactly
+// federation.ProfileAssetFields1 (docs/spec/federation/v1.md §19; #1776,
+// ADR 0110): the complete custom-value snapshot (aa:fields) on an asset
+// Update. It is in effect with a peer only when the stored intersection
+// holds it, asset-metadata-1, archival-1 and original-transfer-1
+// (federation.AssetFieldsProfiles, §19.1), and the sender's producers,
+// recorder and delivery re-check and the receiver's member checks all
+// check the four. It grants nothing by itself: a received value is shown
+// only under an operator's mapping approval and the record's own rule
+// (ADR 0110 §5), and a value is offered only for a field the sending
+// operator opted in. Advertised in this private candidate (#1776);
+// published builds before it do not advertise it, and a pairing with one
+// never holds it. A pairing made before both sides advertised it gains it
+// only by negotiating again (§16.2); the stored set gaining all four
+// queues the asset's current snapshot for that peer (migration 00145).
+const CapAssetFields1 = PeerCapability(federation.ProfileAssetFields1)
+
 // CapShareLifecycle1 is the share-lifecycle-1 profile token
 // (docs/spec/federation/v1.md §16.6; #1571): aa:Share, aa:Unshare and
 // aa:RevokeShare are sent and applied only between peers that both
@@ -209,6 +226,9 @@ var KnownCapabilities = CapabilitySet{
 	// #1577: the four-claim descriptive snapshot, in effect only with
 	// archival-1 and original-transfer-1 (§18.1).
 	CapAssetMetadata1,
+	// #1776: the custom-value snapshot, in effect only with the three
+	// above (§19.1).
+	CapAssetFields1,
 }
 
 // purposeOf maps a known Capability to a short human-readable
@@ -243,6 +263,8 @@ func purposeOf(c PeerCapability) string {
 		return "signed original-file fetch under a grant carrying aa:originalTransfer, decided per request by the origin (§7.5.7, §8.5, #1573)"
 	case CapAssetMetadata1:
 		return "the four-claim aa:metadata snapshot on an asset Update, sent and applied only with archival-1 and original-transfer-1 also negotiated (§18, #1577)"
+	case CapAssetFields1:
+		return "the complete aa:fields custom-value snapshot on an asset Update, sent and applied only with asset-metadata-1, archival-1 and original-transfer-1 also negotiated (§19, #1776)"
 	default:
 		return ""
 	}

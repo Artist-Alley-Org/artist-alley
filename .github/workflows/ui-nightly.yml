@@ -14,18 +14,20 @@
 #     seed/contracts/ci-datasets.v1.json, downloaded and verified
 #     against the pinned release.json (scripts/ci/public-datasets.sh),
 #     replacing the SEED_SITE_A_PATH / SEED_SITE_B_PATH host mounts;
-#   - TLS: a throwaway CA + studio-b.local cert
+#   - TLS: a throwaway CA + studio-b.local and studio-a.local certs
 #     (scripts/ci/ephemeral-studio-b-tls.sh), replacing /runner-tls;
-#   - reachability: the hosted override publishes app, nginx and
-#     nginx-b on loopback at their in-network port numbers, and the
+#   - reachability: the hosted override publishes app, nginx, nginx-a
+#     and nginx-b on loopback at their in-network port numbers, and the
 #     VM's /etc/hosts maps their names to 127.0.0.1, replacing the
 #     `docker network connect` of the runner container. Every URL
 #     below therefore means the same thing from the runner and from
 #     the containers (docker-compose.hosted.yml has the table).
-# Federation semantics are unchanged: the apps still dial each other
-# by Docker DNS at http://nginx and https://studio-b.local:9443, and
-# studio-a still verifies studio-b's chain through the dogfood
-# override's CA mount.
+# Federation: the apps dial each other by Docker DNS at their https
+# canonical origins, https://studio-a.local:8443 (nginx-a) and
+# https://studio-b.local:9443 (nginx-b), the only kind the v0.12.0
+# handshake pairs (#1592), and each verifies the other's chain through
+# the dogfood override's CA mount. The runner keeps driving studio-a's
+# API through http://nginx.
 
 name: UI dogfood (federation, nightly)
 
@@ -173,21 +175,21 @@ jobs:
       # before compose binds them.
       - name: Map the stack's names to the published loopback ports
         run: |
-          for p in 80 8080 9443; do
+          for p in 80 8080 8443 9443; do
             if ss -Hltn "sport = :${p}" | grep -q .; then
               echo "::error::port ${p} is already in use on this runner; docker-compose.hosted.yml needs it"
               ss -Hltnp "sport = :${p}" || true
               exit 1
             fi
           done
-          echo "127.0.0.1 app.aa nginx studio-b.local" | sudo tee -a /etc/hosts >/dev/null
-          getent hosts app.aa nginx studio-b.local
+          echo "127.0.0.1 app.aa nginx studio-a.local studio-b.local" | sudo tee -a /etc/hosts >/dev/null
+          getent hosts app.aa nginx studio-a.local studio-b.local
 
-      # A throwaway CA + studio-b.local cert, in the three files and
-      # names up.sh's "certs already provisioned" path looks for, so it
-      # skips mkcert (not installed on hosted runners). The CA key is
-      # destroyed by the script; see its header for what goes where.
-      - name: Provision ephemeral studio-b.local TLS
+      # A throwaway CA + the studio-b.local and studio-a.local certs, in
+      # the files and names up.sh's "certs already provisioned" path looks
+      # for, so it skips mkcert (not installed on hosted runners). The CA
+      # key is destroyed by the script; see its header for what goes where.
+      - name: Provision ephemeral studio-a.local + studio-b.local TLS
         run: ./scripts/ci/ephemeral-studio-b-tls.sh infra/docker/dogfood/certs
 
       - name: Bring up the full dogfood stack
@@ -333,8 +335,11 @@ jobs:
           profiles: --profile dogfood
 
       - name: Pair studio-a + studio-b
-        # Pair waits for both health endpoints + sets site.base_url
-        # on both sides + registers each as a peer of the other.
+        # Sets each side's site.base_url to its https canonical origin,
+        # restarts both apps (the handshake engine reads it at boot), then
+        # pairs through the production handshake: studio-a initiates,
+        # studio-b's admin accepts, and both store the negotiated
+        # capability intersection. Nothing is inserted directly.
         #
         # STUDIO_A_HOST + STUDIO_B_HOST are the same service names the
         # containers use. From this runner they resolve through the
@@ -346,9 +351,10 @@ jobs:
         #   - studio-b.local is nginx-b (port 9443). pair.sh's curl -sk
         #     skips cert verify, as before, so the runner does not have
         #     to trust the ephemeral CA.
-        # The peer URLs pair.sh registers (http://nginx and
+        # The origins pair.sh pairs (https://studio-a.local:8443 and
         # https://studio-b.local:9443) are what the apps dial over
-        # Docker DNS, so federation traffic is unchanged.
+        # Docker DNS; STUDIO_A_HOST is only how the runner reaches
+        # studio-a's API.
         env:
           STUDIO_A_HOST: http://nginx:80
           STUDIO_B_HOST: https://studio-b.local:9443
@@ -479,6 +485,7 @@ jobs:
           b_report "when studio-a drained"
 
       - name: Run UI suite (all projects)
+        id: ui_suite
         env:
           CI: "1"
           # app.aa is the dotted alias on the prod `app` service
@@ -520,10 +527,15 @@ jobs:
       # steps list. If these paths are ever empty again the step says so
       # in the run that produced them, not three passes into triage.
       - name: Upload Playwright report
-        # Always upload on a nightly run so the report is browsable
-        # even on green — we want the operator to be able to glance
-        # at flakes / slow tests trending.
-        if: always()
+        # Upload whenever the UI suite actually ran, green or red, so the
+        # report is browsable even on green: we want the operator to be
+        # able to glance at flakes / slow tests trending. When an earlier
+        # step failed and the suite never started (its outcome is
+        # skipped), there is no report to collect, and `error` below
+        # would only add a second, misleading "no files" failure on top
+        # of the real one (run 51358506309). A suite that ran and left no
+        # report still fails loudly here.
+        if: always() && (steps.ui_suite.outcome == 'success' || steps.ui_suite.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: pw-report-federation-${{ github.run_id }}

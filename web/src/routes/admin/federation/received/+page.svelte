@@ -237,6 +237,12 @@
               class="rounded border border-border px-2 py-1 text-xs hover:bg-bg"
               data-testid="received-admin-show-events"
             >Events</button>
+            <!-- #1776: the record's custom-value claims, for field administrators. -->
+            <a
+              href={`/admin/federation/received/${encodeURIComponent(r.id)}/field-claims`}
+              class="ml-1 rounded border border-border px-2 py-1 text-xs hover:bg-bg"
+              data-testid="received-admin-field-claims"
+            >Field claims</a>
           </td>
         </tr>
       {/each}

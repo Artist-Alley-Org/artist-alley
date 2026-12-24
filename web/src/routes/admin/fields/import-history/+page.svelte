@@ -17,6 +17,12 @@
   //
   // The source note is what the importing operator typed. It is shown
   // as text and never followed, fetched or trusted.
+  //
+  // An adopted item (created or matched) can be the review a peer field
+  // mapping is approved from (#1776, ADR 0110 §1): "Map for a peer" opens
+  // FieldMappingApprove for that receipt and code, where the operator
+  // supplies the reviewed definition again and chooses the peer. The
+  // receipt itself approves nothing.
   import { untrack } from 'svelte';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
@@ -25,6 +31,7 @@
   import { t } from '$stores/lang.svelte';
   import { api } from '$api/client';
   import type { components } from '$api/schema';
+  import FieldMappingApprove from '$lib/admin/FieldMappingApprove.svelte';
 
   type Summary = components['schemas']['FieldSchemaImportReceiptSummary'];
   type Record_ = components['schemas']['FieldSchemaImportReceiptRecord'];
@@ -55,6 +62,8 @@
   let detailError = $state('');
   let detailLoading = $state(false);
   let detailSeq = 0;
+  // The adopted item a mapping panel is open for, on the receipt shown.
+  let mapCode = $state<string | null>(null);
 
   const selectedId = $derived(page.url.searchParams.get('receipt'));
 
@@ -115,6 +124,7 @@
     detailLoading = true;
     detailError = '';
     detail = null;
+    mapCode = null;
     try {
       const r = await api.GET('/fields/import/receipts/{receipt_id}', { params: { path: { receipt_id: id } } });
       if (seq !== detailSeq) return;
@@ -312,7 +322,7 @@
         <table class="w-full text-sm" data-testid="import-history-items">
           <caption class="mb-1 text-left text-fg-muted">{x('items_caption')}</caption>
           <thead class="text-fg-muted">
-            <tr><th class="text-left">{x('code')}</th><th class="text-left">{x('decision')}</th><th class="text-left">{x('outcome')}</th><th class="text-left">{x('field_id_then')}</th><th class="text-left">{x('incoming_digest')}</th></tr>
+            <tr><th class="text-left">{x('code')}</th><th class="text-left">{x('decision')}</th><th class="text-left">{x('outcome')}</th><th class="text-left">{x('field_id_then')}</th><th class="text-left">{x('incoming_digest')}</th><th><span class="sr-only">{x('map_col')}</span></th></tr>
           </thead>
           <tbody>
             {#each detail.fields as it, i (i)}
@@ -322,10 +332,20 @@
                 <td><code>{it.outcome}</code> <span class="text-xs text-fg-muted">{x('outcome_' + it.outcome)}</span></td>
                 <td><code class="text-xs">{it.field_id ?? x('none')}</code></td>
                 <td><code class="break-all text-xs" data-testid="import-history-item-digest">{it.incoming_field_digest}</code></td>
+                <td>
+                  {#if (it.outcome === 'created' || it.outcome === 'matched') && it.field_id !== null}
+                    <button type="button" onclick={() => (mapCode = mapCode === it.code ? null : it.code)} class="rounded border border-border px-2 py-1 text-xs hover:bg-bg" aria-expanded={mapCode === it.code} data-testid="import-history-map">{x('map')}</button>
+                  {/if}
+                </td>
               </tr>
             {/each}
           </tbody>
         </table>
+        {#if mapCode !== null}
+          {#key `${detail.receipt_id}:${mapCode}`}
+            <FieldMappingApprove receiptId={detail.receipt_id} code={mapCode} />
+          {/key}
+        {/if}
       {/if}
     </section>
   {/if}
