@@ -38,7 +38,7 @@ dependencies = [
     "aiohttp>=3.9,<4.0",
     # Image bytes manipulation (resize, format conversion when
     # ComfyUI returns PNG but the workflow asked for JPEG).
-    "Pillow>=10,<12",
+    "Pillow>=10,<14",
     # Typed config from environment variables.
     "pydantic>=2.7,<3.0",
     "pydantic-settings>=2.4,<3.0",
