@@ -20,10 +20,22 @@ cd "$ROOT"
 step() { printf '\n\033[1;36m==>\033[0m %s\n' "$*"; }
 
 step "sqlc: regenerating query types"
+# Pinned like oapi-codegen below: `sqlc/sqlc:latest` silently moved
+# v1.31.1 -> v1.32.0, every generated header changed, and CI's drift
+# check failed on PRs that changed no query (#1780). The tag names the
+# release; the digest is the multi-arch index (linux/amd64 and
+# linux/arm64) that docker.io/sqlc/sqlc:<tag> resolves to, so a re-pushed
+# tag cannot change the generator either. CI reads this line.
+#
+# To upgrade deliberately: choose the release, read its index digest
+#   docker buildx imagetools inspect sqlc/sqlc:<version>
+# (the top-level "Digest:"), set both here, run this script, and commit
+# the regenerated files in the same change. Never widen back to :latest.
+SQLC_IMAGE=sqlc/sqlc:1.31.1@sha256:70f53171d27b2424e9358869975455a6e955a5aa8e58a998a270a6e34e525537
 docker run --rm \
     -v "${ROOT}/app:/src" \
     -w /src \
-    sqlc/sqlc:latest \
+    "${SQLC_IMAGE}" \
     generate
 
 step "oapi-codegen: regenerating OpenAPI types and server interface"
