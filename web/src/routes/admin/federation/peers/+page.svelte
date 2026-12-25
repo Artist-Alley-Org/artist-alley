@@ -31,6 +31,15 @@
   // the suggestions refresh in federation/p2p/admin.go) is system.admin,
   // so without it those controls are absent and each value they would
   // have edited is shown as text.
+  //
+  // #1793: the per-peer opt-in to sharing policies is the existing tier
+  // control (ADR 0111 section 12). Choosing `auto-sync` is what allows
+  // sharing policies with the peer, and the control says so. Moving a
+  // peer OFF auto-sync suspends every live policy of that peer and
+  // withdraws the shares they alone made, so when the peer has live
+  // policies (GET /admin/federation/policies?peer_id=&live_only=true) the
+  // change waits for a confirmation that names how many; with none it is
+  // made at once, as before.
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
@@ -558,12 +567,65 @@
     }
   }
 
-  async function setTier(p: Peer, tier: Peer['trust_tier']): Promise<void> {
+  // #1793: the tier change waiting for its confirmation, and the select it
+  // came from (put back to the stored tier on cancel or failure).
+  let tierChange = $state<{ peer: Peer; tier: Peer['trust_tier']; count: number | null } | null>(null);
+  let tierSelect: HTMLSelectElement | null = null;
+  let tierBusy = $state(false);
+  let tierError = $state<string | null>(null);
+
+  async function chooseTier(p: Peer, select: HTMLSelectElement): Promise<void> {
+    const tier = select.value as Peer['trust_tier'];
+    tierError = null;
+    if (tier === p.trust_tier) return;
+    if (p.trust_tier === 'auto-sync') {
+      const r = await api.GET('/admin/federation/policies', {
+        params: { query: { peer_id: p.id, live_only: true } },
+      });
+      // An unreadable count still asks: the change suspends whatever there is.
+      const count = r.error || !r.data ? null : r.data.items.length;
+      if (count !== 0) {
+        tierSelect = select;
+        tierChange = { peer: p, tier, count };
+        return;
+      }
+    }
+    await setTier(p, tier, select);
+  }
+
+  function cancelTierChange(): void {
+    if (tierBusy) return;
+    if (tierSelect && tierChange) tierSelect.value = tierChange.peer.trust_tier;
+    tierChange = null;
+    tierSelect = null;
+  }
+
+  async function confirmTierChange(): Promise<void> {
+    if (!tierChange) return;
+    tierBusy = true;
+    const ok = await setTier(tierChange.peer, tierChange.tier, tierSelect);
+    tierBusy = false;
+    if (ok) {
+      tierChange = null;
+      tierSelect = null;
+    }
+  }
+
+  async function setTier(p: Peer, tier: Peer['trust_tier'], select: HTMLSelectElement | null): Promise<boolean> {
     const r = await api.PATCH('/admin/federation/peers/{id}', {
       params: { path: { id: p.id } },
       body: { trust_tier: tier },
     });
-    if (!r.error) await load();
+    if (r.error) {
+      if (select) select.value = p.trust_tier;
+      tierError = t('admin.federation.tier_change_error', {
+        name: p.display_name,
+        error: (r.error as { error?: string }).error ?? '',
+      });
+      return false;
+    }
+    await load();
+    return true;
   }
 
   // Defederation cascade preview state (1.22.C-e). Backed by
@@ -831,8 +893,11 @@
         <select bind:value={manualTier} class="mt-1 block w-full rounded-md border border-border-strong bg-surface px-2 py-1.5 text-sm">
           <option value="connected">{t('admin.federation.tier_connected')}</option>
           <option value="directory-listed">{t('admin.federation.tier_directory_listed')}</option>
-          <option value="auto-sync">{t('admin.federation.tier_auto_sync')}</option>
+          <option value="auto-sync">{t('admin.federation.tier_auto_sync_option')}</option>
         </select>
+        {#if manualTier === 'auto-sync'}
+          <span class="mt-1 block text-xs text-fg-muted">{t('admin.federation.tier_auto_sync_manual_hint')}</span>
+        {/if}
       </label>
       <label class="flex-1">
         <span class="text-xs font-medium">{t('admin.federation.form_encryption_policy')}</span>
@@ -879,6 +944,9 @@
       : t('admin.federation.empty_reader')}
   </p>
 {:else}
+  {#if tierError}
+    <p role="alert" data-testid="peer-tier-error" class="mb-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">{tierError}</p>
+  {/if}
   <div class="overflow-hidden rounded-lg border border-border bg-surface">
     <table class="w-full text-sm">
       <thead class="bg-surface-elevated text-xs uppercase tracking-wider text-fg-muted">
@@ -936,16 +1004,27 @@
               {#if canAdmin}
                 <select
                   value={p.trust_tier}
-                  onchange={(e) => setTier(p, (e.currentTarget as HTMLSelectElement).value as Peer['trust_tier'])}
+                  onchange={(e) => chooseTier(p, e.currentTarget as HTMLSelectElement)}
                   class="rounded border border-border-strong bg-surface px-1.5 py-0.5 text-xs"
+                  aria-label={t('admin.federation.tier_select_label', { name: p.display_name })}
+                  aria-describedby={`peer-tier-hint-${p.id}`}
+                  data-testid="peer-tier-select"
                 >
                   <option value="connected">{t('admin.federation.tier_connected')}</option>
                   <option value="directory-listed">{t('admin.federation.tier_directory_listed')}</option>
-                  <option value="auto-sync">{t('admin.federation.tier_auto_sync')}</option>
+                  <option value="auto-sync">{t('admin.federation.tier_auto_sync_option')}</option>
                 </select>
               {:else}
                 <span class="text-xs" data-testid="peer-tier">{tierLabel(p.trust_tier)}</span>
               {/if}
+              <span id={`peer-tier-hint-${p.id}`} class="mt-0.5 block max-w-[16rem] text-[11px] text-fg-muted" data-testid="peer-tier-hint">
+                {#if p.trust_tier === 'auto-sync'}
+                  {t('admin.federation.tier_auto_sync_on')}
+                  <a href="/admin/federation/shares#sharing-policies-heading" class="underline hover:no-underline">{t('admin.federation.tier_policies_link')}</a>
+                {:else}
+                  {t('admin.federation.tier_auto_sync_off')}
+                {/if}
+              </span>
             </td>
             <td class="px-3 py-2 text-xs">
               {#if p.encryption_policy === 'e2e-encrypted'}
@@ -1407,5 +1486,44 @@
       class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent-strong disabled:opacity-50"
       disabled={policyBusy}
     >{policyBusy ? t('common.saving') : t('common.save')}</button>
+  {/snippet}
+</Modal>
+
+<!-- #1793: moving a peer off auto-sync while it has live sharing
+     policies suspends them and withdraws the shares they alone made, so
+     the change waits for this confirmation, which names how many. Cancel
+     puts the row's select back. -->
+<Modal
+  title={tierChange ? t('admin.federation.tier_off_title', { name: tierChange.peer.display_name }) : ''}
+  open={tierChange !== null}
+  onclose={cancelTierChange}
+>
+  {#if tierChange}
+    <div class="space-y-3 text-sm" data-testid="peer-tier-confirm-dialog">
+      <p class="text-fg" data-testid="peer-tier-confirm-count">
+        {tierChange.count === null
+          ? t('admin.federation.tier_off_unknown')
+          : tierChange.count === 1
+            ? t('admin.federation.tier_off_count_one')
+            : t('admin.federation.tier_off_count_other', { count: tierChange.count })}
+      </p>
+      <p class="text-fg-muted">{t('admin.federation.tier_off_effect', { tier: tierLabel(tierChange.tier) })}</p>
+      <p class="font-mono text-xs text-fg-muted">{tierChange.peer.instance_url}</p>
+    </div>
+  {/if}
+  {#snippet footer()}
+    <button
+      type="button"
+      class="rounded border border-border px-4 py-2 text-sm hover:bg-bg-soft disabled:opacity-50"
+      disabled={tierBusy}
+      onclick={cancelTierChange}
+    >{t('common.cancel')}</button>
+    <button
+      type="button"
+      data-testid="peer-tier-confirm"
+      class="rounded bg-danger px-4 py-2 text-sm text-white hover:bg-danger-strong disabled:opacity-50"
+      disabled={tierBusy}
+      onclick={() => void confirmTierChange()}
+    >{tierBusy ? t('common.saving') : t('admin.federation.tier_off_confirm')}</button>
   {/snippet}
 </Modal>

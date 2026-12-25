@@ -33,6 +33,24 @@
 // gate are the real ones. The directories stub names a suggested
 // directory, which the server sends to system.admin only, so the page
 // itself is shown declining to offer it.
+//
+// #1793 adds sharing policies to the Shares page and a third principal
+// to the matrix, in this file so the one seeded account is never granted
+// two things by two files at once (the describe is serial):
+//
+//   3. the same account with federation.policies.admin granted as well,
+//      and still not system.admin. ADR 0111 section 16: it manages
+//      sharing policies and revokes POLICY-MADE shares (the grantor rule
+//      does not apply to those), but it cannot change a peer's tier or
+//      grant a manual share. The server is asked first here too.
+//
+// The policy rows are stubbed for the same reason as the rest: a
+// standalone stack has no peer, and the API cannot make one a policy can
+// be created for (a manual peer-create takes no capabilities). In the
+// #1788 page loop the policy list is stubbed EMPTY, so a policy another
+// project left behind on the same instance (the nightly runs this file
+// beside the federation project) cannot change what that loop counts.
+// Each #1793 case runs at 1080p and at 390px.
 
 import { test, expect, type Page } from '../../helpers/test';
 import type { Browser, Locator } from '@playwright/test';
@@ -51,6 +69,18 @@ const PEER_ID = '1788aaaa-0000-4000-8000-000000000001';
 const DIR_ID = '1788bbbb-0000-4000-8000-000000000002';
 const SHARE_OWN = '1788cccc-0000-4000-8000-000000000003';
 const SHARE_OTHER = '1788dddd-0000-4000-8000-000000000004';
+const POLICIES_CAP = 'federation.policies.admin';
+const POLICY_LIB = '1793aaaa-0000-4000-8000-000000000011';
+const POLICY_RULE = '1793bbbb-0000-4000-8000-000000000012';
+const SHARE_MADE = '1793cccc-0000-4000-8000-000000000013';
+const SHARE_MADE_TWO = '1793dddd-0000-4000-8000-000000000014';
+const EXCLUDED_ASSET = '1793eeee-0000-4000-8000-000000000015';
+const EXCLUDED_TITLE = 'Excluded Study 1793';
+
+const VIEWPORTS = [
+  { name: '1080p', width: 1920, height: 1080 },
+  { name: '390px', width: 390, height: 844 },
+];
 
 const peerRow = (id: string, name: string, status: string) => ({
   id,
@@ -148,6 +178,9 @@ function reads(grantorRef: number): Record<string, unknown> {
       ],
     },
     '/api/v1/admin/federation/shares': { items: [shareRow(SHARE_OWN, grantorRef), shareRow(SHARE_OTHER, OTHER_GRANTOR)] },
+    // #1793: empty here, so the #1788 loop counts the same buttons whatever
+    // policies the instance holds.
+    '/api/v1/admin/federation/policies': { items: [] },
     '/api/v1/admin/federation/outbox': {
       items: [
         {
@@ -301,6 +334,136 @@ const PAGES: FederationPage[] = [
   },
 ];
 
+// --- #1793: sharing policies on the Shares page ---------------------------
+
+const policyRow = (id: string, over: Record<string, unknown> = {}) => ({
+  id,
+  peer_id: PEER_ID,
+  level: 'library',
+  team_id: null,
+  includes: [],
+  excludes: [],
+  scope: 'view',
+  expires_at: null,
+  allow_original: false,
+  allow_access_copies: false,
+  created_by_user_ref: 1,
+  created_at: NOW,
+  state: 'active',
+  suspended_reason: null,
+  peer_held: false,
+  peer_held_reason: null,
+  exclusion_count: 1,
+  ...over,
+});
+
+const madeRow = (id: string, policyIds: string[]) => ({ ...shareRow(id, 1), policy_made: true, policy_ids: policyIds });
+
+/** The Shares page with two policies, two policy-made shares and two manual ones. */
+function policyReads(grantorRef: number): Record<string, unknown> {
+  return {
+    '/api/v1/admin/federation/peers': {
+      items: [{ ...peerRow(PEER_ID, 'Studio Peer 1788', 'connected'), trust_tier: 'auto-sync' }],
+    },
+    '/api/v1/admin/federation/shares': {
+      items: [
+        shareRow(SHARE_OWN, grantorRef),
+        shareRow(SHARE_OTHER, OTHER_GRANTOR),
+        madeRow(SHARE_MADE, [POLICY_LIB]),
+        madeRow(SHARE_MADE_TWO, [POLICY_LIB, POLICY_RULE]),
+      ],
+    },
+    '/api/v1/admin/federation/policies': {
+      items: [
+        policyRow(POLICY_LIB),
+        // A rule whose peer is held: its card says why, in words.
+        policyRow(POLICY_RULE, {
+          level: 'rule',
+          includes: [{ kind: 'workflow_state', state_ids: ['1793ffff-0000-4000-8000-000000000016'] }],
+          state: 'suspended',
+          suspended_reason: 'peer_not_auto_sync',
+          exclusion_count: 0,
+        }),
+      ],
+    },
+    [`/api/v1/admin/federation/policies/${POLICY_LIB}/exclusions`]: {
+      items: [
+        {
+          policy_id: POLICY_LIB,
+          object_kind: 'asset',
+          object_id: EXCLUDED_ASSET,
+          created_by_user_ref: 1,
+          created_at: NOW,
+          from_share_id: SHARE_MADE,
+        },
+      ],
+    },
+    [`/api/v1/admin/federation/policies/${POLICY_LIB}/shares`]: { items: [] },
+    [`/api/v1/assets/${EXCLUDED_ASSET}`]: { id: EXCLUDED_ASSET, title: EXCLUDED_TITLE },
+  };
+}
+
+async function stubPolicyReads(page: Page, grantorRef: number): Promise<void> {
+  const table = policyReads(grantorRef);
+  await page.route(/\/api\/v1\/(admin\/federation\/|assets\/)/, (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    if (req.method() === 'GET' && path in table) {
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(table[path]) });
+    }
+    return route.fallback();
+  });
+}
+
+/** The admin content column, found by its place beside the sidebar (at
+ *  390px the sidebar is display:none, which hides it from role queries). */
+function column(page: Page): Locator {
+  return page.locator('aside[aria-label="Admin"] + section');
+}
+
+/** Open the Shares page with the policy rows, the shares listed by peer and
+ *  the library policy's exclusions open. */
+async function openPolicyShares(page: Page): Promise<Locator> {
+  await page.goto('/admin/federation/shares');
+  const scope = column(page);
+  await expect(scope).toBeVisible();
+  await expect(scope.getByTestId('policy-card')).toHaveCount(2);
+  const option = scope.getByRole('option', { name: /^Studio Peer 1788 — / });
+  await expect(option).toHaveCount(1);
+  await option.locator('xpath=ancestor::select[1]').selectOption(PEER_ID);
+  await scope.getByRole('button', { name: 'Load shares' }).click();
+  for (const id of [SHARE_OWN, SHARE_OTHER, SHARE_MADE, SHARE_MADE_TWO]) {
+    await expect(scope.getByText(`${id.slice(0, 8)}…`)).toBeVisible();
+  }
+  const lib = scope.locator(`[data-testid="policy-card"][data-policy-id="${POLICY_LIB}"]`);
+  await lib.getByTestId('policy-details').click();
+  await expect(lib.getByTestId('policy-exclusion-title')).toHaveText(EXCLUDED_TITLE);
+  // The held rule says why it shares nothing, in words.
+  await expect(scope.locator(`[data-policy-id="${POLICY_RULE}"]`).getByTestId('policy-suspended-reason')).toContainText(
+    'the peer is not set to auto-sync',
+  );
+  return scope;
+}
+
+/** Which listed shares carry a Revoke button. */
+async function revocable(scope: Locator): Promise<Record<string, boolean>> {
+  const out: Record<string, boolean> = {};
+  for (const id of [SHARE_OWN, SHARE_OTHER, SHARE_MADE, SHARE_MADE_TWO]) {
+    out[id.slice(0, 8)] = (await scope.locator('tr', { hasText: `${id.slice(0, 8)}…` }).getByRole('button', { name: 'Revoke' }).count()) > 0;
+  }
+  return out;
+}
+
+async function viaPolicyLinks(scope: Locator): Promise<string[][]> {
+  const out: string[][] = [];
+  for (const id of [SHARE_MADE, SHARE_MADE_TWO]) {
+    const row = scope.locator('tr', { hasText: `${id.slice(0, 8)}…` });
+    await expect(row.getByTestId('share-via-policy')).toContainText('Via policy');
+    out.push(await row.getByTestId('share-policy-link').evaluateAll((els) => els.map((a) => a.getAttribute('href') ?? '')));
+  }
+  return out;
+}
+
 async function signInAsReader(browser: Browser) {
   const ctx = await browser.newContext({ storageState: LOGGED_OUT });
   const page = await ctx.newPage();
@@ -333,6 +496,7 @@ test.describe('federation admin pages follow the viewer capabilities (#1788)', (
 
   test.afterAll(async ({ request }) => {
     if (readerRef) {
+      await request.delete(`/api/v1/admin/users/${readerRef}/grants/${POLICIES_CAP}`).catch(() => undefined);
       await request.delete(`/api/v1/admin/users/${readerRef}/grants/${CAP}`).catch(() => undefined);
     }
   });
@@ -391,4 +555,107 @@ test.describe('federation admin pages follow the viewer capabilities (#1788)', (
       for (const read of fp.readerButtons) expect(names).toContain(read);
     });
   }
+
+  // --- #1793 ---------------------------------------------------------------
+
+  for (const vp of VIEWPORTS) {
+    test(`#1793 shares at ${vp.name}: a federation.read viewer sees the policies, their exclusions and "via policy", and no policy write`, async ({ browser }) => {
+      const { ctx, page } = await signInAsReader(browser);
+      try {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await stubPolicyReads(page, readerRef);
+        const writes = recordWrites(page);
+        const scope = await openPolicyShares(page);
+        expect(await viaPolicyLinks(scope)).toEqual([
+          [`#policy-${POLICY_LIB}`],
+          [`#policy-${POLICY_LIB}`, `#policy-${POLICY_RULE}`],
+        ]);
+        await expect(scope.getByTestId('policy-new')).toHaveCount(0);
+        await expect(scope.getByTestId('policy-edit')).toHaveCount(0);
+        await expect(scope.getByTestId('policy-revoke')).toHaveCount(0);
+        await expect(scope.getByTestId('policy-exclusion-remove')).toHaveCount(0);
+        await expect(scope.locator('form')).toHaveCount(0);
+        // Revoke only on the manual share the reader granted itself.
+        expect(await revocable(scope)).toEqual({ '1788cccc': true, '1788dddd': false, '1793cccc': false, '1793dddd': false });
+        expect(writes, 'opening the page sent no write').toEqual([]);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('#1793 the policy manager holds federation.policies.admin and not system.admin, as the server sees it', async ({ browser, request }) => {
+    const grant = await request.post(`/api/v1/admin/users/${readerRef}/grants`, { data: { capability: POLICIES_CAP } });
+    expect(grant.status(), await grant.text()).toBeLessThan(400);
+    const { ctx, page } = await signInAsReader(browser);
+    try {
+      const body = JSON.stringify(await (await page.request.get('/api/v1/auth/me/capabilities')).json());
+      expect(body).toContain(POLICIES_CAP);
+      expect(body).not.toContain('system.admin');
+      // A policy read is allowed, and a policy write passes the capability
+      // check: the preview of a draft for a peer that does not exist is
+      // 404, not 403.
+      expect((await page.request.get('/api/v1/admin/federation/policies')).status()).toBe(200);
+      const preview = await page.request.post('/api/v1/admin/federation/policies/preview', {
+        data: { peer_id: PEER_ID, level: 'library' },
+      });
+      expect(preview.status(), await preview.text()).toBe(404);
+      // A tier change is still system.admin.
+      const tier = await page.request.patch(`/api/v1/admin/federation/peers/${PEER_ID}`, { data: { trust_tier: 'auto-sync' } });
+      expect(tier.status()).toBe(403);
+      expect(await tier.text()).toContain('system.admin');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  for (const vp of VIEWPORTS) {
+    test(`#1793 shares at ${vp.name}: the policy manager is offered policy writes and policy-made revokes, and no grant form`, async ({ browser }) => {
+      const { ctx, page } = await signInAsReader(browser);
+      try {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await stubPolicyReads(page, OTHER_GRANTOR);
+        const writes = recordWrites(page);
+        const scope = await openPolicyShares(page);
+        await expect(scope.getByTestId('policy-new')).toHaveCount(1);
+        await expect(scope.getByTestId('policy-edit')).toHaveCount(2);
+        await expect(scope.getByTestId('policy-revoke')).toHaveCount(2);
+        await expect(scope.getByTestId('policy-exclusion-remove')).toHaveCount(1);
+        await expect(scope.getByTestId('share-grant-form')).toHaveCount(0);
+        await expect(scope.getByRole('button', { name: 'Grant share' })).toHaveCount(0);
+        // Revoke on the policy-made shares only: it granted neither manual one.
+        expect(await revocable(scope)).toEqual({ '1788cccc': false, '1788dddd': false, '1793cccc': true, '1793dddd': true });
+        // The create form opens; its Save waits for a preview.
+        await scope.getByTestId('policy-new').click();
+        await expect(scope.getByTestId('policy-save')).toBeDisabled();
+        await expect(scope.getByTestId('policy-save-block')).toHaveText('Preview the draft before saving.');
+        expect(writes, 'opening the page and the form sent no write').toEqual([]);
+      } finally {
+        await ctx.close();
+      }
+    });
+
+    test(`#1793 peers at ${vp.name}: the policy manager is offered no tier control`, async ({ browser }) => {
+      const { ctx, page } = await signInAsReader(browser);
+      try {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        await stubReads(page, OTHER_GRANTOR);
+        await page.goto('/admin/federation/peers');
+        const scope = column(page);
+        const row = scope.locator('tr', { hasText: 'Studio Peer 1788' });
+        await expect(row.getByTestId('peer-tier')).toBeVisible();
+        await expect(row.getByTestId('peer-tier-select')).toHaveCount(0);
+        await expect(scope.locator('select')).toHaveCount(0);
+        expect(await buttonNames(scope)).toEqual([]);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('#1793 the policy manager grant is removed again', async ({ request }) => {
+    const del = await request.delete(`/api/v1/admin/users/${readerRef}/grants/${POLICIES_CAP}`);
+    expect([200, 204]).toContain(del.status());
+  });
 });
+

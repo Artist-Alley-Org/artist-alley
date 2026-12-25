@@ -55,8 +55,19 @@
   // whole form is absent without it. Revoke is system.admin OR the
   // share's own grantor (RevokeFederationShare), so it is decided per
   // row from `grantor_user_ref`.
+  //
+  // #1793: a share a sharing policy made (`policy_made`) has its own revoke
+  // rule (ADR 0111 section 16; revokePolicyMade in
+  // federation/shares/policy_revoke.go): federation.policies.admin, held
+  // globally, and the grantor rule does not apply. Revoking one adds an
+  // exclusion to EVERY policy in its link set (`policy_ids`, which can name
+  // more than one), so its confirmation says so. Each such row says "via
+  // policy" and links to each policy it is kept for, in the Sharing
+  // policies section below (SharingPolicies.svelte).
 
   import { onMount } from 'svelte';
+  import SharingPolicies from '$lib/components/federation/SharingPolicies.svelte';
+  import { sharePolicyIds, type SharePolicy } from '$lib/components/federation/sharingPolicy';
   import { api } from '$api/client';
   import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
@@ -67,6 +78,7 @@
     display_name: string;
     enabled: boolean;
     status: string;
+    trust_tier?: string;
   }
 
   interface Share {
@@ -86,6 +98,8 @@
     created_at: string;
     updated_at: string;
     allow_original: boolean;
+    policy_made?: boolean;
+    policy_ids?: string[] | null;
     delivery?: ShareDelivery | null;
   }
 
@@ -150,9 +164,31 @@
   // #1788: what this viewer's capabilities let them do here. The server
   // checks every request regardless; this only decides what is offered.
   const canAdmin = $derived(auth.can('system.admin'));
+  const canManagePolicies = $derived(auth.can('federation.policies.admin'));
 
+  // Revoke, per row, by the rule the server applies to that row.
   function canRevoke(s: Share): boolean {
+    if (s.policy_made) return canManagePolicies;
     return canAdmin || (auth.user != null && auth.user.ref === s.grantor_user_ref);
+  }
+
+  // The Sharing policies section, and the policies it has loaded (for the
+  // "via policy" link labels).
+  let policiesSection = $state<SharingPolicies | null>(null);
+  let policies = $state<SharePolicy[]>([]);
+
+  function policyLabel(id: string): string {
+    const p = policies.find((x) => x.id === id);
+    if (!p) return t('admin.federation.shares.via_policy_link', { id: id.slice(0, 8) });
+    return t('admin.federation.shares.via_policy_link_level', {
+      level: t(`admin.federation.policies.level_${p.level}`),
+      id: id.slice(0, 8),
+    });
+  }
+
+  function openPolicy(e: MouseEvent, id: string): void {
+    e.preventDefault();
+    void policiesSection?.reveal(id);
   }
 
   // The Actions column is shown only when a listed row can be revoked.
@@ -433,8 +469,18 @@
     shares = (r.data?.items ?? []) as Share[];
   }
 
+  function confirmRevokeText(s: Share): string {
+    if (!s.policy_made) return t('admin.federation.shares.confirm_revoke', { id: s.id.slice(0, 8) });
+    const ids = sharePolicyIds(s);
+    return t('admin.federation.shares.confirm_revoke_policy', {
+      id: s.id.slice(0, 8),
+      count: ids.length,
+      policies: ids.map(policyLabel).join(', '),
+    });
+  }
+
   async function revoke(s: Share): Promise<void> {
-    if (!confirm(t('admin.federation.shares.confirm_revoke', { id: s.id.slice(0, 8) }))) return;
+    if (!confirm(confirmRevokeText(s))) return;
     revokeBusyId = s.id;
     const r = await api.DELETE('/admin/federation/shares/{id}', {
       params: { path: { id: s.id } },
@@ -447,6 +493,13 @@
     // Reload the current filter so the just-revoked row drops
     // out (the GET filter is active-only).
     await loadShares();
+    // A policy-made revoke added exclusions: show them.
+    if (s.policy_made) await policiesSection?.refresh();
+  }
+
+  // After a policy write, the share list may be out of date.
+  function policiesChanged(): void {
+    if (shares.length > 0) void loadShares();
   }
 
   function peerLabel(id: string): string {
@@ -643,7 +696,7 @@
           bind:value={grantRecipient}
           oninput={resetForecast}
           class="w-full max-w-xl rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
-          placeholder="https://peer.example/users/name"
+          placeholder={t('admin.federation.shares.grant_recipient_placeholder')}
           name="grant_recipient"
           aria-describedby="share-grant-recipient-hint"
           autocomplete="off"
@@ -776,12 +829,12 @@
       <label class="flex flex-col text-sm">
         <span class="text-xs text-fg-muted">{t('admin.federation.shares.object_kind_label')}</span>
         <select bind:value={objectKind} class="rounded border border-border-strong bg-bg px-3 py-2">
-          <option value="post">post</option>
-          <option value="collection">collection</option>
-          <option value="asset">asset</option>
-          <option value="workspace">workspace</option>
-          <option value="brand_kit">brand_kit</option>
-          <option value="user">user</option>
+          <option value="post">{t('admin.federation.shares.object_kind_post')}</option>
+          <option value="collection">{t('admin.federation.shares.object_kind_collection')}</option>
+          <option value="asset">{t('admin.federation.shares.object_kind_asset')}</option>
+          <option value="workspace">{t('admin.federation.shares.object_kind_workspace')}</option>
+          <option value="brand_kit">{t('admin.federation.shares.object_kind_brand_kit')}</option>
+          <option value="user">{t('admin.federation.shares.object_kind_user')}</option>
         </select>
       </label>
       <label class="flex flex-col text-sm">
@@ -839,6 +892,20 @@
             <td class="px-3 py-2">
               <div class="font-medium">{kindLabel(s.object_kind)}</div>
               <div class="font-mono text-xs text-fg-muted">{s.object_id.slice(0, 8)}…</div>
+              {#if s.policy_made}
+                <div class="mt-1 flex flex-wrap items-baseline gap-x-2 text-xs" data-testid="share-via-policy">
+                  <span class="text-fg-muted">{t('admin.federation.shares.via_policy')}</span>
+                  {#each sharePolicyIds(s) as pid (pid)}
+                    <a
+                      href={`#policy-${pid}`}
+                      class="text-accent underline hover:no-underline"
+                      data-testid="share-policy-link"
+                      data-policy-id={pid}
+                      onclick={(e) => openPolicy(e, pid)}
+                    >{policyLabel(pid)}</a>
+                  {/each}
+                </div>
+              {/if}
             </td>
             <td class="px-3 py-2">{peerLabel(s.peer_id)}</td>
             <td class="px-3 py-2">
@@ -883,3 +950,5 @@
     </table>
   </div>
 {/if}
+
+<SharingPolicies bind:this={policiesSection} bind:policies {peers} onchanged={policiesChanged} />

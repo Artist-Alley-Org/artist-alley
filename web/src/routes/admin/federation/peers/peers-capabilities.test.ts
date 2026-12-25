@@ -13,6 +13,14 @@
 //     edited is shown as text, and the page offers no button, no select,
 //     no text box and no form at all;
 //   - with system.admin, every one of those controls is there.
+//
+// #1793 adds the third account of the sharing-policies matrix: one holding
+// federation.policies.admin and federation.read without system.admin. It
+// manages sharing policies on the Shares page, but every write HERE is
+// still system.admin (setting or clearing auto-sync among them,
+// federation/peer/admin.go), so it sees this page exactly as a reader
+// does: no tier control and no other. Both see what the tier means for
+// sharing policies, as text.
 
 import { render, screen, waitFor, within } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -126,6 +134,8 @@ describe('/admin/federation/peers follows the viewer capabilities (#1788)', () =
     expect(row.getByTestId('peer-tier').textContent).toBe(fed.tier_auto_sync);
     expect(row.getByTestId('peer-enabled-state').textContent).toBe(fed.enabled_yes);
     expect(row.getByTestId('peer-share-state').textContent).toBe(fed.share_yes);
+    // #1793: what the tier means for sharing policies, as text.
+    expect(row.getByTestId('peer-tier-hint').textContent).toContain(fed.tier_auto_sync_on);
 
     // No control of any kind, so none of the system.admin writes is offered.
     expect(screen.queryAllByRole('button')).toEqual([]);
@@ -133,6 +143,19 @@ describe('/admin/federation/peers follows the viewer capabilities (#1788)', () =
     expect(screen.queryAllByRole('textbox')).toEqual([]);
     expect(document.querySelectorAll('form, select, input, textarea')).toHaveLength(0);
     // ...and the Actions column is absent rather than empty.
+    expect(screen.queryByText(fed.col_actions)).toBeNull();
+    expect(state.writes).toEqual([]);
+  });
+
+  it('offers federation.policies.admin without system.admin no tier control and no other write (#1793)', async () => {
+    auth.caps = ['federation.read', 'federation.policies.admin'];
+    const row = within(await loaded());
+    expect(row.getByTestId('peer-tier').textContent).toBe(fed.tier_auto_sync);
+    expect(row.queryByTestId('peer-tier-select')).toBeNull();
+    expect(row.getByTestId('peer-tier-hint').textContent).toContain(fed.tier_auto_sync_on);
+    expect(screen.queryAllByRole('button')).toEqual([]);
+    expect(screen.queryAllByRole('combobox')).toEqual([]);
+    expect(document.querySelectorAll('form, select, input, textarea')).toHaveLength(0);
     expect(screen.queryByText(fed.col_actions)).toBeNull();
     expect(state.writes).toEqual([]);
   });
@@ -150,6 +173,9 @@ describe('/admin/federation/peers follows the viewer capabilities (#1788)', () =
     expect(screen.getByText(fed.col_actions)).toBeTruthy();
 
     expect(row.getByRole('combobox')).toBeTruthy();
+    // #1793: choosing auto-sync says what it allows.
+    expect(row.getByRole('option', { name: fed.tier_auto_sync_option })).toBeTruthy();
+    expect(row.getByTestId('peer-tier-hint').textContent).toContain(fed.tier_auto_sync_on);
     expect(row.getByTestId('peer-enabled')).toBeTruthy();
     expect(row.getByTestId('peer-share-toggle')).toBeTruthy();
     expect(row.getByTestId('renegotiate')).toBeTruthy();

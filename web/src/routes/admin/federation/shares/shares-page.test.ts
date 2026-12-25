@@ -81,6 +81,10 @@ vi.mock('$api/client', () => ({
       if (path === '/admin/federation/shares') {
         return { data: { items: state.shares }, error: undefined, response: { status: 200 } };
       }
+      // #1793: the Sharing policies section reads the policy list on mount.
+      if (path === '/admin/federation/policies') {
+        return { data: { items: [] }, error: undefined, response: { status: 200 } };
+      }
       if (path === '/admin/federation/shares/grant-context') {
         const q = opts?.params?.query ?? {};
         state.contextQueries.push(q);
