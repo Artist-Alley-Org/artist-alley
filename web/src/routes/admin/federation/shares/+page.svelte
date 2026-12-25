@@ -46,9 +46,19 @@
   // check AND still names the object, peer and recipient in the form, so
   // a late answer for earlier inputs never shows, even if the same inputs
   // come back. Granting never depends on it.
+  //
+  // #1788: the page follows the viewer's capabilities (ADR 0061: a
+  // control whose endpoint refuses the viewer is a bug). The list is a
+  // federation.read read. The grant form, its lookup and the readiness
+  // check are system.admin endpoints (GrantFederationShare and
+  // GetFederationShareGrantContext in federation/shares/admin.go), so the
+  // whole form is absent without it. Revoke is system.admin OR the
+  // share's own grantor (RevokeFederationShare), so it is decided per
+  // row from `grantor_user_ref`.
 
   import { onMount } from 'svelte';
   import { api } from '$api/client';
+  import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
 
   interface Peer {
@@ -136,6 +146,17 @@
   let loading = $state(false);
   let error = $state('');
   let revokeBusyId = $state('');
+
+  // #1788: what this viewer's capabilities let them do here. The server
+  // checks every request regardless; this only decides what is offered.
+  const canAdmin = $derived(auth.can('system.admin'));
+
+  function canRevoke(s: Share): boolean {
+    return canAdmin || (auth.user != null && auth.user.ref === s.grantor_user_ref);
+  }
+
+  // The Actions column is shown only when a listed row can be revoked.
+  let showActions = $derived(shares.some(canRevoke));
 
   // Grant form state (#1573).
   let grantKind = $state<GrantKind>('asset');
@@ -496,215 +517,217 @@
   <RestrictedShareBanner mode="page" />
 </div>
 
-<section class="mb-6 rounded border border-border bg-bg-soft p-4" aria-labelledby="share-grant-heading">
-  <h3 id="share-grant-heading" class="mb-1 text-sm font-semibold uppercase tracking-wide text-fg-muted">
-    {t('admin.federation.shares.grant_heading')}
-  </h3>
-  <p class="mb-3 text-sm text-fg-muted">{t('admin.federation.shares.grant_intro')}</p>
+{#if canAdmin}
+  <section class="mb-6 rounded border border-border bg-bg-soft p-4" aria-labelledby="share-grant-heading">
+    <h3 id="share-grant-heading" class="mb-1 text-sm font-semibold uppercase tracking-wide text-fg-muted">
+      {t('admin.federation.shares.grant_heading')}
+    </h3>
+    <p class="mb-3 text-sm text-fg-muted">{t('admin.federation.shares.grant_intro')}</p>
 
-  <form class="flex flex-col gap-3" onsubmit={submitGrant} data-testid="share-grant-form">
-    <div class="flex flex-wrap items-end gap-3">
-      <label class="flex flex-col text-sm">
-        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_kind_label')}</span>
-        <select
-          bind:value={grantKind}
-          onchange={resetGrantContext}
-          class="rounded border border-border-strong bg-bg px-3 py-2"
-          name="grant_kind"
-        >
-          <option value="asset">{t('admin.federation.shares.grant_kind_asset')}</option>
-          <option value="collection">{t('admin.federation.shares.grant_kind_collection')}</option>
-          <option value="post">{t('admin.federation.shares.grant_kind_post')}</option>
-        </select>
-      </label>
-      <label class="flex flex-col text-sm">
-        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_object_label')}</span>
-        <input
-          type="text"
-          bind:value={grantObjectId}
-          oninput={resetGrantContext}
-          class="w-96 max-w-full rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
-          placeholder="00000000-0000-0000-0000-000000000000"
-          name="grant_object_id"
-          autocomplete="off"
-        />
-      </label>
-      <button
-        type="button"
-        class="rounded border border-border-strong px-3 py-2 text-sm hover:bg-bg disabled:opacity-50"
-        disabled={grantLookupBusy}
-        onclick={lookupGrantContext}
-      >
-        {grantLookupBusy ? t('admin.federation.shares.grant_looking_up') : t('admin.federation.shares.grant_lookup')}
-      </button>
-    </div>
-
-    {#if currentContext?.sensitivity}
-      <RestrictedShareBanner mode="grant" sensitivity={currentContext.sensitivity} />
-    {/if}
-
-    {#if currentContext}
-      <div class="rounded border border-border bg-bg p-3 text-sm" data-testid="share-grant-context" aria-live="polite">
-        <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
-          {#if currentContext.title != null}
-            <dt class="text-fg-muted">{t('admin.federation.shares.grant_title_label')}</dt>
-            <dd>{currentContext.title}</dd>
-          {/if}
-          {#if currentContext.sensitivity}
-            <dt class="text-fg-muted">{t('admin.federation.shares.grant_tier_label')}</dt>
-            <dd>{tierLabel(currentContext.sensitivity)}</dd>
-          {/if}
-          {#if currentContext.object_kind === 'asset'}
-            {#if currentContext.copyright_notice || currentContext.credit}
-              {#if currentContext.copyright_notice}
-                <dt class="text-fg-muted">{t('admin.federation.shares.grant_copyright_label')}</dt>
-                <dd>{currentContext.copyright_notice}</dd>
-              {/if}
-              {#if currentContext.credit}
-                <dt class="text-fg-muted">{t('admin.federation.shares.grant_credit_label')}</dt>
-                <dd>{currentContext.credit}</dd>
-              {/if}
-            {:else}
-              <dt class="sr-only">{t('admin.federation.shares.grant_copyright_label')}</dt>
-              <dd class="col-span-2 text-fg-muted">{t('admin.federation.shares.grant_copyright_none')}</dd>
-            {/if}
-          {/if}
-        </dl>
-        {#if currentContext.object_kind === 'asset'}
-          <p class="mt-2 text-xs text-fg-muted">{t('admin.federation.shares.grant_copyright_note')}</p>
-        {/if}
-      </div>
-    {/if}
-
-    <div class="flex flex-wrap items-end gap-3">
-      <label class="flex flex-col text-sm">
-        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_label')}</span>
-        <select
-          bind:value={grantPeerId}
-          onchange={resetForecast}
-          class="rounded border border-border-strong bg-bg px-3 py-2"
-          name="grant_peer"
-        >
-          <option value="">{t('admin.federation.shares.grant_peer_pick')}</option>
-          {#each grantablePeers as p (p.id)}
-            <option value={p.id}>{p.display_name} ({p.instance_url})</option>
-          {/each}
-        </select>
-      </label>
-      <label class="flex flex-col text-sm">
-        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_scope_label')}</span>
-        <select bind:value={grantScope} class="rounded border border-border-strong bg-bg px-3 py-2" name="grant_scope">
-          <option value="view">{scopeLabel('view')}</option>
-          <option value="comment">{scopeLabel('comment')}</option>
-          <option value="annotate">{scopeLabel('annotate')}</option>
-          <option value="remix">{scopeLabel('remix')}</option>
-        </select>
-      </label>
-      <label class="flex flex-col text-sm">
-        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_expires_label')}</span>
-        <input
-          type="datetime-local"
-          bind:value={grantExpires}
-          class="rounded border border-border-strong bg-bg px-3 py-2"
-          name="grant_expires"
-        />
-      </label>
-    </div>
-    {#if grantablePeers.length === 0}
-      <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_none')}</p>
-    {/if}
-
-    <label class="flex flex-col text-sm">
-      <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_recipient_label')}</span>
-      <input
-        type="url"
-        bind:value={grantRecipient}
-        oninput={resetForecast}
-        class="w-full max-w-xl rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
-        placeholder="https://peer.example/users/name"
-        name="grant_recipient"
-        aria-describedby="share-grant-recipient-hint"
-        autocomplete="off"
-      />
-      <span id="share-grant-recipient-hint" class="mt-1 text-xs text-fg-muted">
-        {t('admin.federation.shares.grant_recipient_hint')}
-      </span>
-    </label>
-
-    <div class="rounded border border-border p-3">
-      <label class="inline-flex items-start gap-2 text-sm">
-        <input
-          type="checkbox"
-          bind:checked={grantAllowOriginal}
-          disabled={!currentContext?.original_allowed}
-          aria-describedby="share-grant-original-help"
-          class="mt-1"
-          name="grant_allow_original"
-        />
-        <span class="font-medium">{t('admin.federation.shares.grant_original_label')}</span>
-      </label>
-      <div id="share-grant-original-help" class="mt-1 flex flex-col gap-1 text-xs text-fg-muted">
-        <span>{t('admin.federation.shares.grant_original_hint')}</span>
-        {#if !currentContext}
-          <span>{t('admin.federation.shares.grant_original_needs_lookup')}</span>
-        {:else if !currentContext.original_allowed}
-          <span class="text-danger" data-testid="share-grant-original-refusal">{originalRefusalText(currentContext)}</span>
-        {:else if currentContext.object_kind === 'collection'}
-          <span>{t('admin.federation.shares.grant_original_collection_note')}</span>
-        {/if}
-        <span>{t('admin.federation.shares.grant_original_not_live')}</span>
-      </div>
-    </div>
-
-    <div class="rounded border border-border p-3" data-testid="share-grant-forecast">
-      <div class="flex flex-wrap items-center gap-3">
-        <span class="text-sm font-medium">{t('admin.federation.shares.forecast_heading')}</span>
+    <form class="flex flex-col gap-3" onsubmit={submitGrant} data-testid="share-grant-form">
+      <div class="flex flex-wrap items-end gap-3">
+        <label class="flex flex-col text-sm">
+          <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_kind_label')}</span>
+          <select
+            bind:value={grantKind}
+            onchange={resetGrantContext}
+            class="rounded border border-border-strong bg-bg px-3 py-2"
+            name="grant_kind"
+          >
+            <option value="asset">{t('admin.federation.shares.grant_kind_asset')}</option>
+            <option value="collection">{t('admin.federation.shares.grant_kind_collection')}</option>
+            <option value="post">{t('admin.federation.shares.grant_kind_post')}</option>
+          </select>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_object_label')}</span>
+          <input
+            type="text"
+            bind:value={grantObjectId}
+            oninput={resetGrantContext}
+            class="w-96 max-w-full rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
+            placeholder="00000000-0000-0000-0000-000000000000"
+            name="grant_object_id"
+            autocomplete="off"
+          />
+        </label>
         <button
           type="button"
-          class="rounded border border-border-strong px-3 py-1 text-sm hover:bg-bg disabled:opacity-50"
-          disabled={forecastBusy}
-          onclick={checkForecast}
+          class="rounded border border-border-strong px-3 py-2 text-sm hover:bg-bg disabled:opacity-50"
+          disabled={grantLookupBusy}
+          onclick={lookupGrantContext}
         >
-          {forecastBusy ? t('admin.federation.shares.forecast_checking') : t('admin.federation.shares.forecast_check')}
+          {grantLookupBusy ? t('admin.federation.shares.grant_looking_up') : t('admin.federation.shares.grant_lookup')}
         </button>
       </div>
-      <div role="status" aria-live="polite" class="mt-2 flex flex-col gap-1 text-sm">
-        {#if forecastShown}
-          {#if forecast}
-            <span class="font-medium" data-forecast-outcome={forecast.outcome}>{forecastOutcomeText(forecast)}</span>
-            {#if forecastReasonText(forecast)}
-              <span>{forecastReasonText(forecast)}</span>
+
+      {#if currentContext?.sensitivity}
+        <RestrictedShareBanner mode="grant" sensitivity={currentContext.sensitivity} />
+      {/if}
+
+      {#if currentContext}
+        <div class="rounded border border-border bg-bg p-3 text-sm" data-testid="share-grant-context" aria-live="polite">
+          <dl class="grid grid-cols-[max-content_1fr] gap-x-4 gap-y-1">
+            {#if currentContext.title != null}
+              <dt class="text-fg-muted">{t('admin.federation.shares.grant_title_label')}</dt>
+              <dd>{currentContext.title}</dd>
             {/if}
-          {:else}
-            <span class="text-fg-muted">{t('admin.federation.shares.forecast_unavailable')}</span>
+            {#if currentContext.sensitivity}
+              <dt class="text-fg-muted">{t('admin.federation.shares.grant_tier_label')}</dt>
+              <dd>{tierLabel(currentContext.sensitivity)}</dd>
+            {/if}
+            {#if currentContext.object_kind === 'asset'}
+              {#if currentContext.copyright_notice || currentContext.credit}
+                {#if currentContext.copyright_notice}
+                  <dt class="text-fg-muted">{t('admin.federation.shares.grant_copyright_label')}</dt>
+                  <dd>{currentContext.copyright_notice}</dd>
+                {/if}
+                {#if currentContext.credit}
+                  <dt class="text-fg-muted">{t('admin.federation.shares.grant_credit_label')}</dt>
+                  <dd>{currentContext.credit}</dd>
+                {/if}
+              {:else}
+                <dt class="sr-only">{t('admin.federation.shares.grant_copyright_label')}</dt>
+                <dd class="col-span-2 text-fg-muted">{t('admin.federation.shares.grant_copyright_none')}</dd>
+              {/if}
+            {/if}
+          </dl>
+          {#if currentContext.object_kind === 'asset'}
+            <p class="mt-2 text-xs text-fg-muted">{t('admin.federation.shares.grant_copyright_note')}</p>
           {/if}
-        {/if}
-        {#if forecastError}
-          <span class="text-danger">{forecastError}</span>
+        </div>
+      {/if}
+
+      <div class="flex flex-wrap items-end gap-3">
+        <label class="flex flex-col text-sm">
+          <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_label')}</span>
+          <select
+            bind:value={grantPeerId}
+            onchange={resetForecast}
+            class="rounded border border-border-strong bg-bg px-3 py-2"
+            name="grant_peer"
+          >
+            <option value="">{t('admin.federation.shares.grant_peer_pick')}</option>
+            {#each grantablePeers as p (p.id)}
+              <option value={p.id}>{p.display_name} ({p.instance_url})</option>
+            {/each}
+          </select>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_scope_label')}</span>
+          <select bind:value={grantScope} class="rounded border border-border-strong bg-bg px-3 py-2" name="grant_scope">
+            <option value="view">{scopeLabel('view')}</option>
+            <option value="comment">{scopeLabel('comment')}</option>
+            <option value="annotate">{scopeLabel('annotate')}</option>
+            <option value="remix">{scopeLabel('remix')}</option>
+          </select>
+        </label>
+        <label class="flex flex-col text-sm">
+          <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_expires_label')}</span>
+          <input
+            type="datetime-local"
+            bind:value={grantExpires}
+            class="rounded border border-border-strong bg-bg px-3 py-2"
+            name="grant_expires"
+          />
+        </label>
+      </div>
+      {#if grantablePeers.length === 0}
+        <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_none')}</p>
+      {/if}
+
+      <label class="flex flex-col text-sm">
+        <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_recipient_label')}</span>
+        <input
+          type="url"
+          bind:value={grantRecipient}
+          oninput={resetForecast}
+          class="w-full max-w-xl rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
+          placeholder="https://peer.example/users/name"
+          name="grant_recipient"
+          aria-describedby="share-grant-recipient-hint"
+          autocomplete="off"
+        />
+        <span id="share-grant-recipient-hint" class="mt-1 text-xs text-fg-muted">
+          {t('admin.federation.shares.grant_recipient_hint')}
+        </span>
+      </label>
+
+      <div class="rounded border border-border p-3">
+        <label class="inline-flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            bind:checked={grantAllowOriginal}
+            disabled={!currentContext?.original_allowed}
+            aria-describedby="share-grant-original-help"
+            class="mt-1"
+            name="grant_allow_original"
+          />
+          <span class="font-medium">{t('admin.federation.shares.grant_original_label')}</span>
+        </label>
+        <div id="share-grant-original-help" class="mt-1 flex flex-col gap-1 text-xs text-fg-muted">
+          <span>{t('admin.federation.shares.grant_original_hint')}</span>
+          {#if !currentContext}
+            <span>{t('admin.federation.shares.grant_original_needs_lookup')}</span>
+          {:else if !currentContext.original_allowed}
+            <span class="text-danger" data-testid="share-grant-original-refusal">{originalRefusalText(currentContext)}</span>
+          {:else if currentContext.object_kind === 'collection'}
+            <span>{t('admin.federation.shares.grant_original_collection_note')}</span>
+          {/if}
+          <span>{t('admin.federation.shares.grant_original_not_live')}</span>
+        </div>
+      </div>
+
+      <div class="rounded border border-border p-3" data-testid="share-grant-forecast">
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="text-sm font-medium">{t('admin.federation.shares.forecast_heading')}</span>
+          <button
+            type="button"
+            class="rounded border border-border-strong px-3 py-1 text-sm hover:bg-bg disabled:opacity-50"
+            disabled={forecastBusy}
+            onclick={checkForecast}
+          >
+            {forecastBusy ? t('admin.federation.shares.forecast_checking') : t('admin.federation.shares.forecast_check')}
+          </button>
+        </div>
+        <div role="status" aria-live="polite" class="mt-2 flex flex-col gap-1 text-sm">
+          {#if forecastShown}
+            {#if forecast}
+              <span class="font-medium" data-forecast-outcome={forecast.outcome}>{forecastOutcomeText(forecast)}</span>
+              {#if forecastReasonText(forecast)}
+                <span>{forecastReasonText(forecast)}</span>
+              {/if}
+            {:else}
+              <span class="text-fg-muted">{t('admin.federation.shares.forecast_unavailable')}</span>
+            {/if}
+          {/if}
+          {#if forecastError}
+            <span class="text-danger">{forecastError}</span>
+          {/if}
+        </div>
+        <p class="mt-1 text-xs text-fg-muted">{t('admin.federation.shares.forecast_note')}</p>
+      </div>
+
+      <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_no_recall')}</p>
+
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="submit"
+          class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent-strong disabled:opacity-50"
+          disabled={grantBusy}
+        >
+          {grantBusy ? t('admin.federation.shares.grant_submitting') : t('admin.federation.shares.grant_submit')}
+        </button>
+        {#if grantNotice}
+          <p class="text-sm text-success" role="status">{grantNotice}</p>
         {/if}
       </div>
-      <p class="mt-1 text-xs text-fg-muted">{t('admin.federation.shares.forecast_note')}</p>
-    </div>
-
-    <p class="text-xs text-fg-muted">{t('admin.federation.shares.grant_no_recall')}</p>
-
-    <div class="flex flex-wrap items-center gap-3">
-      <button
-        type="submit"
-        class="rounded bg-accent px-4 py-2 text-sm text-on-accent hover:bg-accent-strong disabled:opacity-50"
-        disabled={grantBusy}
-      >
-        {grantBusy ? t('admin.federation.shares.grant_submitting') : t('admin.federation.shares.grant_submit')}
-      </button>
-      {#if grantNotice}
-        <p class="text-sm text-success" role="status">{grantNotice}</p>
+      {#if grantError}
+        <p class="text-sm text-danger" role="alert">{grantError}</p>
       {/if}
-    </div>
-    {#if grantError}
-      <p class="text-sm text-danger" role="alert">{grantError}</p>
-    {/if}
-  </form>
-</section>
+    </form>
+  </section>
+{/if}
 
 <section class="mb-6 rounded border border-border bg-bg-soft p-4">
   <h3 class="mb-3 text-sm font-semibold uppercase tracking-wide text-fg-muted">
@@ -805,7 +828,9 @@
           <th class="px-3 py-2">{t('admin.federation.shares.col_granted')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_expires')}</th>
           <th class="px-3 py-2">{t('admin.federation.shares.col_delivery')}</th>
-          <th class="px-3 py-2 text-right">{t('admin.federation.shares.col_actions')}</th>
+          {#if showActions}
+            <th class="px-3 py-2 text-right">{t('admin.federation.shares.col_actions')}</th>
+          {/if}
         </tr>
       </thead>
       <tbody>
@@ -837,16 +862,21 @@
                 <span class="text-xs text-fg-muted">{t('admin.federation.shares.delivery_hidden')}</span>
               {/if}
             </td>
-            <td class="px-3 py-2 text-right">
-              <button
-                type="button"
-                class="rounded border border-danger/40 px-2 py-1 text-xs text-danger hover:bg-danger/10 disabled:opacity-50"
-                disabled={revokeBusyId === s.id}
-                onclick={() => revoke(s)}
-              >
-                {revokeBusyId === s.id ? t('admin.federation.shares.revoking') : t('admin.federation.shares.revoke')}
-              </button>
-            </td>
+            {#if showActions}
+              <td class="px-3 py-2 text-right">
+                {#if canRevoke(s)}
+                  <button
+                    type="button"
+                    data-testid="share-revoke"
+                    class="rounded border border-danger/40 px-2 py-1 text-xs text-danger hover:bg-danger/10 disabled:opacity-50"
+                    disabled={revokeBusyId === s.id}
+                    onclick={() => revoke(s)}
+                  >
+                    {revokeBusyId === s.id ? t('admin.federation.shares.revoking') : t('admin.federation.shares.revoke')}
+                  </button>
+                {/if}
+              </td>
+            {/if}
           </tr>
         {/each}
       </tbody>

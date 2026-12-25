@@ -12,6 +12,7 @@
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { auth } from '$stores/auth.svelte';
 
 const peer = (id: string, status: string, enabled: boolean) => ({
   id,
@@ -63,6 +64,10 @@ const outcome = (previous: string[], capabilities: string[], error?: string) => 
 });
 
 beforeEach(() => {
+  // #1788: these cases drive write controls, which the page offers only
+  // to a viewer holding system.admin.
+  auth.capsStatus = 'resolved';
+  auth.caps = ['system.admin'];
   state.posts = [];
   state.answer = undefined;
 });

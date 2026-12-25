@@ -16,6 +16,7 @@
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { auth } from '$stores/auth.svelte';
 
 type Patch = { id: string; body: Record<string, unknown> };
 
@@ -75,6 +76,10 @@ vi.mock('$api/client', () => ({
 import Page from './+page.svelte';
 
 beforeEach(() => {
+  // #1788: these cases drive write controls, which the page offers only
+  // to a viewer holding system.admin.
+  auth.capsStatus = 'resolved';
+  auth.caps = ['system.admin'];
   state.peers = [peer('alpha', true, ''), peer('beta', false, 'paused for maintenance')];
   state.patches = [];
   state.listGets = 0;

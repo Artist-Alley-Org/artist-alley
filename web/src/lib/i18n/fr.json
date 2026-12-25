@@ -350,7 +350,27 @@
       "incoming_filter_mature_asset_versions": "Versions de ressources marquées pour adultes",
       "incoming_note_label": "Motif (facultatif)",
       "incoming_note_help": "Enregistré comme note de ce pair ; ses 500 premiers caractères sont consignés avec ce changement dans le journal d'audit. Laissez-le vide pour conserver la note actuelle.",
-      "incoming_error": "Non enregistré."
+      "incoming_error": "Non enregistré.",
+      "banner_no_content_yet_label": "Canal uniquement.",
+      "banner_no_content_yet": "Ajouter un pair ici crée un canal de communication de confiance. Aucune publication, collection, ressource ni autre contenu n'est transmis tant qu'un administrateur ne partage pas un objet avec ce pair depuis la page Shares. Révoquer un partage demande au pair de ne plus l'afficher.",
+      "add_help": "Saisie manuelle. Collez l'URL de l'instance du pair, son nom d'affichage et sa clé publique d'instance Ed25519 au format PEM (convenus hors ligne avec l'opérateur du pair). Pair by URL effectue la poignée de main pour vous ; utilisez la saisie manuelle lorsque le pair est injoignable par ce biais."
+    },
+    "sections": {
+      "federation": {
+        "tiles": {
+          "peers": {
+            "blurb": "Instances appairées et état de leur poignée de main. L'appairage seul ne partage aucun contenu ; un administrateur choisit ce que chaque pair reçoit sur la page Shares."
+          },
+          "blocklist": {
+            "blurb": "Pairs avec lesquels cette instance refuse de fédérer. Bloquez ou débloquez un pair depuis sa ligne sur la page Peers, où un pair bloqué porte le badge bloqué."
+          }
+        }
+      }
+    },
+    "system": {
+      "tile": {
+        "federation": "Instances Artist Alley de confiance avec lesquelles cette installation échange des activités. L'appairage seul ne partage aucun contenu ; un administrateur choisit ce que chaque pair reçoit sur la page Shares."
+      }
     }
   },
   "collection_fields": {
