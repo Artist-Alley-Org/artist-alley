@@ -349,8 +349,9 @@ excludes (section 8).
 | | `restricted`, `embargo` | never, no override | never | never |
 | | raised after the grant (for example `team` to `restricted`) | the share is withdrawn; no exclusion is made | same | same |
 | | lowered again (`restricted` to `team`) | granted again | same | same |
-| workflow state (`state_id`, `app/schema.sql:3831`) | a non-terminal state of the asset type's domain (on the coding stack `asset:1`: `draft`, `pending_review`, `published`, `archived`) | eligible unless excluded | eligible unless excluded | as the rule's state criteria say |
-| | a terminal state (on the coding stack `asset:1`: `deleted`) | never | never | never |
+| workflow state (`state_id`, `app/schema.sql:3831`) | a non-terminal state of any asset domain (`asset:<type>`, whichever type it names, not only the asset's own; on the coding stack only `asset:1` has states: `draft`, `pending_review`, `published`, `archived`; amended 2026-12-25, #1813) | eligible unless excluded | eligible unless excluded | as the rule's state criteria say |
+| | a terminal state of any asset domain (on the coding stack `asset:1`: `deleted`) | never | never | never |
+| | a state of a non-asset domain (on the coding stack `post`) | never | never | never |
 | | NULL (never given a workflow state, as every upload is born: `app/internal/assets/handler.go:425-428`; amended 2026-12-25) | eligible | eligible | as the rule's state criteria say |
 | team (`team_id`, `app/schema.sql:3832`) | T | eligible | eligible | eligible |
 | | another team | eligible | not covered | eligible |
@@ -384,6 +385,16 @@ Notes on the choices in this table:
   `draft`, 406 `pending_review`, 1,316 `published`, 25 `archived`, none
   terminal); uploaded ones have none. This replaces the first version's
   "never" for NULL; see the amendment of 2026-12-25.
+- **Any asset domain, not the asset's own.** Nothing keeps an asset's
+  state in the domain of its type: `POST /assets` stores any state id
+  (`app/internal/assets/handler.go:418-428`), a transition reads no
+  domain (`app/internal/workflow/service.go:176-235`), and on the coding
+  stack only `asset:1` has states. So a non-terminal state of any `asset:` domain
+  makes an asset eligible, whatever its type, and the criterion
+  validation accepts the same set
+  (`app/internal/federation/policies/criteria.go:337`). A state of a
+  non-asset domain is never eligible. This replaces the first version's
+  own-type rule; see the amendment of 2026-12-25 (#1813).
 - **`assets.status` is not read.** The `draft` / `active` / `archived`
   column (`app/schema.sql:3854`) is one of the conditions an anonymous
   reader needs (`status = 'active'`,
@@ -465,9 +476,11 @@ criteria**. Two kinds of criterion:
 
 - **field value:** one asset custom field and one value or a set of
   values;
-- **workflow state:** one or more states, by state id. States belong to
-  one asset type's domain, so a state code that two domains share is two
-  states.
+- **workflow state:** one or more states, by state id, of any asset
+  domain. A state code that two domains share is two states, each its
+  own row; the domain is not an eligibility boundary (amendment of
+  2026-12-25, #1813), so a state of `asset:1` matches an asset of any
+  type that holds it.
 
 Evaluation:
 
@@ -678,7 +691,7 @@ and optionally a due time before which the row is not taken.
 
 | Change | Work |
 |---|---|
-| `assets` INSERT of a local asset; UPDATE of `origin_server_id`, `deleted_at`, `sensitivity`, `team_id`, `state_id` or `asset_type` (owner's list, plus insert and asset type, since a type change moves the asset into another state domain) | the asset |
+| `assets` INSERT of a local asset; UPDATE of `origin_server_id`, `deleted_at`, `sensitivity`, `team_id`, `state_id` or `asset_type` (owner's list, plus insert and asset type; a type change no longer alters eligibility since the amendment of 2026-12-25 for #1813, so this producer queues a decision that comes out unchanged, kept rather than removed by a migration) | the asset |
 | `asset_field_value` INSERT, UPDATE, DELETE of a field some rule or exclude criterion names (#1792) | the asset |
 | `posts` INSERT of a local post; UPDATE of `origin_server_id`, `deleted_at`, `visibility`, `state_id`, `team_id`, `cover_asset_id` or `cover_thumbnail_asset_id` | the post |
 | `post_assets` INSERT, DELETE, or UPDATE of its keys | each affected post |
@@ -756,6 +769,11 @@ the two ledgers cannot deadlock each other.
   stack a whole-library policy would make 1,824 asset grants (local,
   live, `public` or `team`, none terminal) and 224 post grants,
   so the bound is what keeps those ledgers and the peer's inbox level.
+  The 1,824 holds because every one of those assets is in a
+  non-terminal `asset:1` state and a state of any asset domain is
+  eligible (amendment of 2026-12-25, #1813). Under the first version's
+  rule, a state of the asset's own type only, 820 of them were not
+  eligible and the count was 1,004.
 
 **Restart safety.** A row is deleted when its last page commits, and
 each page commits its cursor with its writes, so a crash repeats at most
@@ -905,6 +923,8 @@ Ruling, recorded by the operator on #1791: an asset with a NULL
 `is_terminal = true` excludes an asset; a state of another asset type's
 domain still does too, as before. Every other row of the section 6 table
 is unchanged. The table row and its note above now say so.
+(Superseded for other asset domains by the amendment of 2026-12-25 for
+#1813, below: a non-terminal state of any asset domain is eligible.)
 
 **Rejected alternative: give uploads the initial state.** It would keep
 "NULL is never" true by making NULL rare, but it changes every way an
@@ -922,6 +942,82 @@ exclude that names states, so an include by state never admits it and an
 exclude by state never removes it. A rule with no state criterion admits a
 NULL-state asset, as the library and team levels do. Section 8's table
 records this.
+
+## Amendment 2026-12-25 (#1813): any asset workflow state is eligible
+
+Section 6 as accepted, and as the amendment of 2026-12-25 for #1791 kept
+it, made an asset eligible only when its state is NULL or "a non-terminal
+state of the asset type's domain" (`'asset:' || asset_type`). #1792
+implemented that in the one coverage definition,
+`app/internal/federation/policies/coverage.go:49-50` on `dev` at
+`abe72c8c`. Nothing in the application keeps an asset's state inside its
+own type's domain, and only one asset domain has states:
+
+- **One asset domain has states.** `workflow_states` on the coding stack
+  holds `asset:1` (`draft`, `pending_review`, `published`, `archived`
+  and the terminal `deleted`) and `post` (`wip`, `published`), queried
+  2026-12-25. The read-only admin list offers the domains `post` and
+  `asset:1` to `asset:3` (`web/src/routes/admin/workflow/+page.svelte:52-55`);
+  `asset:2` and `asset:3` hold no state.
+- **Create stores any state.** `POST /assets` takes the caller's
+  `state_id` verbatim, checked only by the foreign key
+  (`app/internal/assets/handler.go:418-428`). Its comment said the domain
+  check "kicks in on Transition() later"; it does not:
+  `workflow.Service.TransitionInTx`
+  (`app/internal/workflow/service.go:176-235`) never compares the target
+  state's domain with the asset's type, and `workflow.AssetDomain`
+  (`app/internal/workflow/service.go:47`) has no caller outside tests.
+  The comment is corrected by #1813.
+- **Type promotion runs after the state is chosen**
+  (`app/internal/assets/handler.go:438` onward), so a `.glb` sent as type
+  1 with a state becomes a type 5 asset holding an `asset:1` state.
+- **The seed maps every asset's state onto `asset:1`**
+  (`app/internal/seed/queries.sql:126-130`).
+- **The published contract was wrong too.** `AssetCreate.state_id` in
+  `app/api/openapi.yaml` said the state must be of a domain `asset`,
+  which does not exist, and that an omitted state takes that domain's
+  initial state; the handler stores NULL (the amendment above). #1813
+  makes it say what the handler does.
+
+So every non-Image asset that has a state was ineligible by construction.
+Measured on the coding stack (schema 149): of 1,824 local, live,
+`public` or `team` assets, 820 hold an `asset:1` state on another type
+(type 2: 19, type 3: 92, type 4: 151, type 5: 530, type 7: 28), and a
+whole-library draft previewed 1,004 assets instead of 1,824.
+
+Ruling, recorded by the operator on #1813: an asset's workflow state
+makes it eligible when the state is NULL, or is a non-terminal state of
+**any asset domain** (`ws.domain LIKE 'asset:%' AND NOT ws.is_terminal`).
+A state of a non-asset domain (today `post`) is never eligible, and
+neither is a terminal state. Every other row of section 6 is unchanged.
+The criterion validation #1792 ships already accepts a state of any
+`asset:` domain (`app/internal/federation/policies/criteria.go:337`), so
+eligibility now agrees with it.
+
+| asset's state | eligible |
+|---|---|
+| NULL | yes (unchanged) |
+| non-terminal, `asset:<own type>` | yes (unchanged) |
+| non-terminal, `asset:<other type>` | **yes (was no)** |
+| terminal, any `asset:` domain | no (unchanged) |
+| any state of a non-asset domain (`post`) | no (unchanged) |
+
+Section 6's table and its notes, section 8's state criterion and section
+14's producer row and whole-library count now say so.
+
+**Rejected alternative: enforce per-type domains.** There are no per-type
+state sets to enforce against: enforcing would refuse a state on every
+non-Image asset, would need per-type workflows nobody has defined and a
+backfill of the 820 seeded assets, and is an upload and workflow change,
+the class #1804 holds, outside v0.12.1's sharing sprints.
+
+**The `asset_type` producer stays.** Migration 00148's asset trigger
+queues work on an `asset_type` change
+(`app/internal/db/migrations/00148_federation_sharing_policies.sql:285`),
+because a type change moved the asset into another state domain. After
+this amendment a type change cannot alter eligibility, so the producer
+queues a decision that comes out unchanged. Removing it would need a
+migration for no gain in correctness, so it is kept.
 
 ## Consequences
 

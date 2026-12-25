@@ -43,11 +43,13 @@ const postFrom = `posts p`
 // assetEligible is section 6's eligibility of an asset at the library
 // level: local (origin_server_id NULL), not deleted, public or team, and
 // either with no workflow state (NULL: never given one, as every upload is
-// born) or in a non-terminal state of its asset type's domain
-// ('asset:' || asset_type); a terminal or other-domain state is never
-// eligible (the amendment of 2026-12-25).
+// born, the amendment of 2026-12-25 for #1791) or in a non-terminal state
+// of any asset domain (`asset:<type>`, whichever type it names, since
+// nothing ties an asset's state to its own type: the amendment of
+// 2026-12-25 for #1813). A terminal state, or a state of a non-asset
+// domain such as `post`, is never eligible.
 const assetEligible = `a.origin_server_id IS NULL AND a.deleted_at IS NULL AND a.sensitivity IN ('public', 'team')
-	AND (a.state_id IS NULL OR (ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal))`
+	AND (a.state_id IS NULL OR (ws.domain LIKE 'asset:%' AND NOT ws.is_terminal))`
 
 // args collects the bind parameters of one statement; add returns the
 // placeholder of v.

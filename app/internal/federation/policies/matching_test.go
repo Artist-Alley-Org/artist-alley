@@ -174,6 +174,76 @@ func TestPolicy_NullStateIsEligible(t *testing.T) {
 	}
 }
 
+// A non-terminal state of any asset domain makes an asset eligible,
+// whatever the asset's type; a terminal state, or a state of a non-asset
+// domain, never does (ADR 0111 section 6, amendment of 2026-12-25 for
+// #1813). One library policy over a 3D Object (type 5) in the asset:1
+// draft state, an Image in draft, a type 5 asset in the terminal asset:1
+// state and an asset holding a post state grants exactly the first two;
+// an Image in a non-terminal asset:5 state is granted too, so the rule is
+// any asset domain and not asset:1 only. A team policy grants its team's
+// type 5 asset:1 asset, and a granted type 5 asset moved into the
+// terminal state is withdrawn with no exclusion.
+func TestPolicy_AnyAssetDomainStateIsEligible(t *testing.T) {
+	f := newFixture(t)
+	team := f.newTeam()
+	model := f.newAsset("public", nil)
+	f.setType(model, 5)
+	image := f.newAsset("public", nil)
+	modelDeleted := f.newAsset("public", nil)
+	f.setType(modelDeleted, 5)
+	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, modelDeleted, f.terminal)
+	postState := f.newAsset("public", nil)
+	f.exec(`UPDATE assets SET state_id = (SELECT id FROM workflow_states WHERE domain = 'post' AND code = 'wip') WHERE id = $1`, postState)
+	otherDomain := f.newAsset("public", nil)
+	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, otherDomain, f.newState("asset:5", false))
+	teamModel := f.newAsset("team", &team)
+	f.setType(teamModel, 5)
+	var mismatched int
+	if err := f.pool.QueryRow(context.Background(), `SELECT count(*) FROM assets a JOIN workflow_states ws ON ws.id = a.state_id
+		WHERE a.id = ANY($1::uuid[]) AND ws.domain <> 'asset:' || a.asset_type::text`,
+		[]uuid.UUID{model, modelDeleted, postState, otherDomain, teamModel}).Scan(&mismatched); err != nil || mismatched != 5 {
+		t.Fatalf("fixture: %d of 5 assets hold a state outside their type's own domain (%v)", mismatched, err)
+	}
+	p := f.library(f.creator, nil)
+	other := f.newUser("team-creator")
+	f.grant(other, shares.CapPoliciesAdmin, nil)
+	f.create(other, openapi.FederationSharePolicyCreate{Level: openapi.FederationSharePolicyCreateLevelTeam, TeamId: &team})
+	f.drain()
+
+	// The library policy over the mixed four grants exactly the type 5
+	// draft and the Image draft.
+	mixed := []uuid.UUID{model, image, modelDeleted, postState}
+	got := f.count(`SELECT count(*) FROM federation_shares s JOIN federation_share_policy_links l ON l.share_id = s.id
+		WHERE l.policy_id = $1 AND l.unlinked_at IS NULL AND s.revoked_at IS NULL AND s.object_id = ANY($2::uuid[])`, p, mixed)
+	if got != 2 || f.liveShare(asset, model, f.creator) == nil || f.liveShare(asset, image, f.creator) == nil {
+		t.Fatalf("the library policy over a type 5 draft, an Image draft, a type 5 terminal and a post-state asset granted %d, want the two drafts", got)
+	}
+	for name, id := range map[string]uuid.UUID{"terminal": modelDeleted, "post-state": postState} {
+		if n := f.count(`SELECT count(*) FROM federation_shares WHERE object_id = $1`, id); n != 0 {
+			t.Fatalf("the %s asset: %d shares", name, n)
+		}
+	}
+	// A second asset domain: an Image in a non-terminal asset:5 state.
+	if f.liveShare(asset, otherDomain, f.creator) == nil {
+		t.Fatal("an asset in a non-terminal asset:5 state was not granted")
+	}
+	// The team policy grants its team's type 5 asset:1 asset.
+	if f.liveShare(asset, teamModel, other) == nil {
+		t.Fatal("the team policy did not grant its team's type 5 asset in an asset:1 state")
+	}
+	// Into the terminal state: withdrawn, no exclusion.
+	first := f.liveShare(asset, model, f.creator)
+	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, model, f.terminal)
+	f.drain()
+	if f.liveShare(asset, model, f.creator) != nil {
+		t.Fatal("a type 5 asset moved into the terminal state is still shared")
+	}
+	if r := f.revokedReason(first.ID); r != "policy_withdrawn" || f.exclusions(model) != 0 {
+		t.Fatalf("reason %q, %d exclusions", r, f.exclusions(model))
+	}
+}
+
 // A team asset raised to restricted is withdrawn (no exclusion), and
 // granted again when lowered.
 func TestPolicy_TierRaisedWithdrawsAndLoweredGrants(t *testing.T) {

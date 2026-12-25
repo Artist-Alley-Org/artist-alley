@@ -81,6 +81,39 @@ func TestRule_IncludeByFieldValueAndByState(t *testing.T) {
 	want(t, "state include", g.shared(asset, g.creator, published, inDraft, uploaded), published)
 }
 
+// A state criterion matches an asset of any type that holds the state,
+// not only an asset of the state's own type (ADR 0111 section 8,
+// amendment of 2026-12-25 for #1813). An include by the asset:1
+// published state admits a 3D Object (type 5) in it; an exclude by the
+// draft state removes a type 5 draft that the same rule without the
+// exclude shares.
+func TestRule_StateCriteriaMatchAnyAssetType(t *testing.T) {
+	f := newFixture(t)
+	stage := f.newField("text", nil)
+	published, inDraft := f.newAsset("public", nil), f.newAsset("public", nil)
+	for _, a := range []uuid.UUID{published, inDraft} {
+		f.setType(a, 5)
+		f.setValue(a, stage, "value_text", "Final")
+	}
+	f.setState(published, "published")
+	include := f.rule(f.creator, []openapi.FederationSharePolicyCriterion{stateIn(f.state("published"))})
+	excluding := f.rule(f.creator, []openapi.FederationSharePolicyCriterion{textIs(stage, "Final")}, stateIn(f.draft))
+	plain := f.rule(f.creator, []openapi.FederationSharePolicyCriterion{textIs(stage, "Final")})
+	f.drain()
+	mine := func(policy uuid.UUID) map[uuid.UUID]bool {
+		out := map[uuid.UUID]bool{}
+		for _, id := range f.grantedBy(policy, asset) {
+			if id == published || id == inDraft {
+				out[id] = true
+			}
+		}
+		return out
+	}
+	want(t, "include by published", mine(include), published)
+	want(t, "Final, excluding draft", mine(excluding), published)
+	want(t, "Final", mine(plain), published, inDraft)
+}
+
 // Two include criteria give the intersection, not the union: on fixtures
 // shaped like the coding stack's numbers (pipeline_stage = Final, state
 // published), the rule shares exactly the assets in both sets, fewer than
