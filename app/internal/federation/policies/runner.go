@@ -112,6 +112,10 @@ func (r *Runner) Run(ctx context.Context) {
 				}
 				backoff = base
 				if !worked {
+					// A paced or due row waits no longer than its time.
+					if d, ok := r.Processor.NextDue(ctx); ok && d < wait {
+						wait = d
+					}
 					break
 				}
 				if i == burst-1 {
@@ -159,4 +163,15 @@ func (p *Processor) Sweep(ctx context.Context) (int, error) {
 		total += n
 	}
 	return total, nil
+}
+
+// NextDue is how long until the earliest row that is not due yet becomes
+// due (a paced page, or a policy's expiry); ok=false when there is none.
+func (p *Processor) NextDue(ctx context.Context) (time.Duration, bool) {
+	var ms *float64
+	if err := p.Pool.QueryRow(ctx, `SELECT EXTRACT(EPOCH FROM min(not_before) - now()) * 1000
+		FROM federation_policy_work WHERE not_before > now()`).Scan(&ms); err != nil || ms == nil {
+		return 0, false
+	}
+	return time.Duration(*ms * float64(time.Millisecond)), true
 }

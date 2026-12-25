@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/policies"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
@@ -266,5 +267,36 @@ func TestPolicy_ShareHistory(t *testing.T) {
 	got := sl.(openapi.ListFederationShares200JSONResponse).Items
 	if len(got) != 1 || !got[0].PolicyMade || got[0].PolicyIds == nil || len(*got[0].PolicyIds) != 1 || uuid.UUID((*got[0].PolicyIds)[0]) != p {
 		t.Fatalf("share list: %+v", got)
+	}
+}
+
+// The runner pages the ledger under its context: a policy write wakes it
+// at once, without waiting for the idle poll, and a paced page resumes at
+// its due time.
+func TestRunner_WakesOnAPolicyWrite(t *testing.T) {
+	f := newFixture(t)
+	a := f.newAsset("public", nil)
+	r := policies.NewRunner(f.proc, func(context.Context) string { return baseURL }, nil)
+	r.Idle = time.Hour
+	f.admin.Wake = r.Wake
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.Run(ctx); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("the runner did not stop")
+		}
+	})
+	time.Sleep(200 * time.Millisecond) // the runner's first look finds nothing and idles
+	f.library(f.creator, nil)
+	deadline := time.Now().Add(20 * time.Second)
+	for f.liveShare(asset, a, f.creator) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the runner was not woken by the policy write")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
