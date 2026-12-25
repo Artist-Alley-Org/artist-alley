@@ -116,6 +116,12 @@ type Share struct {
 	// Scope and of AllowOriginal: neither implies the other. See
 	// CanPeerFetchAccessCopy for everything else a fetch needs.
 	AllowAccessCopies bool
+
+	// PolicyMade marks a share a sharing policy made (#1791, ADR 0111
+	// section 1): set at insert, never changed. Its grantor is the
+	// policy's creator, and its byte-fetch authority is the creator's
+	// federation.policies.admin (owner.go).
+	PolicyMade bool
 }
 
 // Active reports whether the share is currently in effect:
@@ -158,6 +164,10 @@ type InsertInput struct {
 	// sensitivity cap is checked by the grant handler for a direct
 	// asset, and per member asset at every fetch decision.
 	AllowAccessCopies bool
+	// PolicyMade: the share is made by a sharing policy (#1791). Only the
+	// policy processor sets it (Granter); such a share is of an asset or a
+	// post, to the peer as a whole, with no notes.
+	PolicyMade bool
 }
 
 // OriginalKindAllowed reports whether a share of this object kind can
@@ -192,6 +202,10 @@ func (in InsertInput) Validate() error {
 	}
 	if in.AllowAccessCopies && !OriginalKindAllowed(in.ObjectKind) {
 		return ErrAccessCopyKindInvalid
+	}
+	if in.PolicyMade && (in.TargetUserURL != nil || in.Notes != "" ||
+		(in.ObjectKind != federation.ShareObjectKindAsset && in.ObjectKind != federation.ShareObjectKindPost)) {
+		return ErrPolicyShapeInvalid
 	}
 	return nil
 }
@@ -461,6 +475,7 @@ func rowToShare(r FederationShare) *Share {
 		UpdatedAt:         r.UpdatedAt,
 		AllowOriginal:     r.AllowOriginal,
 		AllowAccessCopies: r.AllowAccessCopies,
+		PolicyMade:        r.PolicyMade,
 	}
 	if r.RevokedActivityID.Valid {
 		id := uuid.UUID(r.RevokedActivityID.Bytes)

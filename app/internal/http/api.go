@@ -86,6 +86,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/outbox"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/p2p"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/peer"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/policies"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedassets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/receivedposts"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/remote"
@@ -201,6 +202,8 @@ type apiServer struct {
 	sharesRegistry    *shares.Registry
 	sharesAdmin       *shares.AdminHandler
 	sharesSweeper     *shares.Sweeper
+	policiesAdmin     *policies.AdminHandler // #1791: sharing policies admin API
+	policyWork        *policies.Runner       // #1791: the sharing policy processor and its hourly sweep, under Server.Run
 	inboxHandler      *inbox.Handler
 	actorDocument     *actorDocumentHandler
 	casHandler        *cas.Handler            // #72 origin: serves originals to paired peers
@@ -1362,6 +1365,27 @@ func newAPIServer(pool *pgxpool.Pool, logger *slog.Logger, cfg config.Config, st
 		usernameResolverFor(s.users),
 		logger,
 	)
+
+	// #1791 (ADR 0111): sharing policies. The processor makes and
+	// withdraws ordinary per-object shares through the same grant writes
+	// as the manual grant above (shares.Granter), as the policy's creator;
+	// the admin API wakes it after every policy write. With no policy,
+	// migration 00148's producers queue nothing and the processor only
+	// polls an empty ledger.
+	policyProcessor := &policies.Processor{
+		Pool: pool,
+		Granter: shares.Granter{
+			Registry:      s.sharesRegistry,
+			Activities:    s.activities,
+			Audit:         auditRec,
+			InstanceURLFn: sysconfigBaseURLFn(sysCfg),
+			UsernameFn:    usernameResolverFor(s.users),
+		},
+		Audit:  auditRec,
+		Logger: logger,
+	}
+	s.policyWork = policies.NewRunner(policyProcessor, sysconfigBaseURLFn(sysCfg), logger)
+	s.policiesAdmin = &policies.AdminHandler{Pool: pool, Registry: s.sharesRegistry, Audit: auditRec, Wake: s.policyWork.Wake}
 
 	// Federation inbox handler (Phase 1.22.D-a). Mounted via a
 	// direct chi route in routes.go (not via openapi/strict-
@@ -4895,6 +4919,44 @@ func (s *apiServer) RevokeFederationShare(ctx context.Context, req openapi.Revok
 
 func (s *apiServer) GetFederationShareGrantContext(ctx context.Context, req openapi.GetFederationShareGrantContextRequestObject) (openapi.GetFederationShareGrantContextResponseObject, error) {
 	return s.sharesAdmin.GetFederationShareGrantContext(ctx, req)
+}
+
+// --- federation sharing policies admin (#1791, ADR 0111) -----------------
+
+func (s *apiServer) ListFederationSharePolicies(ctx context.Context, req openapi.ListFederationSharePoliciesRequestObject) (openapi.ListFederationSharePoliciesResponseObject, error) {
+	return s.policiesAdmin.ListFederationSharePolicies(ctx, req)
+}
+
+func (s *apiServer) CreateFederationSharePolicy(ctx context.Context, req openapi.CreateFederationSharePolicyRequestObject) (openapi.CreateFederationSharePolicyResponseObject, error) {
+	return s.policiesAdmin.CreateFederationSharePolicy(ctx, req)
+}
+
+func (s *apiServer) GetFederationSharePolicy(ctx context.Context, req openapi.GetFederationSharePolicyRequestObject) (openapi.GetFederationSharePolicyResponseObject, error) {
+	return s.policiesAdmin.GetFederationSharePolicy(ctx, req)
+}
+
+func (s *apiServer) UpdateFederationSharePolicy(ctx context.Context, req openapi.UpdateFederationSharePolicyRequestObject) (openapi.UpdateFederationSharePolicyResponseObject, error) {
+	return s.policiesAdmin.UpdateFederationSharePolicy(ctx, req)
+}
+
+func (s *apiServer) RevokeFederationSharePolicy(ctx context.Context, req openapi.RevokeFederationSharePolicyRequestObject) (openapi.RevokeFederationSharePolicyResponseObject, error) {
+	return s.policiesAdmin.RevokeFederationSharePolicy(ctx, req)
+}
+
+func (s *apiServer) ListFederationSharePolicyExclusions(ctx context.Context, req openapi.ListFederationSharePolicyExclusionsRequestObject) (openapi.ListFederationSharePolicyExclusionsResponseObject, error) {
+	return s.policiesAdmin.ListFederationSharePolicyExclusions(ctx, req)
+}
+
+func (s *apiServer) AddFederationSharePolicyExclusion(ctx context.Context, req openapi.AddFederationSharePolicyExclusionRequestObject) (openapi.AddFederationSharePolicyExclusionResponseObject, error) {
+	return s.policiesAdmin.AddFederationSharePolicyExclusion(ctx, req)
+}
+
+func (s *apiServer) RemoveFederationSharePolicyExclusion(ctx context.Context, req openapi.RemoveFederationSharePolicyExclusionRequestObject) (openapi.RemoveFederationSharePolicyExclusionResponseObject, error) {
+	return s.policiesAdmin.RemoveFederationSharePolicyExclusion(ctx, req)
+}
+
+func (s *apiServer) ListFederationSharePolicyShares(ctx context.Context, req openapi.ListFederationSharePolicySharesRequestObject) (openapi.ListFederationSharePolicySharesResponseObject, error) {
+	return s.policiesAdmin.ListFederationSharePolicyShares(ctx, req)
 }
 
 // --- federation outbox + inbox admin (Phase 1.22.D-c) -------------------
