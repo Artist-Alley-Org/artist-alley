@@ -1,7 +1,7 @@
 ---
 id: "0111"
 title: Sharing policies make ordinary per-object shares for an auto-sync peer
-status: proposed
+status: accepted
 date: 2026-12-24
 area: architecture
 phases:
@@ -37,8 +37,8 @@ excerpt: >-
 
 ## Status (2026-12-24)
 
-**Proposed.** The project owner accepts or amends it at review. This is
-the specification for v0.12.1 sprints 3 to 5: #1791 (the policy engine
+**Accepted** by the project owner on 2026-12-24, as written, after review
+of #1801. This is the specification for v0.12.1 sprints 3 to 5: #1791 (the policy engine
 for the library and team levels), #1792 (rules and the preview) and #1793
 (the web UI and the per-peer opt-in). Sprint 6 (#1794) updates the
 protocol docs and closes the old tracker #76.
@@ -105,7 +105,7 @@ here.
     policy revokes them all.
 
 From the operator, 2026-12-24, filling two gaps in the issue text. The
-owner may overrule either at review.
+owner accepted both with this ADR.
 
 13. **Scope:** a policy carries any scope an object share can, `view`,
     `comment`, `annotate` or `remix`, default `view`. #1790 lists three
