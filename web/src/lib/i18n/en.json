@@ -1418,12 +1418,12 @@
       "title": "Federation peers",
       "intro": "Trusted Artist Alley instances this install will exchange activities with. Pairing alone shares no content until you explicitly share something.",
       "banner_no_content_yet_label": "Channel only.",
-      "banner_no_content_yet": "Adding a peer here creates a trusted communication channel. No posts, collections, assets, or other content actually flows until you (or another user with permission) explicitly shares an object with the peer. Object sharing arrives in a future release.",
+      "banner_no_content_yet": "Adding a peer here creates a trusted communication channel. No posts, collections, assets, or other content flows until an administrator shares an object with the peer on the Shares page. Revoking a share tells the peer to stop showing it.",
       "paired_peers": "Paired peers",
       "add_peer": "Add peer",
       "add_cancel": "Cancel",
       "add_submit": "Pair peer",
-      "add_help": "Manual entry. Paste the peer's instance URL, display name, and PEM-encoded Ed25519 instance public key (coordinated out-of-band with the peer's operator). An automated handshake will arrive in a future release.",
+      "add_help": "Manual entry. Paste the peer's instance URL, display name, and PEM-encoded Ed25519 instance public key (coordinated out-of-band with the peer's operator). Pair by URL runs the handshake for you; use manual entry when that cannot reach the peer.",
       "form_instance_url": "Instance URL",
       "form_display_name": "Display name",
       "form_public_key": "Instance public key (PEM)",
@@ -2065,7 +2065,7 @@
         "tiles": {
           "peers": {
             "title": "Peers",
-            "blurb": "Paired instances + handshake state. Pairing alone shares no content; sharing is the access-control layer and arrives in a future release."
+            "blurb": "Paired instances and their handshake state. Pairing alone shares no content; an administrator chooses what each peer receives on the Shares page."
           },
           "directories": {
             "title": "Directories",
@@ -2089,7 +2089,7 @@
           },
           "blocklist": {
             "title": "Block list",
-            "blurb": "Peers this instance refuses to federate with. Arrives with the moderation hooks in a future release."
+            "blurb": "Peers this instance refuses to federate with. Block or unblock a peer from its row on the Peers page, where a blocked peer carries a blocked badge."
           },
           "activitypub": {
             "title": "Public fediverse compatibility",
@@ -3105,7 +3105,7 @@
         "ai": "AI provider list and default selection.",
         "log": "Audit trail of admin actions.",
         "activities": "Federation activity ledger: every Create/Update/Delete/Like/Follow/etc emitted by this instance + received from peers.",
-        "federation": "Trusted Artist Alley instances this install will exchange activities with. Pairing alone shares no content; sharing is the access-control layer and arrives in a future release.",
+        "federation": "Trusted Artist Alley instances this install will exchange activities with. Pairing alone shares no content; an administrator chooses what each peer receives on the Shares page.",
         "directories": "Subscribed federation directories: opt-in discovery surfaces listing other Artist Alley instances you might want to pair with. Discovery only; pairing still goes through the handshake.",
         "fed_shares": "Active share grants across all paired peers. Revoke from here OR from the per-peer / per-object views.",
         "fed_outbox": "Per-recipient federation delivery queue. Failed rows can be re-queued from the row's action; queued + sent + cancelled rows are surfaced for observability. LISTEN/NOTIFY drives sub-1s p99 latency.",

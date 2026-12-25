@@ -227,7 +227,10 @@ export const ADMIN_SECTIONS: AdminSection[] = [
       { key: 'inbox',         status: 'live',   href: '/admin/federation/inbox', cap: 'federation.read' },
       // #1574: received records and the transfer event ledger (system.admin API).
       { key: 'received',      status: 'live',   href: '/admin/federation/received', cap: 'system.admin' },
-      { key: 'blocklist',     status: 'future' },
+      // #1788: blocking shipped in v0.12.0 (#73) as a per-peer update on
+      // the Peers page, which has no blocked-only view to target, so the
+      // tile opens that page.
+      { key: 'blocklist',     status: 'live',   href: '/admin/federation/peers', cap: 'federation.read' },
       { key: 'activitypub',   status: 'future' },
     ],
   },

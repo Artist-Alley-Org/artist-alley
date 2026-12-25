@@ -15,10 +15,17 @@
   // Drill-down tables ride along: which users are missing keypairs
   // (so the admin can trigger a per-user backfill), and recent
   // rotations (operator + self).
+  //
+  // #1788: the counts and both tables are federation.read reads; minting
+  // a keypair for a user is system.admin (RotateUserFederationKeysAsAdmin
+  // in federation/userkeys/admin.go). Without it the mint column and the
+  // sentence describing it are absent (ADR 0061: a control whose
+  // endpoint refuses the viewer is a bug).
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
   import { api } from '$api/client';
+  import { auth } from '$stores/auth.svelte';
 
   type RotationEvent = {
     user_ref: number;
@@ -50,6 +57,9 @@
   let rotating = $state<number | null>(null);
   let rotateError = $state<string | null>(null);
   let rotateSuccess = $state<string | null>(null);
+
+  // #1788: the capability the per-user rotation endpoint enforces.
+  const canAdmin = $derived(auth.can('system.admin'));
 
   async function load() {
     loading = true;
@@ -155,13 +165,15 @@
   {#if health.users_missing_keypair_sample && health.users_missing_keypair_sample.length > 0}
     <section class="mb-6">
       <h2 class="mb-2 text-lg font-semibold">Users missing keypair</h2>
-      <p class="mb-2 text-xs text-fg-muted">
-        Each rotation here mints a fresh keypair as the admin (recorded
-        as compromised-key recovery; subject ≠ rotated_by).
-      </p>
+      {#if canAdmin}
+        <p class="mb-2 text-xs text-fg-muted">
+          Each rotation here mints a fresh keypair as the admin (recorded
+          as compromised-key recovery; subject ≠ rotated_by).
+        </p>
+      {/if}
       <table class="w-full max-w-3xl text-sm">
         <thead class="text-xs uppercase text-fg-muted">
-          <tr><th class="text-left">Ref</th><th class="text-left">Username</th><th class="text-left">Created</th><th></th></tr>
+          <tr><th class="text-left">Ref</th><th class="text-left">Username</th><th class="text-left">Created</th>{#if canAdmin}<th></th>{/if}</tr>
         </thead>
         <tbody>
           {#each health.users_missing_keypair_sample as u (u.ref)}
@@ -169,16 +181,19 @@
               <td class="py-1.5">{u.ref}</td>
               <td class="py-1.5">{u.username ?? '—'}</td>
               <td class="py-1.5 text-xs text-fg-muted">{fmtDate(u.created)}</td>
-              <td class="py-1.5">
-                <button
-                  type="button"
-                  onclick={() => adminRotate(u.ref)}
-                  disabled={rotating === u.ref}
-                  class="rounded border border-border px-2 py-0.5 text-xs hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {rotating === u.ref ? 'Rotating…' : 'Mint keypair'}
-                </button>
-              </td>
+              {#if canAdmin}
+                <td class="py-1.5">
+                  <button
+                    type="button"
+                    data-testid="key-health-mint"
+                    onclick={() => adminRotate(u.ref)}
+                    disabled={rotating === u.ref}
+                    class="rounded border border-border px-2 py-0.5 text-xs hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {rotating === u.ref ? 'Rotating…' : 'Mint keypair'}
+                  </button>
+                </td>
+              {/if}
             </tr>
           {/each}
         </tbody>

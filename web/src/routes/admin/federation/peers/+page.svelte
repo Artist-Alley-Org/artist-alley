@@ -23,10 +23,19 @@
   //   4. Paired peers table — every row regardless of status, with
   //      status badges + inline tier picker + enabled toggle +
   //      defederate.
+  //
+  // #1788: the page follows the viewer's capabilities (ADR 0061: a
+  // control whose endpoint refuses the viewer is a bug). The lists are
+  // federation.read reads. Every write here (create, initiate, accept,
+  // renegotiate, every PATCH and DELETE in federation/peer/admin.go, and
+  // the suggestions refresh in federation/p2p/admin.go) is system.admin,
+  // so without it those controls are absent and each value they would
+  // have edited is shown as text.
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
   import { api } from '$api/client';
+  import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
   import Modal from '$lib/components/Modal.svelte';
 
@@ -98,6 +107,10 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let refreshingSuggestions = $state(false);
+
+  // #1788: system.admin is the capability every write on this page
+  // needs. The server checks each request regardless.
+  const canAdmin = $derived(auth.can('system.admin'));
 
   // Pair-by-URL form state.
   let showPair = $state(false);
@@ -599,6 +612,12 @@
     return body || '—';
   }
 
+  function tierLabel(tier: Peer['trust_tier']): string {
+    if (tier === 'directory-listed') return t('admin.federation.tier_directory_listed');
+    if (tier === 'auto-sync') return t('admin.federation.tier_auto_sync');
+    return t('admin.federation.tier_connected');
+  }
+
   function statusLabel(s: Peer['status']): string {
     if (s === 'pending_outbound') return t('admin.federation.status_pending_outbound');
     if (s === 'pending_inbound') return t('admin.federation.status_pending_inbound');
@@ -646,18 +665,20 @@
                 {t('admin.federation.pending_fingerprint_hint')}: <span class="font-mono">{fingerprintFromPEM(p.instance_public_key)}…</span>
               </div>
             </div>
-            <div class="flex flex-shrink-0 gap-2">
-              <button
-                type="button"
-                class="rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent/90"
-                onclick={() => acceptInbound(p)}
-              >{t('admin.federation.accept')}</button>
-              <button
-                type="button"
-                class="rounded-md border border-danger/40 bg-danger/10 px-3 py-1 text-xs text-danger hover:bg-danger/20"
-                onclick={() => rejectInbound(p)}
-              >{t('admin.federation.reject')}</button>
-            </div>
+            {#if canAdmin}
+              <div class="flex flex-shrink-0 gap-2">
+                <button
+                  type="button"
+                  class="rounded-md bg-accent px-3 py-1 text-xs font-medium text-on-accent hover:bg-accent/90"
+                  onclick={() => acceptInbound(p)}
+                >{t('admin.federation.accept')}</button>
+                <button
+                  type="button"
+                  class="rounded-md border border-danger/40 bg-danger/10 px-3 py-1 text-xs text-danger hover:bg-danger/20"
+                  onclick={() => rejectInbound(p)}
+                >{t('admin.federation.reject')}</button>
+              </div>
+            {/if}
           </div>
           {#if acceptError?.id === p.id}
             <div role="alert" data-testid="accept-error" class="mt-2 rounded border border-danger/40 bg-danger/10 px-3 py-2 text-xs text-danger">
@@ -676,21 +697,23 @@
 <!-- Add / pair -->
 <section class="mb-4 flex items-center justify-between gap-2">
   <h3 class="text-lg font-semibold">{t('admin.federation.paired_peers')}</h3>
-  <div class="flex gap-2">
-    <button
-      type="button"
-      class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent/90"
-      onclick={() => { showPair = !showPair; showManual = false; }}
-    >{showPair ? t('admin.federation.add_cancel') : t('admin.federation.pair_peer')}</button>
-    <button
-      type="button"
-      class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
-      onclick={() => { showManual = !showManual; showPair = false; }}
-    >{showManual ? t('admin.federation.add_cancel') : t('admin.federation.manual_entry')}</button>
-  </div>
+  {#if canAdmin}
+    <div class="flex gap-2">
+      <button
+        type="button"
+        class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent/90"
+        onclick={() => { showPair = !showPair; showManual = false; }}
+      >{showPair ? t('admin.federation.add_cancel') : t('admin.federation.pair_peer')}</button>
+      <button
+        type="button"
+        class="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-state-hover"
+        onclick={() => { showManual = !showManual; showPair = false; }}
+      >{showManual ? t('admin.federation.add_cancel') : t('admin.federation.manual_entry')}</button>
+    </div>
+  {/if}
 </section>
 
-{#if showPair}
+{#if canAdmin && showPair}
   <form
     class="mb-6 space-y-3 rounded-lg border border-border bg-surface p-4"
     onsubmit={(e) => { e.preventDefault(); void submitPair(); }}
@@ -734,7 +757,7 @@
   </form>
 {/if}
 
-{#if showManual}
+{#if canAdmin && showManual}
   <form
     class="mb-6 space-y-3 rounded-lg border border-border bg-surface p-4"
     onsubmit={(e) => { e.preventDefault(); void submitManual(); }}
@@ -835,7 +858,9 @@
           <th class="px-3 py-2 text-left font-medium">{t('admin.federation.col_enabled')}</th>
           <th class="px-3 py-2 text-left font-medium">{t('admin.federation.col_share')}</th>
           <th class="px-3 py-2 text-left font-medium">{t('admin.federation.col_seen')}</th>
-          <th class="px-3 py-2 text-right font-medium">{t('admin.federation.col_actions')}</th>
+          {#if canAdmin}
+            <th class="px-3 py-2 text-right font-medium">{t('admin.federation.col_actions')}</th>
+          {/if}
         </tr>
       </thead>
       <tbody>
@@ -875,15 +900,19 @@
               {/if}
             </td>
             <td class="px-3 py-2">
-              <select
-                value={p.trust_tier}
-                onchange={(e) => setTier(p, (e.currentTarget as HTMLSelectElement).value as Peer['trust_tier'])}
-                class="rounded border border-border-strong bg-surface px-1.5 py-0.5 text-xs"
-              >
-                <option value="connected">{t('admin.federation.tier_connected')}</option>
-                <option value="directory-listed">{t('admin.federation.tier_directory_listed')}</option>
-                <option value="auto-sync">{t('admin.federation.tier_auto_sync')}</option>
-              </select>
+              {#if canAdmin}
+                <select
+                  value={p.trust_tier}
+                  onchange={(e) => setTier(p, (e.currentTarget as HTMLSelectElement).value as Peer['trust_tier'])}
+                  class="rounded border border-border-strong bg-surface px-1.5 py-0.5 text-xs"
+                >
+                  <option value="connected">{t('admin.federation.tier_connected')}</option>
+                  <option value="directory-listed">{t('admin.federation.tier_directory_listed')}</option>
+                  <option value="auto-sync">{t('admin.federation.tier_auto_sync')}</option>
+                </select>
+              {:else}
+                <span class="text-xs" data-testid="peer-tier">{tierLabel(p.trust_tier)}</span>
+              {/if}
             </td>
             <td class="px-3 py-2 text-xs">
               {#if p.encryption_policy === 'e2e-encrypted'}
@@ -900,6 +929,13 @@
                   class="rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted"
                   title={t('admin.federation.resume_blocked_help')}
                 >{t('admin.federation.enabled_no')}</span>
+              {:else if !canAdmin}
+                <span
+                  data-testid="peer-enabled-state"
+                  class={p.enabled
+                    ? 'rounded bg-accent-container px-2 py-0.5 text-xs text-on-accent-container'
+                    : 'rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted'}
+                >{p.enabled ? t('admin.federation.enabled_yes') : t('admin.federation.enabled_no')}</span>
               {:else}
                 <button
                   type="button"
@@ -914,9 +950,18 @@
               {/if}
             </td>
             <td class="px-3 py-2">
-              {#if p.status === 'connected'}
+              {#if p.status === 'connected' && !canAdmin}
+                <span
+                  data-testid="peer-share-state"
+                  class={p.share_in_visible_list
+                    ? 'rounded bg-accent-container px-2 py-0.5 text-xs text-on-accent-container'
+                    : 'rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted'}
+                  title={t('admin.federation.col_share_help')}
+                >{p.share_in_visible_list ? t('admin.federation.share_yes') : t('admin.federation.share_no')}</span>
+              {:else if p.status === 'connected'}
                 <button
                   type="button"
+                  data-testid="peer-share-toggle"
                   class={p.share_in_visible_list
                     ? 'rounded bg-accent-container px-2 py-0.5 text-xs text-on-accent-container'
                     : 'rounded bg-surface-elevated px-2 py-0.5 text-xs text-fg-muted'}
@@ -930,75 +975,77 @@
             <td class="px-3 py-2 text-xs text-fg-muted">
               {p.last_seen_at ? new Date(p.last_seen_at).toLocaleString() : t('admin.federation.never_seen')}
             </td>
-            <td class="px-3 py-2 text-right">
-              <div class="flex flex-wrap justify-end gap-1">
-                {#if p.status === 'connected'}
+            {#if canAdmin}
+              <td class="px-3 py-2 text-right">
+                <div class="flex flex-wrap justify-end gap-1">
+                  {#if p.status === 'connected'}
+                    <button
+                      type="button"
+                      data-testid="renegotiate"
+                      class="rounded-md border border-border bg-surface px-2 py-0.5 text-xs hover:bg-state-hover disabled:opacity-50"
+                      onclick={() => renegotiate(p)}
+                      disabled={!p.enabled || p.blocked || renegotiating !== null}
+                      title={p.blocked
+                        ? t('admin.federation.renegotiate_blocked_help')
+                        : p.enabled ? t('admin.federation.renegotiate_help') : t('admin.federation.renegotiate_disabled_help')}
+                    >{renegotiating === p.id ? t('common.loading') : t('admin.federation.renegotiate')}</button>
+                  {/if}
                   <button
                     type="button"
-                    data-testid="renegotiate"
-                    class="rounded-md border border-border bg-surface px-2 py-0.5 text-xs hover:bg-state-hover disabled:opacity-50"
-                    onclick={() => renegotiate(p)}
-                    disabled={!p.enabled || p.blocked || renegotiating !== null}
-                    title={p.blocked
-                      ? t('admin.federation.renegotiate_blocked_help')
-                      : p.enabled ? t('admin.federation.renegotiate_help') : t('admin.federation.renegotiate_disabled_help')}
-                  >{renegotiating === p.id ? t('common.loading') : t('admin.federation.renegotiate')}</button>
-                {/if}
-                <button
-                  type="button"
-                  data-testid="peer-inbound-policy"
-                  aria-haspopup="dialog"
-                  class="rounded-md border border-border bg-surface px-2 py-0.5 text-xs hover:bg-state-hover"
-                  title={t('admin.federation.incoming_action_help')}
-                  onclick={() => openPolicyDialog(p)}
-                >{t('admin.federation.incoming')}</button>
-                <button
-                  type="button"
-                  data-testid="peer-block"
-                  aria-haspopup="dialog"
-                  class="rounded-md border border-danger/40 bg-surface px-2 py-0.5 text-xs text-danger hover:bg-danger/10"
-                  title={p.blocked ? t('admin.federation.unblock_action_help') : t('admin.federation.block_action_help')}
-                  onclick={() => openBlockDialog(p)}
-                >{p.blocked ? t('admin.federation.unblock') : t('admin.federation.block')}</button>
-                {#if !p.blocked}
-                  <!-- #73: a blocked peer is not removed; unblock it first. -->
+                    data-testid="peer-inbound-policy"
+                    aria-haspopup="dialog"
+                    class="rounded-md border border-border bg-surface px-2 py-0.5 text-xs hover:bg-state-hover"
+                    title={t('admin.federation.incoming_action_help')}
+                    onclick={() => openPolicyDialog(p)}
+                  >{t('admin.federation.incoming')}</button>
                   <button
                     type="button"
-                    class="rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-xs text-danger hover:bg-danger/20"
-                    onclick={() => openDefederateModal(p)}
-                  >{t('admin.federation.defederate')}</button>
-                {/if}
-              </div>
-              {#if renegotiation?.id === p.id}
-                <div
-                  role={renegotiation.kind === 'error' ? 'alert' : 'status'}
-                  data-testid="renegotiate-result"
-                  class={renegotiation.kind === 'error'
-                    ? 'mt-2 rounded border border-danger/40 bg-danger/10 px-2 py-1 text-left text-xs text-danger'
-                    : 'mt-2 rounded border border-border bg-surface-elevated px-2 py-1 text-left text-xs'}
-                >
-                  {#if renegotiation.kind === 'changed'}
-                    <p>{t('admin.federation.renegotiate_changed')}</p>
-                  {:else if renegotiation.kind === 'unchanged'}
-                    <p>{t('admin.federation.renegotiate_unchanged')}</p>
-                  {:else}
-                    <p>{t('admin.federation.renegotiate_error')}</p>
-                    {#if renegotiation.partial}
-                      <p class="mt-1">{t('admin.federation.renegotiate_partial')}</p>
-                    {/if}
-                    {#if renegotiation.detail}
-                      <p class="mt-1 break-all font-mono text-[11px]">{renegotiation.detail}</p>
-                    {/if}
-                  {/if}
-                  {#if renegotiation.added.length}
-                    <p class="mt-1 font-mono text-[11px]">{t('admin.federation.renegotiate_added', { list: renegotiation.added.join(', ') })}</p>
-                  {/if}
-                  {#if renegotiation.removed.length}
-                    <p class="mt-1 font-mono text-[11px]">{t('admin.federation.renegotiate_removed', { list: renegotiation.removed.join(', ') })}</p>
+                    data-testid="peer-block"
+                    aria-haspopup="dialog"
+                    class="rounded-md border border-danger/40 bg-surface px-2 py-0.5 text-xs text-danger hover:bg-danger/10"
+                    title={p.blocked ? t('admin.federation.unblock_action_help') : t('admin.federation.block_action_help')}
+                    onclick={() => openBlockDialog(p)}
+                  >{p.blocked ? t('admin.federation.unblock') : t('admin.federation.block')}</button>
+                  {#if !p.blocked}
+                    <!-- #73: a blocked peer is not removed; unblock it first. -->
+                    <button
+                      type="button"
+                      class="rounded-md border border-danger/40 bg-danger/10 px-2 py-0.5 text-xs text-danger hover:bg-danger/20"
+                      onclick={() => openDefederateModal(p)}
+                    >{t('admin.federation.defederate')}</button>
                   {/if}
                 </div>
-              {/if}
-            </td>
+                {#if renegotiation?.id === p.id}
+                  <div
+                    role={renegotiation.kind === 'error' ? 'alert' : 'status'}
+                    data-testid="renegotiate-result"
+                    class={renegotiation.kind === 'error'
+                      ? 'mt-2 rounded border border-danger/40 bg-danger/10 px-2 py-1 text-left text-xs text-danger'
+                      : 'mt-2 rounded border border-border bg-surface-elevated px-2 py-1 text-left text-xs'}
+                  >
+                    {#if renegotiation.kind === 'changed'}
+                      <p>{t('admin.federation.renegotiate_changed')}</p>
+                    {:else if renegotiation.kind === 'unchanged'}
+                      <p>{t('admin.federation.renegotiate_unchanged')}</p>
+                    {:else}
+                      <p>{t('admin.federation.renegotiate_error')}</p>
+                      {#if renegotiation.partial}
+                        <p class="mt-1">{t('admin.federation.renegotiate_partial')}</p>
+                      {/if}
+                      {#if renegotiation.detail}
+                        <p class="mt-1 break-all font-mono text-[11px]">{renegotiation.detail}</p>
+                      {/if}
+                    {/if}
+                    {#if renegotiation.added.length}
+                      <p class="mt-1 font-mono text-[11px]">{t('admin.federation.renegotiate_added', { list: renegotiation.added.join(', ') })}</p>
+                    {/if}
+                    {#if renegotiation.removed.length}
+                      <p class="mt-1 font-mono text-[11px]">{t('admin.federation.renegotiate_removed', { list: renegotiation.removed.join(', ') })}</p>
+                    {/if}
+                  </div>
+                {/if}
+              </td>
+            {/if}
           </tr>
         {/each}
       </tbody>
@@ -1013,12 +1060,14 @@
       <h3 class="text-sm font-semibold">{t('admin.federation.suggestions_title', { count: suggestions.length })}</h3>
       <p class="text-xs text-fg-muted">{t('admin.federation.suggestions_help')}</p>
     </div>
-    <button
-      type="button"
-      class="rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover disabled:opacity-50"
-      onclick={refreshSuggestions}
-      disabled={refreshingSuggestions}
-    >{refreshingSuggestions ? t('common.loading') : t('admin.federation.suggestions_refresh')}</button>
+    {#if canAdmin}
+      <button
+        type="button"
+        class="rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover disabled:opacity-50"
+        onclick={refreshSuggestions}
+        disabled={refreshingSuggestions}
+      >{refreshingSuggestions ? t('common.loading') : t('admin.federation.suggestions_refresh')}</button>
+    {/if}
   </header>
   {#if suggestions.length === 0}
     <p class="p-4 text-center text-sm text-fg-muted">{t('admin.federation.suggestions_empty')}</p>
@@ -1036,11 +1085,13 @@
               {t('admin.federation.dir_fingerprint')}: <span class="font-mono">{s.suggested_fingerprint}</span>
             </div>
           </div>
-          <button
-            type="button"
-            class="flex-shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90"
-            onclick={() => pairFromSuggestion(s)}
-          >{t('admin.federation.suggestions_pair')}</button>
+          {#if canAdmin}
+            <button
+              type="button"
+              class="flex-shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90"
+              onclick={() => pairFromSuggestion(s)}
+            >{t('admin.federation.suggestions_pair')}</button>
+          {/if}
         </li>
       {/each}
     </ul>

@@ -533,7 +533,27 @@
       "incoming_filter_mature_asset_versions": "Versiones de recursos marcadas como para adultos",
       "incoming_note_label": "Motivo (opcional)",
       "incoming_note_help": "Se guarda como la nota de este par, y sus primeros 500 caracteres se registran con este cambio en el registro de auditoría. Déjala en blanco para conservar la nota actual.",
-      "incoming_error": "No se guardó."
+      "incoming_error": "No se guardó.",
+      "banner_no_content_yet_label": "Solo canal.",
+      "banner_no_content_yet": "Añadir un par aquí crea un canal de comunicación de confianza. No se transmite ninguna publicación, colección, recurso ni otro contenido hasta que un administrador comparte un objeto con el par desde la página Shares. Revocar un permiso de compartir le indica al par que deje de mostrarlo.",
+      "add_help": "Entrada manual. Pega la URL de la instancia del par, su nombre visible y su clave pública de instancia Ed25519 en formato PEM (acordados fuera de banda con el operador del par). Pair by URL realiza el protocolo de enlace por ti; usa la entrada manual cuando no pueda llegar al par."
+    },
+    "sections": {
+      "federation": {
+        "tiles": {
+          "peers": {
+            "blurb": "Instancias emparejadas y el estado de su protocolo de enlace. Emparejar no comparte contenido por sí solo; un administrador elige lo que recibe cada par en la página Shares."
+          },
+          "blocklist": {
+            "blurb": "Pares con los que esta instancia se niega a federarse. Bloquea o desbloquea un par desde su fila en la página Peers, donde un par bloqueado lleva la insignia bloqueado."
+          }
+        }
+      }
+    },
+    "system": {
+      "tile": {
+        "federation": "Instancias de Artist Alley de confianza con las que esta instalación intercambia actividades. Emparejar no comparte contenido por sí solo; un administrador elige lo que recibe cada par en la página Shares."
+      }
     }
   },
   "collection_fields": {
