@@ -82,6 +82,76 @@ func parseScope(s *string) (federation.ShareScope, string) {
 	return scope, ""
 }
 
+// parseDraft checks the level, team and scope of a create or preview body
+// (msg is the 400 text, "" when they are well formed).
+func parseDraft(b *openapi.FederationSharePolicyCreate) (Level, federation.ShareScope, string) {
+	level := Level(b.Level)
+	switch level {
+	case LevelLibrary, LevelRule:
+		if b.TeamId != nil {
+			return "", "", "team_id is only for a team policy"
+		}
+	case LevelTeam:
+		if b.TeamId == nil {
+			return "", "", "a team policy needs team_id"
+		}
+	default:
+		return "", "", "level must be library, team or rule"
+	}
+	var scopeIn *string
+	if b.Scope != nil {
+		s := string(*b.Scope)
+		scopeIn = &s
+	}
+	scope, msg := parseScope(scopeIn)
+	if msg != "" {
+		return "", "", msg
+	}
+	return level, scope, ""
+}
+
+// criteriaCounts is the 400 text when a policy at level would hold the
+// wrong number of criteria (ADR 0111 section 8), "" when it is right.
+func criteriaCounts(level Level, includes, excludes int) string {
+	switch {
+	case includes > maxCriteria || excludes > maxCriteria:
+		return fmt.Sprintf("a policy takes at most %d include and %d exclude criteria", maxCriteria, maxCriteria)
+	case level == LevelRule && includes == 0:
+		return "a rule policy needs at least one include criterion; a policy with no includes is the library level"
+	case level != LevelRule && includes > 0:
+		return fmt.Sprintf("include criteria are only for a rule policy; a %s policy takes exclude criteria only", level)
+	}
+	return ""
+}
+
+// draftCriteria validates the criteria of a create or preview body for
+// creator (an errInvalid is a 400).
+func draftCriteria(ctx context.Context, db DBTX, creator int64, level Level, b *openapi.FederationSharePolicyCreate) ([]Criterion, []Criterion, error) {
+	var includes, excludes []openapi.FederationSharePolicyCriterion
+	if b.Includes != nil {
+		includes = *b.Includes
+	}
+	if b.Excludes != nil {
+		excludes = *b.Excludes
+	}
+	if m := criteriaCounts(level, len(includes), len(excludes)); m != "" {
+		return nil, nil, errInvalid{m}
+	}
+	v, err := newCriteriaValidator(ctx, db, creator)
+	if err != nil {
+		return nil, nil, err
+	}
+	inc, err := v.set(ctx, ModeInclude, includes)
+	if err != nil {
+		return nil, nil, err
+	}
+	exc, err := v.set(ctx, ModeExclude, excludes)
+	if err != nil {
+		return nil, nil, err
+	}
+	return inc, exc, nil
+}
+
 func futureExpiry(ctx context.Context, db DBTX, t *time.Time) (bool, error) {
 	if t == nil {
 		return true, nil
@@ -108,6 +178,8 @@ func (h *AdminHandler) apiPolicy(ctx context.Context, db DBTX, ev *evaluator, pe
 		UpdatedAt:         p.UpdatedAt,
 		RevokedByUserRef:  p.RevokedBy,
 		RevokedAt:         p.RevokedAt,
+		Includes:          criteriaAPI(p.Includes),
+		Excludes:          criteriaAPI(p.Excludes),
 	}
 	peer, ok := peers[p.PeerID]
 	if !ok {
@@ -178,6 +250,9 @@ func (h *AdminHandler) ListFederationSharePolicies(ctx context.Context, req open
 	if err != nil {
 		return nil, fmt.Errorf("policies: list: %w", err)
 	}
+	if err := attachCriteria(ctx, h.Pool, pols); err != nil {
+		return nil, err
+	}
 	out := openapi.FederationSharePolicyList{Items: make([]openapi.FederationSharePolicy, 0, len(pols))}
 	ev, peers := newEvaluator(h.Pool), map[uuid.UUID]*Peer{}
 	for _, p := range pols {
@@ -231,25 +306,7 @@ func (h *AdminHandler) CreateFederationSharePolicy(ctx context.Context, req open
 		return bad("request body required")
 	}
 	b := req.Body
-	level := Level(b.Level)
-	switch level {
-	case LevelLibrary:
-		if b.TeamId != nil {
-			return bad("team_id is only for a team policy")
-		}
-	case LevelTeam:
-		if b.TeamId == nil {
-			return bad("a team policy needs team_id")
-		}
-	default:
-		return bad("level must be library or team")
-	}
-	var scopeIn *string
-	if b.Scope != nil {
-		s := string(*b.Scope)
-		scopeIn = &s
-	}
-	scope, msg := parseScope(scopeIn)
+	level, scope, msg := parseDraft(b)
 	if msg != "" {
 		return bad(msg)
 	}
@@ -288,6 +345,16 @@ func (h *AdminHandler) CreateFederationSharePolicy(ctx context.Context, req open
 			resp, _ = bad("expires_at must be in the future")
 			return nil
 		}
+		// The caller is the creator: the criteria are checked against
+		// what the caller may read (ADR 0111 section 8).
+		inc, exc, err := draftCriteria(ctx, tx, caller.UserRef, level, b)
+		if err != nil {
+			if m, ok := invalidMessage(err); ok {
+				resp, _ = bad(m)
+				return nil
+			}
+			return err
+		}
 		created, err = scanPolicy(tx.QueryRow(ctx, `INSERT INTO federation_share_policies AS p
 			    (peer_id, level, team_id, scope, expires_at, allow_original, allow_access_copies, created_by_user_ref)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -296,6 +363,15 @@ func (h *AdminHandler) CreateFederationSharePolicy(ctx context.Context, req open
 		if err != nil {
 			return fmt.Errorf("policies: create: %w", err)
 		}
+		// After the policy row, whose INSERT took the exclusive (17910, 0):
+		// each criterion takes its field's and states' locks (00149).
+		if err := writeCriteria(ctx, tx, created.ID, ModeInclude, inc); err != nil {
+			return err
+		}
+		if err := writeCriteria(ctx, tx, created.ID, ModeExclude, exc); err != nil {
+			return err
+		}
+		created.Includes, created.Excludes = inc, exc
 		actor := caller.UserRef
 		meta := map[string]any{
 			"policy_id":           created.ID.String(),
@@ -304,6 +380,8 @@ func (h *AdminHandler) CreateFederationSharePolicy(ctx context.Context, req open
 			"scope":               string(created.Scope),
 			"allow_original":      created.AllowOriginal,
 			"allow_access_copies": created.AllowAccessCopies,
+			"includes":            criteriaAudit(inc),
+			"excludes":            criteriaAudit(exc),
 		}
 		if created.TeamID != nil {
 			meta["team_id"] = created.TeamID.String()
@@ -418,6 +496,44 @@ func (h *AdminHandler) UpdateFederationSharePolicy(ctx context.Context, req open
 		if cur.AllowAccessCopies != b.AllowAccessCopies {
 			changes["allow_access_copies"] = map[string]any{"before": cur.AllowAccessCopies, "after": b.AllowAccessCopies}
 		}
+		// Criteria (#1792): a set given replaces that set, validated
+		// against the policy's creator, not the editor (section 8).
+		inc, exc := cur.Includes, cur.Excludes
+		if b.Includes != nil || b.Excludes != nil {
+			v, err := newCriteriaValidator(ctx, tx, cur.CreatedBy)
+			if err != nil {
+				return err
+			}
+			if b.Includes != nil {
+				if inc, err = v.set(ctx, ModeInclude, *b.Includes); err != nil {
+					if m, ok := invalidMessage(err); ok {
+						resp, _ = bad(m)
+						return nil
+					}
+					return err
+				}
+			}
+			if b.Excludes != nil {
+				if exc, err = v.set(ctx, ModeExclude, *b.Excludes); err != nil {
+					if m, ok := invalidMessage(err); ok {
+						resp, _ = bad(m)
+						return nil
+					}
+					return err
+				}
+			}
+			if m := criteriaCounts(cur.Level, len(inc), len(exc)); m != "" {
+				resp, _ = bad(m)
+				return nil
+			}
+		}
+		incChanged, excChanged := !sameCriteria(cur.Includes, inc), !sameCriteria(cur.Excludes, exc)
+		if incChanged {
+			changes["includes"] = map[string]any{"before": criteriaAudit(cur.Includes), "after": criteriaAudit(inc)}
+		}
+		if excChanged {
+			changes["excludes"] = map[string]any{"before": criteriaAudit(cur.Excludes), "after": criteriaAudit(exc)}
+		}
 		if len(changes) == 0 {
 			updated = cur
 			return nil
@@ -430,6 +546,19 @@ func (h *AdminHandler) UpdateFederationSharePolicy(ctx context.Context, req open
 		if err != nil {
 			return fmt.Errorf("policies: update: %w", err)
 		}
+		// Each criterion change queues a full pass (00149): objects that
+		// leave the covered set are withdrawn, those that join it granted.
+		if incChanged {
+			if err := writeCriteria(ctx, tx, cur.ID, ModeInclude, inc); err != nil {
+				return err
+			}
+		}
+		if excChanged {
+			if err := writeCriteria(ctx, tx, cur.ID, ModeExclude, exc); err != nil {
+				return err
+			}
+		}
+		updated.Includes, updated.Excludes = inc, exc
 		actor := caller.UserRef
 		h.Audit.WriteInTx(ctx, audit.New(tx), audit.EventFederationPolicyUpdated, nil, &actor, map[string]any{
 			"policy_id": cur.ID.String(),

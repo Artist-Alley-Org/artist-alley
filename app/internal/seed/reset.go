@@ -519,6 +519,13 @@ var nonReferenceKindColumns = map[string]string{
 	// is gone decides nothing and is deleted by the processor
 	// (policies.Processor), so a content reset orphans nothing that matters.
 	"federation_policy_work.kind": "work row shape (asset / post / policy / peer); asset_id, post_id, policy_id and peer_id are fixed targets, unenforced by design",
+	// #1792: what a sharing policy criterion compares ('field_value' or
+	// 'workflow_state'), not a reference. field_id and state_ids name a
+	// field definition and asset workflow states with no foreign key, by
+	// design (migration 00149): a criterion whose field or state a reset
+	// deletes suspends its policy (criterion_reference_missing) rather than
+	// vanishing and widening the share. The row cascades with its policy.
+	"federation_share_policy_criteria.kind": "criterion shape (field_value / workflow_state); field_id and state_ids are unenforced by design, a missing one suspends the policy",
 }
 
 // sweepStmt is one orphan-delete: the SQL plus the kind value it is

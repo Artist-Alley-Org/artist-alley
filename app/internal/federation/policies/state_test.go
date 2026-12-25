@@ -329,13 +329,13 @@ func TestPolicy_Refusals(t *testing.T) {
 	deleted := f.newTeam()
 	f.exec(`UPDATE teams SET deleted_at = now() WHERE id = $1`, deleted)
 	for name, body := range map[string]openapi.FederationSharePolicyCreate{
-		"team without team_id":  {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelTeam},
-		"library with team_id":  {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelLibrary, TeamId: &team},
-		"a deleted team":        {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelTeam, TeamId: &deleted},
-		"an unknown team":       {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelTeam, TeamId: ptr(uuid.New())},
-		"the rule level":        {PeerId: f.peer, Level: "rule"},
-		"scope edit":            {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelLibrary, Scope: ptr(openapi.FederationSharePolicyCreateScope("edit"))},
-		"an expiry in the past": {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelLibrary, ExpiresAt: ptr(f.dbNow().Add(-1))},
+		"team without team_id":   {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelTeam},
+		"library with team_id":   {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelLibrary, TeamId: &team},
+		"a deleted team":         {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelTeam, TeamId: &deleted},
+		"an unknown team":        {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelTeam, TeamId: ptr(uuid.New())},
+		"a rule with no include": {PeerId: f.peer, Level: "rule"},
+		"scope edit":             {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelLibrary, Scope: ptr(openapi.FederationSharePolicyCreateScope("edit"))},
+		"an expiry in the past":  {PeerId: f.peer, Level: openapi.FederationSharePolicyCreateLevelLibrary, ExpiresAt: ptr(f.dbNow().Add(-1))},
 	} {
 		if _, ok := create(body).(openapi.CreateFederationSharePolicy400JSONResponse); !ok {
 			t.Errorf("%s was not refused", name)

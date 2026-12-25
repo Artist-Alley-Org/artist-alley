@@ -2,10 +2,12 @@
 // Copyright (C) 2026 Kenneth Blossom
 
 // Package policies implements sharing policies for an auto-sync peer at
-// the library and team levels (#1791, ADR 0111): the policy store and its
-// admin API (admin.go), the processor that turns the work ledger migration
-// 00148's triggers fill into ordinary per-object shares (processor.go), and
-// the runner and hourly sweep around it (runner.go).
+// the library, team and rule levels (#1791, #1792, ADR 0111): the policy
+// store and its admin API (admin.go), the criteria of rules and excludes
+// (criteria.go), the processor that turns the work ledger migrations
+// 00148's and 00149's triggers fill into ordinary per-object shares
+// (processor.go), the read-only preview of a draft policy (preview.go),
+// and the runner and hourly sweep around them (runner.go).
 //
 // A policy is evaluated on this instance only. It makes and withdraws
 // ordinary per-object shares through the shares package's grant
@@ -14,12 +16,15 @@
 // and the same archival producers as a manual one, and nothing changes on
 // the wire. The policy itself is never sent.
 //
-// The coverage predicate (ADR 0111 section 1) is in one place, decide in
-// processor.go: a policy covers an object when the policy is active
-// (section 12: its peer is auto-sync, its creator is an active user
-// holding federation.policies.admin globally, and a team policy's team
-// exists and is not deleted), the object is eligible at the policy's level
-// (sections 6 and 7) and no exclusion of the policy names it.
+// The coverage predicate (ADR 0111 section 1) has one definition: a policy
+// covers an object when the policy is active (section 12: its peer is
+// auto-sync, its creator is an active user holding
+// federation.policies.admin globally, a team policy's team exists and is
+// not deleted, and every field and state its criteria name exists;
+// evaluator.suspendedReason) and the object satisfies the policy's
+// coverage SQL (coverage.go: eligible at the policy's level, sections 6 to
+// 8, and no exclude criterion or object exclusion of the policy matching
+// it). The pass, the per-object decision and the preview all read both.
 package policies
 
 import (
@@ -35,12 +40,13 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/shares"
 )
 
-// Level is a policy's level. 'rule' comes with #1792.
+// Level is a policy's level.
 type Level string
 
 const (
 	LevelLibrary Level = "library"
 	LevelTeam    Level = "team"
+	LevelRule    Level = "rule"
 )
 
 // Suspension reasons (ADR 0111 section 12), in the order they are checked.
@@ -48,6 +54,7 @@ const (
 	SuspendedPeerNotAutoSync       = "peer_not_auto_sync"
 	SuspendedCreatorLacksAuthority = "creator_lacks_authority"
 	SuspendedTeamUnavailable       = "team_unavailable"
+	SuspendedReferenceMissing      = "criterion_reference_missing"
 )
 
 // Held reasons (ADR 0111 section 12): the peer cannot receive.
@@ -80,6 +87,10 @@ type Policy struct {
 	RevokedAt         *time.Time
 	SuspendedReason   *string
 	Expired           bool
+	// Includes (a rule policy's) and Excludes are its criteria
+	// (attachCriteria).
+	Includes []Criterion
+	Excludes []Criterion
 }
 
 // Live reports whether the policy is neither revoked nor expired.
@@ -114,8 +125,8 @@ func scanPolicies(rows pgx.Rows, err error) ([]Policy, error) {
 	return out, rows.Err()
 }
 
-// loadPolicy reads one policy; ok=false when it does not exist. suffix is
-// appended to the query (a row lock).
+// loadPolicy reads one policy with its criteria; ok=false when it does not
+// exist. suffix is appended to the query (a row lock).
 func loadPolicy(ctx context.Context, db DBTX, id uuid.UUID, suffix string) (Policy, bool, error) {
 	p, err := scanPolicy(db.QueryRow(ctx, `SELECT `+policyColumns+` FROM federation_share_policies p WHERE p.id = $1 `+suffix, id))
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -124,17 +135,25 @@ func loadPolicy(ctx context.Context, db DBTX, id uuid.UUID, suffix string) (Poli
 	if err != nil {
 		return Policy{}, false, fmt.Errorf("policies: read policy %s: %w", id, err)
 	}
-	return p, true, nil
+	one := []Policy{p}
+	if err := attachCriteria(ctx, db, one); err != nil {
+		return Policy{}, false, err
+	}
+	return one[0], true, nil
 }
 
 // livePolicies reads the live (not revoked, not expired) policies of one
-// peer, ordered by id; suffix is appended (a row lock).
+// peer with their criteria, ordered by id; suffix is appended (a row
+// lock).
 func livePolicies(ctx context.Context, db DBTX, peerID uuid.UUID, suffix string) ([]Policy, error) {
 	out, err := scanPolicies(db.Query(ctx, `SELECT `+policyColumns+` FROM federation_share_policies p
 		WHERE p.peer_id = $1 AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())
 		ORDER BY p.id `+suffix, peerID))
 	if err != nil {
 		return nil, fmt.Errorf("policies: read the live policies of peer %s: %w", peerID, err)
+	}
+	if err := attachCriteria(ctx, db, out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -189,13 +208,30 @@ func loadPeer(ctx context.Context, db DBTX, id uuid.UUID, suffix string) (Peer, 
 // evaluator answers the policy conditions of ADR 0111 section 12 that
 // are not the peer's, memoised for one page or one request.
 type evaluator struct {
-	db        DBTX
-	authority map[int64]bool
-	teams     map[uuid.UUID]bool
+	db         DBTX
+	authority  map[int64]bool
+	teams      map[uuid.UUID]bool
+	references map[uuid.UUID]bool
 }
 
 func newEvaluator(db DBTX) *evaluator {
-	return &evaluator{db: db, authority: map[int64]bool{}, teams: map[uuid.UUID]bool{}}
+	return &evaluator{db: db, authority: map[int64]bool{}, teams: map[uuid.UUID]bool{}, references: map[uuid.UUID]bool{}}
+}
+
+// referencesExist is whether every field and state p's criteria name
+// exists; a draft (p.ID zero) is never memoised.
+func (e *evaluator) referencesExist(ctx context.Context, p Policy) (bool, error) {
+	if v, ok := e.references[p.ID]; ok && p.ID != uuid.Nil {
+		return v, nil
+	}
+	v, err := referencesExist(ctx, e.db, p)
+	if err != nil {
+		return false, err
+	}
+	if p.ID != uuid.Nil {
+		e.references[p.ID] = v
+	}
+	return v, nil
 }
 
 func (e *evaluator) creatorHolds(ctx context.Context, user int64) (bool, error) {
@@ -246,6 +282,13 @@ func (e *evaluator) suspendedReason(ctx context.Context, p Policy, peer Peer) (s
 		if !ok {
 			return SuspendedTeamUnavailable, nil
 		}
+	}
+	ok, err = e.referencesExist(ctx, p)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return SuspendedReferenceMissing, nil
 	}
 	return "", nil
 }

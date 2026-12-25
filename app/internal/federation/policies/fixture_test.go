@@ -91,6 +91,7 @@ type fixture struct {
 	assets []uuid.UUID
 	posts  []uuid.UUID
 	teams  []uuid.UUID
+	fields []uuid.UUID
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -391,8 +392,88 @@ func (f *fixture) cleanup() {
 	exec(`DELETE FROM storage_objects WHERE hash IN (SELECT file_hash FROM assets WHERE id = ANY($1::uuid[]))`, f.assets)
 	exec(`DELETE FROM assets WHERE id = ANY($1::uuid[])`, f.assets)
 	exec(`DELETE FROM teams WHERE id = ANY($1::uuid[])`, f.teams)
+	exec(`DELETE FROM field_definition WHERE id = ANY($1::uuid[])`, f.fields)
 	exec(`DELETE FROM user_capability_grants WHERE user_ref = ANY($1::bigint[])`, f.users)
 	exec(`DELETE FROM user_capability_revokes WHERE user_ref = ANY($1::bigint[])`, f.users)
 	exec(`DELETE FROM "user" WHERE ref = ANY($1::bigint[])`, f.users)
 	exec(`DELETE FROM federation_policy_work WHERE asset_id = ANY($1::uuid[]) OR post_id = ANY($2::uuid[])`, f.assets, f.posts)
+}
+
+// newField makes an asset custom field of type typ, readable by anyone
+// unless readCap is set.
+func (f *fixture) newField(typ string, readCap *string) uuid.UUID {
+	f.t.Helper()
+	var id uuid.UUID
+	code := "pol_" + typ + "_" + randHex(f.t, 4)
+	if err := f.pool.QueryRow(context.Background(), `INSERT INTO field_definition (code, label, type, read_capability)
+		VALUES ($1, $1, $2, $3) RETURNING id`, code, typ, readCap).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	f.fields = append(f.fields, id)
+	return id
+}
+
+// setValue sets one asset's value of a field in column.
+func (f *fixture) setValue(a, field uuid.UUID, column string, v any) {
+	f.t.Helper()
+	f.exec(`INSERT INTO asset_field_value (asset_id, field_id, `+column+`) VALUES ($1, $2, $3)
+		ON CONFLICT (asset_id, field_id) DO UPDATE SET `+column+` = EXCLUDED.`+column, a, field, v)
+}
+
+// state is the id of the asset:1 workflow state code.
+func (f *fixture) state(code string) uuid.UUID {
+	f.t.Helper()
+	var id uuid.UUID
+	if err := f.pool.QueryRow(context.Background(), `SELECT id FROM workflow_states WHERE domain = 'asset:1' AND code = $1`, code).Scan(&id); err != nil {
+		f.t.Fatalf("state %s: %v", code, err)
+	}
+	return id
+}
+
+// setState moves an asset to the asset:1 workflow state code.
+func (f *fixture) setState(a uuid.UUID, code string) {
+	f.t.Helper()
+	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, a, f.state(code))
+}
+
+// textIs is a field_value criterion over a text field.
+func textIs(field uuid.UUID, values ...string) openapi.FederationSharePolicyCriterion {
+	return openapi.FederationSharePolicyCriterion{Kind: openapi.FederationSharePolicyCriterionKindFieldValue, FieldId: &field, ValueTexts: &values}
+}
+
+// stateIn is a workflow_state criterion.
+func stateIn(states ...uuid.UUID) openapi.FederationSharePolicyCriterion {
+	return openapi.FederationSharePolicyCriterion{Kind: openapi.FederationSharePolicyCriterionKindWorkflowState, StateIds: &states}
+}
+
+// rule makes a rule policy as user with includes (and excludes).
+func (f *fixture) rule(user int64, includes []openapi.FederationSharePolicyCriterion, excludes ...openapi.FederationSharePolicyCriterion) uuid.UUID {
+	f.t.Helper()
+	b := openapi.FederationSharePolicyCreate{Level: openapi.FederationSharePolicyCreateLevelRule, Includes: &includes}
+	if len(excludes) > 0 {
+		b.Excludes = &excludes
+	}
+	return f.create(user, b)
+}
+
+// shared is the subset of ids that hold a live policy-made share from
+// grantor to the fixture peer.
+func (f *fixture) shared(kind federation.ShareObjectKind, grantor int64, ids ...uuid.UUID) map[uuid.UUID]bool {
+	f.t.Helper()
+	rows, err := f.pool.Query(context.Background(), `SELECT object_id FROM federation_shares
+		WHERE object_kind = $1 AND object_id = ANY($2::uuid[]) AND peer_id = $3 AND grantor_user_ref = $4
+		  AND policy_made AND revoked_at IS NULL`, string(kind), ids, f.peer, grantor)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[uuid.UUID]bool{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			f.t.Fatal(err)
+		}
+		out[id] = true
+	}
+	return out
 }
