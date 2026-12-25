@@ -115,6 +115,17 @@ func NewObjectOwnerResolver(db DBTX) ObjectOwnerResolver {
 // gate call — the common case never reaches it, since the grantor
 // IS the owner.
 //
+// policyMade extends the answer for a share a sharing policy made
+// (#1791, ADR 0111 section 16): its grantor, the policy's creator, also
+// has the authority while they are an active user holding
+// federation.policies.admin globally NOW (system.admin counting), in
+// addition to the owner and system.admin cases. Holding that capability is
+// the authority to share every object a policy can cover, so without this
+// a holder who is not system.admin could share others' assets for viewing
+// but never their files; and because it is read at fetch time, a creator
+// who loses it stops their policy-made shares' bytes at once, before the
+// hourly sweep suspends the policy. policySeen memoizes it per call.
+//
 // Deliberately NOT cached beyond the call. See the caching note in
 // gate.go: the per-object LRU holds share ROWS, and folding a
 // membership- or ownership-derived answer into it would make the
@@ -122,7 +133,7 @@ func NewObjectOwnerResolver(db DBTX) ObjectOwnerResolver {
 //
 // db is the connection to read through: the pool for the gate, the
 // read-only snapshot transaction for CanPeerFetchOriginal.
-func (r *Registry) grantorAuthority(ctx context.Context, db DBTX, grantorUserRef, memberOwnerRef int64, adminSeen map[int64]bool) (bool, error) {
+func (r *Registry) grantorAuthority(ctx context.Context, db DBTX, grantorUserRef, memberOwnerRef int64, policyMade bool, adminSeen, policySeen map[int64]bool) (bool, error) {
 	if grantorUserRef == memberOwnerRef {
 		return true, nil
 	}
@@ -131,14 +142,25 @@ func (r *Registry) grantorAuthority(ctx context.Context, db DBTX, grantorUserRef
 	// handler applies. Resolved through auth's existing
 	// role+grant−revoke query so admin means the same thing here
 	// as it does everywhere else.
-	if seen, ok := adminSeen[grantorUserRef]; ok {
-		return seen, nil
+	isAdmin, ok := adminSeen[grantorUserRef]
+	if !ok {
+		held, err := auth.New(db).UserHoldsSystemAdmin(ctx, grantorUserRef)
+		if err != nil {
+			return false, err
+		}
+		isAdmin = held > 0
+		adminSeen[grantorUserRef] = isAdmin
 	}
-	held, err := auth.New(db).UserHoldsSystemAdmin(ctx, grantorUserRef)
+	if isAdmin || !policyMade {
+		return isAdmin, nil
+	}
+	if held, ok := policySeen[grantorUserRef]; ok {
+		return held, nil
+	}
+	held, err := HoldsPolicyAuthority(ctx, db, grantorUserRef)
 	if err != nil {
 		return false, err
 	}
-	isAdmin := held > 0
-	adminSeen[grantorUserRef] = isAdmin
-	return isAdmin, nil
+	policySeen[grantorUserRef] = held
+	return held, nil
 }

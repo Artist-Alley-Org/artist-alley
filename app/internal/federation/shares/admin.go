@@ -32,7 +32,6 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/openapi"
 )
 
@@ -189,6 +188,18 @@ func (h *AdminHandler) ListFederationShares(
 // exactly as before, with `delivery` omitted.
 func (h *AdminHandler) shareListFor(ctx context.Context, id *auth.Identity, in []Share) (openapi.FederationShareList, error) {
 	out := toShareList(in)
+	// #1791: a policy-made share lists the policies it is kept for.
+	links, err := h.registry.CurrentPolicyLinks(ctx, in)
+	if err != nil {
+		return openapi.FederationShareList{}, err
+	}
+	for i := range in {
+		if ids, ok := links[in[i].ID]; ok {
+			v := make([]uuid.UUID, len(ids))
+			copy(v, ids)
+			out.Items[i].PolicyIds = &v
+		}
+	}
 	if len(in) == 0 || !id.Can(capAdmin) {
 		return out, nil
 	}
@@ -422,7 +433,8 @@ func (h *AdminHandler) insertGrant(
 	// Direct-tx flow (NOT WithEmissionFn) because the share row's
 	// granted_activity_id FK requires the activity row's id to
 	// exist FIRST. Sequence per the design §7.2 write-ahead
-	// invariant:
+	// invariant (grantWriter.write, policy.go, which the sharing
+	// policy processor shares, #1791):
 	//
 	//   1. Begin tx
 	//   2. RecordActivity (aa:Share) — gets activity_id
@@ -449,44 +461,8 @@ func (h *AdminHandler) insertGrant(
 	if err != nil {
 		return nil, false, fmt.Errorf("shares: grant: previous share: %w", err)
 	}
-	em := emit.Share(actor, emit.ShareRef{
-		ShareID:               shareID,
-		ObjectKind:            in.ObjectKind,
-		ObjectID:              in.ObjectID,
-		PeerURL:               peer.InstanceURL,
-		TargetUserURL:         derefOrEmpty(in.TargetUserURL),
-		Scope:                 in.Scope,
-		ExpiresAt:             expiresPtr,
-		Notes:                 in.Notes,
-		SupersedesActivityURI: supersedes,
-		AllowOriginal:         in.AllowOriginal,
-		// The same typed input the row below persists (#1597).
-		AllowAccessCopies: in.AllowAccessCopies,
-	})
-
-	// 1. Activity row → activity_id.
-	activityRow, err := h.activities.RecordActivity(ctx, tx, em.Activity)
-	if err != nil {
-		return nil, false, fmt.Errorf("shares: grant: emit aa:Share: %w", err)
-	}
-	activityID := activityRow.ID
-
-	// 2. Share row with the real activity_id.
-	shareRow, err := New(tx).InsertShare(ctx, InsertShareParams{
-		// The id the envelope and the audit already carry (#1586);
-		// before, the row got a different, database-generated id.
-		ID:                pgtype.UUID{Bytes: shareID, Valid: true},
-		GrantorUserRef:    in.GrantorUserRef,
-		ObjectKind:        string(in.ObjectKind),
-		ObjectID:          pgtype.UUID{Bytes: in.ObjectID, Valid: true},
-		PeerID:            pgtype.UUID{Bytes: in.PeerID, Valid: true},
-		TargetUserUrl:     in.TargetUserURL,
-		Scope:             string(in.Scope),
-		ExpiresAt:         pgtype.Timestamptz{Time: timeOrZero(expiresPtr), Valid: expiresPtr != nil},
-		Notes:             in.Notes,
-		GrantedActivityID: pgtype.UUID{Bytes: activityID, Valid: true},
-		AllowOriginal:     in.AllowOriginal,
-		AllowAccessCopies: in.AllowAccessCopies,
+	shareRow, err := grantWriter{activities: h.activities, auditRec: h.auditRec, usernameFn: h.usernameFn}.write(ctx, tx, grantWrite{
+		in: in, shareID: shareID, peerURL: peer.InstanceURL, actor: actor, expires: expiresPtr, supersedes: supersedes,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -497,47 +473,8 @@ func (h *AdminHandler) insertGrant(
 			_ = tx.Rollback(ctx)
 			return nil, true, nil
 		}
-		return nil, false, fmt.Errorf("shares: grant: insert: %w", err)
+		return nil, false, err
 	}
-
-	// #1574: an original-file share of an asset to the peer as a whole
-	// also announces the asset's current version to that peer
-	// (aa:AssetVersion), in this transaction, after the aa:Share. It is
-	// recorded only for a live local public or team asset and a peer that
-	// negotiated archival-1 and original-transfer-1 (assetsend.Record);
-	// the delivery worker sends it only after this aa:Share reached the
-	// peer.
-	if in.ObjectKind == federation.ShareObjectKindAsset && in.AllowOriginal && in.TargetUserURL == nil {
-		if _, err := assetsend.Record(ctx, tx, h.activities, assetsend.Grant{
-			ShareID: shareID, ShareActivityID: activityID, AssetID: in.ObjectID, PeerID: in.PeerID,
-			PeerURL: peer.InstanceURL, BaseURL: actor.BaseURL, Username: h.usernameFn,
-		}); err != nil {
-			return nil, false, fmt.Errorf("shares: grant: %w", err)
-		}
-	}
-
-	// 3. Audit event (federation.share.granted) — same tx, so
-	// it commits/rolls-back atomically with steps 1+2 per the
-	// design §7.2 write-ahead invariant.
-	actorRef := caller.UserRef
-	auditMeta := map[string]any{
-		"share_id":       shareID.String(),
-		"object_kind":    string(in.ObjectKind),
-		"object_id":      in.ObjectID.String(),
-		"peer_id":        in.PeerID.String(),
-		"scope":          string(in.Scope),
-		"allow_original": in.AllowOriginal,
-		// #1597: recorded in the same transaction as the row.
-		"allow_access_copies": in.AllowAccessCopies,
-		"correlation_id":      activityID.String(),
-	}
-	if in.TargetUserURL != nil {
-		auditMeta["target_user_url"] = *in.TargetUserURL
-	}
-	if expiresPtr != nil {
-		auditMeta["expires_at"] = expiresPtr.UTC().Format(time.RFC3339Nano)
-	}
-	h.auditRec.WriteInTx(ctx, audit.New(tx), audit.EventFederationShareGranted, nil, &actorRef, auditMeta)
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
@@ -610,6 +547,11 @@ func (h *AdminHandler) RevokeFederationShare(
 			}, nil
 		}
 		return nil, err
+	}
+	// #1791 (ADR 0111 sections 9 and 16): a policy-made share has its own
+	// permission and makes an exclusion; a manual share is unchanged below.
+	if share.PolicyMade {
+		return h.revokePolicyMade(ctx, caller, share)
 	}
 	if !caller.Can(capAdmin) && share.GrantorUserRef != caller.UserRef {
 		return openapi.RevokeFederationShare403JSONResponse{
@@ -831,6 +773,7 @@ func toShareAPI(s *Share) openapi.FederationShare {
 		GrantedActivityId: uuid.UUID(s.GrantedActivityID),
 		AllowOriginal:     s.AllowOriginal,
 		AllowAccessCopies: s.AllowAccessCopies,
+		PolicyMade:        s.PolicyMade,
 	}
 	if s.GrantedAt.Valid {
 		out.GrantedAt = s.GrantedAt.Time

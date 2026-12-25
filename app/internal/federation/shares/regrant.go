@@ -183,5 +183,6 @@ func (r *Registry) unrevokedForTuple(ctx context.Context, in InsertInput) (*Shar
 		UpdatedAt:         row.UpdatedAt,
 		AllowOriginal:     row.AllowOriginal,
 		AllowAccessCopies: row.AllowAccessCopies,
+		PolicyMade:        row.PolicyMade,
 	}), row.Expired, nil
 }
