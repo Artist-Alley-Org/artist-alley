@@ -265,11 +265,12 @@
   }
 
   function pairFromEntry(entry: Entry): void {
-    // Drop into the existing peers page with a hash anchor that
-    // tells it to pre-fill the pair form. The peers page reads
-    // window.location.hash on mount and opens "Pair by URL"
-    // with the encoded URL + display_name (post-shipment we can
-    // wire this with query params if simpler).
+    // Drop into the Peers page with a hash that tells it to pre-fill
+    // the pair form. Peers reads window.location.hash on mount
+    // (peers/+page.svelte prefillPairFromHash, #1797) and, for a
+    // system.admin viewer, opens "Pair by URL" with this URL and
+    // display name filled in. Nothing is sent until the admin sends
+    // the handshake from that form.
     const url = encodeURIComponent(entry.instance_url);
     const name = encodeURIComponent(entry.display_name);
     void goto(`/admin/federation/peers#pair=${url}&name=${name}`);
@@ -289,10 +290,12 @@
 
 <header class="mb-4">
   <h2 class="text-2xl font-semibold">{t('admin.federation.dir_title')}</h2>
-  <p class="text-sm text-fg-muted">{t('admin.federation.dir_intro')}</p>
+  <p class="text-sm text-fg-muted">{canAdmin ? t('admin.federation.dir_intro') : t('admin.federation.dir_intro_reader')}</p>
   <p class="mt-2 rounded border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
     <strong>{t('admin.federation.dir_banner_label')}</strong>
-    {t('admin.federation.dir_banner')}
+    {canAdmin
+      ? t('admin.federation.dir_banner', { button: t('admin.federation.dir_pair_with') })
+      : t('admin.federation.dir_banner_reader')}
   </p>
 </header>
 
@@ -379,7 +382,7 @@
   <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>
 {:else if directories.length === 0}
   <p class="rounded-md border border-border bg-surface px-4 py-8 text-center text-sm text-fg-muted">
-    {t('admin.federation.dir_empty')}
+    {canAdmin ? t('admin.federation.dir_empty') : t('admin.federation.dir_empty_reader')}
   </p>
 {:else}
   <ul class="mb-6 space-y-2">
@@ -466,7 +469,9 @@
   <section class="rounded-lg border border-border bg-surface">
     <header class="border-b border-border p-3">
       <h3 class="text-sm font-semibold">{t('admin.federation.dir_entries_title', { count: entries.length })}</h3>
-      <p class="text-xs text-fg-muted">{t('admin.federation.dir_entries_help')}</p>
+      <p class="text-xs text-fg-muted">{canAdmin
+        ? t('admin.federation.dir_entries_help', { button: t('admin.federation.dir_pair_with') })
+        : t('admin.federation.dir_entries_help_reader')}</p>
     </header>
     <ul class="divide-y divide-border">
       {#each entries as e (e.id)}
@@ -503,7 +508,7 @@
     </ul>
   </section>
 {:else if selectedID}
-  <p class="text-sm text-fg-muted">{t('admin.federation.dir_entries_empty')}</p>
+  <p class="text-sm text-fg-muted">{canAdmin ? t('admin.federation.dir_entries_empty') : t('admin.federation.dir_entries_empty_reader')}</p>
 {/if}
 
 <!-- Publish modal (1.22.B-c-bis) -->
