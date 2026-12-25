@@ -19,6 +19,13 @@
 // successor, so at every sample B holds a live grant. Revoking the policy
 // ends B's grants and the received post leaves B's list.
 //
+// #1792: then a rule policy, made through the same admin API against the
+// same pairing, includes the assets whose custom field (made through A's
+// fields API) is Final. A's preview, through the real API, counts exactly
+// the one matching asset; B receives a grant for it and none for the
+// other; a value change through A's field value API takes the asset out of
+// the rule, and B's grant ends.
+//
 // The two assets carry no workflow state, as every upload is born (POST
 // /assets names none unless asked): a NULL state is eligible (ADR 0111,
 // amendment of 2026-12-25), so the backfill reaches them as it reaches
@@ -33,6 +40,7 @@ package twostack_test
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,5 +173,67 @@ func TestTwoStack_SharingPolicy(t *testing.T) {
 	if err := c.a.pool.QueryRow(ctx, `SELECT count(*) FROM federation_share_policy_exclusions
 		WHERE policy_id = $1 AND object_id = ANY($2::uuid[])`, created.ID, []uuid.UUID{o1.asset, o2.asset, post}).Scan(&exclusions); err != nil || exclusions != 0 {
 		t.Fatalf("revoking the policy made %d exclusions (%v)", exclusions, err)
+	}
+
+	// #1792: a rule policy shares only the matching asset.
+	var field struct {
+		ID uuid.UUID `json:"id"`
+	}
+	if st := c.api(c.a, http.MethodPost, "/fields", map[string]any{
+		"code": "gate_stage_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12], "label": "Gate stage", "type": "text"}, &field); st != http.StatusCreated {
+		t.Fatalf("create the field: %d", st)
+	}
+	setStage := func(o original, v string) {
+		t.Helper()
+		if st := c.api(c.a, http.MethodPut, "/assets/"+o.asset.String()+"/fields/"+field.ID.String(),
+			map[string]any{"value_text": v}, nil); st != http.StatusOK {
+			t.Fatalf("set the stage of %s: %d", o.asset, st)
+		}
+	}
+	setStage(o1, "Final")
+	setStage(o2, "Draft")
+	ruleBody := map[string]any{"peer_id": g.peerBonA, "level": "rule", "scope": "view",
+		"includes": []map[string]any{{"kind": "field_value", "field_id": field.ID, "value_texts": []string{"Final"}}}}
+	var preview struct {
+		State  string `json:"state"`
+		Assets struct {
+			Count int `json:"count"`
+			Items []struct {
+				ID uuid.UUID `json:"id"`
+			} `json:"items"`
+		} `json:"assets"`
+	}
+	if st := c.api(c.a, http.MethodPost, "/admin/federation/policies/preview", ruleBody, &preview); st != http.StatusOK ||
+		preview.State != "active" || preview.Assets.Count != 1 || len(preview.Assets.Items) != 1 || preview.Assets.Items[0].ID != o1.asset {
+		t.Fatalf("preview the rule: %d %+v", st, preview)
+	}
+	var rule struct {
+		ID    uuid.UUID `json:"id"`
+		State string    `json:"state"`
+	}
+	if st := c.api(c.a, http.MethodPost, "/admin/federation/policies", ruleBody, &rule); st != http.StatusCreated || rule.State != "active" {
+		t.Fatalf("create the rule: %d %+v", st, rule)
+	}
+	g.waitOnB(assetURI(o1), "live", "ended/revoked", "ended/superseded")
+	g.waitOnB(assetURI(o2), "ended/revoked", "ended/superseded")
+	var ruleShares int
+	if err := c.a.pool.QueryRow(ctx, `SELECT count(*) FROM federation_share_policy_links l JOIN federation_shares s ON s.id = l.share_id
+		WHERE l.policy_id = $1 AND s.revoked_at IS NULL`, rule.ID).Scan(&ruleShares); err != nil || ruleShares != 1 {
+		t.Fatalf("the rule holds %d live shares on A, want 1 (%v)", ruleShares, err)
+	}
+
+	// A value change moves the asset out of the rule: B's grant ends.
+	setStage(o1, "Draft")
+	g.waitOnB(assetURI(o1), "ended/revoked", "ended/revoked", "ended/superseded")
+	g.waitOnB(assetURI(o2), "ended/revoked", "ended/superseded")
+	var reason string
+	if err := c.a.pool.QueryRow(ctx, `SELECT e.metadata->>'reason' FROM federation_share_policy_links l
+		JOIN federation_shares s ON s.id = l.share_id
+		JOIN audit_events e ON e.event_type = 'federation.share.revoked' AND e.metadata->>'share_id' = s.id::text
+		WHERE l.policy_id = $1`, rule.ID).Scan(&reason); err != nil || reason != "policy_withdrawn" {
+		t.Fatalf("the rule's share ended with %q (%v), want policy_withdrawn", reason, err)
+	}
+	if st := c.api(c.a, http.MethodDelete, "/admin/federation/policies/"+rule.ID.String(), nil, nil); st != http.StatusNoContent {
+		t.Fatalf("revoke the rule: %d", st)
 	}
 }

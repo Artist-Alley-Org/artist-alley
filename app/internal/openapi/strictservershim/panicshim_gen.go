@@ -410,6 +410,11 @@ func (*PanicShim) CreateFederationSharePolicy(context.Context, openapi.CreateFed
 	panic("PanicShim: CreateFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// PreviewFederationSharePolicy panics by default; test shims override.
+func (*PanicShim) PreviewFederationSharePolicy(context.Context, openapi.PreviewFederationSharePolicyRequestObject) (openapi.PreviewFederationSharePolicyResponseObject, error) {
+	panic("PanicShim: PreviewFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // RevokeFederationSharePolicy panics by default; test shims override.
 func (*PanicShim) RevokeFederationSharePolicy(context.Context, openapi.RevokeFederationSharePolicyRequestObject) (openapi.RevokeFederationSharePolicyResponseObject, error) {
 	panic("PanicShim: RevokeFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

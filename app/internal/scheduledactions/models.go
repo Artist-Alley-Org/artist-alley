@@ -1452,7 +1452,7 @@ type FederationShareDispatchUnsupported struct {
 	ObservedAt    pgtype.Timestamptz `json:"observed_at"`
 }
 
-// Sharing policies (#1791, ADR 0111): one peer, a level (library, or team with team_id), the attributes every share it makes carries (scope, expiry, allow_original, allow_access_copies), and its creator, who is the grantor of those shares for the policy's whole life. Evaluated on this instance only; never sent. suspended_reason records the last suspension the processor noticed; coverage is always computed from current state. team_id has no foreign key on purpose: a policy whose team is gone is suspended.
+// Sharing policies (#1791, #1792, ADR 0111): one peer, a level (library; team with team_id; or rule, with its include criteria in federation_share_policy_criteria), the attributes every share it makes carries (scope, expiry, allow_original, allow_access_copies), and its creator, who is the grantor of those shares for the policy's whole life. Evaluated on this instance only; never sent. suspended_reason records the last suspension the processor noticed; coverage is always computed from current state. team_id has no foreign key on purpose: a policy whose team is gone is suspended.
 type FederationSharePolicy struct {
 	ID                pgtype.UUID        `json:"id"`
 	PeerID            pgtype.UUID        `json:"peer_id"`
@@ -1469,6 +1469,23 @@ type FederationSharePolicy struct {
 	RevokedByUserRef  *int64             `json:"revoked_by_user_ref"`
 	RevokedAt         pgtype.Timestamptz `json:"revoked_at"`
 	SuspendedReason   *string            `json:"suspended_reason"`
+}
+
+// The criteria of a sharing policy (#1792, ADR 0111 section 8): includes (rule level only, ANDed) and excludes (any level, ORed), each a field value set or a workflow state set, its values ORed. value_column is the asset_field_value column compared, fixed from the field type at write; only its typed array is set. field_id and state_ids have no foreign key on purpose: a criterion whose field or state is deleted suspends its policy (criterion_reference_missing) instead of vanishing and widening the share. Local only; never sent.
+type FederationSharePolicyCriterium struct {
+	ID          pgtype.UUID          `json:"id"`
+	PolicyID    pgtype.UUID          `json:"policy_id"`
+	Mode        string               `json:"mode"`
+	Kind        string               `json:"kind"`
+	Position    int32                `json:"position"`
+	FieldID     pgtype.UUID          `json:"field_id"`
+	ValueColumn *string              `json:"value_column"`
+	ValueTexts  []string             `json:"value_texts"`
+	ValueNums   []float64            `json:"value_nums"`
+	ValueDates  []pgtype.Timestamptz `json:"value_dates"`
+	ValueRefs   []pgtype.UUID        `json:"value_refs"`
+	StateIds    []pgtype.UUID        `json:"state_ids"`
+	CreatedAt   pgtype.Timestamptz   `json:"created_at"`
 }
 
 // Objects a sharing policy never covers (#1791, ADR 0111 section 9). from_share_id is the policy-made share whose revoke made the exclusion, when one did. object_id has no foreign key on purpose: an exclusion of an object that is gone matches nothing.

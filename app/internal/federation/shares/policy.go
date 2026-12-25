@@ -41,6 +41,7 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/activities/emit"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetsend"
 )
@@ -423,34 +424,14 @@ func LockPolicyObject(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, kind fed
 }
 
 // HoldsPolicyAuthority reports whether user is active (approved = 1) and
-// holds federation.policies.admin or system.admin globally now, through a
-// global role (with its parents) or a global grant, and not revoked
-// globally (ADR 0111 sections 2 and 16). It is the same resolution as
-// auth's EffectiveCapabilitiesForUser, read through db.
+// holds federation.policies.admin globally now, system.admin counting
+// (ADR 0111 sections 2 and 16). The authority is auth's own resolution,
+// auth.ResolveActiveUserIdentity read through db, and Identity.Can: a
+// global role (with its parents) or a global grant, not revoked globally.
 func HoldsPolicyAuthority(ctx context.Context, db DBTX, user int64) (bool, error) {
-	var ok bool
-	err := db.QueryRow(ctx, `
-		WITH RECURSIVE role_chain AS (
-		    SELECT r.id, r.parent_id, 0 AS depth
-		      FROM roles r JOIN user_roles ur ON ur.role_id = r.id
-		     WHERE ur.user_ref = $1 AND ur.team_id IS NULL
-		    UNION ALL
-		    SELECT r.id, r.parent_id, rc.depth + 1
-		      FROM roles r JOIN role_chain rc ON r.id = rc.parent_id
-		     WHERE rc.depth < 32
-		), caps AS (
-		    SELECT rc.capability_code AS code FROM role_chain rch JOIN role_capabilities rc ON rc.role_id = rch.id
-		    UNION
-		    SELECT g.capability_code FROM user_capability_grants g WHERE g.user_ref = $1 AND g.team_id IS NULL
-		)
-		SELECT EXISTS (SELECT 1 FROM "user" u WHERE u.ref = $1 AND u.approved = 1)
-		   AND EXISTS (SELECT 1 FROM caps c
-		                WHERE c.code IN ($2, 'system.admin')
-		                  AND NOT EXISTS (SELECT 1 FROM user_capability_revokes v
-		                                   WHERE v.user_ref = $1 AND v.team_id IS NULL AND v.capability_code = c.code))`,
-		user, CapPoliciesAdmin).Scan(&ok)
+	id, err := auth.ResolveActiveUserIdentity(ctx, db, user)
 	if err != nil {
 		return false, fmt.Errorf("shares: policy authority of user %d: %w", user, err)
 	}
-	return ok, nil
+	return id.Can(CapPoliciesAdmin), nil
 }

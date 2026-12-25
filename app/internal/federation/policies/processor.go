@@ -19,7 +19,6 @@ import (
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/audit"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/shares"
-	"github.com/Artist-Alley-Org/artist-alley/app/internal/visibility"
 )
 
 // The page bounds of Processor.RunOnce (ADR 0111 section 14: "page size
@@ -415,36 +414,18 @@ func (pg *page) policyPass(ctx context.Context, w workRow) error {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-	case "asset":
-		ids, err := uuids(ctx, pg.tx, `SELECT a.id FROM assets a LEFT JOIN workflow_states ws ON ws.id = a.state_id
-			WHERE a.origin_server_id IS NULL AND a.deleted_at IS NULL AND a.sensitivity IN ('public', 'team')
-			  AND (a.state_id IS NULL OR (ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal))
-			  AND ($2::uuid IS NULL OR a.team_id = $2) AND ($3::uuid IS NULL OR a.id > $3)
-			  AND NOT EXISTS (SELECT 1 FROM federation_share_policy_exclusions x
-			                   WHERE x.policy_id = $1 AND x.object_kind = 'asset' AND x.object_id = a.id)
-			ORDER BY a.id LIMIT $4`, pol.ID, pol.TeamID, w.cursor, pg.limit)
+	case "asset", "post":
+		// The candidates are the objects the policy covers by its one
+		// coverage definition (coverage.go); decide re-evaluates the
+		// same definition for each under the object's lock.
+		kind := federation.ShareObjectKind(stage)
+		ids, err := coveredPage(ctx, pg.tx, kind, coveredOf(pol), w.cursor, pg.limit)
 		if err != nil {
-			return fmt.Errorf("policies: read the assets of policy %s: %w", pol.ID, err)
+			return fmt.Errorf("policies: read the %ss of policy %s: %w", stage, pol.ID, err)
 		}
 		cursor = ids
 		for _, id := range ids {
-			objects = append(objects, objectRef{federation.ShareObjectKindAsset, id})
-		}
-	case "post":
-		ids, err := uuids(ctx, pg.tx, `SELECT p.id FROM posts p
-			WHERE p.origin_server_id IS NULL AND p.deleted_at IS NULL AND p.visibility = 'public'
-			  AND p.state_id = (SELECT id FROM workflow_states WHERE domain = $5 AND code = $6)
-			  AND ($2::uuid IS NULL OR p.team_id = $2) AND ($3::uuid IS NULL OR p.id > $3)
-			  AND NOT EXISTS (SELECT 1 FROM federation_share_policy_exclusions x
-			                   WHERE x.policy_id = $1 AND x.object_kind = 'post' AND x.object_id = p.id)
-			ORDER BY p.id LIMIT $4`, pol.ID, pol.TeamID, w.cursor, pg.limit,
-			visibility.PostWorkflowDomain, visibility.PostPublishedStateCode)
-		if err != nil {
-			return fmt.Errorf("policies: read the posts of policy %s: %w", pol.ID, err)
-		}
-		cursor = ids
-		for _, id := range ids {
-			objects = append(objects, objectRef{federation.ShareObjectKindPost, id})
+			objects = append(objects, objectRef{kind, id})
 		}
 	default:
 		return fmt.Errorf("policies: work %s has an unknown stage %q", w.id, stage)
@@ -600,36 +581,27 @@ func (pg *page) decideIn(ctx context.Context, tx pgx.Tx, peerID uuid.UUID, kind 
 	if err != nil {
 		return false, err
 	}
-	eligible, team, err := objectEligibility(ctx, tx, kind, objectID)
+	// The active policies (section 12), then which of them cover the
+	// object (coverage.go), read with the object row FOR SHARE.
+	var active []Policy
+	for _, pol := range pols {
+		reason, err := pg.ev.suspendedReason(ctx, pol, peer)
+		if err != nil {
+			return false, err
+		}
+		if reason == "" {
+			active = append(active, pol)
+		}
+	}
+	covers, err := objectCoverage(ctx, tx, kind, objectID, active)
 	if err != nil {
 		return false, err
 	}
 
 	// The covering policies, by grantor (their creator).
 	covering := map[int64][]Policy{}
-	if eligible && len(pols) > 0 {
-		var candidates []Policy
-		for _, pol := range pols {
-			reason, err := pg.ev.suspendedReason(ctx, pol, peer)
-			if err != nil {
-				return false, err
-			}
-			if reason != "" {
-				continue
-			}
-			if pol.Level == LevelTeam && (team == nil || pol.TeamID == nil || *team != *pol.TeamID) {
-				continue
-			}
-			candidates = append(candidates, pol)
-		}
-		excluded, err := exclusionsOf(ctx, tx, candidates, kind, objectID)
-		if err != nil {
-			return false, err
-		}
-		for _, pol := range candidates {
-			if _, ok := excluded[pol.ID]; ok {
-				continue
-			}
+	for i, pol := range active {
+		if covers[i] {
 			covering[pol.CreatedBy] = append(covering[pol.CreatedBy], pol)
 		}
 	}
@@ -769,76 +741,6 @@ func relink(ctx context.Context, tx pgx.Tx, share uuid.UUID, ids []uuid.UUID) er
 		return fmt.Errorf("policies: unlink share %s: %w", share, err)
 	}
 	return nil
-}
-
-// objectEligibility reads one object FOR SHARE and reports whether it is
-// eligible for a policy at the library level (ADR 0111 sections 6 and 7),
-// and its team. A missing object is not eligible.
-//
-// An asset: local (origin_server_id NULL), not deleted, public or team,
-// and either with no workflow state (NULL: never given one, as every
-// upload is born) or in a non-terminal state of its asset type's domain
-// ('asset:' || asset_type); a terminal or other-domain state is never
-// eligible (ADR 0111 section 6 and its amendment of 2026-12-25).
-// A post: local, not deleted, public, in the post domain's published
-// state, and of a public or team tier (visibility.PostSensitivity, the
-// strictest of its attached assets, its cover and its cover thumbnail).
-func objectEligibility(ctx context.Context, tx pgx.Tx, kind federation.ShareObjectKind, id uuid.UUID) (bool, *uuid.UUID, error) {
-	var team *uuid.UUID
-	var eligible bool
-	var err error
-	switch kind {
-	case federation.ShareObjectKindAsset:
-		err = tx.QueryRow(ctx, `SELECT a.team_id,
-			       COALESCE(a.origin_server_id IS NULL AND a.deleted_at IS NULL AND a.sensitivity IN ('public', 'team')
-			                AND (a.state_id IS NULL OR (ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal)), FALSE)
-			  FROM assets a LEFT JOIN workflow_states ws ON ws.id = a.state_id
-			 WHERE a.id = $1
-			   FOR SHARE OF a`, id).Scan(&team, &eligible)
-	case federation.ShareObjectKindPost:
-		err = tx.QueryRow(ctx, `SELECT p.team_id,
-			       COALESCE(p.origin_server_id IS NULL AND p.deleted_at IS NULL AND p.visibility = 'public'
-			                AND p.state_id = (SELECT id FROM workflow_states WHERE domain = $2 AND code = $3), FALSE)
-			  FROM posts p WHERE p.id = $1
-			   FOR SHARE`, id, visibility.PostWorkflowDomain, visibility.PostPublishedStateCode).Scan(&team, &eligible)
-		if err == nil && eligible {
-			tier, terr := visibility.PostSensitivity(ctx, tx, id)
-			if terr != nil {
-				return false, nil, fmt.Errorf("policies: tier of post %s: %w", id, terr)
-			}
-			eligible = shares.OriginalTierAllowed(tier)
-		}
-	default:
-		return false, nil, nil
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil, nil
-	}
-	if err != nil {
-		return false, nil, fmt.Errorf("policies: read %s %s: %w", kind, id, err)
-	}
-	return eligible, team, nil
-}
-
-// exclusionsOf is the set of policies among ps that exclude the object.
-func exclusionsOf(ctx context.Context, tx pgx.Tx, ps []Policy, kind federation.ShareObjectKind, id uuid.UUID) (map[uuid.UUID]struct{}, error) {
-	out := map[uuid.UUID]struct{}{}
-	if len(ps) == 0 {
-		return out, nil
-	}
-	ids := make([]uuid.UUID, len(ps))
-	for i, p := range ps {
-		ids[i] = p.ID
-	}
-	got, err := uuids(ctx, tx, `SELECT policy_id FROM federation_share_policy_exclusions
-		WHERE object_kind = $1 AND object_id = $2 AND policy_id = ANY($3::uuid[])`, string(kind), id, ids)
-	if err != nil {
-		return nil, fmt.Errorf("policies: read the exclusions of %s %s: %w", kind, id, err)
-	}
-	for _, p := range got {
-		out[p] = struct{}{}
-	}
-	return out, nil
 }
 
 type slotRow struct {

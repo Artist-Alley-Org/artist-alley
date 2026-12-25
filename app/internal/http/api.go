@@ -4943,6 +4943,10 @@ func (s *apiServer) RevokeFederationSharePolicy(ctx context.Context, req openapi
 	return s.policiesAdmin.RevokeFederationSharePolicy(ctx, req)
 }
 
+func (s *apiServer) PreviewFederationSharePolicy(ctx context.Context, req openapi.PreviewFederationSharePolicyRequestObject) (openapi.PreviewFederationSharePolicyResponseObject, error) {
+	return s.policiesAdmin.PreviewFederationSharePolicy(ctx, req)
+}
+
 func (s *apiServer) ListFederationSharePolicyExclusions(ctx context.Context, req openapi.ListFederationSharePolicyExclusionsRequestObject) (openapi.ListFederationSharePolicyExclusionsResponseObject, error) {
 	return s.policiesAdmin.ListFederationSharePolicyExclusions(ctx, req)
 }
