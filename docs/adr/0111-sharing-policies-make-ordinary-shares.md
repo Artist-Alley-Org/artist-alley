@@ -909,8 +909,8 @@ is unchanged. The table row and its note above now say so.
 **Rejected alternative: give uploads the initial state.** It would keep
 "NULL is never" true by making NULL rare, but it changes every way an
 asset is created, needs a backfill of every existing asset, and is an
-upload and workflow change rather than a sharing one. It is filed as its
-own issue, outside v0.12.1's sharing sprints.
+upload and workflow change rather than a sharing one. It is filed as
+#1804, outside v0.12.1's sharing sprints.
 
 **Residual case.** A terminal state row removed by a direct database edit
 would leave its assets NULL, and so eligible. No application path does
