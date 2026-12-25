@@ -353,7 +353,23 @@
       "incoming_error": "Non enregistré.",
       "banner_no_content_yet_label": "Canal uniquement.",
       "banner_no_content_yet": "Ajouter un pair ici crée un canal de communication de confiance. Aucune publication, collection, ressource ni autre contenu n'est transmis tant qu'un administrateur ne partage pas un objet avec ce pair depuis la page Shares. Révoquer un partage demande au pair de ne plus l'afficher.",
-      "add_help": "Saisie manuelle. Collez l'URL de l'instance du pair, son nom d'affichage et sa clé publique d'instance Ed25519 au format PEM (convenus hors ligne avec l'opérateur du pair). Pair by URL effectue la poignée de main pour vous ; utilisez la saisie manuelle lorsque le pair est injoignable par ce biais."
+      "add_help": "Saisie manuelle. Collez l'URL de l'instance du pair, son nom d'affichage et sa clé publique d'instance Ed25519 au format PEM (convenus hors ligne avec l'opérateur du pair). Pair by URL effectue la poignée de main pour vous ; utilisez la saisie manuelle lorsque le pair est injoignable par ce biais.",
+      "empty": "Aucun pair associé pour l'instant. Utilisez {pair} ou {manual} ci-dessus pour commencer à fédérer.",
+      "empty_reader": "Aucun pair associé pour l'instant. Un administrateur associe cette instance à d'autres instances ici.",
+      "pending_inbound_help": "D'autres instances ont demandé à s'associer avec vous. Vérifiez l'empreinte par un autre canal avant d'accepter, car l'association crée un canal de confiance.",
+      "pending_inbound_help_reader": "D'autres instances ont demandé à s'associer avec celle-ci. Un administrateur vérifie chaque empreinte par un autre canal avant d'accepter, car l'association crée un canal de confiance.",
+      "suggestions_empty": "Aucune suggestion pour l'instant. Cliquez sur « {button} » pour demander à vos pairs avec quelles instances ils fédèrent.",
+      "suggestions_empty_reader": "Aucune suggestion pour l'instant. Elles apparaissent lorsqu'un administrateur les actualise depuis les pairs de cette instance.",
+      "dir_intro": "Abonnez-vous à des annuaires d'instances Artist Alley pour découvrir des pairs potentiels. L'association passe toujours par la poignée de main avec chaque pair. Les annuaires sont indicatifs.",
+      "dir_intro_reader": "Les annuaires listent des instances Artist Alley que celle-ci peut découvrir comme pairs potentiels. L'association passe toujours par la poignée de main avec chaque pair. Les annuaires sont indicatifs.",
+      "dir_banner": "S'abonner à un annuaire ne fait que récupérer sa liste d'instances. Aucun contenu ne circule et aucune association n'est créée automatiquement. Vous cliquez toujours sur « {button} » pour chaque entrée avec laquelle vous voulez fédérer.",
+      "dir_banner_reader": "S'abonner à un annuaire ne fait que récupérer sa liste d'instances. Aucun contenu ne circule et aucune association n'est créée automatiquement : un administrateur s'associe à chaque entrée séparément.",
+      "dir_empty": "Aucun annuaire suivi pour l'instant. Abonnez-vous à l'un d'eux ci-dessus pour découvrir des pairs.",
+      "dir_empty_reader": "Aucun annuaire suivi pour l'instant. Un administrateur s'abonne à des annuaires pour découvrir des pairs.",
+      "dir_entries_help": "Annonces en cache. Cliquez sur « {button} » pour lancer la poignée de main avec l'une d'elles. Les entrées d'annuaire sont seulement indicatives ; la confiance est établie par la poignée de main elle-même.",
+      "dir_entries_help_reader": "Annonces en cache. Les entrées d'annuaire sont seulement indicatives ; la confiance est établie par la poignée de main qu'un administrateur lance avec une entrée.",
+      "dir_entries_empty": "Cet annuaire n'a aucune entrée en cache. Essayez d'interroger l'annuaire maintenant.",
+      "dir_entries_empty_reader": "Cet annuaire n'a encore aucune entrée en cache. Elles apparaissent après sa prochaine interrogation planifiée."
     },
     "sections": {
       "federation": {
