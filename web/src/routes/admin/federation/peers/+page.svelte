@@ -134,7 +134,34 @@
 
   onMount(() => {
     void load();
+    prefillPairFromHash(window.location.hash);
   });
+
+  // #1797: the Directories page sends an administrator here to pair
+  // with a listed instance as #pair=<url>&name=<name>, each value
+  // encodeURIComponent-encoded (directories/+page.svelte pairFromEntry).
+  // Opening the page that way opens Pair by URL with both fields
+  // filled in. It never submits: the administrator still sends the
+  // handshake from the form.
+  // The form is system.admin only, so for anyone else the hash is
+  // ignored. Parsed by hand rather than with URLSearchParams, which
+  // would read a literal '+' as a space.
+  function prefillPairFromHash(hash: string): void {
+    if (!canAdmin) return;
+    const fields = new Map<string, string>();
+    for (const part of hash.replace(/^#/, '').split('&')) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      try {
+        fields.set(part.slice(0, eq), decodeURIComponent(part.slice(eq + 1)));
+      } catch {
+        // A malformed escape: leave that field out rather than guess.
+      }
+    }
+    const url = fields.get('pair');
+    if (!url) return;
+    openPair(url, fields.get('name') ?? '');
+  }
 
   async function load(): Promise<void> {
     loading = true;
@@ -178,11 +205,15 @@
   }
 
   function pairFromSuggestion(s: PeerSuggestion): void {
-    // Pre-fill the existing Pair-by-URL form on this same page
-    // by setting state directly.
+    openPair(s.suggested_url, s.suggested_display_name);
+  }
+
+  // Open the Pair-by-URL form on this page with its fields filled in.
+  function openPair(url: string, name: string): void {
+    showManual = false;
     showPair = true;
-    pairURL = s.suggested_url;
-    pairDisplay = s.suggested_display_name;
+    pairURL = url;
+    pairDisplay = name;
     // Scroll the form into view.
     setTimeout(() => {
       const form = document.querySelector('form input[type=url]') as HTMLInputElement | null;
@@ -653,7 +684,7 @@
 {#if pendingInbound.length > 0}
   <section class="mb-6 rounded-lg border border-accent/40 bg-accent-container/40 p-4">
     <h3 class="mb-2 text-sm font-semibold">{t('admin.federation.pending_inbound_title', { count: pendingInbound.length })}</h3>
-    <p class="mb-3 text-xs text-fg-muted">{t('admin.federation.pending_inbound_help')}</p>
+    <p class="mb-3 text-xs text-fg-muted">{canAdmin ? t('admin.federation.pending_inbound_help') : t('admin.federation.pending_inbound_help_reader')}</p>
     <ul class="space-y-2">
       {#each pendingInbound as p (p.id)}
         <li class="rounded border border-border bg-surface p-3">
@@ -843,7 +874,9 @@
   <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>
 {:else if peers.length === 0}
   <p class="rounded-md border border-border bg-surface px-4 py-8 text-center text-sm text-fg-muted">
-    {t('admin.federation.empty')}
+    {canAdmin
+      ? t('admin.federation.empty', { pair: t('admin.federation.pair_peer'), manual: t('admin.federation.manual_entry') })
+      : t('admin.federation.empty_reader')}
   </p>
 {:else}
   <div class="overflow-hidden rounded-lg border border-border bg-surface">
@@ -1070,7 +1103,9 @@
     {/if}
   </header>
   {#if suggestions.length === 0}
-    <p class="p-4 text-center text-sm text-fg-muted">{t('admin.federation.suggestions_empty')}</p>
+    <p class="p-4 text-center text-sm text-fg-muted">{canAdmin
+      ? t('admin.federation.suggestions_empty', { button: t('admin.federation.suggestions_refresh') })
+      : t('admin.federation.suggestions_empty_reader')}</p>
   {:else}
     <ul class="divide-y divide-border">
       {#each suggestions as s (s.id)}

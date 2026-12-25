@@ -536,7 +536,23 @@
       "incoming_error": "No se guardó.",
       "banner_no_content_yet_label": "Solo canal.",
       "banner_no_content_yet": "Añadir un par aquí crea un canal de comunicación de confianza. No se transmite ninguna publicación, colección, recurso ni otro contenido hasta que un administrador comparte un objeto con el par desde la página Shares. Revocar un permiso de compartir le indica al par que deje de mostrarlo.",
-      "add_help": "Entrada manual. Pega la URL de la instancia del par, su nombre visible y su clave pública de instancia Ed25519 en formato PEM (acordados fuera de banda con el operador del par). Pair by URL realiza el protocolo de enlace por ti; usa la entrada manual cuando no pueda llegar al par."
+      "add_help": "Entrada manual. Pega la URL de la instancia del par, su nombre visible y su clave pública de instancia Ed25519 en formato PEM (acordados fuera de banda con el operador del par). Pair by URL realiza el protocolo de enlace por ti; usa la entrada manual cuando no pueda llegar al par.",
+      "empty": "Todavía no hay pares emparejados. Usa {pair} o {manual} arriba para empezar a federar.",
+      "empty_reader": "Todavía no hay pares emparejados. Un administrador empareja esta instancia con otras instancias aquí.",
+      "pending_inbound_help": "Otras instancias han pedido emparejarse contigo. Revisa la huella por otro canal antes de aceptar, porque el emparejamiento crea un canal de confianza.",
+      "pending_inbound_help_reader": "Otras instancias han pedido emparejarse con esta. Un administrador revisa cada huella por otro canal antes de aceptar, porque el emparejamiento crea un canal de confianza.",
+      "suggestions_empty": "Todavía no hay sugerencias. Haz clic en «{button}» para preguntar a tus pares con qué instancias federan.",
+      "suggestions_empty_reader": "Todavía no hay sugerencias. Aparecen cuando un administrador las actualiza desde los pares de esta instancia.",
+      "dir_intro": "Suscríbete a directorios de instancias de Artist Alley para descubrir posibles pares. El emparejamiento sigue requiriendo el protocolo de enlace con cada par. Los directorios son orientativos.",
+      "dir_intro_reader": "Los directorios listan instancias de Artist Alley que esta puede descubrir como posibles pares. El emparejamiento sigue requiriendo el protocolo de enlace con cada par. Los directorios son orientativos.",
+      "dir_banner": "Suscribirse a un directorio solo obtiene su lista de instancias. No circula contenido y no se crean emparejamientos automáticamente. Sigues haciendo clic en «{button}» en cada entrada con la que quieras federar.",
+      "dir_banner_reader": "Suscribirse a un directorio solo obtiene su lista de instancias. No circula contenido y no se crean emparejamientos automáticamente: un administrador se empareja con cada entrada por separado.",
+      "dir_empty": "Todavía no hay directorios suscritos. Suscríbete a uno arriba para descubrir pares.",
+      "dir_empty_reader": "Todavía no hay directorios suscritos. Un administrador se suscribe a directorios para descubrir pares.",
+      "dir_entries_help": "Listados en caché. Haz clic en «{button}» para iniciar el protocolo de enlace con uno. Las entradas del directorio son solo orientativas; la confianza la establece el propio protocolo de enlace.",
+      "dir_entries_help_reader": "Listados en caché. Las entradas del directorio son solo orientativas; la confianza la establece el protocolo de enlace que un administrador inicia con una entrada.",
+      "dir_entries_empty": "Este directorio no tiene entradas en caché. Prueba a consultarlo ahora.",
+      "dir_entries_empty_reader": "Este directorio todavía no tiene entradas en caché. Aparecen tras su próxima consulta programada."
     },
     "sections": {
       "federation": {
