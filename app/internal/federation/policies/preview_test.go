@@ -78,7 +78,9 @@ const previewLimit = 500
 // The preview's covered set equals the processor's covered set at the same
 // snapshot, for a library policy with an exclude criterion and for a rule
 // policy with two includes; before the policy exists the draft's preview
-// already says the same.
+// already says the same. The set holds assets of another type in an
+// asset:1 state (ADR 0111, amendment of 2026-12-25 for #1813), so the two
+// agree on them too.
 func TestPreview_MatchesWhatTheProcessorGrants(t *testing.T) {
 	f := newFixture(t)
 	stage := f.newField("text", nil)
@@ -92,6 +94,9 @@ func TestPreview_MatchesWhatTheProcessorGrants(t *testing.T) {
 		if i < 4 {
 			f.setState(a, "published")
 		}
+		if i == 1 || i == 2 {
+			f.setType(a, 5) // 3D Objects holding an asset:1 state
+		}
 	}
 	f.newPost("public", nil, false)
 
@@ -103,6 +108,9 @@ func TestPreview_MatchesWhatTheProcessorGrants(t *testing.T) {
 	}
 	p := f.create(f.creator, lib)
 	f.drain()
+	if got := f.shared(asset, f.creator, mine[1], mine[2]); !got[mine[1]] || !got[mine[2]] {
+		t.Fatalf("the library policy did not grant the type 5 published assets: %v", got)
+	}
 	after := f.preview(f.creator, lib, previewLimit)
 	sameSet(t, "library assets", after.Assets, f.grantedBy(p, asset))
 	sameSet(t, "library posts", after.Posts, f.grantedBy(p, post))
@@ -117,7 +125,7 @@ func TestPreview_MatchesWhatTheProcessorGrants(t *testing.T) {
 	r := f.create(f.creator, rule)
 	f.drain()
 	granted := f.grantedBy(r, asset)
-	if len(granted) != 2 { // assets 0 and 2: Final and published
+	if len(granted) != 2 { // assets 0 and 2: Final and published; 2 is a type 5
 		t.Fatalf("the rule granted %d, want 2", len(granted))
 	}
 	sameSet(t, "rule assets", f.preview(f.creator, rule, previewLimit).Assets, granted)

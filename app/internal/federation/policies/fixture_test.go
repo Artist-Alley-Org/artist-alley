@@ -92,6 +92,7 @@ type fixture struct {
 	posts  []uuid.UUID
 	teams  []uuid.UUID
 	fields []uuid.UUID
+	states []uuid.UUID
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -391,6 +392,7 @@ func (f *fixture) cleanup() {
 	exec(`DELETE FROM posts WHERE id = ANY($1::uuid[])`, f.posts)
 	exec(`DELETE FROM storage_objects WHERE hash IN (SELECT file_hash FROM assets WHERE id = ANY($1::uuid[]))`, f.assets)
 	exec(`DELETE FROM assets WHERE id = ANY($1::uuid[])`, f.assets)
+	exec(`DELETE FROM workflow_states WHERE id = ANY($1::uuid[])`, f.states)
 	exec(`DELETE FROM teams WHERE id = ANY($1::uuid[])`, f.teams)
 	exec(`DELETE FROM field_definition WHERE id = ANY($1::uuid[])`, f.fields)
 	exec(`DELETE FROM user_capability_grants WHERE user_ref = ANY($1::bigint[])`, f.users)
@@ -434,6 +436,28 @@ func (f *fixture) state(code string) uuid.UUID {
 func (f *fixture) setState(a uuid.UUID, code string) {
 	f.t.Helper()
 	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, a, f.state(code))
+}
+
+// setType changes an asset's asset_type and nothing else, so its state
+// stays in the domain it was in: as POST /assets leaves an asset:1 state
+// on an asset it promotes to another type (ADR 0111, amendment of
+// 2026-12-25 for #1813).
+func (f *fixture) setType(a uuid.UUID, assetType int) {
+	f.t.Helper()
+	f.exec(`UPDATE assets SET asset_type = $2 WHERE id = $1`, a, assetType)
+}
+
+// newState makes a workflow state of domain, removed when the test ends.
+// Its id sorts after every gen_random_uuid() one, so a test elsewhere in
+// the suite that takes the first state by id never picks it.
+func (f *fixture) newState(domain string, terminal bool) uuid.UUID {
+	f.t.Helper()
+	id := uuid.New()
+	id[0], id[1], id[2], id[3] = 0xff, 0xff, 0xff, 0xff
+	code := "pol_state_" + randHex(f.t, 4)
+	f.exec(`INSERT INTO workflow_states (id, domain, code, label, is_terminal) VALUES ($1, $2, $3, $3, $4)`, id, domain, code, terminal)
+	f.states = append(f.states, id)
+	return id
 }
 
 // textIs is a field_value criterion over a text field.

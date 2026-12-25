@@ -23392,10 +23392,12 @@ components:
           format: uuid
           nullable: true
           description: |
-            Optional workflow state. Must reference a row in
-            `workflow_state` whose `domain = 'asset'`. When omitted,
-            the asset is placed in the `asset` domain's initial state
-            (or NULL if the domain has none).
+            Optional workflow state. Any existing row of
+            `workflow_states` is accepted, of any domain; an unknown id
+            is a 400. It is not checked against the asset's type, and
+            the type the server may promote the asset to (for example a
+            `.glb` sent as type 1 becomes type 5) keeps the state named
+            here. When omitted, the asset has no workflow state (NULL).
         team_id:
           type: string
           format: uuid
@@ -27624,10 +27626,12 @@ components:
             asset with no value for the field matches neither an include
             nor an exclude of it.
           * `workflow_state`: one or more asset workflow states
-            (`state_ids`), any of which matches. A state belongs to one
-            asset type's domain. An asset with no workflow state matches
-            no state criterion; a rule with no state criterion admits it.
-            An include of a terminal state is a 400.
+            (`state_ids`), any of which matches. A state of any asset
+            domain (`asset:<type>`) is accepted, whatever the type of the
+            assets it would match; a state of another domain is a 400.
+            An asset with no workflow state matches no state criterion; a
+            rule with no state criterion admits it. An include of a
+            terminal state is a 400.
 
         A field must be an asset field held as a custom value (not a
         mirrored `title` or `description` field, nor a collection field),
