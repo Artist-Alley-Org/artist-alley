@@ -416,9 +416,9 @@ func (pg *page) policyPass(ctx context.Context, w workRow) error {
 			return err
 		}
 	case "asset":
-		ids, err := uuids(ctx, pg.tx, `SELECT a.id FROM assets a JOIN workflow_states ws ON ws.id = a.state_id
+		ids, err := uuids(ctx, pg.tx, `SELECT a.id FROM assets a LEFT JOIN workflow_states ws ON ws.id = a.state_id
 			WHERE a.origin_server_id IS NULL AND a.deleted_at IS NULL AND a.sensitivity IN ('public', 'team')
-			  AND ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal
+			  AND (a.state_id IS NULL OR (ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal))
 			  AND ($2::uuid IS NULL OR a.team_id = $2) AND ($3::uuid IS NULL OR a.id > $3)
 			  AND NOT EXISTS (SELECT 1 FROM federation_share_policy_exclusions x
 			                   WHERE x.policy_id = $1 AND x.object_kind = 'asset' AND x.object_id = a.id)
@@ -776,8 +776,10 @@ func relink(ctx context.Context, tx pgx.Tx, share uuid.UUID, ids []uuid.UUID) er
 // and its team. A missing object is not eligible.
 //
 // An asset: local (origin_server_id NULL), not deleted, public or team,
-// in a non-terminal state of its asset type's domain ('asset:' ||
-// asset_type); a NULL, unknown or other-domain state is never eligible.
+// and either with no workflow state (NULL: never given one, as every
+// upload is born) or in a non-terminal state of its asset type's domain
+// ('asset:' || asset_type); a terminal or other-domain state is never
+// eligible (ADR 0111 section 6 and its amendment of 2026-12-25).
 // A post: local, not deleted, public, in the post domain's published
 // state, and of a public or team tier (visibility.PostSensitivity, the
 // strictest of its attached assets, its cover and its cover thumbnail).
@@ -789,7 +791,7 @@ func objectEligibility(ctx context.Context, tx pgx.Tx, kind federation.ShareObje
 	case federation.ShareObjectKindAsset:
 		err = tx.QueryRow(ctx, `SELECT a.team_id,
 			       COALESCE(a.origin_server_id IS NULL AND a.deleted_at IS NULL AND a.sensitivity IN ('public', 'team')
-			                AND ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal, FALSE)
+			                AND (a.state_id IS NULL OR (ws.domain = 'asset:' || a.asset_type::text AND NOT ws.is_terminal)), FALSE)
 			  FROM assets a LEFT JOIN workflow_states ws ON ws.id = a.state_id
 			 WHERE a.id = $1
 			   FOR SHARE OF a`, id).Scan(&team, &eligible)

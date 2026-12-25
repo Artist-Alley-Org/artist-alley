@@ -211,6 +211,17 @@ func (f *fixture) newAsset(sensitivity string, team *uuid.UUID) uuid.UUID {
 	return id
 }
 
+// newUploadedAsset makes a local public asset of type 1 with no workflow
+// state, as POST /assets creates one when the caller names none.
+func (f *fixture) newUploadedAsset(team *uuid.UUID) uuid.UUID {
+	f.t.Helper()
+	id := uuid.New()
+	f.assets = append(f.assets, id)
+	f.exec(`INSERT INTO assets (id, title, asset_type, owner_user_ref, sensitivity, team_id)
+		VALUES ($1, 'Uploaded asset', 1, $2, 'public', $3)`, id, f.owner, team)
+	return id
+}
+
 // newPost makes a local post (published unless wip) with the attached assets.
 func (f *fixture) newPost(visibility string, team *uuid.UUID, wip bool, attached ...uuid.UUID) uuid.UUID {
 	f.t.Helper()

@@ -19,12 +19,14 @@
 // successor, so at every sample B holds a live grant. Revoking the policy
 // ends B's grants and the received post leaves B's list.
 //
-// Test-only, labelled where installed: the two assets are made by SQL with
-// stored bytes (newOriginal) and given the asset type's first workflow
-// state, as seeded assets have (an asset with no state is never shared by
-// a policy); and the local objects other gates left in A's reused
-// database are excluded from the policy before A's workers start, so the
-// backfill shares exactly this gate's objects.
+// The two assets carry no workflow state, as every upload is born (POST
+// /assets names none unless asked): a NULL state is eligible (ADR 0111,
+// amendment of 2026-12-25), so the backfill reaches them as it reaches
+// uploads.
+//
+// Test-only, labelled where installed: the local objects other gates left
+// in A's reused database are excluded from the policy before A's workers
+// start, so the backfill shares exactly this gate's objects.
 
 package twostack_test
 
@@ -48,12 +50,10 @@ func TestTwoStack_SharingPolicy(t *testing.T) {
 		t.Fatalf("set auto-sync: %d", st)
 	}
 	o1, o2 := g.newOriginal("public"), g.newOriginal("team")
-	// TEST-ONLY (file comment): the asset type's first state.
-	for _, o := range []original{o1, o2} {
-		if _, err := c.a.pool.Exec(ctx, `UPDATE assets SET state_id = (SELECT id FROM workflow_states
-			WHERE domain = 'asset:1' AND is_initial) WHERE id = $1`, o.asset); err != nil {
-			t.Fatal(err)
-		}
+	var withState int
+	if err := c.a.pool.QueryRow(ctx, `SELECT count(*) FROM assets WHERE id = ANY($1::uuid[]) AND state_id IS NOT NULL`,
+		[]uuid.UUID{o1.asset, o2.asset}).Scan(&withState); err != nil || withState != 0 {
+		t.Fatalf("%d of the gate's assets have a workflow state (%v), want none", withState, err)
 	}
 	post := publicPostOnA(t, c)
 

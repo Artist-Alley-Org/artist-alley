@@ -351,7 +351,7 @@ excludes (section 8).
 | | lowered again (`restricted` to `team`) | granted again | same | same |
 | workflow state (`state_id`, `app/schema.sql:3831`) | a non-terminal state of the asset type's domain (on the coding stack `asset:1`: `draft`, `pending_review`, `published`, `archived`) | eligible unless excluded | eligible unless excluded | as the rule's state criteria say |
 | | a terminal state (on the coding stack `asset:1`: `deleted`) | never | never | never |
-| | NULL (its state row was deleted: `ON DELETE SET NULL`, `app/schema.sql:12127`) | never | never | never |
+| | NULL (never given a workflow state, as every upload is born: `app/internal/assets/handler.go:425-428`; amended 2026-12-25) | eligible | eligible | as the rule's state criteria say |
 | team (`team_id`, `app/schema.sql:3832`) | T | eligible | eligible | eligible |
 | | another team | eligible | not covered | eligible |
 | | NULL (4 assets on the coding stack) | eligible | not covered | eligible |
@@ -370,17 +370,20 @@ Notes on the choices in this table:
   operator who does not want drafts shared excludes the draft state,
   which is #1787's own example ("share everything except
   `Confidential = yes` and the `Draft` state").
-- **Terminal and unknown states are never shared.** A terminal state
-  admits no further transition; on the coding stack the only one is
-  `deleted`. An
-  asset whose state is NULL cannot be shown not to be in it. This is the
-  same fail-closed direction as the post publication rule, which asks
-  whether the state is `published` rather than whether it is not `wip`,
-  so a NULL state is not published
-  (`app/internal/visibility/post_rule.go:212-218`): when it cannot be
-  told, withhold. Live local assets on the coding stack: 263 `draft`,
-  406 `pending_review`, 1,316 `published`, 25 `archived`, none terminal
-  and none NULL.
+- **Terminal states are never shared; a NULL state is.** A terminal
+  state admits no further transition; on the coding stack the only one
+  is `deleted`. A NULL state means the asset was never given a workflow
+  state, which is how `POST /assets` creates every asset whose caller
+  names none (`app/internal/assets/handler.go:425-428`), and the web
+  upload names none (`web/src/lib/stores/upload.svelte.ts:1178-1211`).
+  Such an asset is not in any state, terminal or not, and the asset read
+  rule reads no workflow state
+  (`app/internal/visibility/predicate.go:89-116`), so it is eligible at
+  the library and team levels; deletion is `deleted_at`, checked in its
+  own row. The seeded assets on the coding stack all have a state (263
+  `draft`, 406 `pending_review`, 1,316 `published`, 25 `archived`, none
+  terminal); uploaded ones have none. This replaces the first version's
+  "never" for NULL; see the amendment of 2026-12-25.
 - **`assets.status` is not read.** The `draft` / `active` / `archived`
   column (`app/schema.sql:3854`) is one of the conditions an anonymous
   reader needs (`status = 'active'`,
@@ -476,7 +479,8 @@ Evaluation:
 | exclude criteria | OR: any one that matches excludes |
 | zero exclude criteria | nothing excluded by criteria |
 | an asset with no value for the field | matches no include and no exclude of that field |
-| an asset whose state is NULL or terminal | not eligible at any level (section 6) |
+| an asset whose state is terminal | not eligible at any level (section 6) |
+| an asset whose state is NULL | matches no state criterion that names states; a rule with no state criterion admits it (amendment of 2026-12-25) |
 | comparison | exact, on the typed value as stored in `asset_field_value` (`app/schema.sql:3440-3451`) |
 
 Validation, refused with 400:
@@ -872,6 +876,52 @@ whole-library policy's count (#1793) comes from it.
   `aa:supersedes`, which `share-lifecycle-1` already defines. A v0.12.0
   peer receives them unchanged and cannot tell a policy-made share from a
   manual one.
+
+## Amendment 2026-12-25 (#1791): a NULL workflow state is eligible
+
+Section 6 as accepted made an asset whose `state_id` is NULL never
+eligible, on the premise that NULL arises when the asset's state row is
+deleted (`ON DELETE SET NULL`, `app/schema.sql:12127`). Building #1791
+showed the premise false:
+
+- **No application path deletes a workflow state.** The only
+  `DELETE FROM workflow_states` in `app/` is in a test
+  (`app/internal/search/workflow_state_filter_test.go:125, 514`).
+- **NULL is how every upload is born.** `POST /assets` sets `state_id`
+  only when the caller names one
+  (`app/internal/assets/handler.go:425-428`), and the web upload names
+  none (`web/src/lib/stores/upload.svelte.ts:1178-1211`). The coding
+  stack's live assets have states only because the seed sets them; the
+  two-instance gate's database, filled through the API, held 140 assets,
+  none with a state. Under the first version a library or team policy
+  would never have shared an uploaded asset.
+- **Nothing else reads it as unknown.** The asset read rule reads no
+  workflow state (`app/internal/visibility/predicate.go:89-116`), and
+  deletion is `deleted_at`, which the eligibility table checks on its own
+  row.
+
+Ruling, recorded by the operator on #1791: an asset with a NULL
+`state_id` is eligible for library and team policies. Only a state with
+`is_terminal = true` excludes an asset; a state of another asset type's
+domain still does too, as before. Every other row of the section 6 table
+is unchanged. The table row and its note above now say so.
+
+**Rejected alternative: give uploads the initial state.** It would keep
+"NULL is never" true by making NULL rare, but it changes every way an
+asset is created, needs a backfill of every existing asset, and is an
+upload and workflow change rather than a sharing one. It is filed as its
+own issue, outside v0.12.1's sharing sprints.
+
+**Residual case.** A terminal state row removed by a direct database edit
+would leave its assets NULL, and so eligible. No application path does
+this; an operator who edits workflow rows by hand takes that on.
+
+**For #1792 (rules).** A rule's state criterion matches only assets in a
+state it names: an asset whose state is NULL matches no include and no
+exclude that names states, so an include by state never admits it and an
+exclude by state never removes it. A rule with no state criterion admits a
+NULL-state asset, as the library and team levels do. Section 8's table
+records this.
 
 ## Consequences
 

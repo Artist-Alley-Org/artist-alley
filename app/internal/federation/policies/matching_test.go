@@ -97,8 +97,9 @@ func TestPolicy_AssetThatStopsMatchingIsWithdrawn(t *testing.T) {
 	}
 }
 
-// Restricted and embargoed assets, remote copies, terminal and NULL
-// states are never granted by a policy (ADR 0111 section 6).
+// Restricted and embargoed assets, remote copies and terminal states are
+// never granted by a policy (ADR 0111 section 6). A NULL state is eligible
+// (the amendment of 2026-12-25): TestPolicy_NullStateIsEligible.
 func TestPolicy_IneligibleAssetsAreNeverGranted(t *testing.T) {
 	f := newFixture(t)
 	restricted := f.newAsset("restricted", nil)
@@ -107,18 +108,69 @@ func TestPolicy_IneligibleAssetsAreNeverGranted(t *testing.T) {
 	f.exec(`UPDATE assets SET origin_server_id = gen_random_uuid() WHERE id = $1`, remote)
 	terminal := f.newAsset("public", nil)
 	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, terminal, f.terminal)
-	stateless := f.newAsset("public", nil)
-	f.exec(`UPDATE assets SET state_id = NULL WHERE id = $1`, stateless)
 	team := f.newAsset("team", nil)
-	f.library(f.creator, func(b *openapi.FederationSharePolicyCreate) { b.Scope = ptr(openapi.FederationSharePolicyCreateScope("remix")) })
+	f.library(f.creator, func(b *openapi.FederationSharePolicyCreate) {
+		b.Scope = ptr(openapi.FederationSharePolicyCreateScope("remix"))
+	})
 	f.drain()
-	for name, id := range map[string]uuid.UUID{"restricted": restricted, "embargo": embargo, "remote": remote, "terminal": terminal, "stateless": stateless} {
+	for name, id := range map[string]uuid.UUID{"restricted": restricted, "embargo": embargo, "remote": remote, "terminal": terminal} {
 		if n := f.count(`SELECT count(*) FROM federation_shares WHERE object_id = $1`, id); n != 0 {
 			t.Errorf("%s asset: %d shares", name, n)
 		}
 	}
 	if f.liveShare(asset, team, f.creator) == nil {
 		t.Fatal("a team-tier asset was not granted")
+	}
+}
+
+// A local asset with no workflow state (NULL, as every upload is born) is
+// eligible at the library and team levels; a terminal state still never
+// is; an asset moved from NULL into the terminal state is withdrawn with no
+// exclusion; one policy over a NULL, a draft and a terminal asset grants
+// exactly the first two (ADR 0111, amendment of 2026-12-25).
+func TestPolicy_NullStateIsEligible(t *testing.T) {
+	f := newFixture(t)
+	team := f.newTeam()
+	uploaded := f.newUploadedAsset(nil)
+	teamUploaded := f.newUploadedAsset(&team)
+	draft := f.newAsset("public", nil)
+	terminal := f.newAsset("public", nil)
+	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, terminal, f.terminal)
+	for _, id := range []uuid.UUID{uploaded, teamUploaded} {
+		var null bool
+		if err := f.pool.QueryRow(context.Background(), `SELECT state_id IS NULL FROM assets WHERE id = $1`, id).Scan(&null); err != nil || !null {
+			t.Fatalf("fixture: asset %s has a state (%v)", id, err)
+		}
+	}
+	p := f.library(f.creator, nil)
+	other := f.newUser("team-creator")
+	f.grant(other, shares.CapPoliciesAdmin, nil)
+	f.create(other, openapi.FederationSharePolicyCreate{Level: openapi.FederationSharePolicyCreateLevelTeam, TeamId: &team})
+	f.drain()
+
+	// The library policy: the NULL-state assets and the draft one, never
+	// the terminal one.
+	got := f.count(`SELECT count(*) FROM federation_shares s JOIN federation_share_policy_links l ON l.share_id = s.id
+		WHERE l.policy_id = $1 AND s.revoked_at IS NULL AND s.object_id = ANY($2::uuid[])`, p, []uuid.UUID{uploaded, draft, terminal})
+	if got != 2 || f.liveShare(asset, uploaded, f.creator) == nil || f.liveShare(asset, draft, f.creator) == nil {
+		t.Fatalf("the library policy over a NULL, a draft and a terminal asset granted %d, want the NULL and the draft", got)
+	}
+	if n := f.count(`SELECT count(*) FROM federation_shares WHERE object_id = $1`, terminal); n != 0 {
+		t.Fatalf("a terminal-state asset: %d shares", n)
+	}
+	// The team policy grants its team's NULL-state asset.
+	if f.liveShare(asset, teamUploaded, other) == nil {
+		t.Fatal("the team policy did not grant its team's NULL-state asset")
+	}
+	// NULL to terminal: withdrawn, no exclusion.
+	first := f.liveShare(asset, uploaded, f.creator)
+	f.exec(`UPDATE assets SET state_id = $2 WHERE id = $1`, uploaded, f.terminal)
+	f.drain()
+	if f.liveShare(asset, uploaded, f.creator) != nil {
+		t.Fatal("an asset moved into the terminal state is still shared")
+	}
+	if r := f.revokedReason(first.ID); r != "policy_withdrawn" || f.exclusions(uploaded) != 0 {
+		t.Fatalf("reason %q, %d exclusions", r, f.exclusions(uploaded))
 	}
 }
 
@@ -392,7 +444,9 @@ func TestPolicy_OnlyAnAdminRevokeMakesAnExclusion(t *testing.T) {
 	// The sweeper retires an expired policy-made share as any share.
 	f.exec(`UPDATE federation_shares SET expires_at = now() - interval '1 second' WHERE id = $1`, sa.ID)
 	sw := shares.NewSweeper(shares.DefaultSweeperConfig(), f.reg, f.proc.Granter.Activities, f.auditRec,
-		func(context.Context, uuid.UUID) (shares.PeerInfo, error) { return shares.PeerInfo{InstanceURL: f.peerURL}, nil },
+		func(context.Context, uuid.UUID) (shares.PeerInfo, error) {
+			return shares.PeerInfo{InstanceURL: f.peerURL}, nil
+		},
 		func(context.Context) string { return baseURL }, func(context.Context, int64) string { return "u" }, nil)
 	if _, errs := sw.SweepOnce(context.Background()); len(errs) != 0 {
 		t.Fatal(errs)
