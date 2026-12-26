@@ -158,6 +158,8 @@ vi.mock('$api/client', () => {
             return ok([{ ref: 1, name: 'Photo' }]);
           case '/teams':
             return ok({ items: [] });
+          case '/users/{ref}':
+            return ok({ ref: Number(opts?.params?.path?.ref), username: 'grantor-one', display_name: 'Grantor One' });
           case '/workflow/states':
             return ok([
               { id: STATE_PUBLISHED, domain: 'asset:1', code: 'published', label: 'Published', is_terminal: false },
@@ -238,7 +240,8 @@ type Rows = Record<'mine' | 'theirs' | 'madeOne' | 'madeTwo', HTMLElement>;
 // (the mocked list answers every row whatever the filter says).
 async function loadRows(): Promise<Rows> {
   render(SharesPage);
-  await screen.findByRole('option', { name: 'Peer one — https://peer.example' });
+  // "{name} ({url})", the catalogue's peer_option, in each peer select (#1817).
+  await waitFor(() => expect(screen.getAllByRole('option', { name: 'Peer one (https://peer.example)' }).length).toBeGreaterThan(0));
   await fireEvent.click(screen.getByLabelText(sh.filter_by_object));
   const idInput = document.querySelector<HTMLInputElement>('input.font-mono:not([name])')!;
   await fireEvent.input(idInput, { target: { value: MINE } });
@@ -290,6 +293,12 @@ describe('/admin/federation/shares follows the viewer capabilities (#1788, #1793
     expect(policyWritesPresent()).toBe(false);
     // "via policy" is shown to a reader too.
     expect(within(rows.madeOne).getByTestId('share-via-policy').textContent).toContain(sh.via_policy);
+    // A policy names its creator by username, and a state by its label,
+    // without the asset type its domain is named after (#1817).
+    const rule = screen.getAllByTestId('policy-card').find((c) => c.getAttribute('data-policy-id') === P_RULE)!;
+    await waitFor(() => expect(within(rule).getByTestId('policy-created-text').textContent).toContain('by grantor-one'));
+    await waitFor(() => expect(rule.textContent).toContain('workflow state is any of Published'));
+    expect(rule.textContent).not.toContain('Photo');
     // Exclusions are readable, with the object's title, and not removable.
     const card = await openDetails(P_LIB);
     expect(within(card).queryByTestId('policy-exclusion-remove')).toBeNull();
