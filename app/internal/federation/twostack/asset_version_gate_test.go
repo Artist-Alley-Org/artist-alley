@@ -582,22 +582,34 @@ func TestTwoStack_AnAssetsFlagsFollowItsOrigin(t *testing.T) {
 			t.Fatalf("PATCH on A: %d", st)
 		}
 	}
-	revisionsOnB := func(versionSuffix string) int {
+	// revisionsOnB counts B's Updates naming the version that carry the
+	// given flags. Matching the flags, not only the type and version, is
+	// what makes it the edit's own Update (#1823): the import's
+	// descriptive-metadata Update also names the version, is recorded
+	// asynchronously and can reach B after the edit is made, but it carries
+	// the flags from before the edit, so it never matches.
+	revisionsOnB := func(versionSuffix string, mature bool, ai *string) int {
 		return g.countOnB(`SELECT count(*) FROM federation_received_asset_revisions
-			WHERE activity_type = 'Update' AND version_uri LIKE '%' || $1 AND origin_asset_uri LIKE '%' || $2`,
-			versionSuffix, o.asset.String())
+			WHERE activity_type = 'Update' AND version_uri LIKE '%' || $1 AND origin_asset_uri LIKE '%' || $2
+			AND mature = $3 AND ai_provenance IS NOT DISTINCT FROM $4`,
+			versionSuffix, o.asset.String(), mature, ai)
 	}
-	waitRevisions := func(versionSuffix string, want int) {
+	waitRevisions := func(versionSuffix string, mature bool, ai *string) {
 		t.Helper()
 		deadline := time.Now().Add(60 * time.Second)
 		for time.Now().Before(deadline) {
-			if revisionsOnB(versionSuffix) >= want {
+			if revisionsOnB(versionSuffix, mature, ai) >= 1 {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
-		t.Fatalf("B kept %d Updates naming %s, want %d", revisionsOnB(versionSuffix), versionSuffix, want)
+		want := "none"
+		if ai != nil {
+			want = *ai
+		}
+		t.Fatalf("B kept no Update naming %s with mature=%v aiProvenance=%s", versionSuffix, mature, want)
 	}
+	generated := "generated"
 	declared := func(id string) map[string]any {
 		t.Helper()
 		st, raw := g.getOnB(member, "/federation/received-assets/"+id)
@@ -624,7 +636,7 @@ func TestTwoStack_AnAssetsFlagsFollowItsOrigin(t *testing.T) {
 		t.Fatalf("B before the edit: %v", d)
 	}
 	patch(map[string]any{"mature": true, "ai_provenance": "generated"})
-	waitRevisions("/versions/1", 1)
+	waitRevisions("/versions/1", true, &generated)
 	if d := declared(id1); d["mature"] != true || d["aiProvenance"] != "generated" {
 		t.Fatalf("B after the edit: %v", d)
 	}
@@ -660,7 +672,7 @@ func TestTwoStack_AnAssetsFlagsFollowItsOrigin(t *testing.T) {
 		t.Fatal("A never tried to deliver version 2")
 	}
 	patch(map[string]any{"mature": false, "clear_ai_provenance": true})
-	waitRevisions("/versions/2", 1)
+	waitRevisions("/versions/2", false, nil)
 	if n := g.countOnB(`SELECT count(*) FROM federation_received_assets WHERE origin_asset_uri LIKE '%' || $1 AND version_number = 2`,
 		o.asset.String()); n != 0 {
 		t.Fatalf("B holds %d records of version 2 before its announcement arrived", n)
