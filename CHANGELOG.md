@@ -7,6 +7,8 @@ where applicable, otherwise note "no-spec-impact."
 
 ## [Unreleased]
 
+## [v0.12.1] - Sharing policies
+
 ### Added
 
 - **Sharing policies for a peer you trust (#1791, #1793).** An administrator can set a paired peer
