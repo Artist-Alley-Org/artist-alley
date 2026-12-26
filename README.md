@@ -14,7 +14,7 @@ Art review should stay close to the work. Artist Alley gives game studios one pl
 - **Review in context.** Leave threaded comments on posts and assets, browse the work in several views, and search across posts, artwork, and collections. Visibility rules carry through the feed and search results.
 - **Describe work your way.** Studios can define their own metadata fields and vocabularies, then preview and apply edits across many files at once.
 - **Run your own instance.** The app runs with PostgreSQL and local or S3-compatible storage.
-- **Share work between studios.** Two instances can pair through [ArchivePub](docs/spec/federation/v1.md). Pairing alone shares nothing: each studio decides what to share, with whom, and can take it back. A partner studio receives:
+- **Share work between studios.** Two instances can pair through [ArchivePub](docs/spec/federation/v1.md). Pairing alone shares nothing: each studio decides what to share, with whom, and can take it back. For a peer it trusts, a studio can also set a sharing policy that shares its whole library, one team's work, or the assets that match a rule, and keeps those shares current. A partner studio receives:
   - shared assets with their original files verified, along with new versions;
   - the title, description, rights and the origin's transfer record;
   - custom field values, once its own administrator has approved how they map.
