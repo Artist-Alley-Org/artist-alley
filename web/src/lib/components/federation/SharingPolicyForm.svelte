@@ -60,7 +60,8 @@
     teamsAvailable: boolean;
     fields: FieldChoice[];
     states: StateChoice[];
-    domainLabel: (domain: string) => string;
+    /** A state's name in a criterion (#1817). */
+    stateLabel: (s: StateChoice) => string;
     editing?: SharePolicy | null;
     initialPeerId?: string;
     onsaved: (p: SharePolicy) => void;
@@ -73,7 +74,7 @@
     teamsAvailable,
     fields,
     states,
-    domainLabel,
+    stateLabel,
     editing = null,
     initialPeerId = '',
     onsaved,
@@ -286,14 +287,14 @@
     <div>
       <h5 class="mb-1 text-xs font-semibold uppercase tracking-wide text-fg-muted">{t('admin.federation.policies.includes_heading')}</h5>
       <p class="mb-2 text-xs text-fg-muted">{t('admin.federation.policies.includes_hint')}</p>
-      <PolicyCriteriaEditor bind:criteria={draft.includes} role="include" {fields} {states} {domainLabel} idPrefix={formId} />
+      <PolicyCriteriaEditor bind:criteria={draft.includes} role="include" {fields} {states} {stateLabel} idPrefix={formId} />
     </div>
   {/if}
 
   <div>
     <h5 class="mb-1 text-xs font-semibold uppercase tracking-wide text-fg-muted">{t('admin.federation.policies.excludes_heading')}</h5>
     <p class="mb-2 text-xs text-fg-muted">{t('admin.federation.policies.excludes_hint')}</p>
-    <PolicyCriteriaEditor bind:criteria={draft.excludes} role="exclude" {fields} {states} {domainLabel} idPrefix={formId} />
+    <PolicyCriteriaEditor bind:criteria={draft.excludes} role="exclude" {fields} {states} {stateLabel} idPrefix={formId} />
   </div>
 
   <div class="flex flex-wrap items-end gap-3">

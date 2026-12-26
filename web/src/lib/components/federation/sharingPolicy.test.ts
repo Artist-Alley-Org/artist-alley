@@ -26,6 +26,7 @@ import {
   memberForFieldType,
   previewBody,
   saveBlock,
+  stateName,
   updateBody,
   type PolicyPreview,
   type SharePolicy,
@@ -160,5 +161,21 @@ describe('the preview gate', () => {
     expect(saveBlock(preview(), key, draftKey(changed))).toBe('stale_preview');
     expect(saveBlock(preview({ state: 'suspended', suspended_reason: 'peer_not_auto_sync' }), key, key)).toBe('suspended');
     expect(saveBlock(preview({ peer_held: true, peer_held_reason: 'peer_disabled' }), key, key)).toBe('held');
+  });
+});
+
+describe('a state is named without an asset type (#1817)', () => {
+  const st = (id: string, domain: string, code: string, label: string) => ({ id, domain, code, label, is_terminal: false });
+  const archived = st('s1', 'asset:1', 'archived', 'Archived');
+  const draft = st('s2', 'asset:1', 'draft', 'Draft');
+  it('is its label alone when no state of another domain shares it', () => {
+    expect(stateName(archived, [archived, draft])).toEqual({ label: 'Archived', domain: null });
+    expect(stateName(st('s3', 'asset:1', 'wip', ''), [archived])).toEqual({ label: 'wip', domain: null });
+  });
+  it('adds the domain only when a state of another domain has the same name', () => {
+    const twin = st('s4', 'asset:2', 'archived', 'Archived');
+    expect(stateName(archived, [archived, draft, twin])).toEqual({ label: 'Archived', domain: 'asset:1' });
+    expect(stateName(twin, [archived, draft, twin])).toEqual({ label: 'Archived', domain: 'asset:2' });
+    expect(stateName(draft, [archived, draft, twin])).toEqual({ label: 'Draft', domain: null });
   });
 });

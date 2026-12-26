@@ -592,7 +592,7 @@
             <option value="post">{t('admin.federation.shares.grant_kind_post')}</option>
           </select>
         </label>
-        <label class="flex flex-col text-sm">
+        <label class="flex min-w-0 max-w-full flex-col text-sm">
           <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_object_label')}</span>
           <input
             type="text"
@@ -652,17 +652,20 @@
       {/if}
 
       <div class="flex flex-wrap items-end gap-3">
-        <label class="flex flex-col text-sm">
+        <!-- min-w-0 and max-w-full: a select sizes to its longest option,
+             and a long peer name plus URL pushed it, and the whole admin
+             column, past a 390px viewport (#1817). -->
+        <label class="flex min-w-0 max-w-full flex-col text-sm">
           <span class="text-xs text-fg-muted">{t('admin.federation.shares.grant_peer_label')}</span>
           <select
             bind:value={grantPeerId}
             onchange={resetForecast}
-            class="rounded border border-border-strong bg-bg px-3 py-2"
+            class="max-w-full rounded border border-border-strong bg-bg px-3 py-2"
             name="grant_peer"
           >
             <option value="">{t('admin.federation.shares.grant_peer_pick')}</option>
             {#each grantablePeers as p (p.id)}
-              <option value={p.id}>{p.display_name} ({p.instance_url})</option>
+              <option value={p.id}>{t('admin.federation.shares.peer_option', { name: p.display_name, url: p.instance_url })}</option>
             {/each}
           </select>
         </label>
@@ -804,12 +807,12 @@
 
   {#if mode === 'by_peer'}
     <div class="flex flex-wrap items-end gap-3">
-      <label class="flex flex-col text-sm">
+      <label class="flex min-w-0 max-w-full flex-col text-sm">
         <span class="text-xs text-fg-muted">{t('admin.federation.shares.peer_label')}</span>
-        <select bind:value={peerId} class="rounded border border-border-strong bg-bg px-3 py-2">
+        <select bind:value={peerId} class="max-w-full rounded border border-border-strong bg-bg px-3 py-2" data-testid="share-filter-peer">
           <option value="">{t('admin.federation.shares.peer_pick')}</option>
           {#each peers as p (p.id)}
-            <option value={p.id}>{p.display_name} — {p.instance_url}</option>
+            <option value={p.id}>{t('admin.federation.shares.peer_option', { name: p.display_name, url: p.instance_url })}</option>
           {/each}
         </select>
       </label>
@@ -837,12 +840,12 @@
           <option value="user">{t('admin.federation.shares.object_kind_user')}</option>
         </select>
       </label>
-      <label class="flex flex-col text-sm">
+      <label class="flex min-w-0 max-w-full flex-col text-sm">
         <span class="text-xs text-fg-muted">{t('admin.federation.shares.object_id_label')}</span>
         <input
           type="text"
           bind:value={objectId}
-          class="w-96 rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
+          class="w-96 max-w-full rounded border border-border-strong bg-bg px-3 py-2 font-mono text-xs"
           placeholder="00000000-0000-0000-0000-000000000000"
         />
       </label>

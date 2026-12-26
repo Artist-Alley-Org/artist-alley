@@ -222,9 +222,10 @@ const STUBBED: StubbedPage[] = [
     rows: ['17980000…', '1798001d…'],
     tables: 1,
     open: async (scope) => {
-      const option = scope.getByRole('option', { name: /^Studio Peer 1798-0 — / });
-      await expect(option).toHaveCount(1);
-      await option.locator('xpath=ancestor::select[1]').selectOption(PEER_ID);
+      // The filter's peer option is "{name} ({url})" (#1817).
+      const select = scope.getByTestId('share-filter-peer');
+      await expect(select.getByRole('option', { name: 'Studio Peer 1798-0 (https://studio-connected-0.example)', exact: true })).toHaveCount(1);
+      await select.selectOption(PEER_ID);
       await scope.getByRole('button', { name: 'Load shares' }).click();
     },
   },
