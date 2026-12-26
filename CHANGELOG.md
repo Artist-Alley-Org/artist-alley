@@ -7,7 +7,7 @@ where applicable, otherwise note "no-spec-impact."
 
 ## [Unreleased]
 
-## [v0.12.1] - Sharing policies
+## [v0.12.1] - 2026-12-26 - Sharing policies
 
 ### Added
 

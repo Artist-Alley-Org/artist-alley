@@ -19,6 +19,8 @@ Likes and comments work in both directions. Notes drawn on a shared image apply 
 
 Both studios need v0.12.0 for these features, and a pairing between two different releases is supported only where a release says so. An optional [official directory](https://directory.artist-alley.org/) lists only instances whose operators choose to be listed; a listing helps studios find each other, but it isn't pairing and it isn't trust. Review is asynchronous today; shared live sessions and frame-scoped feedback are planned.
 
+[v0.12.1](https://github.com/Artist-Alley-Org/artist-alley/releases/tag/v0.12.1) adds sharing policies. For a peer an administrator has set to the auto-sync tier, one policy can share the whole library, one team's work, or the assets that match a rule by custom field value or workflow state, and keeps those shares current as the library changes. Nothing is shared by default, and a policy never shares restricted or embargoed work. A v0.12.0 peer receives policy-made shares as ordinary shares and needs no upgrade.
+
 For the story of a release, use the [release notes](https://github.com/Artist-Alley-Org/artist-alley/releases); this roadmap does not repeat the full version history.
 
 ## Up next
