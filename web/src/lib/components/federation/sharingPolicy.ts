@@ -67,6 +67,21 @@ export interface StateChoice {
   is_terminal: boolean;
 }
 
+/**
+ * How a state is named in a criterion (#1817). A state of any asset
+ * domain matches an asset of any type (ADR 0111, amendment of 2026-12-25
+ * for #1813), so the name of the asset type a domain is named after is
+ * never shown: it read as if the rule matched that type only. A state is
+ * named by its label (or its code). The domain (`asset:2`) is added only
+ * when another listed state of another domain has the same name, so two
+ * different states never read the same.
+ */
+export function stateName(s: StateChoice, all: StateChoice[]): { label: string; domain: string | null } {
+  const label = s.label || s.code;
+  const twin = all.some((o) => o.id !== s.id && o.domain !== s.domain && (o.label || o.code) === label);
+  return { label, domain: twin ? s.domain : null };
+}
+
 /** One criterion as the form edits it: values as text, one per entry. */
 export interface CriterionDraft {
   kind: 'field_value' | 'workflow_state';

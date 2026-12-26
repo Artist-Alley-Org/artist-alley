@@ -304,9 +304,9 @@ const PAGES: FederationPage[] = [
     path: '/admin/federation/shares',
     rows: ['1788cccc…', '1788dddd…'],
     open: async (_page, scope) => {
-      const option = scope.getByRole('option', { name: /^Studio Peer 1788 — / });
-      await expect(option).toHaveCount(1);
-      const select = option.locator('xpath=ancestor::select[1]');
+      // The filter's peer option is "{name} ({url})", with no em dash (#1817).
+      const select = scope.getByTestId('share-filter-peer');
+      await expect(select.getByRole('option', { name: 'Studio Peer 1788 (https://studio-peer-1788.example)', exact: true })).toHaveCount(1);
       await select.selectOption(PEER_ID);
       await scope.getByRole('button', { name: 'Load shares' }).click();
     },
@@ -428,9 +428,9 @@ async function openPolicyShares(page: Page): Promise<Locator> {
   const scope = column(page);
   await expect(scope).toBeVisible();
   await expect(scope.getByTestId('policy-card')).toHaveCount(2);
-  const option = scope.getByRole('option', { name: /^Studio Peer 1788 — / });
-  await expect(option).toHaveCount(1);
-  await option.locator('xpath=ancestor::select[1]').selectOption(PEER_ID);
+  const select = scope.getByTestId('share-filter-peer');
+  await expect(select.getByRole('option', { name: 'Studio Peer 1788 (https://studio-peer-1788.example)', exact: true })).toHaveCount(1);
+  await select.selectOption(PEER_ID);
   await scope.getByRole('button', { name: 'Load shares' }).click();
   for (const id of [SHARE_OWN, SHARE_OTHER, SHARE_MADE, SHARE_MADE_TWO]) {
     await expect(scope.getByText(`${id.slice(0, 8)}…`)).toBeVisible();

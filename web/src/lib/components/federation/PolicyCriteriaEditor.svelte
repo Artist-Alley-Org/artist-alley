@@ -30,13 +30,13 @@
     role: 'include' | 'exclude';
     fields: FieldChoice[];
     states: StateChoice[];
-    /** The display name of a state domain (an asset type's name). */
-    domainLabel: (domain: string) => string;
+    /** A state's name in a criterion (#1817). */
+    stateLabel: (s: StateChoice) => string;
     disabled?: boolean;
     idPrefix: string;
   }
 
-  let { criteria = $bindable(), role, fields, states, domainLabel, disabled = false, idPrefix }: Props = $props();
+  let { criteria = $bindable(), role, fields, states, stateLabel, disabled = false, idPrefix }: Props = $props();
 
   const fieldById = $derived.by(() => {
     const m: Record<string, FieldChoice> = {};
@@ -208,7 +208,7 @@
                   checked={c.state_ids.includes(s.id)}
                   onchange={(e) => toggleState(i, s.id, (e.currentTarget as HTMLInputElement).checked)}
                 />
-                {t('admin.federation.policies.state_option', { label: s.label || s.code, domain: domainLabel(s.domain) })}
+                {stateLabel(s)}
               </label>
             {/each}
           </div>

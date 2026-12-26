@@ -29,13 +29,14 @@
   import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
   import SharingPolicyForm from './SharingPolicyForm.svelte';
-  import type {
-    FieldChoice,
-    PolicyCriterion,
-    PolicyExclusion,
-    PolicyShare,
-    SharePolicy,
-    StateChoice,
+  import {
+    stateName,
+    type FieldChoice,
+    type PolicyCriterion,
+    type PolicyExclusion,
+    type PolicyShare,
+    type SharePolicy,
+    type StateChoice,
   } from './sharingPolicy';
 
   interface PeerChoice {
@@ -76,12 +77,11 @@
   }
   let details = $state<Record<string, Detail>>({});
 
-  // Vocabularies: asset fields, workflow states of every asset domain, the
-  // asset type names those domains are named after, and teams. Loaded once,
-  // when a form opens or a listed policy names a field, a state or a team.
+  // Vocabularies: asset fields, workflow states of every asset domain (one
+  // per asset type), and teams. Loaded once, when a form opens or a listed
+  // policy names a field, a state or a team.
   let fields = $state<FieldChoice[]>([]);
   let states = $state<StateChoice[]>([]);
-  let typeNames = $state<Record<string, string>>({});
   let teams = $state<{ id: string; name: string }[]>([]);
   let teamsAvailable = $state(false);
   let vocabLoaded = false;
@@ -89,6 +89,10 @@
   // Titles of excluded and shared objects, by `kind:id`: null while asked
   // for, false when the object cannot be read by this viewer (or is gone).
   let titles = $state<Record<string, string | null | false>>({});
+
+  // Each policy creator's username, by user ref (#1817): null while asked
+  // for, false when the user cannot be read (the ref is shown instead).
+  let creators = $state<Record<number, string | null | false>>({});
 
   const peerById = $derived.by(() => {
     const m: Record<string, PeerChoice> = {};
@@ -142,6 +146,7 @@
       return;
     }
     policies = r.data.items;
+    void loadCreators(policies);
     if (policies.some((p) => p.includes.length + p.excludes.length > 0 || p.level === 'team')) void ensureVocab();
   }
 
@@ -162,13 +167,10 @@
     }
     const domains = ['asset:1'];
     if (!tr.error && Array.isArray(tr.data)) {
-      const names: Record<string, string> = {};
       for (const at of tr.data) {
         const d = `asset:${at.ref}`;
-        names[d] = at.name ?? d;
         if (!domains.includes(d)) domains.push(d);
       }
-      typeNames = names;
     }
     // One request per asset domain: /workflow/states answers one domain.
     const answers = await Promise.all(
@@ -187,8 +189,27 @@
     }
   }
 
-  function domainLabel(domain: string): string {
-    return typeNames[domain] ?? domain;
+  // A state's name in a criterion: its label, with no asset type name,
+  // since a state of any asset domain matches an asset of any type (#1813,
+  // #1817); the domain only tells apart two states of the same name.
+  function stateLabel(s: StateChoice): string {
+    const n = stateName(s, states);
+    return n.domain ? t('admin.federation.policies.state_option', { label: n.label, domain: n.domain }) : n.label;
+  }
+
+  async function loadCreators(list: SharePolicy[]): Promise<void> {
+    const refs = [...new Set(list.map((p) => p.created_by_user_ref))].filter((ref) => !(ref in creators));
+    for (const ref of refs) creators[ref] = null;
+    await Promise.all(
+      refs.map(async (ref) => {
+        const r = await api.GET('/users/{ref}', { params: { path: { ref } } });
+        creators[ref] = !r.error && r.data?.username ? r.data.username : false;
+      }),
+    );
+  }
+
+  function creatorName(ref: number): string {
+    return creators[ref] || t('admin.federation.policies.created_by_ref', { ref });
   }
 
   async function openCreate(): Promise<void> {
@@ -330,9 +351,7 @@
     if (c.kind === 'workflow_state') {
       const names = (c.state_ids ?? []).map((id) => {
         const s = stateById[id];
-        return s
-          ? t('admin.federation.policies.state_option', { label: s.label || s.code, domain: domainLabel(s.domain) })
-          : id.slice(0, 8);
+        return s ? stateLabel(s) : id.slice(0, 8);
       });
       return t('admin.federation.policies.criterion_states_text', { states: names.join(', ') });
     }
@@ -433,7 +452,7 @@
           {teamsAvailable}
           {fields}
           {states}
-          {domainLabel}
+          {stateLabel}
           initialPeerId={peerFilter}
           onsaved={(p) => saved(p, false)}
           oncancel={() => (creating = false)}
@@ -505,7 +524,7 @@
               <dt class="text-fg-muted">{t('admin.federation.policies.exclusions_label')}</dt>
               <dd data-testid="policy-exclusion-count">{p.exclusion_count.toLocaleString()}</dd>
               <dt class="text-fg-muted">{t('admin.federation.policies.created_label')}</dt>
-              <dd>{t('admin.federation.policies.created_text', { when: when(p.created_at), ref: p.created_by_user_ref })}</dd>
+              <dd data-testid="policy-created-text">{t('admin.federation.policies.created_text', { when: when(p.created_at), user: creatorName(p.created_by_user_ref) })}</dd>
               {#if p.revoked_at}
                 <dt class="text-fg-muted">{t('admin.federation.policies.revoked_label')}</dt>
                 <dd>{when(p.revoked_at)}</dd>
@@ -545,7 +564,7 @@
                   {teamsAvailable}
                   {fields}
                   {states}
-                  {domainLabel}
+                  {stateLabel}
                   editing={p}
                   onsaved={(np) => saved(np, true)}
                   oncancel={() => (editingId = '')}
