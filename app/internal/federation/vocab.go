@@ -255,8 +255,8 @@ const (
 
 	// TrustAutoSync is per-peer opt-in for instances inside a
 	// single trust domain (HQ ↔ remote studio under the same
-	// corporate roof). Allows saved auto-share policies (Phase
-	// 1.22.J). Never the default.
+	// corporate roof). Allows sharing policies (ADR 0111,
+	// app/internal/federation/policies). Never the default.
 	TrustAutoSync TrustTier = "auto-sync"
 )
 
