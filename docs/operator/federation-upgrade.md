@@ -5,10 +5,10 @@ with other instances. It explains which releases can pair, how to pair
 again after both instances are upgraded, and how to read a pairing that
 did not complete.
 
-It applies to v0.12.0, which is not released yet. Spec §11 in
-[the federation spec](../spec/federation/v1.md) records the decision
-and the rehearsals behind it; this guide changes no protocol rule. The
-checks that verify a release candidate are in
+It applies to v0.12.0, released on 2026-12-24, and to v0.12.1. Spec §11
+in [the federation spec](../spec/federation/v1.md) records the release
+floor and the rehearsals behind it; this guide changes no protocol rule.
+The checks that verify a release candidate are in
 [Federation release verification](federation-release-verification.md).
 
 ## Which releases can pair
@@ -24,6 +24,22 @@ upgraded to v0.12.0 or later before they pair.
   explicit support evidence for that pair, for example in a release's
   notes. Do not assume that two different releases pair because each is
   at or above v0.12.0.
+- **v0.12.0 and v0.12.1 pair.** This pair has support evidence: the
+  mixed-release check
+  (`scripts/dogfood/run-mixed-release-policies.sh`), run on the v0.12.1
+  release candidate against the published v0.12.0 image, pairs the two
+  from each side, shares from v0.12.1 to v0.12.0 through sharing
+  policies, and makes one manual share from v0.12.0 to v0.12.1. The
+  v0.12.0 instance received every policy-made share, its re-issue and its
+  end through its normal flows, as it receives a manual share. The
+  release-prep pull request for v0.12.1 records the run.
+  - Sharing policies run only on v0.12.1, the sending side. A v0.12.0
+    instance can be set to `auto-sync`, but on v0.12.0 the tier does
+    nothing, and it receives policy-made shares without knowing they
+    came from a policy. See
+    [Sharing policies](federation-sharing-policies.md).
+  - A v0.12.0 and v0.12.1 pairing negotiates the same capabilities as
+    two v0.12.0 instances: v0.12.1 adds none.
 
 ## Upgrade both instances, then pair again
 
@@ -89,9 +105,10 @@ their custom field values.
      row until the result is "Capabilities updated on both instances."
      or "No change".
 
-   Each instance's stored list for the other is in
-   `GET /admin/federation/peers`; compare both before relying on a new
-   capability. A capability one instance does not support is not in the
+   The answer to "Negotiate again" carries the list this instance
+   stored (`capabilities`, with `previous_capabilities`);
+   `GET /admin/federation/peers` does not include it. A capability one
+   instance does not support is not in the
    list, and nothing that needs it is sent.
 
 Do not defederate and pair again to pick up a new capability: that ends

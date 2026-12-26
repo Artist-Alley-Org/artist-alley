@@ -16,6 +16,7 @@ related:
   - "0024"
   - "0034"
   - "0083"
+  - "0111"
 tags:
   - architecture
   - federation
@@ -482,6 +483,39 @@ are now recorded as rejected. Likes and comments already written are
 kept. Spec v1 *Implementation status* D4 is resolved. The rest of this
 ADR is unchanged.
 
+## Amendment 2026-12-24 (#1790): sharing policies replace the deferred 1.22.J - a whole-library policy is allowed
+
+**What this ADR said.** The *Trust model* section describes the
+`auto-sync` tier as a per-peer opt-in for instances that "want certain
+object classes to share automatically per a saved policy", never the
+default, and "Per-policy granular: ... rather than blanket auto-share".
+Phase 1.22.J deferred those policies until basic federation was proven.
+No code read the tier: a peer could be set to `auto-sync`, and nothing
+followed from it.
+
+**Decision** (owner, 2026-12-24), specified in
+[ADR 0111](/adr/0111-sharing-policies-make-ordinary-shares/):
+
+- The words "rather than blanket auto-share" are superseded. A sharing
+  policy may cover the whole library (assets and posts), a team, or the
+  assets a rule matches, behind two opt-ins: an administrator sets the
+  peer to `auto-sync`, and each policy is created on its own. Nothing is
+  on by default; a fresh install and a newly paired peer share nothing.
+- Phase 1.22.J is replaced by ADR 0111. Its example, posts published to
+  one collection, is not one of the levels v0.12.1 builds.
+- A policy is evaluated on the sending instance only and makes and
+  withdraws ordinary per-object shares, each with its own `aa:Share` /
+  `aa:Unshare`. Exclusions always win, revoking a policy-made share
+  turns into an exclusion, and restricted and embargoed assets are never
+  shared by a policy. Managing policies needs the new
+  `federation.policies.admin`.
+
+**Compatibility.** Nothing changes on the wire: a receiver, a v0.12.0
+one included, sees ordinary shares. A peer already set to `auto-sync`
+gains nothing until an administrator creates a policy. The manual
+`aa:Share` flow stays the default, and the rest of this ADR is
+unchanged.
+
 ## Context
 
 [ADR 0007](/adr/0007-federation-thinking-ahead/) committed Artist Alley
@@ -748,7 +782,8 @@ content auto-flows:
   that want certain object classes to share automatically per a
   saved policy. Never the default. Per-policy granular: "auto-share
   posts I publish to the `brand-bible` collection with HQ" rather
-  than blanket auto-share.
+  than blanket auto-share. (Amended 2026-12-24, #1790: a policy may
+  cover the whole library, behind the same two opt-ins; see ADR 0111.)
 
 **Encryption tier** is orthogonal to trust tier:
 
@@ -1093,7 +1128,7 @@ CHECK constraints above.
   auto-share rules ("auto-share posts I publish to `brand-bible`
   with HQ"). Only for `auto-sync`-tier peers. Deferred until basic
   federation is proven; the manual `aa:Share` flow is the v1
-  default.
+  default. (Replaced 2026-12-24, #1790, by ADR 0111.)
 
 ### Transport mechanism
 

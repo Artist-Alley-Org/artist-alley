@@ -14,6 +14,7 @@
 
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { auth } from '$stores/auth.svelte';
 import en from '$lib/i18n/en.json';
 
 const SUGGESTED = 'https://directory.example';
@@ -96,6 +97,10 @@ function directory(url: string) {
 }
 
 beforeEach(() => {
+  // #1788: these cases drive write controls, which the page offers only
+  // to a viewer holding system.admin.
+  auth.capsStatus = 'resolved';
+  auth.caps = ['system.admin'];
   state.items = [];
   state.suggested = null;
   state.calls = [];

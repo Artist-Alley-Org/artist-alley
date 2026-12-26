@@ -401,6 +401,19 @@ var polymorphicRefs = []polymorphicRef{
 		Reason:  "outbound grant history held by peers; federation state is out of scope for a content reset",
 	},
 	{
+		// KEEP (#1791): a sharing policy's object exclusion names the asset
+		// or post it never covers by kind and id, with no foreign key on
+		// purpose (migration 00148): it is part of the policy, federation
+		// state this reset does not clear, like the shares above. An
+		// exclusion whose object a reset wiped matches nothing and widens
+		// nothing; the row cascades with its policy, and the policy with
+		// its peer.
+		Table: "federation_share_policy_exclusions", KindColumn: "object_kind", IDColumn: "object_id",
+		Targets: map[string]polyTarget{},
+		Sweep:   false,
+		Reason:  "#1791: a sharing policy's exclusions are federation state; a dangling one matches nothing; cascades with its policy",
+	},
+	{
 		// KEEP (#73): a local abuse report names the received post or
 		// asset it is about by id, with no foreign key on purpose
 		// (migration 00142): the report is moderation history for this
@@ -498,6 +511,21 @@ var nonReferenceKindColumns = map[string]string{
 	// by the processor (assetsend.FieldsWork), so a content reset orphans
 	// nothing that matters.
 	"federation_field_work.kind": "work row shape (asset / field / all); asset_id, field_id and peer_id are fixed targets, unenforced by design",
+	// #1791: the shape of a sharing policy work row ('asset', 'post',
+	// 'policy' or 'peer'), not a reference. Each shape sets one fixed-target
+	// column, asset_id (always an asset), post_id (always a post),
+	// policy_id (always a policy) or peer_id (always a peer), none with a
+	// foreign key, by design (migration 00148). Work naming a target that
+	// is gone decides nothing and is deleted by the processor
+	// (policies.Processor), so a content reset orphans nothing that matters.
+	"federation_policy_work.kind": "work row shape (asset / post / policy / peer); asset_id, post_id, policy_id and peer_id are fixed targets, unenforced by design",
+	// #1792: what a sharing policy criterion compares ('field_value' or
+	// 'workflow_state'), not a reference. field_id and state_ids name a
+	// field definition and asset workflow states with no foreign key, by
+	// design (migration 00149): a criterion whose field or state a reset
+	// deletes suspends its policy (criterion_reference_missing) rather than
+	// vanishing and widening the share. The row cascades with its policy.
+	"federation_share_policy_criteria.kind": "criterion shape (field_value / workflow_state); field_id and state_ids are unenforced by design, a missing one suspends the policy",
 }
 
 // sweepStmt is one orphan-delete: the SQL plus the kind value it is

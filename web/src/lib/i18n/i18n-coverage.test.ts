@@ -103,6 +103,13 @@ const TRACKED_FILES = [
   'src/lib/components/FieldValuesSection.svelte',
   'src/routes/admin/federation/peers/+page.svelte',
   'src/routes/admin/federation/directories/+page.svelte',
+  // #1793 the Shares page and its Sharing policies section: the only place
+  // the app says what a policy shares, why one shares nothing, and what
+  // revoking a policy-made share does.
+  'src/routes/admin/federation/shares/+page.svelte',
+  'src/lib/components/federation/SharingPolicies.svelte',
+  'src/lib/components/federation/SharingPolicyForm.svelte',
+  'src/lib/components/federation/PolicyCriteriaEditor.svelte',
   // — 1.55.V-2 MUST-tier surfaces (now clean) —
   'src/routes/+page.svelte',
   'src/routes/posts/[id]/+page.svelte',

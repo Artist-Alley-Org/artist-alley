@@ -20,7 +20,8 @@ INSERT INTO federation_shares (
     notes,
     granted_activity_id,
     allow_original,
-    allow_access_copies
+    allow_access_copies,
+    policy_made
 )
 VALUES (
     COALESCE(sqlc.narg(id)::UUID, gen_random_uuid()),
@@ -34,12 +35,13 @@ VALUES (
     sqlc.arg(notes),
     sqlc.arg(granted_activity_id),
     sqlc.arg(allow_original),
-    sqlc.arg(allow_access_copies)
+    sqlc.arg(allow_access_copies),
+    sqlc.arg(policy_made)
 )
 RETURNING id, grantor_user_ref, object_kind, object_id,
           peer_id, target_user_url, scope, expires_at, notes,
           granted_activity_id, granted_at, revoked_at,
-          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies;
+          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made;
 
 -- name: GetUnrevokedShareForTuple :one
 -- #1586: the row that holds one grant tuple's slot in
@@ -54,7 +56,7 @@ RETURNING id, grantor_user_ref, object_kind, object_id,
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies,
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made,
        (expires_at IS NOT NULL AND expires_at <= NOW())::BOOLEAN AS expired
 FROM federation_shares
 WHERE grantor_user_ref = sqlc.arg(grantor_user_ref)
@@ -68,7 +70,7 @@ WHERE grantor_user_ref = sqlc.arg(grantor_user_ref)
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE id = $1;
 
@@ -84,7 +86,7 @@ WHERE id = $1 AND revoked_at IS NULL
 RETURNING id, grantor_user_ref, object_kind, object_id,
           peer_id, target_user_url, scope, expires_at, notes,
           granted_activity_id, granted_at, revoked_at,
-          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies;
+          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made;
 
 -- name: RevokeExpiredShare :one
 -- #1586: RevokeShare, but only while the row is STILL expired. The
@@ -105,7 +107,7 @@ WHERE id = $1
 RETURNING id, grantor_user_ref, object_kind, object_id,
           peer_id, target_user_url, scope, expires_at, notes,
           granted_activity_id, granted_at, revoked_at,
-          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies;
+          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made;
 
 -- name: ListSharesByObject :many
 -- "Who has access to this object?" — admin per-object view.
@@ -114,7 +116,7 @@ RETURNING id, grantor_user_ref, object_kind, object_id,
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE object_kind = $1 AND object_id = $2 AND revoked_at IS NULL
 ORDER BY granted_at DESC, id DESC;
@@ -125,7 +127,7 @@ ORDER BY granted_at DESC, id DESC;
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE peer_id = $1 AND revoked_at IS NULL
 ORDER BY object_kind, granted_at DESC, id DESC
@@ -143,7 +145,7 @@ WHERE peer_id = $1 AND revoked_at IS NULL;
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE grantor_user_ref = $1 AND revoked_at IS NULL
 ORDER BY granted_at DESC, id DESC
@@ -159,7 +161,7 @@ LIMIT $2;
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE object_kind = $1
   AND object_id   = $2
@@ -188,7 +190,7 @@ LIMIT 1;
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE object_kind = $1 AND object_id = $2 AND revoked_at IS NULL
 ORDER BY id;
@@ -221,7 +223,7 @@ ORDER BY object_kind;
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE revoked_at IS NULL
   AND expires_at IS NOT NULL
@@ -237,7 +239,7 @@ LIMIT $1;
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE peer_id = $1 AND revoked_at IS NULL
 ORDER BY id

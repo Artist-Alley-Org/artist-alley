@@ -415,13 +415,13 @@ func (h *Handler) CreateAsset(
 		fileHashPtr = &fh
 	}
 
-	// Workflow state: caller-supplied UUID is taken verbatim; the DB
-	// FK guards against unknown values. We don't validate that the
-	// state belongs to the matching `asset:<asset_type>` domain
-	// here — that check kicks in on Transition() later. Tradeoff:
-	// permits a typo in the upload modal that would only surface on
-	// the first transition attempt; not worth a domain-lookup
-	// round-trip on every create.
+	// Workflow state: caller-supplied UUID is taken verbatim; only the
+	// DB FK checks it. Nothing compares its domain with the asset's type,
+	// here or in a later transition (workflow.Service.TransitionInTx),
+	// and the asset_type promotion below runs after it is chosen, so an
+	// asset of any type may hold an `asset:1` state. Sharing takes a
+	// non-terminal state of any asset domain (ADR 0111, amendment of
+	// 2026-12-25 for #1813). Omitted, the state stays NULL.
 	var stateID pgtype.UUID
 	if in.StateId != nil {
 		stateID = pgtype.UUID{Bytes: uuid.UUID(*in.StateId), Valid: true}

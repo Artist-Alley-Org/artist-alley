@@ -171,8 +171,28 @@
       </nav>
     </aside>
 
-    <section class="flex flex-1 min-w-0 flex-col overflow-y-auto px-6 py-6">
+    <section class="admin-content flex flex-1 min-w-0 flex-col overflow-y-auto px-6 py-6">
       {@render children?.()}
     </section>
   {/if}
 </div>
+
+<style>
+  /*
+    #1798: the content column is a flex column, so each top-level
+    element of an admin page is a flex item, with flex-shrink: 1 by
+    default. A flex item that clips (overflow-x-auto / overflow-hidden,
+    the usual table wrapper) has an automatic minimum height of 0, so
+    once a page is taller than the column the browser shrank those
+    wrappers, as far as 0px, and their rows disappeared. Items keep
+    their content height instead and the column scrolls.
+
+    :where() gives the rule no specificity, so a page that opts into
+    flex sizing on purpose still wins with its own class: the API
+    explorer's embed is `flex-1` (integrations/api/+page.svelte) and
+    fills what is left of the column.
+  */
+  :global(:where(.admin-content > *)) {
+    flex-shrink: 0;
+  }
+</style>

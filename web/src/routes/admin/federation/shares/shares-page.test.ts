@@ -21,6 +21,7 @@
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { auth } from '$stores/auth.svelte';
 import en from '$lib/i18n/en.json';
 import es from '$lib/i18n/es.json';
 import fr from '$lib/i18n/fr.json';
@@ -79,6 +80,10 @@ vi.mock('$api/client', () => ({
       }
       if (path === '/admin/federation/shares') {
         return { data: { items: state.shares }, error: undefined, response: { status: 200 } };
+      }
+      // #1793: the Sharing policies section reads the policy list on mount.
+      if (path === '/admin/federation/policies') {
+        return { data: { items: [] }, error: undefined, response: { status: 200 } };
       }
       if (path === '/admin/federation/shares/grant-context') {
         const q = opts?.params?.query ?? {};
@@ -144,6 +149,10 @@ async function loadByObject(): Promise<HTMLElement[]> {
 }
 
 beforeEach(() => {
+  // #1788: these cases drive write controls, which the page offers only
+  // to a viewer holding system.admin.
+  auth.capsStatus = 'resolved';
+  auth.caps = ['system.admin'];
   state.locale = 'en';
   state.shares = ALL;
   state.context = null;

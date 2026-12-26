@@ -283,6 +283,7 @@ func (r *Registry) matchByteGrant(ctx context.Context, db DBTX, peerID uuid.UUID
 		RequiredScope: federation.ShareScopeView,
 	}
 	adminSeen := make(map[int64]bool, 1)
+	policySeen := make(map[int64]bool, 1)
 	best := RejectReasonNoShareRow
 	sawWithoutFlag := false
 
@@ -299,7 +300,7 @@ func (r *Registry) matchByteGrant(ctx context.Context, db DBTX, peerID uuid.UUID
 			if s.PeerID != peerID {
 				continue
 			}
-			ok, err := r.grantorAuthority(ctx, db, s.GrantorUserRef, ownerRef, adminSeen)
+			ok, err := r.grantorAuthority(ctx, db, s.GrantorUserRef, ownerRef, s.PolicyMade, adminSeen, policySeen)
 			if err != nil {
 				return nil, err
 			}

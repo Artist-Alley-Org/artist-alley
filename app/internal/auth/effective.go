@@ -5,10 +5,12 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // ResolveEffectiveIdentity re-derives a caller's EFFECTIVE capabilities
@@ -105,4 +107,34 @@ func ResolveEffectiveIdentity(ctx context.Context, db DBTX, base *Identity) (*Id
 	fresh.Capabilities = caps
 	fresh.scopedCaps = scoped
 	return fresh, nil
+}
+
+// ResolveActiveUserIdentity is the authority of a user who is not the
+// caller, read now through db: the effective capabilities
+// [ResolveEffectiveIdentity] derives, for a user who exists and is active
+// (`approved = 1`), and nil for anyone else. A nil Identity is never
+// authorised, so `ResolveActiveUserIdentity(...).Can(code)` asks "does
+// this user, as an active user, hold code now", with the system.admin
+// wildcard and the license gate [Identity.Can] applies.
+//
+// It is the one place a stored actor's authority is resolved, so no
+// other package writes its own role, grant and revoke SQL: the sharing
+// policy creator (ADR 0111 sections 2 and 8) and the grantor of a
+// policy-made share at byte-fetch time (section 16) both read it.
+func ResolveActiveUserIdentity(ctx context.Context, db DBTX, userRef int64) (*Identity, error) {
+	u, err := New(db).FindUserByRef(ctx, userRef)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("auth: read user %d: %w", userRef, err)
+	}
+	if u.Approved != 1 {
+		return nil, nil
+	}
+	name := ""
+	if u.Username != nil {
+		name = *u.Username
+	}
+	return ResolveEffectiveIdentity(ctx, db, &Identity{UserRef: userRef, Username: name})
 }

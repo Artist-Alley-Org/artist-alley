@@ -191,6 +191,43 @@ h1 {
 .stat-label { display: block; margin-top: 0.75rem; font-size: 1.25rem; }
 .stat-note { margin: 1.25rem 0 0; padding-top: 1.25rem; border-top: 1px solid var(--border-soft); color: var(--text-muted); font-size: 0.95rem; }
 
+/* ---------- Listed servers (home) ---------- */
+/* One card per listing, in a grid that is one column on a phone and fills
+   the width on a wide screen. Every value is what the listing's own
+   administrator wrote, so long words wrap instead of overflowing. */
+.servers { padding: clamp(2.5rem, 6vw, 4.5rem) 0 clamp(3rem, 7vw, 5rem); border-top: 1px solid var(--border-soft); scroll-margin-top: 1rem; }
+.servers h2 {
+  margin: 0; font-family: var(--font-brand); font-weight: 400;
+  font-size: clamp(1.75rem, 4vw, 2.5rem); line-height: 1.1;
+}
+.servers-lead { margin: 0.9rem 0 0; max-width: 62ch; color: var(--text-muted); }
+.server-grid {
+  list-style: none; margin: 2rem 0 0; padding: 0;
+  display: grid; gap: 1rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr));
+}
+.server-card {
+  display: flex; flex-direction: column; gap: 0.55rem; min-width: 0;
+  background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+  padding: 1.25rem 1.35rem; box-shadow: 0 18px 40px -36px var(--accent);
+}
+.server-name { margin: 0; font-size: 1.15rem; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+.server-url { margin: 0; font-family: var(--font-mono); font-size: 0.9rem; overflow-wrap: anywhere; color: var(--text-muted); }
+.server-url a { color: var(--accent-text); }
+.server-desc { margin: 0.15rem 0 0; color: var(--text); overflow-wrap: anywhere; }
+.server-meta { margin: auto 0 0; padding-top: 0.5rem; display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; color: var(--text-faint); font-size: 0.88rem; }
+.server-meta:empty { display: none; }
+.server-tags { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.server-tags li {
+  padding: 0.15rem 0.6rem; border-radius: 999px; font-size: 0.8rem; overflow-wrap: anywhere;
+  background: var(--bg-sunken); border: 1px solid var(--border-soft); color: var(--text-muted);
+}
+.servers-empty, .servers-more {
+  margin: 2rem 0 0; padding: 1.1rem 1.25rem; border: 1px dashed var(--border); border-radius: 12px;
+  background: var(--card); color: var(--text-muted);
+}
+.servers-more { margin-top: 1.25rem; border-style: solid; }
+.servers-machine { margin: 1.5rem 0 0; color: var(--text-faint); font-size: 0.9rem; }
+
 /* ---------- Guide (/join) ---------- */
 .guide { padding: clamp(2.5rem, 6vw, 4.5rem) 0 clamp(3rem, 7vw, 5rem); }
 .guide-inner { max-width: 50rem; }

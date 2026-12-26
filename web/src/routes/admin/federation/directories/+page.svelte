@@ -22,11 +22,20 @@
   // #1520: the list can also name the operator's suggested directory
   // (admins only, while not subscribed). Showing it sends nothing; its
   // Subscribe button is the same subscription request as the form below.
+  //
+  // #1788: the page follows the viewer's capabilities (ADR 0061: a
+  // control whose endpoint refuses the viewer is a bug). The directory
+  // list and its entries are federation.read reads. Subscribe,
+  // unsubscribe, poll and both publish steps are system.admin
+  // (federation/directory/admin.go), and so is pairing with an entry
+  // (the peers handshake), so without it those controls are absent and
+  // a directory's publish state is shown as text.
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
   import { goto } from '$app/navigation';
   import { api } from '$api/client';
+  import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
 
   interface Directory {
@@ -100,6 +109,10 @@
   let publishTagsStr = $state('');
   let publishError = $state<string | null>(null);
   let publishBusy = $state(false);
+
+  // #1788: system.admin is the capability every write on this page
+  // needs. The server checks each request regardless.
+  const canAdmin = $derived(auth.can('system.admin'));
 
   onMount(() => {
     void loadDirectories();
@@ -252,11 +265,12 @@
   }
 
   function pairFromEntry(entry: Entry): void {
-    // Drop into the existing peers page with a hash anchor that
-    // tells it to pre-fill the pair form. The peers page reads
-    // window.location.hash on mount and opens "Pair by URL"
-    // with the encoded URL + display_name (post-shipment we can
-    // wire this with query params if simpler).
+    // Drop into the Peers page with a hash that tells it to pre-fill
+    // the pair form. Peers reads window.location.hash on mount
+    // (peers/+page.svelte prefillPairFromHash, #1797) and, for a
+    // system.admin viewer, opens "Pair by URL" with this URL and
+    // display name filled in. Nothing is sent until the admin sends
+    // the handshake from that form.
     const url = encodeURIComponent(entry.instance_url);
     const name = encodeURIComponent(entry.display_name);
     void goto(`/admin/federation/peers#pair=${url}&name=${name}`);
@@ -276,25 +290,29 @@
 
 <header class="mb-4">
   <h2 class="text-2xl font-semibold">{t('admin.federation.dir_title')}</h2>
-  <p class="text-sm text-fg-muted">{t('admin.federation.dir_intro')}</p>
+  <p class="text-sm text-fg-muted">{canAdmin ? t('admin.federation.dir_intro') : t('admin.federation.dir_intro_reader')}</p>
   <p class="mt-2 rounded border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
     <strong>{t('admin.federation.dir_banner_label')}</strong>
-    {t('admin.federation.dir_banner')}
+    {canAdmin
+      ? t('admin.federation.dir_banner', { button: t('admin.federation.dir_pair_with') })
+      : t('admin.federation.dir_banner_reader')}
   </p>
 </header>
 
 <section class="mb-4 flex items-center justify-between">
   <h3 class="text-lg font-semibold">{t('admin.federation.dir_subscribed')}</h3>
-  <button
-    type="button"
-    class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent/90"
-    onclick={() => (showSubscribe = !showSubscribe)}
-  >
-    {showSubscribe ? t('admin.federation.dir_cancel') : t('admin.federation.dir_subscribe')}
-  </button>
+  {#if canAdmin}
+    <button
+      type="button"
+      class="rounded-md bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent/90"
+      onclick={() => (showSubscribe = !showSubscribe)}
+    >
+      {showSubscribe ? t('admin.federation.dir_cancel') : t('admin.federation.dir_subscribe')}
+    </button>
+  {/if}
 </section>
 
-{#if showSubscribe}
+{#if canAdmin && showSubscribe}
   <form
     class="mb-6 space-y-3 rounded-lg border border-border bg-surface p-4"
     onsubmit={(e) => { e.preventDefault(); void submitSubscribe(); }}
@@ -337,7 +355,7 @@
   </form>
 {/if}
 
-{#if !loading && !error && suggestedURL}
+{#if canAdmin && !loading && !error && suggestedURL}
   <section class="mb-6 rounded-lg border border-border bg-surface p-3" aria-labelledby="dir-suggested-title">
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0 flex-1">
@@ -364,7 +382,7 @@
   <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>
 {:else if directories.length === 0}
   <p class="rounded-md border border-border bg-surface px-4 py-8 text-center text-sm text-fg-muted">
-    {t('admin.federation.dir_empty')}
+    {canAdmin ? t('admin.federation.dir_empty') : t('admin.federation.dir_empty_reader')}
   </p>
 {:else}
   <ul class="mb-6 space-y-2">
@@ -397,35 +415,49 @@
               class="rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover"
               onclick={() => loadEntries(d)}
             >{t('admin.federation.dir_browse')}</button>
-            <button
-              type="button"
-              class="rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover"
-              onclick={() => pollNow(d)}
-            >{t('admin.federation.dir_poll_now')}</button>
-            {#if d.publish_status === 'listed'}
-              <button
-                type="button"
-                class="rounded-md border border-accent/40 bg-accent-container/40 px-3 py-1 text-xs text-on-accent-container hover:bg-accent-container/60"
-                onclick={() => openPublish(d)}
-              >{t('admin.federation.dir_publish_listed_label')}</button>
-            {:else if d.publish_status === 'pending_dns' || d.publish_status === 'pending_register'}
-              <button
-                type="button"
-                class="rounded-md border border-warning/40 bg-warning/10 px-3 py-1 text-xs text-warning hover:bg-warning/20"
-                onclick={() => openPublish(d)}
-              >{publishStatusLabel(d.publish_status)}</button>
-            {:else}
+            {#if canAdmin}
               <button
                 type="button"
                 class="rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover"
-                onclick={() => openPublish(d)}
-              >{t('admin.federation.dir_publish_here')}</button>
+                onclick={() => pollNow(d)}
+              >{t('admin.federation.dir_poll_now')}</button>
+              {#if d.publish_status === 'listed'}
+                <button
+                  type="button"
+                  class="rounded-md border border-accent/40 bg-accent-container/40 px-3 py-1 text-xs text-on-accent-container hover:bg-accent-container/60"
+                  onclick={() => openPublish(d)}
+                >{t('admin.federation.dir_publish_listed_label')}</button>
+              {:else if d.publish_status === 'pending_dns' || d.publish_status === 'pending_register'}
+                <button
+                  type="button"
+                  class="rounded-md border border-warning/40 bg-warning/10 px-3 py-1 text-xs text-warning hover:bg-warning/20"
+                  onclick={() => openPublish(d)}
+                >{publishStatusLabel(d.publish_status)}</button>
+              {:else}
+                <button
+                  type="button"
+                  class="rounded-md border border-border bg-surface px-3 py-1 text-xs hover:bg-state-hover"
+                  onclick={() => openPublish(d)}
+                >{t('admin.federation.dir_publish_here')}</button>
+              {/if}
+              <button
+                type="button"
+                class="rounded-md border border-danger/40 bg-danger/10 px-3 py-1 text-xs text-danger hover:bg-danger/20"
+                onclick={() => unsubscribe(d)}
+              >{t('admin.federation.dir_unsubscribe')}</button>
+            {:else}
+              {#if d.publish_status === 'listed'}
+                <span
+                  data-testid="dir-publish-state"
+                  class="rounded-md border border-accent/40 bg-accent-container/40 px-3 py-1 text-center text-xs text-on-accent-container"
+                >{t('admin.federation.dir_publish_listed_label')}</span>
+              {:else if d.publish_status === 'pending_dns' || d.publish_status === 'pending_register'}
+                <span
+                  data-testid="dir-publish-state"
+                  class="rounded-md border border-warning/40 bg-warning/10 px-3 py-1 text-center text-xs text-warning"
+                >{publishStatusLabel(d.publish_status)}</span>
+              {/if}
             {/if}
-            <button
-              type="button"
-              class="rounded-md border border-danger/40 bg-danger/10 px-3 py-1 text-xs text-danger hover:bg-danger/20"
-              onclick={() => unsubscribe(d)}
-            >{t('admin.federation.dir_unsubscribe')}</button>
           </div>
         </div>
       </li>
@@ -437,7 +469,9 @@
   <section class="rounded-lg border border-border bg-surface">
     <header class="border-b border-border p-3">
       <h3 class="text-sm font-semibold">{t('admin.federation.dir_entries_title', { count: entries.length })}</h3>
-      <p class="text-xs text-fg-muted">{t('admin.federation.dir_entries_help')}</p>
+      <p class="text-xs text-fg-muted">{canAdmin
+        ? t('admin.federation.dir_entries_help', { button: t('admin.federation.dir_pair_with') })
+        : t('admin.federation.dir_entries_help_reader')}</p>
     </header>
     <ul class="divide-y divide-border">
       {#each entries as e (e.id)}
@@ -462,17 +496,19 @@
               {t('admin.federation.dir_fingerprint')}: <span class="font-mono">{e.fingerprint}</span> · {t('admin.federation.dir_verified_via')}: {e.verified_via}
             </div>
           </div>
-          <button
-            type="button"
-            class="flex-shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90"
-            onclick={() => pairFromEntry(e)}
-          >{t('admin.federation.dir_pair_with')}</button>
+          {#if canAdmin}
+            <button
+              type="button"
+              class="flex-shrink-0 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent/90"
+              onclick={() => pairFromEntry(e)}
+            >{t('admin.federation.dir_pair_with')}</button>
+          {/if}
         </li>
       {/each}
     </ul>
   </section>
 {:else if selectedID}
-  <p class="text-sm text-fg-muted">{t('admin.federation.dir_entries_empty')}</p>
+  <p class="text-sm text-fg-muted">{canAdmin ? t('admin.federation.dir_entries_empty') : t('admin.federation.dir_entries_empty_reader')}</p>
 {/if}
 
 <!-- Publish modal (1.22.B-c-bis) -->

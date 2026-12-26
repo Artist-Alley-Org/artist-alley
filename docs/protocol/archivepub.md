@@ -7,7 +7,7 @@
 | **Title** | ArchivePub: Federated Digital Asset Management Protocol |
 | **What this document is** | The non-normative overview and design rationale for protocol v1. |
 | **Normative contract** | [`docs/spec/federation/v1.md`](../spec/federation/v1.md). Where this overview and `v1.md` differ, `v1.md` governs, and its *Implementation status* section is the authority on what the reference implementation does today. |
-| **Latest revision** | v1.2, 2026-12-21 (see the change log) |
+| **Latest revision** | v1.3, 2026-12-25 (see the change log) |
 | **Reference implementation** | [Artist Alley](https://github.com/Artist-Alley-Org/artist-alley), [`app/internal/federation/`](../../app/internal/federation/) |
 | **Editor** | The Artist Alley contributors |
 
@@ -165,9 +165,9 @@ the reference implementation applies only `Like` and comment `Create`.
 
 | Tier | Definition |
 |---|---|
-| `connected` | An explicitly paired, bilateral peer. The only tier implemented. |
+| `connected` | An explicitly paired, bilateral peer. Pairing alone shares nothing: an object reaches the peer only through an explicit share of it. Every pairing starts at this tier. |
 | `directory-listed` | Reserved: a peer listed in a future curated directory. |
-| `auto-sync` | Reserved: a peer with an automatic sharing policy ([#76](https://github.com/Artist-Alley-Org/artist-alley/issues/76)). |
+| `auto-sync` | A connected peer that an administrator of the sending instance has also opted in to sharing policies. A policy on the sending instance makes ordinary per-object shares for the peer (section 5.3). The tier is local: it is not sent, and the peer cannot see it. |
 
 ### 3.5 Encryption policies
 
@@ -295,6 +295,21 @@ original bytes is a separate decision
 A sender refuses, per recipient, to send restricted or embargoed
 material that it cannot encrypt for that recipient (section 3.6). A
 refusal is final for that delivery and is recorded in the audit log.
+
+**Sharing policies.** In the reference implementation from v0.12.1, an
+administrator can set a peer to the `auto-sync` tier and then create a
+sharing policy for it: the whole library, one team's work, or the assets
+that match a rule on custom field values and workflow states
+([ADR 0111](../adr/0111-sharing-policies-make-ordinary-shares.md)). A
+policy is evaluated only on the sending instance. It makes, re-issues
+and ends ordinary per-object shares, each with its own `aa:Share` or
+`aa:Unshare` from the policy creator's actor, and a change of a share's
+attributes is a new `aa:Share` that names the old one in `aa:supersedes`
+(`share-lifecycle-1`). Nothing about the policy is on the wire, so a
+receiver cannot tell a policy-made share from a manual one, and needs no
+change to receive one. A policy never shares a restricted or embargoed
+asset, a post that is not public, or an object that came from another
+instance.
 
 ### 5.4 Activity emission
 
@@ -439,7 +454,7 @@ has not yet been demonstrated.
 |---|---|
 | Domain home for the spec | The operator's call; provisional `archivepub.org`. |
 | Public-fediverse compatibility (webfinger, nodeinfo) | Out of scope for v1; [#108](https://github.com/Artist-Alley-Org/artist-alley/issues/108). |
-| Re-sharing | Not in v1; the reserved `auto-sync` tier work will surface the requirements. |
+| Re-sharing | Not in v1. Sharing policies (`auto-sync`, section 5.3) share only the sending instance's own objects, never an object received from a peer. |
 
 ## 11. References
 
@@ -525,3 +540,4 @@ profile's members.
 | v1.0-rc1 | 2026-06-15 | 1.22.I-i (encryption-arc cap-stone — receiver-side defense gate activated) — **not a wire-format change** (gate code + reject reason were both reserved at v0.8); v1.0-rc1 flips the gate from dormant to active by wiring the `SensitivityLookup` callback at boot in the reference implementation. New migration `00014_asset_sensitivity.sql` adds `assets.sensitivity` (NOT NULL DEFAULT 'public' + CHECK over the four tiers + partial index on restricted/embargo for the admin-side observability path). The boot wire (`inboxSensitivityLookup` in `app/internal/http/api.go`) resolves `asset`-kind objects to their tier via the new column; other kinds (post, collection, comment) currently pass through so plaintext federation traffic for those domains continues unchanged until they grow their own sensitivity columns in a future phase. **Behaviour change in production**: an inbound plaintext envelope targeting a restricted-tier (or embargo-tier) asset transitions to `status=rejected` with `reject_reason=encryption_required` + fires `federation.inbox.encryption_required_rejected`. Sender-side I-g refusal remains the primary enforcement; the receiver gate is the defense-in-depth that catches a misbehaving sender ignoring its own policy. **Conformance**: scenario 05 (`scripts/dogfood/scenarios/05-restricted-asset-roundtrip.sh`) is the negative-path test — provisions a restricted asset, injects a plaintext inbox row targeting it, asserts the gate rejects + audits. Appendix A's conformance test vector table is locked at v1.0-rc1; implementations claiming ArchivePub conformance MUST pass scenarios 01, 05, 06, 07, 08, 09, 11, 12 against a peer running the reference. **Intentional deviation from the I-i brief**: shares do NOT denormalise sensitivity at grant time (no `federation_shares.sensitivity` column, no downgrade-rejection in the grant path). The asset's intrinsic tier IS the source of truth; changing it post-share DOES retroactively affect outstanding shares. Tradeoff: simpler implementation + the user mental model "if I mark the asset restricted, all federated copies become restricted." A follow-up phase can layer copy-at-grant semantics on top if operator feedback demands the alternate behavior. **Forward notice**: v1.0 final ships after a 7-day soak window with the active gate. If a real bug surfaces during soak, v1.0-rc2 ships first; otherwise the conformance vectors lock + the document moves to a versioned-changelog cadence. Encryption arc (1.22.I-a through I-i) is feature-complete + dogfood-validated end-to-end at v1.0-rc1. |
 | v1.1 | 2026-11-17 | Overview rewritten as a short, non-normative companion to `v1.md`: the draft and JSON-LD descriptions, the old envelope example, the wrong inbox path and reject-reason list, the planned-feature wording and the errata block are removed, and each section points to the part of `v1.md` that defines it. The audience is stated as Artist Alley to Artist Alley at v1. `v1.md` gains negotiated profiles (§16) and the archival profile `archival-1` (§17), specified but not implemented, with the profile-gated twelfth custom type `aa:Provenance` and three reject reasons (#1513). No change to what any deployed instance sends. |
 | v1.2 | 2026-12-21 | §6 follows `v1.md` erratum E8 (§17.9, [ADR 0109](../adr/0109-archival-peer-wide-asset-announcements.md)), the single exception the project owner approved for `archival-1` before the reference implementation first released or advertised it: asset announcements are peer-scoped and unsealed, addressed with no `to` or `cc` or with only the receiving instance's URL in `to`, and one that arrives sealed or is addressed any other way is refused. §6 also states the profile's current status (implemented in part, not advertised) and that an existing pairing gains the tokens only by negotiating again. No change to what any deployed instance sends. |
+| v1.3 | 2026-12-25 | The `auto-sync` tier (section 3.4) now has a meaning: in the reference implementation from v0.12.1 it opts a peer in to sharing policies, which make ordinary per-object shares on the sending instance ([ADR 0111](../adr/0111-sharing-policies-make-ordinary-shares.md), section 5.3). `connected` is no longer described as the only tier. The re-sharing row of section 10 says that policies share only the sending instance's own objects. No wire, member or schema change: a policy-made share is an ordinary `aa:Share` or `aa:Unshare`, and a re-issue uses `aa:supersedes` from `share-lifecycle-1` (`v1.md` change log, 2026-12-25). |

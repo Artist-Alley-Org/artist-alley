@@ -202,6 +202,20 @@ const (
 	EventFederationShareRevoked     = "federation.share.revoked"
 	EventFederationActivityRejected = "federation.activity.rejected"
 
+	// #1791 (ADR 0111 section 15) sharing policy events. The five policy
+	// writes are recorded in the transaction of the write, actor = the
+	// caller; suspended and resumed are recorded by the processor when it
+	// notices the change, with the condition, and no actor. Ids only,
+	// never field values. Policy-made shares use the share events above,
+	// actor = the policy's creator (their grantor).
+	EventFederationPolicyCreated          = "federation.policy.created"
+	EventFederationPolicyUpdated          = "federation.policy.updated"
+	EventFederationPolicyRevoked          = "federation.policy.revoked"
+	EventFederationPolicyExclusionAdded   = "federation.policy.exclusion_added"
+	EventFederationPolicyExclusionRemoved = "federation.policy.exclusion_removed"
+	EventFederationPolicySuspended        = "federation.policy.suspended"
+	EventFederationPolicyResumed          = "federation.policy.resumed"
+
 	// 1.22.D-b outbox-dispatcher emission events. emission.skipped
 	// fires when the sender-side resolver refuses to enqueue an
 	// activity (sensitivity-without-encryption per ADR 0020, or

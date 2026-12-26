@@ -585,9 +585,13 @@ jobs:
     # with the Go two-instance package at the old 20m per-package bound.
     # scripts/test.sh now allows that package 25m, so the job cap moves
     # by more than those 5 minutes to keep the same margin around it.
+    # 70 since #1807: green dev jobs took 42.7-51.0 minutes against 55,
+    # and a slow hosted runner on PR #1803 reached the 55 cap with every
+    # package passing (about 60 minutes needed). The per-package bound in
+    # scripts/test.sh moved from 25m to 30m in the same change.
     # The per-package bound in scripts/test.sh is still the one
     # explicit Go deadline; this is only the job's wall-clock cap.
-    timeout-minutes: 55
+    timeout-minutes: 70
     # No compose-stack concurrency group any more (#331). Each run gets
     # its own COMPOSE_PROJECT_NAME (isolated containers/network/volumes)
     # and the resources override drops every host port, so two runs on
