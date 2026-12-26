@@ -30,7 +30,7 @@ const findActiveShare = `-- name: FindActiveShare :one
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE object_kind = $1
   AND object_id   = $2
@@ -91,6 +91,7 @@ func (q *Queries) FindActiveShare(ctx context.Context, arg FindActiveShareParams
 		&i.UpdatedAt,
 		&i.AllowOriginal,
 		&i.AllowAccessCopies,
+		&i.PolicyMade,
 	)
 	return i, err
 }
@@ -324,7 +325,7 @@ const getShareByID = `-- name: GetShareByID :one
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE id = $1
 `
@@ -350,6 +351,7 @@ func (q *Queries) GetShareByID(ctx context.Context, id pgtype.UUID) (FederationS
 		&i.UpdatedAt,
 		&i.AllowOriginal,
 		&i.AllowAccessCopies,
+		&i.PolicyMade,
 	)
 	return i, err
 }
@@ -395,7 +397,7 @@ const getUnrevokedShareForTuple = `-- name: GetUnrevokedShareForTuple :one
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies,
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made,
        (expires_at IS NOT NULL AND expires_at <= NOW())::BOOLEAN AS expired
 FROM federation_shares
 WHERE grantor_user_ref = $1
@@ -432,6 +434,7 @@ type GetUnrevokedShareForTupleRow struct {
 	UpdatedAt         pgtype.Timestamptz
 	AllowOriginal     bool
 	AllowAccessCopies bool
+	PolicyMade        bool
 	Expired           bool
 }
 
@@ -471,6 +474,7 @@ func (q *Queries) GetUnrevokedShareForTuple(ctx context.Context, arg GetUnrevoke
 		&i.UpdatedAt,
 		&i.AllowOriginal,
 		&i.AllowAccessCopies,
+		&i.PolicyMade,
 		&i.Expired,
 	)
 	return i, err
@@ -489,7 +493,8 @@ INSERT INTO federation_shares (
     notes,
     granted_activity_id,
     allow_original,
-    allow_access_copies
+    allow_access_copies,
+    policy_made
 )
 VALUES (
     COALESCE($1::UUID, gen_random_uuid()),
@@ -503,12 +508,13 @@ VALUES (
     $9,
     $10,
     $11,
-    $12
+    $12,
+    $13
 )
 RETURNING id, grantor_user_ref, object_kind, object_id,
           peer_id, target_user_url, scope, expires_at, notes,
           granted_activity_id, granted_at, revoked_at,
-          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 `
 
 type InsertShareParams struct {
@@ -524,6 +530,7 @@ type InsertShareParams struct {
 	GrantedActivityID pgtype.UUID
 	AllowOriginal     bool
 	AllowAccessCopies bool
+	PolicyMade        bool
 }
 
 // Grant a new share. Called inside WithEmission so the activity
@@ -549,6 +556,7 @@ func (q *Queries) InsertShare(ctx context.Context, arg InsertShareParams) (Feder
 		arg.GrantedActivityID,
 		arg.AllowOriginal,
 		arg.AllowAccessCopies,
+		arg.PolicyMade,
 	)
 	var i FederationShare
 	err := row.Scan(
@@ -569,6 +577,7 @@ func (q *Queries) InsertShare(ctx context.Context, arg InsertShareParams) (Feder
 		&i.UpdatedAt,
 		&i.AllowOriginal,
 		&i.AllowAccessCopies,
+		&i.PolicyMade,
 	)
 	return i, err
 }
@@ -577,7 +586,7 @@ const listActiveSharesByObject = `-- name: ListActiveSharesByObject :many
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE object_kind = $1 AND object_id = $2 AND revoked_at IS NULL
 ORDER BY id
@@ -619,6 +628,7 @@ func (q *Queries) ListActiveSharesByObject(ctx context.Context, arg ListActiveSh
 			&i.UpdatedAt,
 			&i.AllowOriginal,
 			&i.AllowAccessCopies,
+			&i.PolicyMade,
 		); err != nil {
 			return nil, err
 		}
@@ -634,7 +644,7 @@ const listActiveSharesByPeerChunk = `-- name: ListActiveSharesByPeerChunk :many
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE peer_id = $1 AND revoked_at IS NULL
 ORDER BY id
@@ -677,6 +687,7 @@ func (q *Queries) ListActiveSharesByPeerChunk(ctx context.Context, arg ListActiv
 			&i.UpdatedAt,
 			&i.AllowOriginal,
 			&i.AllowAccessCopies,
+			&i.PolicyMade,
 		); err != nil {
 			return nil, err
 		}
@@ -734,7 +745,7 @@ const listExpiringShares = `-- name: ListExpiringShares :many
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE revoked_at IS NULL
   AND expires_at IS NOT NULL
@@ -774,6 +785,7 @@ func (q *Queries) ListExpiringShares(ctx context.Context, limit int32) ([]Federa
 			&i.UpdatedAt,
 			&i.AllowOriginal,
 			&i.AllowAccessCopies,
+			&i.PolicyMade,
 		); err != nil {
 			return nil, err
 		}
@@ -789,7 +801,7 @@ const listSharesByGrantor = `-- name: ListSharesByGrantor :many
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE grantor_user_ref = $1 AND revoked_at IS NULL
 ORDER BY granted_at DESC, id DESC
@@ -829,6 +841,7 @@ func (q *Queries) ListSharesByGrantor(ctx context.Context, arg ListSharesByGrant
 			&i.UpdatedAt,
 			&i.AllowOriginal,
 			&i.AllowAccessCopies,
+			&i.PolicyMade,
 		); err != nil {
 			return nil, err
 		}
@@ -844,7 +857,7 @@ const listSharesByObject = `-- name: ListSharesByObject :many
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE object_kind = $1 AND object_id = $2 AND revoked_at IS NULL
 ORDER BY granted_at DESC, id DESC
@@ -885,6 +898,7 @@ func (q *Queries) ListSharesByObject(ctx context.Context, arg ListSharesByObject
 			&i.UpdatedAt,
 			&i.AllowOriginal,
 			&i.AllowAccessCopies,
+			&i.PolicyMade,
 		); err != nil {
 			return nil, err
 		}
@@ -900,7 +914,7 @@ const listSharesByPeer = `-- name: ListSharesByPeer :many
 SELECT id, grantor_user_ref, object_kind, object_id,
        peer_id, target_user_url, scope, expires_at, notes,
        granted_activity_id, granted_at, revoked_at,
-       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+       revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 FROM federation_shares
 WHERE peer_id = $1 AND revoked_at IS NULL
 ORDER BY object_kind, granted_at DESC, id DESC
@@ -941,6 +955,7 @@ func (q *Queries) ListSharesByPeer(ctx context.Context, arg ListSharesByPeerPara
 			&i.UpdatedAt,
 			&i.AllowOriginal,
 			&i.AllowAccessCopies,
+			&i.PolicyMade,
 		); err != nil {
 			return nil, err
 		}
@@ -964,7 +979,7 @@ WHERE id = $1
 RETURNING id, grantor_user_ref, object_kind, object_id,
           peer_id, target_user_url, scope, expires_at, notes,
           granted_activity_id, granted_at, revoked_at,
-          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 `
 
 type RevokeExpiredShareParams struct {
@@ -1000,6 +1015,7 @@ func (q *Queries) RevokeExpiredShare(ctx context.Context, arg RevokeExpiredShare
 		&i.UpdatedAt,
 		&i.AllowOriginal,
 		&i.AllowAccessCopies,
+		&i.PolicyMade,
 	)
 	return i, err
 }
@@ -1013,7 +1029,7 @@ WHERE id = $1 AND revoked_at IS NULL
 RETURNING id, grantor_user_ref, object_kind, object_id,
           peer_id, target_user_url, scope, expires_at, notes,
           granted_activity_id, granted_at, revoked_at,
-          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies
+          revoked_activity_id, created_at, updated_at, allow_original, allow_access_copies, policy_made
 `
 
 type RevokeShareParams struct {
@@ -1045,6 +1061,7 @@ func (q *Queries) RevokeShare(ctx context.Context, arg RevokeShareParams) (Feder
 		&i.UpdatedAt,
 		&i.AllowOriginal,
 		&i.AllowAccessCopies,
+		&i.PolicyMade,
 	)
 	return i, err
 }

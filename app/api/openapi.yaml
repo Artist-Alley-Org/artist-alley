@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: artist-alley API
-  version: 0.12.0
+  version: 0.12.1
   description: |
     The Artist Alley REST API. Every endpoint lives under the `/api/v1`
     base path and speaks JSON.
@@ -3297,6 +3297,14 @@ paths:
         not recall anything already delivered: copies a peer already
         received, viewed or kept stay where they are. Remote instances
         do not act on shares yet.
+
+        A share a sharing policy made (`policy_made`) can be revoked by a
+        holder of `federation.policies.admin` (`system.admin` counts); the
+        grantor rule of manual shares does not apply to it. Its revoke
+        also adds an exclusion of the object to every policy the share is
+        kept for, in the same transaction, so no policy grants the object
+        again (#1791, ADR 0111 section 9). The aa:Unshare is sent from the
+        share's grantor, as for every policy-made share.
       tags: [admin, federation]
       security:
         - cookieAuth: []
@@ -3315,6 +3323,417 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/FederationShare" }
+
+  /admin/federation/policies:
+    get:
+      operationId: listFederationSharePolicies
+      summary: List sharing policies
+      description: |
+        The sharing policies of this instance (#1791, ADR 0111), newest
+        first, optionally for one peer. Revoked and expired policies are
+        listed too, as history, unless `live_only` is set. Each policy's
+        `state` is computed now from the peer, the creator, the team and
+        the fields and states its criteria name; `peer_held` says whether
+        its peer can receive at the moment.
+        Requires `federation.read` or `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: peer_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - name: live_only
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Sharing policies.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicyList" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createFederationSharePolicy
+      summary: Create a sharing policy
+      description: |
+        Creates a policy for one peer at the `library`, `team` or `rule`
+        level (#1791, #1792, ADR 0111). The caller becomes its creator,
+        and is the grantor of every share the policy makes for the
+        policy's whole life. The policy makes ordinary per-object shares,
+        a page at a time, in the background; nothing about the policy
+        itself is sent.
+
+        A `rule` policy covers the assets that match every one of its
+        `includes`; any level may carry `excludes`, and an asset that
+        matches any one of them is never covered by this policy (see
+        `FederationSharePolicyCriterion`). A rule covers assets only.
+
+        Refused with 400 unless the peer is enabled, connected, not
+        blocked, set to the `auto-sync` tier, and holds
+        `share-lifecycle-1` in its negotiated capabilities; also when the
+        level and `team_id` disagree, the team does not exist or is
+        deleted, the scope is not a share scope, the expiry is not in
+        the future, a `rule` policy has no include or another level has
+        one, or a criterion is invalid: a field or state that does not
+        exist, a field that is not an asset field held as a custom value
+        (a mirrored `title` or `description` field, or a collection
+        field), a field whose `read_capability` the creator does not
+        hold globally, a value of the wrong type for its field, or an
+        include of a terminal state. Requires `federation.policies.admin`,
+        held globally (`system.admin` counts).
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationSharePolicyCreate" }
+      responses:
+        "201":
+          description: Policy created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicy" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Peer not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/federation/policies/preview:
+    post:
+      operationId: previewFederationSharePolicy
+      summary: Preview what a draft sharing policy would cover
+      description: |
+        Evaluates a draft policy, the body a create would take, without
+        storing anything (#1792, ADR 0111 section 17). It runs in a
+        read-only transaction, at one snapshot, under the same coverage
+        definition the policy processor applies, and writes nothing: no
+        policy, no ledger row, no audit row, no share.
+
+        It answers, for each object kind, how many objects the policy
+        would cover, the first `limit` of them by id, and how many of
+        them already hold a live manual share from the caller (the
+        would-be creator and grantor) to the peer as a whole, for which
+        the policy would make no share while that one holds the slot. It
+        does not merge with the peer's other policies.
+
+        `state` says whether the policy would be active now. A policy
+        that would be suspended (for example because the peer is not at
+        the `auto-sync` tier) covers nothing until the condition clears,
+        and `peer_held` says whether the peer can receive at the moment,
+        so the counts are not read as what the peer will receive now.
+
+        Validated as a create is (400), except that the peer's tier and
+        connection are reported rather than refused. 404 when the peer
+        does not exist. Requires `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationSharePolicyCreate" }
+      responses:
+        "200":
+          description: What the draft policy would cover.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicyPreview" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Peer not found.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/federation/policies/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getFederationSharePolicy
+      summary: Get one sharing policy
+      description: Requires `federation.read` or `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: The policy.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicy" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      operationId: updateFederationSharePolicy
+      summary: Edit a sharing policy
+      description: |
+        Replaces the policy's scope, expiry and byte grants (#1791, ADR
+        0111 section 10); an omitted `expires_at` means no expiry. Shares
+        are never changed in place: every share the policy made whose
+        merged attributes change is re-issued, a superseding aa:Share
+        that replaces the old grant on the peer with no gap, a page at a
+        time.
+
+        `includes` and `excludes`, when present, replace that set of the
+        policy's criteria (#1792); when omitted, that set is unchanged.
+        The covered set changes with them: objects that leave it are
+        withdrawn, objects that join it are granted, in the background.
+        Criteria are validated as on creation, against the policy's
+        creator, not the editor.
+
+        The peer, level and team cannot be edited (400 when any is
+        given); revoke the policy and create a new one instead. Refused
+        with 409 for a revoked or expired policy, and with 400 as for
+        creation when the peer cannot take policies. The creator stays
+        the grantor; the audit names the editor. Requires
+        `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationSharePolicyUpdate" }
+      responses:
+        "200":
+          description: Policy updated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicy" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The policy is revoked or expired.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      operationId: revokeFederationSharePolicy
+      summary: Revoke a sharing policy
+      description: |
+        Ends the policy (#1791, ADR 0111). Every share it alone made is
+        withdrawn in the background with an aa:Unshare, reason
+        `policy_withdrawn`, as fast as the transactions allow; a share
+        another live policy of the same creator still covers is re-issued
+        or kept with that policy's attributes instead. Revoking a policy
+        makes no exclusion. The policy, its exclusions and its share
+        history stay listed. 409 when it is already revoked. Requires
+        `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Already revoked.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/federation/policies/{id}/exclusions:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: listFederationSharePolicyExclusions
+      summary: List a sharing policy's exclusions
+      description: |
+        The objects the policy never covers, newest first, each with the
+        policy-made share whose revoke made it, when one did. Requires
+        `federation.read` or `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Exclusions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicyExclusionList" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: addFederationSharePolicyExclusion
+      summary: Exclude an object from a sharing policy
+      description: |
+        The policy never covers the object while the exclusion exists
+        (#1791, ADR 0111 section 9); a share the policy made of it is
+        withdrawn in the background unless another live policy of the
+        same creator covers it. An exclusion never touches a manual
+        share or a collection share. 409 when the object is already
+        excluded, or the policy is revoked or expired. Requires
+        `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FederationSharePolicyExclusionCreate" }
+      responses:
+        "201":
+          description: Exclusion added.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicyExclusion" }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Already excluded, or the policy is revoked or expired.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/federation/policies/{id}/exclusions/{object_kind}/{object_id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: object_kind
+        in: path
+        required: true
+        schema:
+          type: string
+          enum: [asset, post]
+      - name: object_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: removeFederationSharePolicyExclusion
+      summary: Remove an exclusion from a sharing policy
+      description: |
+        An explicit decision that lets the policy cover the object again
+        (#1791, ADR 0111 section 9); the object is granted in the
+        background when the policy covers it. 409 when the policy is
+        revoked or expired. Requires `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      responses:
+        "204":
+          description: Removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The policy is revoked or expired.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /admin/federation/policies/{id}/shares:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      operationId: listFederationSharePolicyShares
+      summary: List the shares a sharing policy made
+      description: |
+        Every share the policy made or kept, live and ended, newest first
+        (#1791, ADR 0111 section 15). An ended share carries why it
+        ended; a superseded one names its successor, and one ended by an
+        aa:Unshare carries that activity's observed delivery to the
+        share's peer. For a caller holding `federation.policies.admin`
+        (`system.admin` counts) each share also carries its grant's
+        `delivery`; both delivery records are omitted for any other
+        caller. Requires `federation.read` or `federation.policies.admin`.
+      tags: [admin, federation]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: The policy's shares.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FederationSharePolicyShareList" }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
 
   /admin/federation/reports:
     get:
@@ -22973,10 +23392,12 @@ components:
           format: uuid
           nullable: true
           description: |
-            Optional workflow state. Must reference a row in
-            `workflow_state` whose `domain = 'asset'`. When omitted,
-            the asset is placed in the `asset` domain's initial state
-            (or NULL if the domain has none).
+            Optional workflow state. Any existing row of
+            `workflow_states` is accepted, of any domain; an unknown id
+            is a 400. It is not checked against the asset's type, and
+            the type the server may promote the asset to (for example a
+            `.glb` sent as type 1 becomes type 5) keeps the state named
+            here. When omitted, the asset has no workflow state (NULL).
         team_id:
           type: string
           format: uuid
@@ -26717,6 +27138,7 @@ components:
         - updated_at
         - allow_original
         - allow_access_copies
+        - policy_made
       properties:
         id: { type: string, format: uuid }
         grantor_user_ref: { type: integer, format: int64 }
@@ -26763,6 +27185,19 @@ components:
             §7.5.7). Always the stored value; false for every share made
             without it. Independent of `scope` and of `allow_original`:
             neither implies the other.
+        policy_made:
+          type: boolean
+          description: |
+            Whether a sharing policy made this share (#1791, ADR 0111). Set
+            when the share is made and never changed. On the wire a
+            policy-made share is an ordinary aa:Share from its grantor.
+        policy_ids:
+          type: array
+          items: { type: string, format: uuid }
+          description: |
+            For a policy-made share on GET /admin/federation/shares, the
+            policies it is currently kept for (its link set). Omitted for a
+            manual share and on other responses.
         delivery:
           $ref: "#/components/schemas/FederationShareDelivery"
 
@@ -26972,6 +27407,422 @@ components:
         cached_suggestions:
           type: integer
           description: federation_peer_suggestions rows sourced from this peer that would be dropped.
+
+    FederationSharePolicy:
+      type: object
+      description: |
+        A sharing policy (#1791, ADR 0111): one peer, a level, and the
+        attributes every share it makes carries. It makes ordinary
+        per-object shares; nothing about it is sent to the peer.
+      required:
+        - id
+        - peer_id
+        - level
+        - scope
+        - allow_original
+        - allow_access_copies
+        - created_by_user_ref
+        - created_at
+        - state
+        - peer_held
+        - exclusion_count
+        - includes
+        - excludes
+      properties:
+        id: { type: string, format: uuid }
+        peer_id: { type: string, format: uuid }
+        level:
+          type: string
+          enum: [library, team, rule]
+          x-enum-varnames:
+            - FederationSharePolicyLevelLibrary
+            - FederationSharePolicyLevelTeam
+            - FederationSharePolicyLevelRule
+        team_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The team of a `team` policy; null for `library` and `rule`.
+        includes:
+          type: array
+          description: The include criteria of a `rule` policy, all of which an asset matches to be covered; empty for the other levels.
+          items: { $ref: "#/components/schemas/FederationSharePolicyCriterion" }
+        excludes:
+          type: array
+          description: The exclude criteria, any one of which keeps an asset out of this policy.
+          items: { $ref: "#/components/schemas/FederationSharePolicyCriterion" }
+        scope:
+          type: string
+          enum: [view, comment, annotate, remix]
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        allow_original: { type: boolean }
+        allow_access_copies: { type: boolean }
+        created_by_user_ref:
+          type: integer
+          format: int64
+          description: The creator, who is the grantor of every share the policy makes.
+        created_at: { type: string, format: date-time }
+        updated_by_user_ref: { type: integer, format: int64, nullable: true }
+        updated_at: { type: string, format: date-time, nullable: true }
+        revoked_by_user_ref: { type: integer, format: int64, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        state:
+          type: string
+          enum: [active, suspended, revoked, expired]
+          x-enum-varnames:
+            - FederationSharePolicyStateActive
+            - FederationSharePolicyStateSuspended
+            - FederationSharePolicyStateRevoked
+            - FederationSharePolicyStateExpired
+          description: |
+            Computed now. `suspended`: live, but it covers nothing and its
+            shares are withdrawn, for `suspended_reason`.
+        suspended_reason:
+          type: string
+          nullable: true
+          enum: [peer_not_auto_sync, creator_lacks_authority, team_unavailable, criterion_reference_missing]
+          x-enum-varnames:
+            - FederationSharePolicySuspendedReasonPeerNotAutoSync
+            - FederationSharePolicySuspendedReasonCreatorLacksAuthority
+            - FederationSharePolicySuspendedReasonTeamUnavailable
+            - FederationSharePolicySuspendedReasonCriterionReferenceMissing
+          description: |
+            `criterion_reference_missing`: a field or a workflow state one
+            of its criteria names no longer exists; it stays suspended
+            until the criteria are edited, so a deletion never widens a
+            share.
+        peer_held:
+          type: boolean
+          description: |
+            True while the peer cannot receive (disabled, blocked, not
+            connected, or without `share-lifecycle-1`): nothing is granted
+            or withdrawn for it until it can.
+        peer_held_reason:
+          type: string
+          nullable: true
+          enum: [peer_disabled, peer_blocked, peer_not_connected, profile_not_negotiated]
+          x-enum-varnames:
+            - FederationSharePolicyPeerHeldReasonPeerDisabled
+            - FederationSharePolicyPeerHeldReasonPeerBlocked
+            - FederationSharePolicyPeerHeldReasonPeerNotConnected
+            - FederationSharePolicyPeerHeldReasonProfileNotNegotiated
+        exclusion_count: { type: integer, format: int64 }
+
+    FederationSharePolicyList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FederationSharePolicy" }
+
+    FederationSharePolicyCreate:
+      type: object
+      required: [peer_id, level]
+      properties:
+        peer_id: { type: string, format: uuid }
+        level:
+          type: string
+          enum: [library, team, rule]
+          x-enum-varnames:
+            - FederationSharePolicyCreateLevelLibrary
+            - FederationSharePolicyCreateLevelTeam
+            - FederationSharePolicyCreateLevelRule
+        team_id:
+          type: string
+          format: uuid
+          description: Required for `team`, refused for `library` and `rule`.
+        includes:
+          type: array
+          maxItems: 32
+          description: |
+            Required, at least one, for `rule`; refused for the other
+            levels. An asset is covered only when it matches every one.
+          items: { $ref: "#/components/schemas/FederationSharePolicyCriterion" }
+        excludes:
+          type: array
+          maxItems: 32
+          description: Any level. An asset that matches any one is never covered by this policy.
+          items: { $ref: "#/components/schemas/FederationSharePolicyCriterion" }
+        scope:
+          type: string
+          enum: [view, comment, annotate, remix]
+          default: view
+        expires_at:
+          type: string
+          format: date-time
+          description: When the policy ends. Must be in the future. Omit for none.
+        allow_original:
+          type: boolean
+          default: false
+          description: Whether the asset shares it makes permit original files. Off unless set.
+        allow_access_copies:
+          type: boolean
+          default: false
+          description: Whether the asset shares it makes permit access copies. Off unless set.
+
+    FederationSharePolicyUpdate:
+      type: object
+      description: |
+        The editable attributes, replaced as a whole. `peer_id`, `level`
+        and `team_id` are not editable; a request carrying any of them is
+        refused with 400.
+      required: [scope, allow_original, allow_access_copies]
+      properties:
+        scope:
+          type: string
+          enum: [view, comment, annotate, remix]
+        expires_at:
+          type: string
+          format: date-time
+          description: When the policy ends. Must be in the future. Omit for none.
+        allow_original: { type: boolean }
+        allow_access_copies: { type: boolean }
+        includes:
+          type: array
+          maxItems: 32
+          description: |
+            When present, replaces the include criteria (a `rule` policy
+            keeps at least one; the other levels take none). When
+            omitted, they are unchanged.
+          items: { $ref: "#/components/schemas/FederationSharePolicyCriterion" }
+        excludes:
+          type: array
+          maxItems: 32
+          description: When present, replaces the exclude criteria; an empty array removes them all. When omitted, they are unchanged.
+          items: { $ref: "#/components/schemas/FederationSharePolicyCriterion" }
+        peer_id:
+          type: string
+          format: uuid
+          description: Not editable; refused with 400 when present.
+        level:
+          type: string
+          description: Not editable; refused with 400 when present.
+        team_id:
+          type: string
+          format: uuid
+          description: Not editable; refused with 400 when present.
+
+    FederationSharePolicyCriterion:
+      type: object
+      description: |
+        One criterion of a sharing policy (#1792, ADR 0111 section 8),
+        either an include of a `rule` policy or an exclude of any policy.
+        Criteria are local: nothing about them is sent to the peer.
+
+          * `field_value`: one asset custom field (`field_id`) and one or
+            more values, any of which matches. The values go in the
+            member the field's type uses, the mapping
+            `AssetFieldValueWrite` documents: text / longtext / rich_text
+            / select / tree -> `value_texts`; number / boolean ->
+            `value_nums` (a boolean as 1 or 0; 0, false, is a value, not
+            an absence); date / datetime -> `value_dates`; multi_select ->
+            `value_options`, matched when any option the asset holds is
+            any of them; reference -> `value_refs`. Any other member set
+            is a 400. Comparison is exact, on the stored typed value. An
+            asset with no value for the field matches neither an include
+            nor an exclude of it.
+          * `workflow_state`: one or more asset workflow states
+            (`state_ids`), any of which matches. A state of any asset
+            domain (`asset:<type>`) is accepted, whatever the type of the
+            assets it would match; a state of another domain is a 400.
+            An asset with no workflow state matches no state criterion; a
+            rule with no state criterion admits it. An include of a
+            terminal state is a 400.
+
+        A field must be an asset field held as a custom value (not a
+        mirrored `title` or `description` field, nor a collection field),
+        and the policy's creator must hold its `read_capability`
+        globally. An archived field still counts: its values are kept and
+        still match. A criterion whose field or state is later deleted
+        suspends its policy (`criterion_reference_missing`).
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [field_value, workflow_state]
+          x-enum-varnames:
+            - FederationSharePolicyCriterionKindFieldValue
+            - FederationSharePolicyCriterionKindWorkflowState
+        field_id: { type: string, format: uuid, nullable: true }
+        value_texts:
+          type: array
+          maxItems: 100
+          nullable: true
+          items: { type: string }
+        value_nums:
+          type: array
+          maxItems: 100
+          nullable: true
+          items: { type: number, format: double }
+        value_dates:
+          type: array
+          maxItems: 100
+          nullable: true
+          items: { type: string, format: date-time }
+        value_options:
+          type: array
+          maxItems: 100
+          nullable: true
+          items: { type: string }
+        value_refs:
+          type: array
+          maxItems: 100
+          nullable: true
+          items: { type: string, format: uuid }
+        state_ids:
+          type: array
+          maxItems: 100
+          nullable: true
+          items: { type: string, format: uuid }
+
+    FederationSharePolicyPreview:
+      type: object
+      description: |
+        What a draft sharing policy would cover now (#1792, ADR 0111
+        section 17), from one snapshot. Nothing was stored.
+      required: [state, peer_held, assets, posts]
+      properties:
+        state:
+          type: string
+          enum: [active, suspended]
+          x-enum-varnames:
+            - FederationSharePolicyPreviewStateActive
+            - FederationSharePolicyPreviewStateSuspended
+          description: |
+            Whether the policy would be active if created now. A
+            suspended policy covers nothing until `suspended_reason`
+            clears; the counts are what it would cover then.
+        suspended_reason:
+          type: string
+          nullable: true
+          enum: [peer_not_auto_sync, creator_lacks_authority, team_unavailable, criterion_reference_missing]
+          x-enum-varnames:
+            - FederationSharePolicyPreviewSuspendedReasonPeerNotAutoSync
+            - FederationSharePolicyPreviewSuspendedReasonCreatorLacksAuthority
+            - FederationSharePolicyPreviewSuspendedReasonTeamUnavailable
+            - FederationSharePolicyPreviewSuspendedReasonCriterionReferenceMissing
+        peer_held:
+          type: boolean
+          description: True while the peer cannot receive; nothing would be granted to it until it can.
+        peer_held_reason:
+          type: string
+          nullable: true
+          enum: [peer_disabled, peer_blocked, peer_not_connected, profile_not_negotiated]
+          x-enum-varnames:
+            - FederationSharePolicyPreviewPeerHeldReasonPeerDisabled
+            - FederationSharePolicyPreviewPeerHeldReasonPeerBlocked
+            - FederationSharePolicyPreviewPeerHeldReasonPeerNotConnected
+            - FederationSharePolicyPreviewPeerHeldReasonProfileNotNegotiated
+        assets: { $ref: "#/components/schemas/FederationSharePolicyPreviewKind" }
+        posts: { $ref: "#/components/schemas/FederationSharePolicyPreviewKind" }
+
+    FederationSharePolicyPreviewKind:
+      type: object
+      description: The covered objects of one kind.
+      required: [count, manual_share_count, items]
+      properties:
+        count:
+          type: integer
+          format: int64
+          description: How many objects of this kind the policy would cover.
+        manual_share_count:
+          type: integer
+          format: int64
+          description: |
+            How many of them already hold a live manual share from the
+            caller to the peer as a whole: the policy would make no share
+            of those while the manual one holds the slot (ADR 0111
+            section 5).
+        items:
+          type: array
+          description: The first covered objects, by id.
+          items: { $ref: "#/components/schemas/FederationSharePolicyPreviewItem" }
+
+    FederationSharePolicyPreviewItem:
+      type: object
+      required: [id, title, manual_share]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        manual_share:
+          type: boolean
+          description: Whether a live manual share from the caller to the peer as a whole already holds this object's slot.
+
+    FederationSharePolicyExclusion:
+      type: object
+      required: [policy_id, object_kind, object_id, created_by_user_ref, created_at]
+      properties:
+        policy_id: { type: string, format: uuid }
+        object_kind:
+          type: string
+          enum: [asset, post]
+        object_id: { type: string, format: uuid }
+        created_by_user_ref: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        from_share_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: The policy-made share whose revoke made this exclusion; null when it was added directly.
+
+    FederationSharePolicyExclusionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FederationSharePolicyExclusion" }
+
+    FederationSharePolicyExclusionCreate:
+      type: object
+      required: [object_kind, object_id]
+      properties:
+        object_kind:
+          type: string
+          enum: [asset, post]
+        object_id: { type: string, format: uuid }
+
+    FederationSharePolicyShare:
+      type: object
+      description: One share a policy made or kept, live or ended (#1791, ADR 0111 section 15).
+      required: [share, linked]
+      properties:
+        share: { $ref: "#/components/schemas/FederationShare" }
+        linked:
+          type: boolean
+          description: Whether the share is still kept for this policy (it is in the share's current link set).
+        end_reason:
+          type: string
+          nullable: true
+          enum: [policy_withdrawn, superseded, expired, user_revoked, other]
+          x-enum-varnames:
+            - FederationSharePolicyShareEndReasonPolicyWithdrawn
+            - FederationSharePolicyShareEndReasonSuperseded
+            - FederationSharePolicyShareEndReasonExpired
+            - FederationSharePolicyShareEndReasonUserRevoked
+            - FederationSharePolicyShareEndReasonOther
+          description: |
+            Why an ended share ended; null while it is live.
+            `superseded`: re-issued with new attributes, see
+            `successor_share_id`. `other`: no recorded reason was found.
+        successor_share_id:
+          type: string
+          format: uuid
+          nullable: true
+        unshare_delivery:
+          $ref: "#/components/schemas/FederationShareDelivery"
+
+    FederationSharePolicyShareList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/FederationSharePolicyShare" }
 
     FederationShareList:
       type: object

@@ -2075,6 +2075,329 @@ $$;
 
 
 --
+-- Name: federation_policy_asset_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_asset_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF public.federation_policy_live() THEN
+        INSERT INTO public.federation_policy_work (kind, asset_id, cause) VALUES ('asset', NEW.id, 'object_changed');
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_criterion_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_criterion_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    c record;
+    s uuid;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        c := OLD;
+    ELSE
+        c := NEW;
+        IF c.field_id IS NOT NULL THEN
+            PERFORM pg_advisory_xact_lock(17910, hashtext(c.field_id::text));
+        END IF;
+        IF c.state_ids IS NOT NULL THEN
+            FOR s IN SELECT DISTINCT u FROM unnest(c.state_ids) AS u ORDER BY u LOOP
+                PERFORM pg_advisory_xact_lock(17910, hashtext(s::text));
+            END LOOP;
+        END IF;
+    END IF;
+    INSERT INTO public.federation_policy_work (kind, policy_id, peer_id, stage, cause)
+    SELECT 'policy', p.id, p.peer_id, 'linked', 'policy_changed'
+      FROM public.federation_share_policies p WHERE p.id = c.policy_id;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_exclusion_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_exclusion_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    ex record;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        ex := OLD;
+    ELSE
+        ex := NEW;
+    END IF;
+    IF ex.object_kind = 'asset' THEN
+        INSERT INTO public.federation_policy_work (kind, asset_id, peer_id, cause)
+        SELECT 'asset', ex.object_id, p.peer_id, 'policy_changed' FROM public.federation_share_policies p WHERE p.id = ex.policy_id;
+    ELSE
+        INSERT INTO public.federation_policy_work (kind, post_id, peer_id, cause)
+        SELECT 'post', ex.object_id, p.peer_id, 'policy_changed' FROM public.federation_share_policies p WHERE p.id = ex.policy_id;
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_field_named(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_field_named(f uuid) RETURNS boolean
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(17910, 0);
+    PERFORM pg_advisory_xact_lock_shared(17910, hashtext(f::text));
+    RETURN EXISTS (SELECT 1 FROM public.federation_share_policy_criteria c
+        JOIN public.federation_share_policies p ON p.id = c.policy_id
+        WHERE c.field_id = f AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now()));
+END;
+$$;
+
+
+--
+-- Name: federation_policy_live(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_live() RETURNS boolean
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(17910, 0);
+    RETURN EXISTS (SELECT 1 FROM public.federation_share_policies p
+        WHERE p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now()));
+END;
+$$;
+
+
+--
+-- Name: federation_policy_live_for_peer(uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_live_for_peer(peer uuid) RETURNS boolean
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(17910, 0);
+    RETURN EXISTS (SELECT 1 FROM public.federation_share_policies p
+        WHERE p.peer_id = peer AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now()));
+END;
+$$;
+
+
+--
+-- Name: federation_policy_peer_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_peer_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF public.federation_policy_live_for_peer(NEW.id) THEN
+        INSERT INTO public.federation_policy_work (kind, peer_id, cause, reissue_bytes)
+        VALUES ('peer', NEW.id, 'peer_changed',
+                public.federation_policy_wire_bytes(OLD.capabilities) IS DISTINCT FROM public.federation_policy_wire_bytes(NEW.capabilities));
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_policy_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_policy_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM pg_advisory_xact_lock(17910, 0);
+    END IF;
+    INSERT INTO public.federation_policy_work (kind, policy_id, peer_id, stage, cause)
+    VALUES ('policy', NEW.id, NEW.peer_id, 'linked', CASE WHEN TG_OP = 'INSERT' THEN 'backfill' ELSE 'policy_changed' END);
+    IF NEW.expires_at IS NOT NULL AND NEW.revoked_at IS NULL
+       AND (TG_OP = 'INSERT' OR OLD.expires_at IS DISTINCT FROM NEW.expires_at) THEN
+        INSERT INTO public.federation_policy_work (kind, policy_id, peer_id, stage, not_before, cause)
+        VALUES ('policy', NEW.id, NEW.peer_id, 'linked', NEW.expires_at, 'policy_changed');
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_post_assets_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_post_assets_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.post_id = NEW.post_id AND OLD.asset_id = NEW.asset_id THEN
+        RETURN NULL;
+    END IF;
+    IF NOT public.federation_policy_live() THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' THEN
+        INSERT INTO public.federation_policy_work (kind, post_id, cause) VALUES ('post', OLD.post_id, 'object_changed');
+    END IF;
+    IF TG_OP <> 'DELETE' AND NOT (TG_OP = 'UPDATE' AND OLD.post_id = NEW.post_id) THEN
+        INSERT INTO public.federation_policy_work (kind, post_id, cause) VALUES ('post', NEW.post_id, 'object_changed');
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_post_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_post_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF public.federation_policy_live() THEN
+        INSERT INTO public.federation_policy_work (kind, post_id, cause) VALUES ('post', NEW.id, 'object_changed');
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_reference_deleted(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_reference_deleted() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock_shared(17910, 0);
+    PERFORM pg_advisory_xact_lock_shared(17910, hashtext(OLD.id::text));
+    INSERT INTO public.federation_policy_work (kind, policy_id, peer_id, stage, cause)
+    SELECT 'policy', p.id, p.peer_id, 'linked', 'policy_changed'
+      FROM public.federation_share_policies p
+     WHERE p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now())
+       AND EXISTS (SELECT 1 FROM public.federation_share_policy_criteria c
+                    WHERE c.policy_id = p.id
+                      AND CASE WHEN TG_TABLE_NAME = 'field_definition' THEN c.field_id = OLD.id
+                               ELSE c.state_ids @> ARRAY[OLD.id] END)
+     ORDER BY p.id;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_share_ended(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_share_ended() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF current_setting('aa.policy_processor', true) IS NOT DISTINCT FROM 'on' THEN
+        RETURN NULL;
+    END IF;
+    IF NOT public.federation_policy_live_for_peer(NEW.peer_id) THEN
+        RETURN NULL;
+    END IF;
+    IF NEW.object_kind = 'asset' THEN
+        INSERT INTO public.federation_policy_work (kind, asset_id, peer_id, cause)
+        VALUES ('asset', NEW.object_id, NEW.peer_id, CASE WHEN NEW.policy_made THEN 'object_changed' ELSE 'manual_share_ended' END);
+    ELSE
+        INSERT INTO public.federation_policy_work (kind, post_id, peer_id, cause)
+        VALUES ('post', NEW.object_id, NEW.peer_id, CASE WHEN NEW.policy_made THEN 'object_changed' ELSE 'manual_share_ended' END);
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_team_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_team_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.deleted_at IS NOT DISTINCT FROM NEW.deleted_at THEN
+        RETURN NULL;
+    END IF;
+    IF NOT public.federation_policy_live() THEN
+        RETURN NULL;
+    END IF;
+    INSERT INTO public.federation_policy_work (kind, policy_id, peer_id, stage, cause)
+    SELECT 'policy', p.id, p.peer_id, 'linked', 'policy_changed'
+      FROM public.federation_share_policies p
+     WHERE p.team_id = OLD.id AND p.revoked_at IS NULL AND (p.expires_at IS NULL OR p.expires_at > now());
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_value_changed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_value_changed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD.asset_id = NEW.asset_id AND OLD.field_id = NEW.field_id
+       AND OLD.value_text IS NOT DISTINCT FROM NEW.value_text AND OLD.value_num IS NOT DISTINCT FROM NEW.value_num
+       AND OLD.value_date IS NOT DISTINCT FROM NEW.value_date AND OLD.value_options IS NOT DISTINCT FROM NEW.value_options
+       AND OLD.value_ref IS NOT DISTINCT FROM NEW.value_ref THEN
+        RETURN NULL;
+    END IF;
+    IF TG_OP <> 'INSERT' AND public.federation_policy_field_named(OLD.field_id) THEN
+        INSERT INTO public.federation_policy_work (kind, asset_id, cause) VALUES ('asset', OLD.asset_id, 'object_changed');
+    END IF;
+    IF TG_OP <> 'DELETE' AND NOT (TG_OP = 'UPDATE' AND OLD.asset_id = NEW.asset_id AND OLD.field_id = NEW.field_id)
+       AND public.federation_policy_field_named(NEW.field_id) THEN
+        INSERT INTO public.federation_policy_work (kind, asset_id, cause) VALUES ('asset', NEW.asset_id, 'object_changed');
+    END IF;
+    RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: federation_policy_wire_bytes(jsonb); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_policy_wire_bytes(caps jsonb) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $$
+    SELECT CASE WHEN jsonb_typeof(caps) = 'array' AND caps ? 'original-transfer-1' THEN 'o' ELSE '' END
+        || CASE WHEN jsonb_typeof(caps) = 'array'
+                 AND caps ?& ARRAY['archival-1', 'original-transfer-1', 'share-lifecycle-1', 'derived-transfer-1'] THEN 'd' ELSE '' END;
+$$;
+
+
+--
+-- Name: FUNCTION federation_policy_wire_bytes(caps jsonb); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.federation_policy_wire_bytes(caps jsonb) IS 'Which byte grants an aa:Share can tell a peer with these stored capabilities (#1791, ADR 0111 section 12): ''o'' when aa:originalTransfer travels (original-transfer-1), ''d'' when aa:accessTransfer does (derived-transfer-1 in effect, federation.DerivedTransferProfiles). A change of it re-issues the policy-made shares that carry a byte grant.';
+
+
+--
 -- Name: federation_received_asset_fields_immutable(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2391,6 +2714,20 @@ BEGIN
         NEW.key_lifetime := OLD.key_lifetime;
     END IF;
     RETURN NEW;
+END;
+$$;
+
+
+--
+-- Name: federation_shares_policy_made_fixed(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.federation_shares_policy_made_fixed() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'federation_shares.policy_made is set at insert and never changed (#1791)'
+        USING ERRCODE = 'check_violation';
 END;
 $$;
 
@@ -5134,6 +5471,38 @@ COMMENT ON COLUMN public.federation_peers.inbound_filters IS 'An administrator''
 
 
 --
+-- Name: federation_policy_work; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_policy_work (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    kind text NOT NULL,
+    asset_id uuid,
+    post_id uuid,
+    policy_id uuid,
+    peer_id uuid,
+    stage text,
+    cursor_id uuid,
+    not_before timestamp with time zone,
+    cause text NOT NULL,
+    reissue_bytes boolean DEFAULT false NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT federation_policy_work_cause_check CHECK ((cause = ANY (ARRAY['backfill'::text, 'object_changed'::text, 'policy_changed'::text, 'peer_changed'::text, 'manual_share_ended'::text]))),
+    CONSTRAINT federation_policy_work_kind_check CHECK ((kind = ANY (ARRAY['asset'::text, 'post'::text, 'policy'::text, 'peer'::text]))),
+    CONSTRAINT federation_policy_work_reissue_bytes_check CHECK (((NOT reissue_bytes) OR (kind = ANY (ARRAY['policy'::text, 'peer'::text])))),
+    CONSTRAINT federation_policy_work_shape_check CHECK ((((kind = 'asset'::text) AND (asset_id IS NOT NULL) AND (post_id IS NULL) AND (policy_id IS NULL) AND (stage IS NULL) AND ((peer_id IS NULL) OR (cursor_id IS NULL))) OR ((kind = 'post'::text) AND (post_id IS NOT NULL) AND (asset_id IS NULL) AND (policy_id IS NULL) AND (stage IS NULL) AND ((peer_id IS NULL) OR (cursor_id IS NULL))) OR ((kind = 'policy'::text) AND (policy_id IS NOT NULL) AND (peer_id IS NOT NULL) AND (asset_id IS NULL) AND (post_id IS NULL) AND (stage IS NOT NULL)) OR ((kind = 'peer'::text) AND (peer_id IS NOT NULL) AND (asset_id IS NULL) AND (post_id IS NULL) AND (policy_id IS NULL) AND (stage IS NULL)))),
+    CONSTRAINT federation_policy_work_stage_check CHECK (((stage IS NULL) OR (stage = ANY (ARRAY['linked'::text, 'asset'::text, 'post'::text]))))
+);
+
+
+--
+-- Name: TABLE federation_policy_work; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_policy_work IS 'Durable local work of the sharing policy processor (#1791, ADR 0111 section 14): ''asset'' and ''post'' rows (decide one object, for peer_id or every peer with a live policy), ''policy'' rows (a full pass of policy_id by stage, due at not_before when set) and ''peer'' rows (a full pass of every live policy of peer_id). UUID references and cursors only, no values. Deleted when its last page commits. No foreign keys, on purpose.';
+
+
+--
 -- Name: federation_received_assets; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6866,6 +7235,114 @@ COMMENT ON TABLE public.federation_share_dispatch_unsupported IS 'Observed termi
 
 
 --
+-- Name: federation_share_policies; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_share_policies (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    peer_id uuid NOT NULL,
+    level text NOT NULL,
+    team_id uuid,
+    scope text DEFAULT 'view'::text NOT NULL,
+    expires_at timestamp with time zone,
+    allow_original boolean DEFAULT false NOT NULL,
+    allow_access_copies boolean DEFAULT false NOT NULL,
+    created_by_user_ref bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_by_user_ref bigint,
+    updated_at timestamp with time zone,
+    revoked_by_user_ref bigint,
+    revoked_at timestamp with time zone,
+    suspended_reason text,
+    CONSTRAINT federation_share_policies_level_check CHECK ((level = ANY (ARRAY['library'::text, 'team'::text, 'rule'::text]))),
+    CONSTRAINT federation_share_policies_revoked_check CHECK (((revoked_at IS NULL) = (revoked_by_user_ref IS NULL))),
+    CONSTRAINT federation_share_policies_scope_check CHECK ((scope = ANY (ARRAY['view'::text, 'comment'::text, 'annotate'::text, 'remix'::text]))),
+    CONSTRAINT federation_share_policies_suspended_reason_check CHECK (((suspended_reason IS NULL) OR (suspended_reason = ANY (ARRAY['peer_not_auto_sync'::text, 'creator_lacks_authority'::text, 'team_unavailable'::text, 'criterion_reference_missing'::text])))),
+    CONSTRAINT federation_share_policies_team_check CHECK (((level = 'team'::text) = (team_id IS NOT NULL))),
+    CONSTRAINT federation_share_policies_updated_check CHECK (((updated_at IS NULL) = (updated_by_user_ref IS NULL)))
+);
+
+
+--
+-- Name: TABLE federation_share_policies; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_share_policies IS 'Sharing policies (#1791, #1792, ADR 0111): one peer, a level (library; team with team_id; or rule, with its include criteria in federation_share_policy_criteria), the attributes every share it makes carries (scope, expiry, allow_original, allow_access_copies), and its creator, who is the grantor of those shares for the policy''s whole life. Evaluated on this instance only; never sent. suspended_reason records the last suspension the processor noticed; coverage is always computed from current state. team_id has no foreign key on purpose: a policy whose team is gone is suspended.';
+
+
+--
+-- Name: federation_share_policy_criteria; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_share_policy_criteria (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    policy_id uuid NOT NULL,
+    mode text NOT NULL,
+    kind text NOT NULL,
+    "position" integer NOT NULL,
+    field_id uuid,
+    value_column text,
+    value_texts text[],
+    value_nums double precision[],
+    value_dates timestamp with time zone[],
+    value_refs uuid[],
+    state_ids uuid[],
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT federation_share_policy_criteria_kind_check CHECK ((kind = ANY (ARRAY['field_value'::text, 'workflow_state'::text]))),
+    CONSTRAINT federation_share_policy_criteria_mode_check CHECK ((mode = ANY (ARRAY['include'::text, 'exclude'::text]))),
+    CONSTRAINT federation_share_policy_criteria_shape_check CHECK (COALESCE((((kind = 'field_value'::text) AND (field_id IS NOT NULL) AND (state_ids IS NULL) AND (((value_column = ANY (ARRAY['value_text'::text, 'value_options'::text])) AND (cardinality(value_texts) > 0) AND (value_nums IS NULL) AND (value_dates IS NULL) AND (value_refs IS NULL)) OR ((value_column = 'value_num'::text) AND (cardinality(value_nums) > 0) AND (value_texts IS NULL) AND (value_dates IS NULL) AND (value_refs IS NULL)) OR ((value_column = 'value_date'::text) AND (cardinality(value_dates) > 0) AND (value_texts IS NULL) AND (value_nums IS NULL) AND (value_refs IS NULL)) OR ((value_column = 'value_ref'::text) AND (cardinality(value_refs) > 0) AND (value_texts IS NULL) AND (value_nums IS NULL) AND (value_dates IS NULL)))) OR ((kind = 'workflow_state'::text) AND (field_id IS NULL) AND (value_column IS NULL) AND (cardinality(state_ids) > 0) AND (value_texts IS NULL) AND (value_nums IS NULL) AND (value_dates IS NULL) AND (value_refs IS NULL))), false))
+);
+
+
+--
+-- Name: TABLE federation_share_policy_criteria; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_share_policy_criteria IS 'The criteria of a sharing policy (#1792, ADR 0111 section 8): includes (rule level only, ANDed) and excludes (any level, ORed), each a field value set or a workflow state set, its values ORed. value_column is the asset_field_value column compared, fixed from the field type at write; only its typed array is set. field_id and state_ids have no foreign key on purpose: a criterion whose field or state is deleted suspends its policy (criterion_reference_missing) instead of vanishing and widening the share. Local only; never sent.';
+
+
+--
+-- Name: federation_share_policy_exclusions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_share_policy_exclusions (
+    policy_id uuid NOT NULL,
+    object_kind text NOT NULL,
+    object_id uuid NOT NULL,
+    created_by_user_ref bigint NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    from_share_id uuid,
+    CONSTRAINT federation_share_policy_exclusions_object_kind_check CHECK ((object_kind = ANY (ARRAY['asset'::text, 'post'::text])))
+);
+
+
+--
+-- Name: TABLE federation_share_policy_exclusions; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_share_policy_exclusions IS 'Objects a sharing policy never covers (#1791, ADR 0111 section 9). from_share_id is the policy-made share whose revoke made the exclusion, when one did. object_id has no foreign key on purpose: an exclusion of an object that is gone matches nothing.';
+
+
+--
+-- Name: federation_share_policy_links; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.federation_share_policy_links (
+    share_id uuid NOT NULL,
+    policy_id uuid NOT NULL,
+    linked_at timestamp with time zone DEFAULT now() NOT NULL,
+    unlinked_at timestamp with time zone
+);
+
+
+--
+-- Name: TABLE federation_share_policy_links; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.federation_share_policy_links IS 'The link set of policy-made shares (#1791, ADR 0111 sections 1 and 4): which policies a share was made or kept for. unlinked_at is set when a policy stops being one a live share is kept for; the rows of an ended share stay as the per-policy share history.';
+
+
+--
 -- Name: federation_shares; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -6887,9 +7364,11 @@ CREATE TABLE public.federation_shares (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     allow_original boolean DEFAULT false NOT NULL,
     allow_access_copies boolean DEFAULT false NOT NULL,
+    policy_made boolean DEFAULT false NOT NULL,
     CONSTRAINT federation_shares_allow_access_copies_kind_check CHECK (((NOT allow_access_copies) OR (object_kind = ANY (ARRAY['asset'::text, 'collection'::text])))),
     CONSTRAINT federation_shares_allow_original_kind_check CHECK (((NOT allow_original) OR (object_kind = ANY (ARRAY['asset'::text, 'collection'::text])))),
     CONSTRAINT federation_shares_object_kind_check CHECK ((object_kind = ANY (ARRAY['asset'::text, 'post'::text, 'collection'::text, 'workspace'::text, 'brand_kit'::text, 'user'::text]))),
+    CONSTRAINT federation_shares_policy_made_check CHECK (((NOT policy_made) OR ((target_user_url IS NULL) AND (notes = ''::text) AND (object_kind = ANY (ARRAY['asset'::text, 'post'::text]))))),
     CONSTRAINT federation_shares_scope_check CHECK ((scope = ANY (ARRAY['view'::text, 'comment'::text, 'annotate'::text, 'remix'::text])))
 );
 
@@ -6906,6 +7385,13 @@ COMMENT ON COLUMN public.federation_shares.allow_original IS 'Explicit grant for
 --
 
 COMMENT ON COLUMN public.federation_shares.allow_access_copies IS 'Explicit grant for the peer to receive the ACCESS COPIES of the shared asset''s sealed versions, or of each member asset of a shared collection (#1597, spec v1 §7.5.7). Independent of scope and of allow_original: neither implies the other. Default false; only asset and collection shares may set it. Public and team assets only, checked at every fetch decision. Ends with the share (revoke, expiry). Does not recall bytes already delivered.';
+
+
+--
+-- Name: COLUMN federation_shares.policy_made; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.federation_shares.policy_made IS 'True for a share a sharing policy made (#1791, ADR 0111 section 1). Set at insert and never changed (federation_shares_policy_made_fixed); the policies it was made for are in federation_share_policy_links. Nothing about it is sent: on the wire a policy-made share is an ordinary aa:Share from its grantor.';
 
 
 --
@@ -8841,6 +9327,14 @@ ALTER TABLE ONLY public.federation_peers
 
 
 --
+-- Name: federation_policy_work federation_policy_work_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_policy_work
+    ADD CONSTRAINT federation_policy_work_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: federation_received_asset_metadata federation_received_asset_metadata_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -8926,6 +9420,46 @@ ALTER TABLE ONLY public.federation_remote_likes
 
 ALTER TABLE ONLY public.federation_share_dispatch_unsupported
     ADD CONSTRAINT federation_share_dispatch_unsupported_pkey PRIMARY KEY (activity_id);
+
+
+--
+-- Name: federation_share_policies federation_share_policies_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policies
+    ADD CONSTRAINT federation_share_policies_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: federation_share_policy_criteria federation_share_policy_criteria_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_criteria
+    ADD CONSTRAINT federation_share_policy_criteria_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: federation_share_policy_criteria federation_share_policy_criteria_position_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_criteria
+    ADD CONSTRAINT federation_share_policy_criteria_position_key UNIQUE (policy_id, mode, "position");
+
+
+--
+-- Name: federation_share_policy_exclusions federation_share_policy_exclusions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_exclusions
+    ADD CONSTRAINT federation_share_policy_exclusions_pkey PRIMARY KEY (policy_id, object_kind, object_id);
+
+
+--
+-- Name: federation_share_policy_links federation_share_policy_links_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_links
+    ADD CONSTRAINT federation_share_policy_links_pkey PRIMARY KEY (share_id, policy_id);
 
 
 --
@@ -10171,6 +10705,13 @@ CREATE INDEX federation_outbox_due_idx ON public.federation_outbox USING btree (
 
 
 --
+-- Name: federation_outbox_queued_peer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_outbox_queued_peer_idx ON public.federation_outbox USING btree (peer_id) WHERE (status = 'queued'::text);
+
+
+--
 -- Name: federation_peer_suggestions_by_source_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10220,6 +10761,20 @@ CREATE INDEX federation_peers_visible_idx ON public.federation_peers USING btree
 
 
 --
+-- Name: federation_policy_work_oldest_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_policy_work_oldest_idx ON public.federation_policy_work USING btree (created_at, id);
+
+
+--
+-- Name: federation_policy_work_target_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_policy_work_target_idx ON public.federation_policy_work USING btree (kind, asset_id, post_id, policy_id, peer_id);
+
+
+--
 -- Name: federation_remote_actors_by_peer_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10245,6 +10800,41 @@ CREATE INDEX federation_remote_likes_live_idx ON public.federation_remote_likes 
 --
 
 CREATE INDEX federation_share_dispatch_unsupported_peer_idx ON public.federation_share_dispatch_unsupported USING btree (peer_id);
+
+
+--
+-- Name: federation_share_policies_peer_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_policies_peer_idx ON public.federation_share_policies USING btree (peer_id) WHERE (revoked_at IS NULL);
+
+
+--
+-- Name: federation_share_policies_team_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_policies_team_idx ON public.federation_share_policies USING btree (team_id) WHERE ((team_id IS NOT NULL) AND (revoked_at IS NULL));
+
+
+--
+-- Name: federation_share_policy_criteria_field_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_policy_criteria_field_idx ON public.federation_share_policy_criteria USING btree (field_id) WHERE (field_id IS NOT NULL);
+
+
+--
+-- Name: federation_share_policy_criteria_states_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_policy_criteria_states_idx ON public.federation_share_policy_criteria USING gin (state_ids) WHERE (state_ids IS NOT NULL);
+
+
+--
+-- Name: federation_share_policy_links_policy_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX federation_share_policy_links_policy_idx ON public.federation_share_policy_links USING btree (policy_id, share_id);
 
 
 --
@@ -11718,6 +12308,111 @@ CREATE TRIGGER federation_outbox_dispatch_notify_trg AFTER INSERT ON public.fede
 
 
 --
+-- Name: assets federation_policy_asset_inserted; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_asset_inserted AFTER INSERT ON public.assets FOR EACH ROW WHEN ((new.origin_server_id IS NULL)) EXECUTE FUNCTION public.federation_policy_asset_changed();
+
+
+--
+-- Name: assets federation_policy_asset_updated; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_asset_updated AFTER UPDATE ON public.assets FOR EACH ROW WHEN ((((old.origin_server_id IS NULL) OR (new.origin_server_id IS NULL)) AND ((old.origin_server_id IS DISTINCT FROM new.origin_server_id) OR (old.deleted_at IS DISTINCT FROM new.deleted_at) OR (old.sensitivity IS DISTINCT FROM new.sensitivity) OR (old.team_id IS DISTINCT FROM new.team_id) OR (old.state_id IS DISTINCT FROM new.state_id) OR (old.asset_type IS DISTINCT FROM new.asset_type)))) EXECUTE FUNCTION public.federation_policy_asset_changed();
+
+
+--
+-- Name: federation_share_policy_criteria federation_policy_criterion_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_criterion_changed AFTER INSERT OR DELETE ON public.federation_share_policy_criteria FOR EACH ROW EXECUTE FUNCTION public.federation_policy_criterion_changed();
+
+
+--
+-- Name: federation_share_policy_exclusions federation_policy_exclusion_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_exclusion_changed AFTER INSERT OR DELETE ON public.federation_share_policy_exclusions FOR EACH ROW EXECUTE FUNCTION public.federation_policy_exclusion_changed();
+
+
+--
+-- Name: field_definition federation_policy_field_deleted; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_field_deleted AFTER DELETE ON public.field_definition FOR EACH ROW EXECUTE FUNCTION public.federation_policy_reference_deleted();
+
+
+--
+-- Name: federation_peers federation_policy_peer_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_peer_changed AFTER UPDATE ON public.federation_peers FOR EACH ROW WHEN (((old.trust_tier IS DISTINCT FROM new.trust_tier) OR (old.enabled IS DISTINCT FROM new.enabled) OR (old.status IS DISTINCT FROM new.status) OR (old.blocked IS DISTINCT FROM new.blocked) OR (old.capabilities IS DISTINCT FROM new.capabilities))) EXECUTE FUNCTION public.federation_policy_peer_changed();
+
+
+--
+-- Name: federation_share_policies federation_policy_policy_inserted; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_policy_inserted AFTER INSERT ON public.federation_share_policies FOR EACH ROW EXECUTE FUNCTION public.federation_policy_policy_changed();
+
+
+--
+-- Name: federation_share_policies federation_policy_policy_updated; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_policy_updated AFTER UPDATE ON public.federation_share_policies FOR EACH ROW WHEN (((old.scope IS DISTINCT FROM new.scope) OR (old.expires_at IS DISTINCT FROM new.expires_at) OR (old.allow_original IS DISTINCT FROM new.allow_original) OR (old.allow_access_copies IS DISTINCT FROM new.allow_access_copies) OR (old.revoked_at IS DISTINCT FROM new.revoked_at))) EXECUTE FUNCTION public.federation_policy_policy_changed();
+
+
+--
+-- Name: post_assets federation_policy_post_assets_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_post_assets_changed AFTER INSERT OR DELETE OR UPDATE ON public.post_assets FOR EACH ROW EXECUTE FUNCTION public.federation_policy_post_assets_changed();
+
+
+--
+-- Name: posts federation_policy_post_inserted; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_post_inserted AFTER INSERT ON public.posts FOR EACH ROW WHEN ((new.origin_server_id IS NULL)) EXECUTE FUNCTION public.federation_policy_post_changed();
+
+
+--
+-- Name: posts federation_policy_post_updated; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_post_updated AFTER UPDATE ON public.posts FOR EACH ROW WHEN ((((old.origin_server_id IS NULL) OR (new.origin_server_id IS NULL)) AND ((old.origin_server_id IS DISTINCT FROM new.origin_server_id) OR (old.deleted_at IS DISTINCT FROM new.deleted_at) OR (old.visibility IS DISTINCT FROM new.visibility) OR (old.state_id IS DISTINCT FROM new.state_id) OR (old.team_id IS DISTINCT FROM new.team_id) OR (old.cover_asset_id IS DISTINCT FROM new.cover_asset_id) OR (old.cover_thumbnail_asset_id IS DISTINCT FROM new.cover_thumbnail_asset_id)))) EXECUTE FUNCTION public.federation_policy_post_changed();
+
+
+--
+-- Name: federation_shares federation_policy_share_ended; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_share_ended AFTER UPDATE OF revoked_at ON public.federation_shares FOR EACH ROW WHEN (((old.revoked_at IS NULL) AND (new.revoked_at IS NOT NULL) AND (new.target_user_url IS NULL) AND (new.object_kind = ANY (ARRAY['asset'::text, 'post'::text])))) EXECUTE FUNCTION public.federation_policy_share_ended();
+
+
+--
+-- Name: workflow_states federation_policy_state_deleted; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_state_deleted AFTER DELETE ON public.workflow_states FOR EACH ROW EXECUTE FUNCTION public.federation_policy_reference_deleted();
+
+
+--
+-- Name: teams federation_policy_team_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_team_changed AFTER DELETE OR UPDATE OF deleted_at ON public.teams FOR EACH ROW EXECUTE FUNCTION public.federation_policy_team_changed();
+
+
+--
+-- Name: asset_field_value federation_policy_value_changed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_policy_value_changed AFTER INSERT OR DELETE OR UPDATE ON public.asset_field_value FOR EACH ROW EXECUTE FUNCTION public.federation_policy_value_changed();
+
+
+--
 -- Name: federation_received_asset_fields federation_received_asset_fields_immutable_trg; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -11752,6 +12447,13 @@ CREATE TRIGGER federation_remote_actors_key_lifetime_insert_trg BEFORE INSERT ON
 --
 
 CREATE TRIGGER federation_remote_actors_key_lifetime_update_trg BEFORE UPDATE ON public.federation_remote_actors FOR EACH ROW WHEN (((old.peer_id IS DISTINCT FROM new.peer_id) OR (old.signing_public_key IS DISTINCT FROM new.signing_public_key) OR (old.key_lifetime IS DISTINCT FROM new.key_lifetime))) EXECUTE FUNCTION public.federation_remote_actors_key_lifetime_on_update();
+
+
+--
+-- Name: federation_shares federation_shares_policy_made_fixed; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER federation_shares_policy_made_fixed BEFORE UPDATE OF policy_made ON public.federation_shares FOR EACH ROW WHEN ((old.policy_made IS DISTINCT FROM new.policy_made)) EXECUTE FUNCTION public.federation_shares_policy_made_fixed();
 
 
 --
@@ -12581,6 +13283,46 @@ ALTER TABLE ONLY public.federation_share_dispatch_unsupported
 
 ALTER TABLE ONLY public.federation_share_dispatch_unsupported
     ADD CONSTRAINT federation_share_dispatch_unsupported_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_policies federation_share_policies_peer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policies
+    ADD CONSTRAINT federation_share_policies_peer_id_fkey FOREIGN KEY (peer_id) REFERENCES public.federation_peers(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_policy_criteria federation_share_policy_criteria_policy_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_criteria
+    ADD CONSTRAINT federation_share_policy_criteria_policy_id_fkey FOREIGN KEY (policy_id) REFERENCES public.federation_share_policies(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_policy_exclusions federation_share_policy_exclusions_policy_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_exclusions
+    ADD CONSTRAINT federation_share_policy_exclusions_policy_id_fkey FOREIGN KEY (policy_id) REFERENCES public.federation_share_policies(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_policy_links federation_share_policy_links_policy_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_links
+    ADD CONSTRAINT federation_share_policy_links_policy_id_fkey FOREIGN KEY (policy_id) REFERENCES public.federation_share_policies(id) ON DELETE CASCADE;
+
+
+--
+-- Name: federation_share_policy_links federation_share_policy_links_share_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.federation_share_policy_links
+    ADD CONSTRAINT federation_share_policy_links_share_id_fkey FOREIGN KEY (share_id) REFERENCES public.federation_shares(id) ON DELETE CASCADE;
 
 
 --

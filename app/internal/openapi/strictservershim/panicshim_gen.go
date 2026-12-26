@@ -400,6 +400,56 @@ func (*PanicShim) RenegotiateFederationPeer(context.Context, openapi.Renegotiate
 	panic("PanicShim: RenegotiateFederationPeer called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
 }
 
+// ListFederationSharePolicies panics by default; test shims override.
+func (*PanicShim) ListFederationSharePolicies(context.Context, openapi.ListFederationSharePoliciesRequestObject) (openapi.ListFederationSharePoliciesResponseObject, error) {
+	panic("PanicShim: ListFederationSharePolicies called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// CreateFederationSharePolicy panics by default; test shims override.
+func (*PanicShim) CreateFederationSharePolicy(context.Context, openapi.CreateFederationSharePolicyRequestObject) (openapi.CreateFederationSharePolicyResponseObject, error) {
+	panic("PanicShim: CreateFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// PreviewFederationSharePolicy panics by default; test shims override.
+func (*PanicShim) PreviewFederationSharePolicy(context.Context, openapi.PreviewFederationSharePolicyRequestObject) (openapi.PreviewFederationSharePolicyResponseObject, error) {
+	panic("PanicShim: PreviewFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// RevokeFederationSharePolicy panics by default; test shims override.
+func (*PanicShim) RevokeFederationSharePolicy(context.Context, openapi.RevokeFederationSharePolicyRequestObject) (openapi.RevokeFederationSharePolicyResponseObject, error) {
+	panic("PanicShim: RevokeFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// GetFederationSharePolicy panics by default; test shims override.
+func (*PanicShim) GetFederationSharePolicy(context.Context, openapi.GetFederationSharePolicyRequestObject) (openapi.GetFederationSharePolicyResponseObject, error) {
+	panic("PanicShim: GetFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// UpdateFederationSharePolicy panics by default; test shims override.
+func (*PanicShim) UpdateFederationSharePolicy(context.Context, openapi.UpdateFederationSharePolicyRequestObject) (openapi.UpdateFederationSharePolicyResponseObject, error) {
+	panic("PanicShim: UpdateFederationSharePolicy called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// ListFederationSharePolicyExclusions panics by default; test shims override.
+func (*PanicShim) ListFederationSharePolicyExclusions(context.Context, openapi.ListFederationSharePolicyExclusionsRequestObject) (openapi.ListFederationSharePolicyExclusionsResponseObject, error) {
+	panic("PanicShim: ListFederationSharePolicyExclusions called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// AddFederationSharePolicyExclusion panics by default; test shims override.
+func (*PanicShim) AddFederationSharePolicyExclusion(context.Context, openapi.AddFederationSharePolicyExclusionRequestObject) (openapi.AddFederationSharePolicyExclusionResponseObject, error) {
+	panic("PanicShim: AddFederationSharePolicyExclusion called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// RemoveFederationSharePolicyExclusion panics by default; test shims override.
+func (*PanicShim) RemoveFederationSharePolicyExclusion(context.Context, openapi.RemoveFederationSharePolicyExclusionRequestObject) (openapi.RemoveFederationSharePolicyExclusionResponseObject, error) {
+	panic("PanicShim: RemoveFederationSharePolicyExclusion called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
+// ListFederationSharePolicyShares panics by default; test shims override.
+func (*PanicShim) ListFederationSharePolicyShares(context.Context, openapi.ListFederationSharePolicySharesRequestObject) (openapi.ListFederationSharePolicySharesResponseObject, error) {
+	panic("PanicShim: ListFederationSharePolicyShares called without override in test fixture (embed *strictservershim.PanicShim and override this method)")
+}
+
 // ListAdminReceivedAssets panics by default; test shims override.
 func (*PanicShim) ListAdminReceivedAssets(context.Context, openapi.ListAdminReceivedAssetsRequestObject) (openapi.ListAdminReceivedAssetsResponseObject, error) {
 	panic("PanicShim: ListAdminReceivedAssets called without override in test fixture (embed *strictservershim.PanicShim and override this method)")

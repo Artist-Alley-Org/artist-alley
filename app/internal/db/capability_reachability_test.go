@@ -45,6 +45,9 @@ var grantOnlyCapabilities = map[string]string{
 	"collections.admin": "00037: read by canMutateCollection since the package was written; " +
 		"an operator grant, not a tier default.",
 	"posts.admin": "00037: 'Held globally it is the instance moderator role' — a deliberate hand-out.",
+	"federation.policies.admin": "00148 + ADR 0111 section 16: 'seeded into the capability catalogue only, as " +
+		"migration 00003 seeds its capabilities: an INSERT into capabilities and no role grant'. Admin reaches it " +
+		"through the system.admin wildcard; handing it to another role is an operator decision.",
 	"share.grant": "00003 + 00039: catalogue-only, 'a code an operator hands to a named approver, " +
 		"never a tier default'. Approving a request inserts a user_capability_grants row naming a " +
 		"requester-controlled code, so it must never ride along on a read-only tier.",

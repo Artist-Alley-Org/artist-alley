@@ -1200,6 +1200,14 @@ func (s *Server) Run(ctx context.Context) error {
 		s.logger.LogAttrs(ctx, slog.LevelInfo, "fields_work.start")
 	}
 
+	// Federation sharing policies (#1791): makes and withdraws the
+	// policy-made shares the migration 00148 triggers queue, a bounded
+	// page at a time, and sweeps the policies' conditions hourly.
+	if s.api != nil && s.api.policyWork != nil {
+		go s.api.policyWork.Run(runCtx)
+		s.logger.LogAttrs(ctx, slog.LevelInfo, "policy_work.start")
+	}
+
 	// Federation provenance work (#1577): decides the obligation each
 	// completed origin transfer wrote, one row at a time.
 	if s.api != nil && s.api.provenanceWork != nil {

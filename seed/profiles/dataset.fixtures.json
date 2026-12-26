@@ -71,6 +71,14 @@
    "password": "WhereDidItGo!1237",
    "consumed_by": "scripts/dogfood/ui/tests/standalone/asset-usage-1237.spec.ts",
    "why": "The asset OWNER. /assets/{id}/usage gates on assets.owner_user_ref, so who uploads IS the fixture — it has to be someone whose context the spec can drive, which the seeded artists (no password) cannot be."
+  },
+  {
+   "username": "ines.moreau",
+   "full_name": "Inès Moreau",
+   "email": "ines.moreau@studio.local",
+   "password": "ReadNotWrite!1788",
+   "consumed_by": "scripts/dogfood/ui/tests/standalone/federation-readonly-controls-1788.spec.ts",
+   "why": "The federation READ-ONLY viewer. The spec grants it federation.read through /admin/users/{ref}/grants (a per-user grant, never an edit to a shipped role) and removes the grant afterwards, so it holds the read every federation admin page loads with and not the system.admin every write there needs. Separate from the other principals because a grant on a shared account would change what the other files' accounts may do while they run in parallel workers."
   }
  ],
  "admin_uploads": {

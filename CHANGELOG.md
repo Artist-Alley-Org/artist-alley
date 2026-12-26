@@ -7,6 +7,90 @@ where applicable, otherwise note "no-spec-impact."
 
 ## [Unreleased]
 
+## [v0.12.1] - Sharing policies
+
+### Added
+
+- **Sharing policies for a peer you trust (#1791, #1793).** An administrator can set a paired peer
+  to the `auto-sync` tier and then give it sharing policies on **Admin > Federation > Shares**, in
+  the new **Sharing policies** section: the whole library, one team's work, or the assets that match
+  a rule (#1792). A policy makes ordinary per-object shares from its creator, one for each object it
+  covers, and keeps them current as the library changes: an eligible new asset or post is shared
+  without anyone granting it, and one that stops being eligible is withdrawn. Nothing about the
+  policy is sent. The peer receives ordinary `aa:Share` and `aa:Unshare` activities, and a change of
+  a share's attributes as a new `aa:Share` that supersedes the old one with no gap in the peer's
+  access, so a v0.12.0 peer receives them unchanged (ADR 0111). **Two opt-ins:** setting the tier
+  needs `system.admin`, and creating, editing or revoking a policy needs the new
+  `federation.policies.admin`. No role is granted it directly; the Admin role has it through
+  `system.admin`, and giving it to another role is the operator's decision. A fresh
+  install, a new pairing and an upgrade share nothing. A policy carries a scope (`view`, `comment`,
+  `annotate` or `remix`), an optional expiry, and original files and access copies, each off unless
+  turned on. **Never shared by a policy:** restricted and embargoed assets (raising an asset's tier
+  withdraws it), posts that are not public, posts that are not published, posts whose tier is
+  restricted or embargoed, deleted objects, assets in a terminal workflow state, objects received
+  from another instance, and collections. A non-terminal state of any asset workflow domain makes an
+  asset eligible, whatever its type (#1813). Two policies of one creator that cover one object make
+  one share with the union of their attributes. A manual share from the policy's creator of the same
+  object keeps the slot, and a policy never changes a manual share. New grants are paced a page at a
+  time, so a whole-library policy does not flood the peer; withdrawals are not paced. A policy is
+  suspended, and the shares it alone made are withdrawn, while its peer is not at `auto-sync`, its
+  creator has lost the capability or is no longer active, its team is deleted, or a field or state
+  its criteria name is deleted; it shares again when the condition clears. While a peer is paused,
+  blocked, not connected or without `share-lifecycle-1`, it is held: nothing is sent to it or
+  withdrawn from it, and the work waits. The operator guide is
+  [Sharing policies](docs/operator/federation-sharing-policies.md).
+- **Rules, exclude criteria and the preview (#1792).** A rule policy covers the assets that match
+  every one of its includes. A criterion names a custom field and one or more values, or one or more
+  workflow states, and the values inside one criterion are alternatives. Any policy can carry
+  exclude criteria: an asset that matches any one of them is never shared by that policy. **Preview
+  what it would share** counts what a draft would cover today, for assets and for posts, lists the
+  first of them, says how many already have a manual share from you to the peer, and whether the
+  policy would be active and the peer can receive. It runs in a read-only transaction under the same
+  rule the background processor applies (`POST /admin/federation/policies/preview`), and Save is
+  offered only after a preview of the current draft. A field or state a criterion names that is
+  later deleted suspends the policy, so a deletion never widens what is shared.
+- **Exclusions win (#1791, #1793).** Revoking a share that a policy made adds an exclusion to every
+  policy it was kept for, so none of them shares that object with the peer again; the confirmation
+  says so and names the policies. An administrator can also add an exclusion directly, and remove
+  one, which lets the policy share the object again. Revoking a whole policy, a suspension, an expiry
+  and a tier rise make no exclusion. The Shares list marks a policy-made share **Via policy**, with a
+  link to each policy, and each policy lists its exclusions and every share it made, live and ended,
+  with why each ended.
+- **A check of a v0.12.1 candidate against a v0.12.0 peer (#1794).**
+  `scripts/dogfood/run-mixed-release-policies.sh` builds the committed candidate and pairs it with
+  the published v0.12.0 image, pinned by digest, in a disposable pair over verified TLS. It pairs from
+  each side, shares through a library policy, a revoke that becomes an exclusion, a scope edit, a
+  rule with two includes and an exclude, and two overlapping policies, and checks through the v0.12.0
+  instance's own flows what it received, then sends one manual share back. It removes everything it
+  created and fails on any residue.
+
+### Fixed
+
+- **The federation admin pages describe sharing policies (#1817).** The Peers page intro and banner
+  said content flows only once an administrator shares an object; they now say that pairing alone
+  shares nothing, and that content flows through a share or through a sharing policy for an
+  `auto-sync` peer. The Shares page intro says so too. A policy's state criterion is named by the
+  state's label alone, without the asset type its domain is named after ("Archived", not "Archived
+  (Image)"), since a state matches assets of any type (#1813). A policy shows its creator's
+  username, not "user 1". The Shares page's peer filter lists a peer as "name (URL)" without an em
+  dash, and the page no longer scrolls sideways at 390px: its peer selects and its object ID fields
+  are held to the column. French and Spanish follow every changed string.
+
+### Documentation
+
+- **The federation docs no longer call `auto-sync` reserved (#1794).** The ArchivePub overview's
+  tier table, sharing model and re-sharing row, and the spec's §1.2, describe sharing policies as
+  local to the sending instance, with no wire, member or schema change. The new operator guide
+  [Sharing policies](docs/operator/federation-sharing-policies.md) covers the levels, the two opt-ins,
+  what a policy never shares, exclusions, the preview, and suspended and held peers.
+  [Upgrading federation peers](docs/operator/federation-upgrade.md) says v0.12.0 is released and that
+  v0.12.0 and v0.12.1 pair, with the evidence, and no longer says the peer list shows the stored
+  capabilities (only **Negotiate again** answers with them).
+  [Federation release verification](docs/operator/federation-release-verification.md) is the v0.12.1
+  checklist, with sharing policies and the mixed-release check.
+- **The API contract says what `POST /assets` does with a workflow state (#1813).** Any existing
+  state is stored, unchecked against the asset's type, and an omitted state is left empty.
+
 ## [v0.12.0] - 2026-12-24 - Sharing between studios
 
 ### Added

@@ -327,6 +327,7 @@ func (r *Registry) matchContainingCollectionShares(
 		return nil, RejectReasonGrantorNotOwner, nil
 	}
 	adminSeen := make(map[int64]bool, 1)
+	policySeen := make(map[int64]bool, 1)
 
 	// Best reason across all containers — if ANY container grants
 	// access, return the matching share. If none do, return the
@@ -347,7 +348,7 @@ func (r *Registry) matchContainingCollectionShares(
 		// on the same collection.
 		kept := candidates[:0]
 		for i := range candidates {
-			authorized, err := r.grantorAuthority(ctx, db, candidates[i].GrantorUserRef, memberOwnerRef, adminSeen)
+			authorized, err := r.grantorAuthority(ctx, db, candidates[i].GrantorUserRef, memberOwnerRef, candidates[i].PolicyMade, adminSeen, policySeen)
 			if err != nil {
 				return nil, "", err
 			}

@@ -23,10 +23,17 @@
   // server refuses it against the peer's current state); its button is
   // disabled here with the reason, until the peer is unblocked and
   // resumed.
+  //
+  // #1788: re-queue is system.admin (RequeueFederationOutbox in
+  // internal/http/api.go); the list is a federation.read read. Without
+  // system.admin the Actions column is absent, the way /admin/jobs/failed
+  // hides its own (ADR 0061: a control whose endpoint refuses the viewer
+  // is a bug).
 
   import { onMount } from 'svelte';
   import { site } from '$stores/site.svelte';
   import { api } from '$api/client';
+  import { auth } from '$stores/auth.svelte';
   import { t } from '$stores/lang.svelte';
 
   type OutboxRow = {
@@ -78,6 +85,9 @@
   let nextCursor = $state<string | null>(null);
   let loading = $state(false);
   let error = $state('');
+
+  // #1788: the capability the re-queue endpoint enforces.
+  const canAdmin = $derived(auth.can('system.admin'));
 
   async function loadPeers() {
     const r = await api.GET('/admin/federation/peers', {});
@@ -234,7 +244,7 @@
         <th class="px-3 py-2 text-left font-medium">Attempts</th>
         <th class="px-3 py-2 text-left font-medium">Created</th>
         <th class="px-3 py-2 text-left font-medium">Last error</th>
-        <th class="px-3 py-2 text-right font-medium">Actions</th>
+        {#if canAdmin}<th class="px-3 py-2 text-right font-medium">Actions</th>{/if}
       </tr>
     </thead>
     <tbody>
@@ -248,31 +258,33 @@
           <td class="px-3 py-2">{row.attempts}</td>
           <td class="px-3 py-2 text-fg-muted" title={row.created_at}>{relTime(row.created_at)}</td>
           <td class="max-w-md truncate px-3 py-2 text-fg-muted" title={row.last_error || ''}>{row.last_error || ''}</td>
-          <td class="px-3 py-2 text-right">
-            {#if row.status === 'failed' && peerMap[row.peer_id]?.blocked}
-              <button
-                type="button"
-                disabled
-                data-testid="outbox-requeue"
-                aria-describedby="requeue-blocked-{row.id}"
-                class="rounded border border-border px-2 py-1 text-xs text-fg-muted opacity-50"
-              >Re-queue</button>
-              <span id="requeue-blocked-{row.id}" class="block text-xs text-fg-muted" data-testid="outbox-requeue-blocked">
-                {t('admin.federation.requeue_blocked_help')}
-              </span>
-            {:else if row.status === 'failed'}
-              <button
-                data-testid="outbox-requeue"
-                onclick={() => requeue(row)}
-                class="rounded border border-accent px-2 py-1 text-xs text-accent hover:bg-accent hover:text-accent-fg"
-              >Re-queue</button>
-            {/if}
-          </td>
+          {#if canAdmin}
+            <td class="px-3 py-2 text-right">
+              {#if row.status === 'failed' && peerMap[row.peer_id]?.blocked}
+                <button
+                  type="button"
+                  disabled
+                  data-testid="outbox-requeue"
+                  aria-describedby="requeue-blocked-{row.id}"
+                  class="rounded border border-border px-2 py-1 text-xs text-fg-muted opacity-50"
+                >Re-queue</button>
+                <span id="requeue-blocked-{row.id}" class="block text-xs text-fg-muted" data-testid="outbox-requeue-blocked">
+                  {t('admin.federation.requeue_blocked_help')}
+                </span>
+              {:else if row.status === 'failed'}
+                <button
+                  data-testid="outbox-requeue"
+                  onclick={() => requeue(row)}
+                  class="rounded border border-accent px-2 py-1 text-xs text-accent hover:bg-accent hover:text-accent-fg"
+                >Re-queue</button>
+              {/if}
+            </td>
+          {/if}
         </tr>
       {/each}
       {#if rows.length === 0 && !loading}
         <tr>
-          <td colspan="7" class="px-3 py-6 text-center text-fg-muted">No rows match the filter.</td>
+          <td colspan={canAdmin ? 7 : 6} class="px-3 py-6 text-center text-fg-muted">No rows match the filter.</td>
         </tr>
       {/if}
     </tbody>

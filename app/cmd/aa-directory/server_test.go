@@ -587,10 +587,13 @@ func TestRoot_PageAssetsAreSelfHosted(t *testing.T) {
 			!strings.Contains(page, `<script src="/assets/directory-theme.js"></script>`) {
 			t.Fatalf("a page runs another script than the directory's own theme script: %q", scripts)
 		}
-		// Only the project's own GitHub repository and license are linked
-		// off this origin; no resource is loaded from anywhere else.
+		// Off this origin, the pages only link (never load): the project's
+		// GitHub repository and license, and its site and documentation.
+		// No resource is loaded from anywhere else. (The listed servers'
+		// own addresses are checked in TestRoot_ListsServersAsCards; this
+		// store has none.)
 		for _, m := range regexp.MustCompile(`(?i)(src|href|url)\s*[=(]\s*["']?((https?:)?//[^"' )>]*)`).FindAllStringSubmatch(page, -1) {
-			if strings.ToLower(m[1]) != "href" || !strings.HasPrefix(m[2], "https://github.com/Artist-Alley-Org/artist-alley") {
+			if strings.ToLower(m[1]) != "href" || !(strings.HasPrefix(m[2], "https://github.com/Artist-Alley-Org/artist-alley") || strings.HasPrefix(m[2], "https://artist-alley.org/")) {
 				t.Fatalf("a page names another origin: %s", m[0])
 			}
 		}
@@ -616,12 +619,12 @@ func getPage(t *testing.T, srv *httptest.Server, path string) string {
 }
 
 // The two public pages share one header, footer and stylesheet (#1520): the
-// brand lock-up links the directory home, the navigation and the home page
-// link the guide, the footer has the marketing footer's structure (the
-// brand column and three groups: Directory, Federation, Project) with the
-// directory's own routes and the project's repository and license, no font
-// attribution remains, and nothing links the project's marketing site.
-func TestPublicPages_SharedChromeAndNoMarketingLinks(t *testing.T) {
+// brand lock-up links the directory home, the navigation links the listed
+// servers, the guide and the federation docs, the footer has the marketing
+// footer's structure (the brand column and three groups: Directory,
+// Federation, Project) with the directory's own routes and the project's
+// site, docs, repository and license, and no font attribution remains.
+func TestPublicPages_SharedChromeAndDocsLinks(t *testing.T) {
 	srv, _ := newServerForTest(t)
 	home, join := rootCount(t, srv), getPage(t, srv, "/join")
 	chrome := func(page string) string {
@@ -636,6 +639,8 @@ func TestPublicPages_SharedChromeAndNoMarketingLinks(t *testing.T) {
 		for _, want := range []string{
 			`<a class="brand" href="/" aria-label="Directory home">`,
 			`<a href="/join"`, `>Add your server</a>`,
+			`<a href="/#servers">Servers</a>`,
+			`<a href="https://artist-alley.org/docs/archivepub/#directories" rel="noopener">Docs</a>`,
 			`<button type="button" class="theme-toggle" data-theme-toggle aria-label="Dark mode" aria-pressed="false" title="Switch to dark mode">`,
 			`<link rel="stylesheet" href="/assets/directory.css">`,
 		} {
@@ -657,9 +662,11 @@ func TestPublicPages_SharedChromeAndNoMarketingLinks(t *testing.T) {
 			}
 		}
 		want := map[string][]string{
-			"Directory":  {"/ Directory home", "/join Add your server"},
+			"Directory":  {"/ Directory home", "/#servers Listed servers", "/join Add your server"},
 			"Federation": {"/v1/listing Signed listing", "/v1/operator Operator identity"},
-			"Project": {"https://github.com/Artist-Alley-Org/artist-alley GitHub",
+			"Project": {"https://artist-alley.org/ Artist Alley",
+				"https://artist-alley.org/docs/archivepub/ Federation docs",
+				"https://github.com/Artist-Alley-Org/artist-alley GitHub",
 				"https://github.com/Artist-Alley-Org/artist-alley/blob/dev/LICENSE License (AGPL-3.0)"},
 		}
 		if strings.Join(order, ",") != "Directory,Federation,Project" || fmt.Sprint(got) != fmt.Sprint(want) ||
@@ -671,15 +678,13 @@ func TestPublicPages_SharedChromeAndNoMarketingLinks(t *testing.T) {
 				t.Errorf("%s: still says %q", name, gone)
 			}
 		}
-		if regexp.MustCompile(`(?i)(https?:)?//(www\.)?artist-alley\.org`).MatchString(page) {
-			t.Errorf("%s: links the marketing site", name)
-		}
 		if !strings.HasPrefix(page, "<!doctype html>") {
 			t.Errorf("%s: does not start with the doctype", name)
 		}
 	}
-	if !strings.Contains(home, `<a class="btn btn-ghost" href="/join">Add your server</a>`) {
-		t.Error("the home page does not link the guide")
+	if !strings.Contains(home, `<a class="btn btn-ghost" href="/join">Add your server</a>`) ||
+		!strings.Contains(home, `<a class="btn" href="#servers">Browse servers</a>`) {
+		t.Error("the home page does not link the server list and the guide")
 	}
 	if !strings.Contains(join, `<a href="/join" aria-current="page">Add your server</a>`) {
 		t.Error("the guide is not marked current in the navigation")
@@ -780,4 +785,91 @@ func TestRoot_LargeCountIsGrouped(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantCount(t, b.String(), 1234567)
+}
+
+// #1520: the home page lists the servers as readable cards, most recently
+// verified first. Every value is the listing administrator's own text, so it
+// is escaped; a server is linked only by an absolute http(s) address, and
+// the link carries rel="noopener nofollow ugc".
+func TestRoot_ListsServersAsCards(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	now := time.Now().UTC()
+	for _, l := range []store.Listing{
+		{InstanceURL: "https://older.example", DisplayName: "Older studio", VerifiedAt: now.Add(-48 * time.Hour), VerifiedVia: "dns-txt"},
+		{InstanceURL: "https://studio.example", DisplayName: `<b>Studio</b> & "Co"`, Region: "EU", Description: `Concept <script>x()</script> art`,
+			Tags: []string{"games", "<i>tag</i>"}, VerifiedAt: now, VerifiedVia: "dns-txt"},
+		{InstanceURL: "javascript:alert(1)", DisplayName: "Odd address", VerifiedAt: now.Add(-72 * time.Hour), VerifiedVia: "dns-txt"},
+	} {
+		if err := cfg.store.UpsertListing(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := rootCount(t, srv)
+	wantCount(t, body, 3)
+	section := regexp.MustCompile(`(?s)<section class="servers" id="servers".*?</section>`).FindString(body)
+	if section == "" {
+		t.Fatalf("no server list:\n%s", body)
+	}
+	if n := strings.Count(section, `<li class="server-card">`); n != 3 {
+		t.Fatalf("%d cards, want 3:\n%s", n, section)
+	}
+	names := regexp.MustCompile(`<h3 class="server-name">([^<]*)</h3>`).FindAllStringSubmatch(section, -1)
+	if len(names) != 3 || names[0][1] != "&lt;b&gt;Studio&lt;/b&gt; &amp; &#34;Co&#34;" || names[1][1] != "Older studio" || names[2][1] != "Odd address" {
+		t.Fatalf("names, newest first and escaped: %q", names)
+	}
+	for _, raw := range []string{"<b>Studio</b>", "<script>x()</script>", "<i>tag</i>"} {
+		if strings.Contains(section, raw) {
+			t.Errorf("unescaped listing text %q", raw)
+		}
+	}
+	for _, want := range []string{
+		`<a href="https://studio.example" rel="noopener nofollow ugc">studio.example</a>`,
+		`<p class="server-desc">Concept &lt;script&gt;x()&lt;/script&gt; art</p>`,
+		`<span>EU</span>`, `<li>games</li>`, `<li>&lt;i&gt;tag&lt;/i&gt;</li>`,
+		`<p class="server-url">javascript:alert(1)</p>`,
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("server list is missing %s", want)
+		}
+	}
+	if strings.Contains(section, `href="javascript:`) {
+		t.Error("a non-http(s) address is linked")
+	}
+	if !regexp.MustCompile(`Verified <time datetime="\d{4}-\d\d-\d\dT[^"]+Z">\d{1,2} [A-Z][a-z]+ \d{4}</time>`).MatchString(section) {
+		t.Errorf("no verified date:\n%s", section)
+	}
+	// Off this origin the list links only the servers' own addresses.
+	for _, m := range regexp.MustCompile(`(?i)(src|href)\s*=\s*"((https?:)?//[^"]*)"`).FindAllStringSubmatch(section, -1) {
+		if m[1] != "href" || (m[2] != "https://studio.example" && m[2] != "https://older.example") {
+			t.Errorf("the server list names another origin: %s", m[0])
+		}
+	}
+	if strings.Contains(section, "servers-more") || strings.Contains(section, "servers-empty") {
+		t.Errorf("a full list says it is partial or empty:\n%s", section)
+	}
+}
+
+func TestRoot_NoServersInvitesAListing(t *testing.T) {
+	srv, _ := newServerForTest(t)
+	body := rootCount(t, srv)
+	if !strings.Contains(body, `<p class="servers-empty">No servers are listed yet. <a href="/join">Add yours</a>.</p>`) ||
+		strings.Contains(body, `class="server-card"`) {
+		t.Fatalf("empty directory page:\n%s", body)
+	}
+}
+
+// Past homeServerLimit listings the page shows that many cards, says so, and
+// points to the signed listing; the count stays the full total.
+func TestRoot_CapsTheCardsAndSaysSo(t *testing.T) {
+	srv, cfg := newServerForTest(t)
+	seedListings(t, cfg.store, homeServerLimit+1)
+	body := rootCount(t, srv)
+	wantCount(t, body, homeServerLimit+1)
+	if n := strings.Count(body, `<li class="server-card">`); n != homeServerLimit {
+		t.Fatalf("%d cards, want %d", n, homeServerLimit)
+	}
+	want := fmt.Sprintf(`Showing the %d most recently verified of %s servers. The <a href="/v1/listing">signed listing</a> has every entry.`, homeServerLimit, groupDigits(homeServerLimit+1))
+	if !strings.Contains(body, want) {
+		t.Fatalf("no partial-list note %q:\n%s", want, body)
+	}
 }

@@ -1001,6 +1001,22 @@ type FederationPeerSuggestion struct {
 	CachedAt             pgtype.Timestamptz `json:"cached_at"`
 }
 
+// Durable local work of the sharing policy processor (#1791, ADR 0111 section 14): 'asset' and 'post' rows (decide one object, for peer_id or every peer with a live policy), 'policy' rows (a full pass of policy_id by stage, due at not_before when set) and 'peer' rows (a full pass of every live policy of peer_id). UUID references and cursors only, no values. Deleted when its last page commits. No foreign keys, on purpose.
+type FederationPolicyWork struct {
+	ID           pgtype.UUID        `json:"id"`
+	Kind         string             `json:"kind"`
+	AssetID      pgtype.UUID        `json:"asset_id"`
+	PostID       pgtype.UUID        `json:"post_id"`
+	PolicyID     pgtype.UUID        `json:"policy_id"`
+	PeerID       pgtype.UUID        `json:"peer_id"`
+	Stage        *string            `json:"stage"`
+	CursorID     pgtype.UUID        `json:"cursor_id"`
+	NotBefore    pgtype.Timestamptz `json:"not_before"`
+	Cause        string             `json:"cause"`
+	ReissueBytes bool               `json:"reissue_bytes"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+}
+
 // Admitted, undecided access-copy work (#1597, spec v1 §16.7): one row per access entry being fetched, bounded in number, with its due time, attempts and claim. The file row (federation_received_asset_files) is the candidate and the outcome; this row only schedules it and is deleted when the work is decided or stale.
 type FederationReceivedAccessWork struct {
 	ReceivedAssetID pgtype.UUID        `json:"received_asset_id"`
@@ -1423,6 +1439,8 @@ type FederationShare struct {
 	AllowOriginal bool `json:"allow_original"`
 	// Explicit grant for the peer to receive the ACCESS COPIES of the shared asset's sealed versions, or of each member asset of a shared collection (#1597, spec v1 §7.5.7). Independent of scope and of allow_original: neither implies the other. Default false; only asset and collection shares may set it. Public and team assets only, checked at every fetch decision. Ends with the share (revoke, expiry). Does not recall bytes already delivered.
 	AllowAccessCopies bool `json:"allow_access_copies"`
+	// True for a share a sharing policy made (#1791, ADR 0111 section 1). Set at insert and never changed (federation_shares_policy_made_fixed); the policies it was made for are in federation_share_policy_links. Nothing about it is sent: on the wire a policy-made share is an ordinary aa:Share from its grantor.
+	PolicyMade bool `json:"policy_made"`
 }
 
 // Observed terminal dispatch outcome of a grant's aa:Share (#1583): the dispatcher did not queue it because the exact addressed peer had not negotiated share-lifecycle-1. One row per aa:Share activity, with the peer and recipient (NULL = the peer as a whole) it was addressed to, written in the transaction that acknowledges the activity's dispatch work. Lives as long as the activity and the peer. No row means no such observation (grants dispatched before 00115 included), never inferred from current peer state.
@@ -1432,6 +1450,60 @@ type FederationShareDispatchUnsupported struct {
 	TargetUserUrl *string            `json:"target_user_url"`
 	Reason        string             `json:"reason"`
 	ObservedAt    pgtype.Timestamptz `json:"observed_at"`
+}
+
+// Sharing policies (#1791, #1792, ADR 0111): one peer, a level (library; team with team_id; or rule, with its include criteria in federation_share_policy_criteria), the attributes every share it makes carries (scope, expiry, allow_original, allow_access_copies), and its creator, who is the grantor of those shares for the policy's whole life. Evaluated on this instance only; never sent. suspended_reason records the last suspension the processor noticed; coverage is always computed from current state. team_id has no foreign key on purpose: a policy whose team is gone is suspended.
+type FederationSharePolicy struct {
+	ID                pgtype.UUID        `json:"id"`
+	PeerID            pgtype.UUID        `json:"peer_id"`
+	Level             string             `json:"level"`
+	TeamID            pgtype.UUID        `json:"team_id"`
+	Scope             string             `json:"scope"`
+	ExpiresAt         pgtype.Timestamptz `json:"expires_at"`
+	AllowOriginal     bool               `json:"allow_original"`
+	AllowAccessCopies bool               `json:"allow_access_copies"`
+	CreatedByUserRef  int64              `json:"created_by_user_ref"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedByUserRef  *int64             `json:"updated_by_user_ref"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+	RevokedByUserRef  *int64             `json:"revoked_by_user_ref"`
+	RevokedAt         pgtype.Timestamptz `json:"revoked_at"`
+	SuspendedReason   *string            `json:"suspended_reason"`
+}
+
+// The criteria of a sharing policy (#1792, ADR 0111 section 8): includes (rule level only, ANDed) and excludes (any level, ORed), each a field value set or a workflow state set, its values ORed. value_column is the asset_field_value column compared, fixed from the field type at write; only its typed array is set. field_id and state_ids have no foreign key on purpose: a criterion whose field or state is deleted suspends its policy (criterion_reference_missing) instead of vanishing and widening the share. Local only; never sent.
+type FederationSharePolicyCriterium struct {
+	ID          pgtype.UUID          `json:"id"`
+	PolicyID    pgtype.UUID          `json:"policy_id"`
+	Mode        string               `json:"mode"`
+	Kind        string               `json:"kind"`
+	Position    int32                `json:"position"`
+	FieldID     pgtype.UUID          `json:"field_id"`
+	ValueColumn *string              `json:"value_column"`
+	ValueTexts  []string             `json:"value_texts"`
+	ValueNums   []float64            `json:"value_nums"`
+	ValueDates  []pgtype.Timestamptz `json:"value_dates"`
+	ValueRefs   []pgtype.UUID        `json:"value_refs"`
+	StateIds    []pgtype.UUID        `json:"state_ids"`
+	CreatedAt   pgtype.Timestamptz   `json:"created_at"`
+}
+
+// Objects a sharing policy never covers (#1791, ADR 0111 section 9). from_share_id is the policy-made share whose revoke made the exclusion, when one did. object_id has no foreign key on purpose: an exclusion of an object that is gone matches nothing.
+type FederationSharePolicyExclusion struct {
+	PolicyID         pgtype.UUID        `json:"policy_id"`
+	ObjectKind       string             `json:"object_kind"`
+	ObjectID         pgtype.UUID        `json:"object_id"`
+	CreatedByUserRef int64              `json:"created_by_user_ref"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	FromShareID      pgtype.UUID        `json:"from_share_id"`
+}
+
+// The link set of policy-made shares (#1791, ADR 0111 sections 1 and 4): which policies a share was made or kept for. unlinked_at is set when a policy stops being one a live share is kept for; the rows of an ended share stay as the per-policy share history.
+type FederationSharePolicyLink struct {
+	ShareID    pgtype.UUID        `json:"share_id"`
+	PolicyID   pgtype.UUID        `json:"policy_id"`
+	LinkedAt   pgtype.Timestamptz `json:"linked_at"`
+	UnlinkedAt pgtype.Timestamptz `json:"unlinked_at"`
 }
 
 // The receiver's durable ledger of transfer and fixity events (#1574): snapshots with no foreign key, immutable, deleted only past the retention period (aa.federation_event_retention, default 365 days, at least 30).
