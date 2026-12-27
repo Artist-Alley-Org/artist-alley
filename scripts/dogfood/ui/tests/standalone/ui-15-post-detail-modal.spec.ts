@@ -10,9 +10,40 @@
 // the test, but a real regression (modal stops opening, sidebar
 // blank) does.
 
-import type { APIRequestContext, Page } from '@playwright/test';
+import type { APIRequestContext, BrowserContext, Page } from '@playwright/test';
 import { test, expect } from '../../helpers/test';
 import { loginAsAdminViaUI, ADMIN_STATE_PATH } from '../../helpers/auth';
+
+// ---- Test-owned contexts and pages with asynchronous route handlers ----
+// Many cases below rewrite real responses (route.fetch, then fulfil) or
+// hold one behind a gate, on a context or page the case opened itself. A
+// handler can still be running when the case's last assertion passes; if
+// the case then closes its context or page, the pending route.fetch fails
+// ("Request context disposed", "Test ended") outside any test, and the
+// next case on that worker never runs. These close at the owner's
+// boundary only after its pages' handlers have finished:
+// unrouteAll({ behavior: 'wait' }) waits for the invocations in flight and
+// does not swallow their errors. A case that holds a gate releases it in
+// its finally first, so the wait stays bounded.
+async function closeOwnedPage(page: Page) {
+  try {
+    await page.unrouteAll({ behavior: 'wait' });
+  } finally {
+    await page.close();
+  }
+}
+async function closeOwnedContext(ctx: BrowserContext) {
+  let failure: unknown = null;
+  for (const page of ctx.pages()) {
+    try {
+      await page.unrouteAll({ behavior: 'wait' });
+    } catch (e) {
+      failure ??= e; // still drain the other pages and close the context
+    }
+  }
+  await ctx.close();
+  if (failure) throw failure;
+}
 
 test.describe('UI-15 post detail', () => {
   test.beforeEach(async ({ page }) => {
@@ -281,7 +312,7 @@ test.describe('UI-15 post detail', () => {
       await expect(again).toHaveAccessibleName(t0);
       console.log('HEADER-IDENTITY', JSON.stringify({ post: post.title, t0, t1 }));
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -317,7 +348,7 @@ test.describe('UI-15 post detail', () => {
       await expect(again.getByTestId('viewer-title')).toHaveCount(0);
       await expect(again).toHaveAccessibleName('Asset viewer');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -362,7 +393,7 @@ test.describe('UI-15 post detail', () => {
         expect(g.primaryWidth, 'the artwork title keeps usable room').toBeGreaterThanOrEqual(Math.min(90, g.primaryNatural));
         expect(g.primaryWidth).toBeGreaterThanOrEqual(g.secondaryWidth);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -540,7 +571,7 @@ test.describe('UI-15 post detail', () => {
         expect(g2.sameRow, 'the maximized header wrapped at 320px').toBe(true);
         expect(g2.scrollWidth).toBeLessThanOrEqual(g2.clientWidth);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -585,7 +616,7 @@ test.describe('UI-15 post detail', () => {
       expect(g.primaryText).toBe(assetFirst ? opening.title : post.title);
       if (assetFirst) expect(g.secondaryText, 'the context is translated').toBe(`en ${post.title}`);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -2399,7 +2430,7 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
       await input.press('Enter');
       await expect.poll(() => now(page)).toBeCloseTo(2, 1);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -2741,7 +2772,7 @@ test.describe('UI-15 #1836 video pointer scrub', () => {
       await expect.poll(async () => Math.abs((await t(video)) - 0.7 * duration)).toBeLessThan(near(duration));
       expect(await paused(video)).toBe(true);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 });
@@ -2872,7 +2903,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await page.keyboard.press('Escape');
       await expectPrimary(page, dialog, 'video 390x844 after Details');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -2884,7 +2915,7 @@ test.describe('UI-15 #1830 media transport', () => {
       const { dialog } = await openOn(page, postId, assetId);
       await expectPrimary(page, dialog, 'video 844x390');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -2947,7 +2978,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await expect(menu).toHaveCount(0);
       await expect(dialog).toHaveAttribute('open', '');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -2974,7 +3005,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await bar(again.dialog).getByRole('button', { name: 'Exit fullscreen (F)' }).click();
       await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3071,7 +3102,7 @@ test.describe('UI-15 #1830 media transport', () => {
         expect(Math.abs((await level(again.media)).volume - chosen), 'unmute keeps the level').toBeLessThan(1e-6);
         console.log(`VOLUME-1830 wide-${theme}`, JSON.stringify({ chosen, slider: sb }));
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -3128,7 +3159,7 @@ test.describe('UI-15 #1830 media transport', () => {
         await expect(dialog).toHaveAttribute('open', '');
         console.log(`VOLUME-1830 compact-${vp.w}x${vp.h}-${vp.kind}`, JSON.stringify({ panel: pb, volume: (await level(media)).volume }));
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -3168,7 +3199,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await expect(slider).toHaveValue('90');
       await expect(slider).toHaveAttribute('aria-valuetext', '90%');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3193,7 +3224,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await expect(page.getByTestId('viewer-volume-panel'), 'no stale reopen').toHaveCount(0);
       await expect(dialog).toHaveAttribute('open', '');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3226,7 +3257,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await expect(settings).toBeFocused();
       await expect(dialog).toHaveAttribute('open', '');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3240,7 +3271,7 @@ test.describe('UI-15 #1830 media transport', () => {
       await expect.poll(async () => (await level(media)).volume).toBe(1);
       await expect(bar(dialog).getByTestId('viewer-transport-volume')).toHaveValue('100');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3347,7 +3378,7 @@ test.describe('UI-15 #1830 media transport', () => {
         await page.keyboard.press('Escape');
         await expect(menu).toHaveCount(0);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -3360,7 +3391,7 @@ test.describe('UI-15 #1830 media transport', () => {
       const { dialog } = await openOn(page, postId, assetId);
       await expectPrimary(page, dialog, 'audio 390x844');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3606,7 +3637,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
         const g2 = await bar.evaluate((b) => ({ sw: b.scrollWidth, cw: b.clientWidth }));
         expect(g2.sw).toBeLessThanOrEqual(g2.cw);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -3665,7 +3696,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await bar.getByRole('button', { name: /^Forward 1 s$/ }).click();
       await expect.poll(() => now(media)).toBeCloseTo(t0 + 1, 1);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3681,7 +3712,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-zoom-2').click();
       await expect(dialog.getByTestId('viewer-hud')).toHaveText(/^\s*200%\s*$/);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3795,7 +3826,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       expect(after.currentTime, 'rendering the bound moved the media').toBeCloseTo(1.3, 3);
       expect(after.paused).toBe(true);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -3892,7 +3923,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
         await expect(dialog.getByRole('button', { name: 'Previous asset' })).toBeVisible();
         await expect(dialog.getByRole('button', { name: 'Next asset' })).toBeVisible();
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -3990,7 +4021,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       expect((await clock(dialog))[1]).toBeCloseTo(real, 2);
       await expect(rail).toHaveAttribute('role', 'slider');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4194,7 +4225,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await bar.getByTestId('viewer-transport-fullscreen').click();
       await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4225,7 +4256,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await expect(menu).toHaveCount(0);
       expect(await media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4259,7 +4290,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       const off = await trackModes(media);
       expect(off).toEqual(['subtitles:en:disabled']);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4354,7 +4385,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
           await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
         }
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -4375,7 +4406,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await expect(page.getByTestId('viewer-captions-menu')).toHaveCount(0);
       expect(await trackModes(media), 'opening the controls changed the sprite track').toEqual(modes);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4403,7 +4434,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
       expect((await trackModes(media2)).filter((m) => m.startsWith('subtitles:')).every((m) => m.endsWith(':disabled'))).toBe(true);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4441,7 +4472,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
         expect(overlaps(g.text, g.transport)).toBe(false);
         expect(g.text!.r).toBeLessThanOrEqual(vp.w);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -4476,7 +4507,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
         await expect(fr).toHaveAttribute('aria-checked', 'true');
         await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lanterne une\ndeuxième ligne');
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -4596,13 +4627,14 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await expect.poll(() => page.getByTestId('viewer-captions-text').evaluate((e) => (e as HTMLElement).innerText)).toBe('Lanterne une\ndeuxième ligne');
       expect(reads.assetReads.filter((id) => id === pick.assetId)).toHaveLength(1);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
   test('captions C1 post: one lookup for the selected member; uploaded beats legacy; metadata arriving late does not reset the media', async ({ browser }) => {
     test.setTimeout(90_000);
     const ctx = await ctxFor(browser, 1440, 900, false);
+    const g = gate();
     try {
       const page = await ctx.newPage();
       const pick = await pickVideo(page);
@@ -4610,7 +4642,6 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await serveUploadedVtt(page);
       // The member also declares a legacy track, which must lose.
       const legacy = await declareCaptions(page, pick, 'video', [{ lang: 'en', title: 'Legacy', key: 'aa-test-cc-legacy.vtt', body: VTT_LEGACY }]);
-      const g = gate();
       const stats = await attachUploads(page, pick.assetId, uploaded(['en', 'fr']), { hold: () => g });
       await page.goto(`/?post=${pick.postId}`);
       const dialog = page.getByTestId('asset-playlist');
@@ -4650,13 +4681,15 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       expect(reads.captionReads).toEqual([`/api/v1/storage/objects/${H_EN}`]);
       expect(legacy, 'the legacy track was used over the upload').toEqual([]);
     } finally {
-      await ctx.close();
+      g.release(); // a held lookup must not outlive the case
+      await closeOwnedContext(ctx);
     }
   });
 
   test('captions C1 post: only the mounted member is looked up; a delayed lookup for a member left behind is dropped; withheld and other members are never read', async ({ browser }) => {
     test.setTimeout(120_000);
     const ctx = await ctxFor(browser, 1440, 900, false);
+    const g = gate();
     try {
       const page = await ctx.newPage();
       const pick = await pickMultiVideo(page);
@@ -4683,7 +4716,6 @@ test.describe('UI-15 #1830 direct playback controls', () => {
         },
       );
       let first = true;
-      const g = gate();
       const stats = await attachUploads(page, pick.assetId, uploaded(['en']), {
         hold: () => {
           if (!first) return null;
@@ -4716,7 +4748,8 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       expect(reads.assetReads).not.toContain(withheldId);
       expect(reads.captionReads).toEqual([]);
     } finally {
-      await ctx.close();
+      g.release(); // a held lookup must not outlive the case
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -4734,7 +4767,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await open.dialog.getByTestId('viewer-transport-captions').click();
       await expect.poll(() => capText(open.dialog), { timeout: 10_000 }).toBe('Legacy line only');
       expect(legacy).toEqual([`/api/v1/assets/${pick.assetId}/variants/aa-test-cc-legacy.vtt`]);
-      await page.close();
+      await closeOwnedPage(page);
       // An answer whose file differs from the mounted member's is not its answer.
       page = await ctx.newPage();
       pick = await pickVideo(page);
@@ -4765,13 +4798,16 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await expect(open.dialog.getByTestId('viewer-transport-captions'), 'tracks for another file were accepted').toHaveCount(0);
       expect(reads.captionReads).toEqual([]);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
   test('captions C2: the same mounted asset id with a replacement file drops the old tracks and cue, ignores a late old reply, and looks the new file up once', async ({ browser }) => {
     test.setTimeout(120_000);
     const ctx = await ctxFor(browser, 1440, 900, false);
+    // The two held lookups (A and C), released in finally if the case stops early.
+    const gA = gate();
+    const gC = gate();
     try {
       const page = await ctx.newPage();
       const pick = await pickVideo(page);
@@ -4818,9 +4854,9 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       // The asset lookups, in order: A (held), B, C (held). Each answers
       // for its own file, as the server would for that file.
       const plan = [
-        { hash: null as string | null, tracks: uploaded(['en']), g: gate() },
+        { hash: null as string | null, tracks: uploaded(['en']), g: gA as Gate | null },
         { hash: HASH_B, tracks: uploaded(['fr']), g: null as Gate | null },
-        { hash: HASH_C, tracks: uploaded(['en']), g: gate() },
+        { hash: HASH_C, tracks: uploaded(['en']), g: gC as Gate | null },
       ];
       const lookups: Array<{ n: number; done: boolean }> = [];
       await page.route(
@@ -4921,7 +4957,9 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       expect(new Set(atC.assetReads)).toEqual(new Set([pick.assetId]));
       expect(atC.captionReads).toEqual([`/api/v1/storage/objects/${H_FR}`, `/api/v1/storage/objects/${H_EN}`]);
     } finally {
-      await ctx.close();
+      gA.release();
+      gC.release();
+      await closeOwnedContext(ctx);
     }
   });
 });
@@ -4944,6 +4982,9 @@ test.describe('UI-15 #1834 audio seek surface', () => {
     tags?: { title?: string; artist?: string };
     /** The file the element plays; default the shared 16 s fixture WAV. */
     file?: { body: Buffer; seconds: number };
+    /** With wave 'hold': receives the hold's release at once, so the case
+     *  can release it in finally even if opening fails. */
+    held?: { release: () => void };
   };
   /** Open the shared audio fixture's member as the cover member, with the
    *  controlled pieces in `opts` (its cover and tags are exactly these).
@@ -4953,7 +4994,10 @@ test.describe('UI-15 #1834 audio seek surface', () => {
     const file = opts.file ?? { body: wavOf(AUDIO_FX_SECONDS), seconds: AUDIO_FX_SECONDS };
     const stats = { wave: 0, release: () => {} };
     let waveGate: Promise<void> = Promise.resolve();
-    if (opts.wave === 'hold') waveGate = new Promise<void>((r) => (stats.release = r));
+    if (opts.wave === 'hold') waveGate = new Promise<void>((r) => {
+      stats.release = r;
+      if (opts.held) opts.held.release = r;
+    });
     await page.route(
       (u) => u.pathname === `/api/v1/posts/${pick.postId}`,
       async (route) => {
@@ -5086,7 +5130,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         expect(Math.abs(g.seek!.w - g.body!.w), 'the seek surface does not span the audio canvas').toBeLessThanOrEqual(2);
         expect(stats.wave, 'the waveform was requested more than once').toBe(1);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -5139,7 +5183,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       await expect.poll(() => cur(media)).toBeCloseTo(0.001, 3);
       expect(await paused(media)).toBe(true);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5157,7 +5201,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       expect(await paused(media)).toBe(true);
       console.log('AUDIO-TAP', JSON.stringify({ dur, at: await cur(media) }));
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5209,7 +5253,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       await page.keyboard.press('Backspace');
       await expect(dialog.getByTestId('audio-loop-band')).toHaveCount(0);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5243,7 +5287,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         expect(await paused(media)).toBe(true);
         expect(stats.wave).toBe(1);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     });
   }
@@ -5251,9 +5295,10 @@ test.describe('UI-15 #1834 audio seek surface', () => {
   test('waveform arriving late: the rail becomes the waveform in place, focus and playback unchanged', async ({ browser }) => {
     test.setTimeout(90_000);
     const ctx = await ctxAt(browser, 1440, 900, false);
+    const held = { release: () => {} };
     try {
       const page = await ctx.newPage();
-      const { dialog, media, stats } = await openAudio(page, { wave: 'hold' });
+      const { dialog, media, stats } = await openAudio(page, { wave: 'hold', held });
       const seek = dialog.getByTestId('audio-seek');
       await expect(seek).toHaveAttribute('data-surface', 'rail');
       await seek.focus();
@@ -5278,7 +5323,8 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       expect(await paused(media)).toBe(true);
       expect(stats.wave).toBe(1);
     } finally {
-      await ctx.close();
+      held.release(); // the held waveform must not outlive the case
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5296,7 +5342,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       expectOneSurface(g, 'with cover', 'waveform');
       expect(meets(g.cover, g.title), 'cover over the title').toBe(false);
       expect(Math.abs((g.cover!.y + g.cover!.b) / 2 - (g.title!.y + g.title!.b) / 2), 'cover and title are not laid out together').toBeLessThanOrEqual(g.cover!.b - g.cover!.y);
-      await page.close();
+      await closeOwnedPage(page);
       page = await ctx.newPage();
       open = await openAudio(page);
       await expect(open.dialog.getByTestId('audio-seek')).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
@@ -5305,7 +5351,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       console.log('AUDIO-COVER without', JSON.stringify({ title: g.title, strip: g.strip }));
       expectOneSurface(g, 'without cover', 'waveform');
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5324,7 +5370,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       await expect.poll(() => cur(media)).toBeCloseTo(1.5, 0);
       console.log('AUDIO-FORMAT wav', JSON.stringify({ dur, at: await cur(media) }));
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5362,13 +5408,15 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       await clickAt(page, seek, 0.5);
       await expect.poll(() => cur(media)).toBeCloseTo(dur / 2, 0);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
   test('same asset id, replacement file: one waveform read per file, a late old read never paints the new file', async ({ browser }) => {
     test.setTimeout(120_000);
     const ctx = await ctxAt(browser, 1440, 900, false);
+    let release = () => {};
+    const held = new Promise<void>((r) => (release = r));
     try {
       const page = await ctx.newPage();
       const ranked = await rankAudioPosts(page);
@@ -5399,8 +5447,6 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         body.cover_asset_id = pick.assetId;
         await route.fulfill({ response: r, json: body });
       });
-      let release = () => {};
-      const held = new Promise<void>((r) => (release = r));
       let reads = 0;
       // Distinguishable waveforms: the first file's is 320 px wide, the
       // replacement's 480 px.
@@ -5411,12 +5457,22 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         if (reads === 1) await held; // the first file's read lands late
         try { await route.fulfill({ status: 200, contentType: 'image/png', body }); } catch { /* cancelled by the page */ }
       });
+      // The first file's one uploaded-subtitle lookup (the media body's
+      // GET of this asset while its tracks are unknown), answered through
+      // the fixture's patched detail route. It must finish before the
+      // post changes: the new file identity cancels it in the page, and a
+      // read cancelled while its patch is still answering cannot be
+      // fulfilled. The old waveform stays held across the navigation.
+      const firstDetail = page.waitForResponse(
+        (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === `/api/v1/assets/${pick.assetId}`,
+      );
       await page.goto(`/?post=${pick.postId}`);
       const dialog = page.getByTestId('asset-playlist');
       await expect(dialog).toHaveAttribute('open', '');
       const seek = dialog.getByTestId('audio-seek');
       await expect(seek).toHaveAttribute('data-surface', 'rail');
       await expect.poll(() => reads).toBe(1);
+      expect((await firstDetail).status(), 'the first file\'s detail lookup').toBe(200);
       await dialog.locator('audio').first().evaluate((m) => ((m as unknown as { __aaTag: string }).__aaTag = 'one'));
       await page.evaluate((href) => {
         const a = document.createElement('a');
@@ -5455,7 +5511,8 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       expect(reads).toBe(2);
       expect(same, 'the audio element was remounted').toBe(true);
     } finally {
-      await ctx.close();
+      release(); // the first file's held read must not outlive the case
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5480,7 +5537,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       await expect(dialog.getByTestId('viewer-scrubber')).toHaveAttribute('role', 'slider', { timeout: 30_000 });
       await expect(dialog.getByTestId('audio-strip')).toHaveCount(0);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 });
@@ -5605,7 +5662,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
       await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-zoom-2').click();
       await expect(dialog.getByTestId('viewer-hud')).toHaveText(/200%/);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5628,7 +5685,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
       expect(await canvas.getAttribute('src')).toBe(`/api/v1/assets/${pick.assetId}/variants/canvas-large?v=${H1}`);
       expect(p.reqs.filter((r) => r.includes('/variants/col') && r.includes('?v='))).toEqual([]);
       expect(noOriginal(p.reqs)).toEqual([]);
-      await page.close();
+      await closeOwnedPage(page);
       // Cover-only ladder: nothing uncropped to show.
       page = await ctx.newPage();
       pick = await pickImage(page);
@@ -5642,13 +5699,14 @@ test.describe('UI-15 #1835 layered image canvas', () => {
       expect(canvasReqs(p.reqs), 'a canvas URL was probed').toEqual([]);
       expect(noOriginal(p.reqs)).toEqual([]);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
   test('states: pending shows preparing, failed or a partial ladder shows unavailable with the original download, and nothing flickers while the ladder config loads', async ({ browser }) => {
     test.setTimeout(120_000);
     const ctx = await ctxAt(browser, 1440, 900, false);
+    let releaseLadder = () => {};
     try {
       for (const c of [
         { name: 'pending', present: { ladder: false, preview: false, status: 'pending' }, want: 'preparing' },
@@ -5667,7 +5725,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
         console.log('LAYERED-STATE', c.name, JSON.stringify({ reqs: p.reqs }));
         expect(canvasReqs(p.reqs), `${c.name}: a canvas URL was requested`).toEqual([]);
         expect(noOriginal(p.reqs), `${c.name}: the original was requested`).toEqual([]);
-        await page.close();
+        await closeOwnedPage(page);
       }
       // Ladder config held: no terminal card while it loads, then the canvas.
       const page = await ctx.newPage();
@@ -5676,6 +5734,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
         { key: 'col', fit: 'cover', max_dim: 320 },
         { key: 'hires', fit: 'contain', max_dim: 4096 },
       ], 1);
+      releaseLadder = release;
       await presentLayered(page, pick, { ext: 'kra', ladder: true });
       await page.addInitScript(() => {
         const w = window as unknown as { __aaStates: string[] };
@@ -5693,7 +5752,8 @@ test.describe('UI-15 #1835 layered image canvas', () => {
       console.log('LAYERED-WAITING', JSON.stringify({ states }));
       expect(states, 'a terminal card flashed while the ladder config loaded').toEqual([]);
     } finally {
-      await ctx.close();
+      releaseLadder(); // the held ladder config must not outlive the case
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5731,7 +5791,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
       expect(wreqs.filter((r) => r.includes('/file') || /\/variants\/[^/?]+\?v=/.test(r)), 'the viewer requested the withheld member').toEqual([]);
       expect(inDialog, 'the viewer shows or links the withheld member').toEqual({ imgs: [], links: [] });
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5795,7 +5855,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
       ]);
       expect(noOriginal(reqs)).toEqual([]);
     } finally {
-      await ctx.close();
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -5833,7 +5893,7 @@ test.describe('UI-15 #1835 layered image canvas', () => {
         console.log('LAYERED-STANDALONE/PHONE reqs', `${vp.w}x${vp.h}`, JSON.stringify(reqs));
         expect(noOriginal(reqs)).toEqual([]);
       } finally {
-        await ctx.close();
+        await closeOwnedContext(ctx);
       }
     }
   });
