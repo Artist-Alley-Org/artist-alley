@@ -1658,3 +1658,209 @@ test.describe('UI-15 #994 delete from the standalone post page', () => {
     await expect.poll(() => postStatus(request, second.post)).toBe(200);
   });
 });
+
+// #729 / ADR 0076: until frame timing is proven for the source being
+// played, a video is time-addressed. No FPS, frame index or frame count
+// anywhere; steps are labelled relative time seeks; positions come from
+// the media element's own currentTime. Audio keeps its 1 ms unit.
+test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
+  type TMember = {
+    asset_id?: string;
+    restricted?: boolean;
+    asset?: { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+  };
+  const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'mkv', 'm4v'];
+  const AUDIO_EXTS = ['mp3', 'ogg', 'oga', 'wav', 'flac', 'm4a', 'aac', 'opus'];
+
+  /** A post holding a readable member of the kind, chosen by predicate.
+   *  For video: two or more members, so ← / → could move somewhere. */
+  async function pickPostWith(page: Page, kind: 'video' | 'audio') {
+    const exts = kind === 'video' ? VIDEO_EXTS : AUDIO_EXTS;
+    const res = await page.request.get(`/api/v1/posts?kind=${kind}&limit=50`);
+    expect(res.status()).toBe(200);
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: TMember[] }>;
+    for (const p of posts) {
+      const ms = p.members ?? [];
+      if (kind === 'video' && ms.length < 2) continue;
+      const m = ms.find(
+        (x) =>
+          !x.restricted &&
+          !!x.asset?.file_hash &&
+          (kind === 'audio' || !!x.asset.preview_available) &&
+          exts.includes((x.asset.file_extension ?? '').toLowerCase()),
+      );
+      if (m) return { postId: p.id, assetId: m.asset!.id };
+    }
+    throw new Error(`no post among the newest 50 ${kind} posts fits the ${kind} fixture predicate`);
+  }
+
+  /** Open the post on that member: postSource starts at cover_asset_id. */
+  async function openOn(page: Page, postId: string, assetId: string) {
+    await page.route(
+      (url) => url.pathname === `/api/v1/posts/${postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const res = await route.fetch();
+        const body = (await res.json()) as { cover_asset_id?: string };
+        body.cover_asset_id = assetId;
+        await route.fulfill({ response: res, json: body });
+      },
+    );
+    await page.goto(`/?post=${postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    return dialog;
+  }
+
+  const media = (page: Page) => page.getByTestId('asset-playlist').locator('video, audio').first();
+  const now = (page: Page) => media(page).evaluate((m) => (m as HTMLMediaElement).currentTime);
+  async function loaded(page: Page): Promise<number> {
+    await expect
+      .poll(() => media(page).evaluate((m) => ((m as HTMLMediaElement).readyState >= 1 ? (m as HTMLMediaElement).duration : 0)), {
+        timeout: 30_000,
+        message: 'the media element never loaded metadata',
+      })
+      .toBeGreaterThan(0);
+    return media(page).evaluate((m) => (m as HTMLMediaElement).duration);
+  }
+  async function jumpTo(page: Page, value: string) {
+    await page.keyboard.press('g');
+    const input = page.getByTestId('viewer-jump-input');
+    await expect(input).toBeVisible();
+    await input.fill(value);
+    await input.press('Enter');
+    await expect(input).toHaveCount(0);
+  }
+  const ELAPSED = /^\d+:\d{2}\.\d{3}/;
+
+  test('desktop: time display, labelled seeks, jump to a second, loop; arrows never leave the video', async ({ page }) => {
+    const { postId, assetId } = await pickPostWith(page, 'video');
+    // Precondition: no timing evidence exists for this source.
+    expect((await page.request.get(`/api/v1/assets/${assetId}/variants/review-timing-v1.json`)).status()).toBe(404);
+    const dialog = await openOn(page, postId, assetId);
+    const duration = await loaded(page);
+    expect(duration, 'fixture: the video must be at least 4 s long').toBeGreaterThanOrEqual(4);
+    await page.keyboard.press('k');
+    await expect.poll(() => media(page).evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+
+    // No FPS, frame index or frame count: elapsed time only.
+    const hud = dialog.getByTestId('viewer-hud');
+    await expect(hud).toHaveText(ELAPSED);
+    await expect(hud).not.toHaveText(/\bf\d|fps/i);
+    await dialog.getByTestId('viewer-more-trigger').click();
+    const panel = dialog.getByTestId('viewer-more-panel');
+    await expect(panel.getByTestId('viewer-about-time-mode')).toBeVisible();
+    await expect(panel).not.toContainText('FPS');
+    await expect(panel).not.toContainText('Frames:');
+    await page.keyboard.press('Escape');
+    await expect(panel).toHaveCount(0);
+
+    // Time-labelled controls.
+    for (const name of ['Back 10 s', 'Back 1 s', 'Forward 1 s', 'Forward 10 s']) {
+      await expect(dialog.getByRole('button', { name, exact: true })).toBeVisible();
+    }
+    await expect(dialog.getByTestId('viewer-jump-open')).toHaveAttribute('aria-label', 'Jump to time (G)');
+    await expect(dialog.getByTestId('viewer-scrubber')).toHaveAttribute(
+      'aria-valuetext',
+      /^\d+:\d{2}\.\d{3} of \d+:\d{2}\.\d{3}$/,
+    );
+    await expect(dialog.getByText('Seek back / forward 1 s')).toHaveCount(1);
+
+    // Jump to a known second: plain seconds, then the colon form.
+    await jumpTo(page, '2.5');
+    await expect.poll(() => now(page)).toBeCloseTo(2.5, 1);
+    await expect(hud).toHaveText(/^0:02\.\d{3}/);
+    await jumpTo(page, '0:01.250');
+    await expect.poll(() => now(page)).toBeCloseTo(1.25, 1);
+
+    // Arrow seeks are relative time seeks, owned by the viewer: the post,
+    // the URL and the selected member all stay put.
+    const urlBefore = page.url();
+    const selected = dialog.locator('[aria-current="true"]');
+    const selectedLabel = await selected.getAttribute('aria-label');
+    const t0 = await now(page);
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => now(page)).toBeCloseTo(t0 + 1, 1);
+    await page.keyboard.press('Shift+ArrowLeft');
+    await expect.poll(() => now(page)).toBeCloseTo(0, 1);
+    await page.keyboard.press('ArrowLeft');
+    await expect.poll(() => now(page)).toBeCloseTo(0, 1);
+    expect(page.url()).toBe(urlBefore);
+    await expect(selected).toHaveAttribute('aria-label', selectedLabel ?? '');
+    await expect(media(page)).toHaveCount(1);
+
+    // The buttons use the same rule.
+    await dialog.getByRole('button', { name: 'Forward 1 s', exact: true }).click();
+    await expect.poll(() => now(page)).toBeCloseTo(1, 1);
+    await dialog.getByRole('button', { name: 'Back 1 s', exact: true }).click();
+    await expect.poll(() => now(page)).toBeCloseTo(0, 1);
+
+    // A bounded loop, labelled by time, holds playback inside it.
+    await jumpTo(page, '1');
+    await page.keyboard.press('i');
+    await jumpTo(page, '2');
+    await page.keyboard.press('o');
+    await expect(dialog.getByTestId('viewer-loop-in')).toHaveText(/Loop in \(0:01\.\d{3}\)/);
+    await expect(dialog.getByTestId('viewer-loop-out')).toHaveText(/Loop out \(0:02\.\d{3}\)/);
+    await jumpTo(page, '1');
+    await page.keyboard.press('l');
+    await expect.poll(() => media(page).evaluate((m) => (m as HTMLMediaElement).paused)).toBe(false);
+    await page.waitForTimeout(2500);
+    const looped = await now(page);
+    expect(looped, `playback left the 1 s – 2 s loop (at ${looped})`).toBeGreaterThanOrEqual(0.9);
+    expect(looped).toBeLessThanOrEqual(2.4);
+    await page.keyboard.press('k');
+  });
+
+  test('390px: the jump control stays on screen with the default pane, and seeks by time', async ({ browser }) => {
+    const ctx = await browser.newContext({
+      storageState: ADMIN_STATE_PATH,
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pickPostWith(page, 'video');
+      const dialog = await openOn(page, postId, assetId);
+      await loaded(page);
+      const hud = dialog.getByTestId('viewer-hud');
+      await expect(hud).toHaveText(ELAPSED);
+      await expect(hud).not.toHaveText(/\bf\d|fps/i);
+      const jump = dialog.getByTestId('viewer-jump-open');
+      await expect(jump).toBeVisible();
+      const box = await jump.boundingBox();
+      expect(box, 'jump control has no box').toBeTruthy();
+      expect(box!.x, 'jump control is off the left edge').toBeGreaterThanOrEqual(0);
+      expect(box!.x + box!.width, 'jump control is off the right edge').toBeLessThanOrEqual(390);
+      await jump.tap();
+      const input = dialog.getByTestId('viewer-jump-input');
+      await input.fill('2');
+      await input.press('Enter');
+      await expect.poll(() => now(page)).toBeCloseTo(2, 1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('audio keeps its 1 ms step and millisecond display', async ({ page }) => {
+    const { postId, assetId } = await pickPostWith(page, 'audio');
+    const dialog = await openOn(page, postId, assetId);
+    const duration = await loaded(page);
+    await page.keyboard.press('k');
+    await expect.poll(() => media(page).evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+    // Audio's jump keeps its existing parser ("5.2s" is seconds). Inside
+    // the clip, leaving room for the two steps below.
+    const target = Math.round(Math.min(1, duration / 2) * 1000) / 1000;
+    await jumpTo(page, `${target.toFixed(3)}s`);
+    await expect.poll(() => now(page)).toBeCloseTo(target, 2);
+    const t0 = await now(page);
+    await page.keyboard.press('ArrowRight');
+    await expect.poll(() => now(page)).toBeCloseTo(t0 + 0.001, 3);
+    const t1 = await now(page);
+    await page.keyboard.press('Shift+ArrowRight');
+    await expect.poll(() => now(page)).toBeCloseTo(t1 + 0.01, 3);
+    await expect(dialog.getByTestId('viewer-hud')).toHaveText(ELAPSED);
+    await expect(dialog.getByRole('button', { name: 'Forward 1 s', exact: true })).toHaveCount(0);
+  });
+});

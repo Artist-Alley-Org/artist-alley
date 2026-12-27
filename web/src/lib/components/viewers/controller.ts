@@ -199,6 +199,71 @@ export interface AnimationState {
   select: (idx: number) => void;
 }
 
+/**
+ * How positions on a timeline are addressed (#729, ADR 0076).
+ *
+ *  - `'frames'`: the kind's own step unit. A document page, a sequence or
+ *    3D frame, audio's synthetic 1 ms unit, and (once its timing is
+ *    proven for the source being played) a video frame.
+ *  - `'time'`: positions are media time only. A video plays in this mode
+ *    until a later slice proves frame addressing for its playback path:
+ *    the timeline still runs in `fps` units (TIME_UNITS_PER_SECOND, the
+ *    same path audio uses), but there `fps` is an internal time base,
+ *    never a frame rate. The UI shows elapsed time, never a frame index,
+ *    a frame count or an FPS value, and steps are relative time seeks.
+ */
+export type TimelineAddressing = 'frames' | 'time';
+
+/** The internal time base of a `'time'` timeline: 1 unit = 1 ms. */
+export const TIME_UNITS_PER_SECOND = 1000;
+
+/** Relative time seeks that stand in for frame steps on a `'time'`
+ *  timeline. The same rule drives the keys (, . ← → J, and Shift for the
+ *  long seek), the transport buttons, the canvas wheel and the shortcut
+ *  legend. */
+export const TIME_STEP_SHORT_S = 1;
+export const TIME_STEP_LONG_S = 10;
+
+/** One step, in timeline units: a frame (or the kind's own unit) on a
+ *  `'frames'` timeline, a short or long time seek on a `'time'` one. */
+export function stepUnits(c: Pick<ViewController, 'addressing' | 'fps'>, long: boolean): number {
+  if (c.addressing === 'time') return (long ? TIME_STEP_LONG_S : TIME_STEP_SHORT_S) * c.fps;
+  return long ? 10 : 1;
+}
+
+/** Elapsed media time: M:SS.mmm, or H:MM:SS.mmm from one hour. */
+export function formatElapsed(seconds: number): string {
+  const totalMs = Math.max(0, Math.round((Number.isFinite(seconds) ? seconds : 0) * 1000));
+  const ms = totalMs % 1000;
+  const totalS = Math.floor(totalMs / 1000);
+  const s = totalS % 60;
+  const m = Math.floor(totalS / 60) % 60;
+  const h = Math.floor(totalS / 3600);
+  const pad = (n: number, w = 2) => n.toString().padStart(w, '0');
+  const tail = `${pad(s)}.${pad(ms, 3)}`;
+  return h > 0 ? `${h}:${pad(m)}:${tail}` : `${m}:${tail}`;
+}
+
+/**
+ * Parse a typed elapsed time into seconds, or null when it is not one.
+ * Accepted: plain seconds (`75`, `75.5`, `75.5s`), `m:ss` and `h:mm:ss`,
+ * each with optional fractional seconds (`1:05.250`, `1:02:03.5`). A
+ * comma also works as the decimal mark. Minutes and seconds after a
+ * colon must be below 60, so `1:75` is rejected rather than guessed.
+ */
+export function parseElapsedTime(input: string): number | null {
+  const s = input.trim().replace(',', '.');
+  const plain = s.match(/^(\d+(?:\.\d+)?)\s*s?$/i);
+  if (plain) return parseFloat(plain[1]);
+  const colon = s.match(/^(?:(\d+):)?(\d+):(\d{1,2}(?:\.\d+)?)$/);
+  if (!colon) return null;
+  const h = colon[1] !== undefined ? parseInt(colon[1], 10) : 0;
+  const m = parseInt(colon[2], 10);
+  const sec = parseFloat(colon[3]);
+  if (sec >= 60 || (colon[1] !== undefined && m >= 60)) return null;
+  return h * 3600 + m * 60 + sec;
+}
+
 export interface ViewController {
   // Identity
   kind: ViewKind;
@@ -206,6 +271,10 @@ export interface ViewController {
   // animated-3d). False for plain images. Drives whether the
   // transport bar + scrubber render at all.
   hasTimeline: boolean;
+
+  // How the timeline's units are presented and stepped. See
+  // TimelineAddressing: `'time'` means no frame display at all.
+  addressing: TimelineAddressing;
 
   // Timeline state
   totalFrames: number;       // total scrub units (frames, pages, seconds*fps)
@@ -254,6 +323,7 @@ export function defaultController(): ViewController {
   return {
     kind: 'placeholder',
     hasTimeline: false,
+    addressing: 'frames',
     totalFrames: 0,
     currentFrame: 0,
     fps: 24,

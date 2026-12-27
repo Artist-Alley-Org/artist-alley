@@ -811,7 +811,20 @@
     "tile_off": "Aperçu en mosaïque désactivé (appuyez sur T pour l’activer)",
     "details": "Détails",
     "zoom": "Zoom",
-    "zoom_fit": "Ajuster"
+    "zoom_fit": "Ajuster",
+    "about_duration": "Durée",
+    "about_time_mode": "Les positions sont affichées en temps : la cadence d’images de cette vidéo n’est pas vérifiée.",
+    "jump_to_time": "Aller à un instant (G)",
+    "jump_time_placeholder": "secondes, m:ss ou h:mm:ss.mmm",
+    "go_to": "Aller à",
+    "go": "Aller",
+    "seek_back": "Reculer de {seconds} s",
+    "seek_forward": "Avancer de {seconds} s",
+    "scrub_position": "{position} sur {duration}"
+  },
+  "viewer_hotkeys": {
+    "seek_back_forward": "Reculer / avancer de {seconds} s",
+    "goto_time": "Aller à un instant"
   },
   "viewer_preview": {
     "preparing_title": "Préparation de l’aperçu",

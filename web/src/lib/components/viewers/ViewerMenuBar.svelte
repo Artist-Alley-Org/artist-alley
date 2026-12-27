@@ -29,6 +29,7 @@
   import Menu from '$components/Menu.svelte';
   import { t } from '$stores/lang.svelte';
   import type { ViewAsset, ViewController } from './controller';
+  import { formatElapsed } from './controller';
   import type { ToolContext, ToolDef } from './tools/contract';
   import AiProvenanceBadge from '$components/AiProvenanceBadge.svelte';
 
@@ -525,7 +526,15 @@
         {#if dimensions}
           <div>{t('viewer_menu.about_dimensions')}: {dimensions}</div>
         {/if}
-        {#if controller.hasTimeline && controller.totalFrames > 0}
+        {#if controller.hasTimeline && controller.addressing === 'time'}
+          <!-- #729: a time-addressed video has no proven frame timing, so
+               no frame count or FPS: its duration, and one short line on
+               why positions are times. -->
+          {#if controller.duration > 0}
+            <div>{t('viewer_menu.about_duration')}: {formatElapsed(controller.duration)}</div>
+          {/if}
+          <div data-testid="viewer-about-time-mode">{t('viewer_menu.about_time_mode')}</div>
+        {:else if controller.hasTimeline && controller.totalFrames > 0}
           <div>{t('viewer_menu.about_frames')}: {controller.totalFrames}</div>
           <div>{t('viewer_menu.about_fps')}: {controller.fps}</div>
         {/if}

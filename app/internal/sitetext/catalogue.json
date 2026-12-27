@@ -4178,7 +4178,16 @@
     "tile_off": "Tile preview off (press T to turn on)",
     "details": "Details",
     "zoom": "Zoom",
-    "zoom_fit": "Fit"
+    "zoom_fit": "Fit",
+    "about_duration": "Duration",
+    "about_time_mode": "Positions are shown as time: this video's frame timing is not verified.",
+    "jump_to_time": "Jump to time (G)",
+    "jump_time_placeholder": "seconds, m:ss or h:mm:ss.mmm",
+    "go_to": "Go to",
+    "go": "Go",
+    "seek_back": "Back {seconds} s",
+    "seek_forward": "Forward {seconds} s",
+    "scrub_position": "{position} of {duration}"
   },
   "viewer_preview": {
     "preparing_title": "Preparing the preview",
@@ -4446,7 +4455,9 @@
     "section_waveform": "Waveform",
     "wave_seek": "Seek to position",
     "wave_select_loop": "Set loop region",
-    "wave_zoom": "Zoom waveform"
+    "wave_zoom": "Zoom waveform",
+    "seek_back_forward": "Seek back / forward {seconds} s",
+    "goto_time": "Jump to time"
   },
   "archive": {
     "filter_placeholder": "Filter entries…",

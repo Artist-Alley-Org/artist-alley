@@ -31,7 +31,7 @@
 
   import { onDestroy, onMount, tick, type Snippet } from 'svelte';
   import AssetViewer from './viewers/AssetViewer.svelte';
-  import { kindForAsset } from './viewers/controller';
+  import { kindForAsset, TIME_STEP_LONG_S, TIME_STEP_SHORT_S, type TimelineAddressing } from './viewers/controller';
   import { snippetToolHookKey, type ToolDef } from './viewers/tools/contract';
   import type { WhiteboardSession } from '$lib/whiteboard/session.svelte';
   import type { PlaylistSource } from '$lib/playlist/types';
@@ -247,6 +247,12 @@
     currentItem ? kindForAsset(currentItem.asset) : 'placeholder',
   );
   const isTimelineKind = $derived(currentKind === 'video' || currentKind === 'audio');
+  // The mounted viewer's timeline addressing (#729), bound from
+  // AssetViewer so the legend below names the steps the viewer actually
+  // takes: relative time seeks for a time-addressed video, frame steps
+  // otherwise.
+  let viewerAddressing = $state<TimelineAddressing>('frames');
+  const timeSteps = $derived(isTimelineKind && viewerAddressing === 'time');
 
   // Windowed mode's top edge is pure CSS: --aa-chrome-bottom, published
   // by the root layout from the measured chrome layer (banners +
@@ -884,6 +890,7 @@
               {titleSlot}
               {canvasOverlay}
               extraTips={playlistHotkeys}
+              bind:addressing={viewerAddressing}
               {maximized}
               onToggleMaximize={toggleMaximize}
               onClose={handleClose}
@@ -1163,11 +1170,17 @@
     <dt class="font-mono text-fg">Space · K</dt><dd class="text-fg-muted">{t('viewer_hotkeys.play_pause')}</dd>
     <dt class="font-mono text-fg">J · L</dt><dd class="text-fg-muted">{t('viewer_hotkeys.rewind_forward')}</dd>
     <!-- ← / → are listed here, not under navigation: on a timeline
-         asset the player claims them for frame stepping (#885). -->
-    <dt class="font-mono text-fg">← · → · , · .</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward')}</dd>
-    <dt class="font-mono text-fg">⇧ + ← · →</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward_10')}</dd>
+         asset the player claims them for frame stepping (#885), or for
+         relative time seeks on a time-addressed video (#729). -->
+    {#if timeSteps}
+      <dt class="font-mono text-fg">← · → · , · .</dt><dd class="text-fg-muted">{t('viewer_hotkeys.seek_back_forward', { seconds: TIME_STEP_SHORT_S })}</dd>
+      <dt class="font-mono text-fg">⇧ + ← · →</dt><dd class="text-fg-muted">{t('viewer_hotkeys.seek_back_forward', { seconds: TIME_STEP_LONG_S })}</dd>
+    {:else}
+      <dt class="font-mono text-fg">← · → · , · .</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward')}</dd>
+      <dt class="font-mono text-fg">⇧ + ← · →</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward_10')}</dd>
+    {/if}
     <dt class="font-mono text-fg">1 – 5</dt><dd class="text-fg-muted">{t('viewer_hotkeys.speed_range')}</dd>
-    <dt class="font-mono text-fg">G</dt><dd class="text-fg-muted">{t('viewer_hotkeys.goto_frame')}</dd>
+    <dt class="font-mono text-fg">G</dt><dd class="text-fg-muted">{timeSteps ? t('viewer_hotkeys.goto_time') : t('viewer_hotkeys.goto_frame')}</dd>
     <dt class="font-mono text-fg">I · O</dt><dd class="text-fg-muted">{t('viewer_hotkeys.loop_in_out')}</dd>
     <dt class="font-mono text-fg">⌫</dt><dd class="text-fg-muted">{t('viewer_hotkeys.loop_clear')}</dd>
     <dt class="font-mono text-fg">Ctrl/⌘ + wheel</dt><dd class="text-fg-muted">{t('viewer_hotkeys.zoom_scrubber')}</dd>

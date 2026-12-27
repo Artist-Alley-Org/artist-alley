@@ -30,8 +30,8 @@
   // alongside the cover/wave variants.
 
   import { onMount, onDestroy } from 'svelte';
-  import type { ViewAsset, ViewController } from './controller';
-  import { kindForExtension } from './controller';
+  import type { TimelineAddressing, ViewAsset, ViewController } from './controller';
+  import { formatElapsed, kindForExtension, TIME_UNITS_PER_SECOND } from './controller';
 
   interface SubtitleTrack {
     index: number;
@@ -144,14 +144,25 @@
   let mediaEl: HTMLMediaElement | undefined = $state();
   let hls: any = null;
 
-  // detectedFps is the "frame rate" the controller surfaces. Video
-  // gets the real FPS once metadata loads; audio uses 1000 (1 ms
-  // granularity per "frame") so the timecode reads true milliseconds
-  // (DAW convention — M:SS.mmm) and scrubbing is sample-precise.
-  // Shift+,/. still steps 10 frames, which at fps=1000 is the 10 ms
-  // increment most audio review actually wants; the bare ,/. step
-  // is 1 ms for the rare "I need one sample over" case.
-  let detectedFps = $state(24);
+  // detectedFps is the timeline's unit rate, surfaced as controller.fps.
+  // Audio uses 1000 (1 ms granularity per "frame") so the timecode reads
+  // true milliseconds (DAW convention — M:SS.mmm) and scrubbing is
+  // sample-precise. Shift+,/. still steps 10 frames, which at fps=1000
+  // is the 10 ms increment most audio review actually wants; the bare
+  // ,/. step is 1 ms for the rare "I need one sample over" case.
+  //
+  // Video (#729, ADR 0076) is time-addressed until a later slice proves
+  // frame timing for the source being played: it runs on the same 1000
+  // units/second base, but as a TIME base. Nothing measured a real rate
+  // here (this used to default to 24 and present it as frames), so the
+  // UI shows media time and steps by relative time seeks instead.
+  let detectedFps = $state(TIME_UNITS_PER_SECOND);
+
+  // How this body's timeline is addressed. Audio keeps its synthetic
+  // 1 ms unit ('frames'); video is 'time' until frame addressing is
+  // proven for its playback path, which is the switch a later slice
+  // flips (tcVideo is the frame display it would use).
+  const addressing: TimelineAddressing = $derived(isAudio ? 'frames' : 'time');
 
   // Waveform progress 0–100 — updated each rAF tick from the audio
   // element's currentTime. Local copy (not derived) so the CSS mask
@@ -209,7 +220,8 @@
 
   // ── Anchor formatting (controller surfaces this to the HUD) ──────
 
-  // Video: SMPTE-ish HH:MM:SS:FF.
+  // Video, frame-addressed: SMPTE-ish HH:MM:SS:FF. Only for a video whose
+  // frame timing is proven; unused while every video is time-addressed.
   function tcVideo(frame: number): string {
     if (!Number.isFinite(frame) || frame < 0) frame = 0;
     const fr = Math.round(frame);
@@ -221,6 +233,11 @@
     const h = Math.floor(totSec / 3600);
     const pad = (n: number, w = 2) => n.toString().padStart(w, '0');
     return `${pad(h)}:${pad(m)}:${pad(s)}:${pad(f)}`;
+  }
+  // Video, time-addressed: elapsed media time, M:SS.mmm (H:MM:SS.mmm
+  // from an hour). No frame field: there is no proven frame to name.
+  function tcTime(units: number): string {
+    return formatElapsed(units / Math.max(1, detectedFps));
   }
   // Audio: M:SS.mmm — millisecond precision (DAW idiom). Audio
   // listeners don't think in frames; mm:ss.mmm is the format every
@@ -254,7 +271,13 @@
   }
   function stepFrames(n: number) {
     pause();
-    seekToFrame(controller.currentFrame + n);
+    // Step from the element's own position, not controller.currentFrame:
+    // that is written by the frame-presented callback, which can land
+    // AFTER a seek with the previous frame's time and drag a quick second
+    // step back to where the first one started. currentTime reflects a
+    // seek as soon as it is set.
+    const base = mediaEl ? Math.round(mediaEl.currentTime * detectedFps) : controller.currentFrame;
+    seekToFrame(base + n);
   }
   function setRate(r: number) {
     if (!mediaEl) return;
@@ -271,15 +294,17 @@
     // function even while HLS is resolving.
     controller.kind = isAudio ? 'audio' : 'video';
     controller.hasTimeline = true;
+    controller.addressing = addressing;
     if (isAudio) {
       detectedFps = 1000;
       controller.formatAnchor = tcAudio;
       controller.spritesUrl = '';
       controller.spritesVttUrl = '';
     } else {
+      detectedFps = TIME_UNITS_PER_SECOND;
       controller.spritesUrl = spritesJpg;
       controller.spritesVttUrl = spriteVtt;
-      controller.formatAnchor = tcVideo;
+      controller.formatAnchor = addressing === 'time' ? tcTime : tcVideo;
     }
     controller.play = play;
     controller.pause = pause;
@@ -407,6 +432,10 @@
           : null,
       ].filter(Boolean);
       controller.hudExtra = parts.join(' · ');
+    } else if (addressing === 'time') {
+      // The element's real picture size; never a rate nobody measured.
+      const v = mediaEl as HTMLVideoElement;
+      controller.hudExtra = v.videoWidth > 0 && v.videoHeight > 0 ? `${v.videoWidth}×${v.videoHeight}` : '';
     } else {
       controller.hudExtra = `${detectedFps.toFixed(2)} fps`;
     }

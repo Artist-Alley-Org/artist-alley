@@ -828,7 +828,20 @@
     "tile_off": "Vista en mosaico desactivada (pulsa T para activarla)",
     "details": "Detalles",
     "zoom": "Zoom",
-    "zoom_fit": "Ajustar"
+    "zoom_fit": "Ajustar",
+    "about_duration": "Duración",
+    "about_time_mode": "Las posiciones se muestran como tiempo: la cadencia de fotogramas de este vídeo no está verificada.",
+    "jump_to_time": "Ir a un tiempo (G)",
+    "jump_time_placeholder": "segundos, m:ss o h:mm:ss.mmm",
+    "go_to": "Ir a",
+    "go": "Ir",
+    "seek_back": "Atrás {seconds} s",
+    "seek_forward": "Adelante {seconds} s",
+    "scrub_position": "{position} de {duration}"
+  },
+  "viewer_hotkeys": {
+    "seek_back_forward": "Retroceder / avanzar {seconds} s",
+    "goto_time": "Ir a un tiempo"
   },
   "viewer_preview": {
     "preparing_title": "Preparando la vista previa",

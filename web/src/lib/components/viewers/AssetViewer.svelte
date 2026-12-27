@@ -39,8 +39,16 @@
   // of asset gets them for free.
 
   import { onMount, onDestroy, type Snippet } from 'svelte';
-  import type { ViewController } from './controller';
-  import { defaultController, kindForAsset } from './controller';
+  import type { TimelineAddressing, ViewController } from './controller';
+  import {
+    defaultController,
+    formatElapsed,
+    kindForAsset,
+    parseElapsedTime,
+    stepUnits,
+    TIME_STEP_LONG_S,
+    TIME_STEP_SHORT_S,
+  } from './controller';
   import ImageView from './ImageView.svelte';
   import MediaView from './MediaView.svelte';
   import ModelView from './ModelView.svelte';
@@ -155,6 +163,11 @@
     onDownloadVariant?: () => void;
     onShareAsset?: () => void;
     onDeleteAsset?: () => void;
+    /** Read-only mirror of the mounted body's timeline addressing
+        (#729): `'time'` for a video without proven frame timing. Hosts
+        bind it to label their own shortcut rows (the playlist legend)
+        with the same rule the viewer acts on. */
+    addressing?: TimelineAddressing;
   }
 
   let {
@@ -177,6 +190,7 @@
     onDownloadVariant,
     onShareAsset,
     onDeleteAsset,
+    addressing = $bindable('frames'),
   }: Props = $props();
 
   // Derived: is whiteboard mode currently active? Source-of-truth
@@ -378,6 +392,22 @@
   );
   let controller = $state(defaultController());
 
+  // ---- timeline addressing (#729, ADR 0076) ------------------------------
+  // A time-addressed timeline (video until frame timing is proven) shows
+  // elapsed media time and steps by relative time seeks. Its `fps` is an
+  // internal 1000 units/second base, never a frame rate, so nothing below
+  // may present a frame index, frame count or FPS for it.
+  const timeAddressed = $derived(controller.hasTimeline && controller.addressing === 'time');
+  $effect(() => {
+    addressing = controller.addressing;
+  });
+  /** One step back (-1) or forward (+1): a frame (or the kind's unit), or
+   *  on a time-addressed timeline a short or long time seek. Keys,
+   *  transport buttons and the canvas wheel all go through this. */
+  function step(dir: 1 | -1, long: boolean) {
+    controller.stepFrames(dir * stepUnits(controller, long));
+  }
+
   // ---- pan + zoom (shell-owned) -----------------------------------------
 
   let canvasEl: HTMLDivElement | undefined = $state();
@@ -415,7 +445,7 @@
     // single frame without losing the scrub gesture.
     if (controller.hasTimeline && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
-      controller.stepFrames(e.deltaY > 0 ? 1 : -1);
+      step(e.deltaY > 0 ? 1 : -1, false);
       return;
     }
     // Static kinds (image, font, PDF when we drop scroll-paged in a
@@ -877,6 +907,16 @@
     const s = goToValue.trim();
     if (!s) { goToOpen = false; return; }
     let frame = NaN;
+    if (timeAddressed) {
+      // Elapsed time only: a bare number is seconds, never a frame.
+      const sec = parseElapsedTime(s);
+      if (sec !== null) {
+        controller.seekToFrame(clamp(Math.round(sec * controller.fps), 0, controller.totalFrames));
+      }
+      goToValue = '';
+      goToOpen = false;
+      return;
+    }
     const tcM = s.match(/^(?:(\d+):)?(?:(\d+):)?(\d+)[:.,](\d+)$/);
     const secM = s.match(/^(\d+(?:\.\d+)?)\s*s?$/);
     if (/^\d+$/.test(s)) {
@@ -966,11 +1006,11 @@
       case ' ': if (controller.hasTimeline) { own(); controller.togglePlay(); } break;
       case 'k': if (controller.hasTimeline) { own(); controller.pause(); } break;
       case 'l': if (controller.hasTimeline) { own(); controller.play(); } break;
-      case 'j': if (controller.hasTimeline) { own(); controller.stepFrames(-1); } break;
+      case 'j': if (controller.hasTimeline) { own(); step(-1, false); } break;
       case ',':
-      case 'arrowleft': if (controller.hasTimeline) { own(); controller.stepFrames(e.shiftKey ? -10 : -1); } break;
+      case 'arrowleft': if (controller.hasTimeline) { own(); step(-1, e.shiftKey); } break;
       case '.':
-      case 'arrowright': if (controller.hasTimeline) { own(); controller.stepFrames(e.shiftKey ? 10 : 1); } break;
+      case 'arrowright': if (controller.hasTimeline) { own(); step(1, e.shiftKey); } break;
       case 'i': if (controller.hasTimeline) { own(); controller.loopIn = controller.currentFrame; } break;
       case 'o': if (controller.hasTimeline) { own(); controller.loopOut = controller.currentFrame; } break;
       case 'backspace': own(); controller.loopIn = null; controller.loopOut = null; break;
@@ -1182,15 +1222,19 @@
     {#if controller.hasTimeline || zoom !== 1}
       <div
         class="pointer-events-none absolute bottom-3 left-3 rounded bg-black/70 px-2 py-1 font-mono text-xs"
+        data-testid="viewer-hud"
       >
         {#if controller.hasTimeline}
           {controller.formatAnchor(controller.currentFrame)}
-          {#if controller.kind !== 'audio' && controller.kind !== 'audiobook'}
+          {#if controller.kind !== 'audio' && controller.kind !== 'audiobook' && !timeAddressed}
             <!-- Frame counter — only meaningful for video / pdf / etc.
                  Audio + audiobook run at 1000 fps (1 ms per "frame")
                  so "f95000" reads as noise; the M:SS.mmm timecode
                  already carries the precise position. -->
             · f{controller.currentFrame}{controller.totalFrames > 0 ? `/${controller.totalFrames}` : ''}
+          {/if}
+          {#if timeAddressed && controller.duration > 0}
+            <span class="text-white/60"> / {formatElapsed(controller.duration)}</span>
           {/if}
         {/if}
         {#if zoom !== 1}
@@ -1208,9 +1252,10 @@
         type="button"
         onclick={() => (goToOpen = !goToOpen)}
         class="absolute top-3 right-3 rounded bg-black/70 p-1.5 text-xs hover:bg-black/90"
-        class:right-[25rem]={paneOpen}
-        title="Jump to frame (G)"
-        aria-label="Jump to frame"
+        class:right-[25rem]={paneOpen && !phone}
+        title={timeAddressed ? t('viewer_menu.jump_to_time') : 'Jump to frame (G)'}
+        aria-label={timeAddressed ? t('viewer_menu.jump_to_time') : 'Jump to frame'}
+        data-testid="viewer-jump-open"
       >
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" /></svg>
       </button>
@@ -1220,16 +1265,18 @@
     {#if goToOpen}
       <div class="absolute left-1/2 top-12 -translate-x-1/2 rounded bg-black/85 p-2 text-xs shadow-xl">
         <form onsubmit={(e) => { e.preventDefault(); commitGoTo(); }} class="flex items-center gap-2">
-          <span class="text-zinc-400">Go to</span>
+          <span class="text-zinc-400">{t('viewer_menu.go_to')}</span>
           <input
             type="text"
             bind:value={goToValue}
-            placeholder="frame, mm:ss, or 5.2s"
+            placeholder={timeAddressed ? t('viewer_menu.jump_time_placeholder') : 'frame, mm:ss, or 5.2s'}
+            aria-label={timeAddressed ? t('viewer_menu.jump_to_time') : t('viewer_menu.go_to')}
+            data-testid="viewer-jump-input"
             class="w-44 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-xs text-white focus:border-accent focus:outline-none"
             autofocus
             onkeydown={(e) => { if (e.key === 'Escape') { goToOpen = false; goToValue = ''; } }}
           />
-          <button type="submit" class="rounded bg-accent px-2 py-1 text-xs font-medium text-on-accent">Go</button>
+          <button type="submit" class="rounded bg-accent px-2 py-1 text-xs font-medium text-on-accent">{t('viewer_menu.go')}</button>
         </form>
       </div>
     {/if}
@@ -1361,10 +1408,17 @@
         onwheel={onScrubberWheel}
         onclick={onScrubberClick}
         role="slider"
-        aria-valuenow={controller.currentFrame}
+        aria-valuenow={timeAddressed ? Math.round(controller.currentFrame) / controller.fps : controller.currentFrame}
         aria-valuemin={0}
-        aria-valuemax={controller.totalFrames || 0}
+        aria-valuemax={timeAddressed ? controller.duration || 0 : controller.totalFrames || 0}
+        aria-valuetext={timeAddressed
+          ? t('viewer_menu.scrub_position', {
+              position: formatElapsed(controller.currentFrame / controller.fps),
+              duration: formatElapsed(controller.duration),
+            })
+          : undefined}
         aria-label="Scrubber"
+        data-testid="viewer-scrubber"
         tabindex="0"
       >
         <div class="absolute inset-y-0 left-0 bg-accent/60" style="width: {playheadPct}%"></div>
@@ -1416,23 +1470,33 @@
     {/if}
     </div>
     <div class="flex items-center gap-3 border-t border-zinc-800 bg-zinc-950 px-3 py-2 text-sm">
-      <button type="button" onclick={() => controller.stepFrames(-10)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="−10 (Shift+←)">⏮</button>
-      <button type="button" onclick={() => controller.stepFrames(-1)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step back (,)">◀|</button>
+      {#if timeAddressed}
+        <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} (Shift+←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-back-long">⏮</button>
+        <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">◀|</button>
+      {:else}
+        <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="−10 (Shift+←)">⏮</button>
+        <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step back (,)">◀|</button>
+      {/if}
       <button type="button" onclick={() => controller.togglePlay()} class="rounded bg-zinc-800 px-3 py-1 font-medium hover:bg-zinc-700" title="Play/Pause (K)">
         {controller.playing ? '⏸' : '▶'}
       </button>
-      <button type="button" onclick={() => controller.stepFrames(1)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step fwd (.)">|▶</button>
-      <button type="button" onclick={() => controller.stepFrames(10)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="+10 (Shift+→)">⏭</button>
+      {#if timeAddressed}
+        <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">|▶</button>
+        <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })} (Shift+→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-forward-long">⏭</button>
+      {:else}
+        <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step fwd (.)">|▶</button>
+        <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="+10 (Shift+→)">⏭</button>
+      {/if}
       <span class="mx-2 h-4 w-px bg-zinc-800"></span>
       {#each playRateChips as r}
         <button type="button" onclick={() => controller.setRate(r)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" class:bg-zinc-800={controller.rate === r} title="Speed {r}×">{r}×</button>
       {/each}
       <span class="mx-2 h-4 w-px bg-zinc-800"></span>
-      <button type="button" onclick={() => (controller.loopIn = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop in (I)">
-        Loop in {loopIn !== null ? `(f${loopIn})` : ''}
+      <button type="button" onclick={() => (controller.loopIn = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop in (I)" data-testid="viewer-loop-in">
+        Loop in {loopIn !== null ? (timeAddressed ? `(${controller.formatAnchor(loopIn)})` : `(f${loopIn})`) : ''}
       </button>
-      <button type="button" onclick={() => (controller.loopOut = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop out (O)">
-        Loop out {loopOut !== null ? `(f${loopOut})` : ''}
+      <button type="button" onclick={() => (controller.loopOut = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop out (O)" data-testid="viewer-loop-out">
+        Loop out {loopOut !== null ? (timeAddressed ? `(${controller.formatAnchor(loopOut)})` : `(f${loopOut})`) : ''}
       </button>
       {#if loopIn !== null || loopOut !== null}
         <button type="button" onclick={() => { controller.loopIn = null; controller.loopOut = null; }} class="px-1.5 py-0.5 text-xs text-zinc-400 hover:text-white" title="Clear loop (⌫)">clear</button>
