@@ -2706,6 +2706,269 @@ test.describe('UI-15 #1830 media transport', () => {
     }
   });
 
+  // Volume (#1830): one native slider over the element's real level.
+  // Wide: beside Mute. Compact: Playback settings, Volume, a small panel.
+  const level = (media: import('@playwright/test').Locator) =>
+    media.evaluate((m) => ({ volume: (m as HTMLMediaElement).volume, muted: (m as HTMLMediaElement).muted, t: (m as HTMLMediaElement).currentTime, paused: (m as HTMLMediaElement).paused }));
+  async function setThemeCookie(ctx: import('@playwright/test').BrowserContext, theme: 'light' | 'dark') {
+    const base = new URL(test.info().project.use.baseURL!);
+    await ctx.addCookies([{ name: 'aa_theme', value: theme, domain: base.hostname, path: '/' }]);
+  }
+  /** WCAG contrast of an element's text over the nearest painted
+   *  background. Colours go through a 1x1 canvas, so any CSS colour form
+   *  (oklch included) resolves to sRGB. */
+  const textContrast = (loc: import('@playwright/test').Locator) => loc.evaluate((el) => {
+    const cv = document.createElement('canvas');
+    cv.width = cv.height = 1;
+    const x = cv.getContext('2d', { willReadFrequently: true })!;
+    const toRgba = (c: string) => {
+      x.clearRect(0, 0, 1, 1);
+      x.fillStyle = '#000';
+      x.fillStyle = c;
+      x.fillRect(0, 0, 1, 1);
+      return Array.from(x.getImageData(0, 0, 1, 1).data);
+    };
+    const lum = ([r, g, b]: number[]) => {
+      const f = (v: number) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+      return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    };
+    let bgEl: Element | null = el;
+    let bg = [0, 0, 0, 0];
+    while (bgEl) {
+      const c = getComputedStyle(bgEl).backgroundColor;
+      if (c !== 'transparent' && !/^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$/.test(c)) {
+        bg = toRgba(c);
+        if (bg[3] > 0) break;
+      }
+      bgEl = bgEl.parentElement;
+    }
+    const a = lum(toRgba(getComputedStyle(el).color)), b = lum(bg);
+    return Math.round(((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)) * 100) / 100;
+  });
+
+  for (const theme of ['dark', 'light'] as const) {
+    test(`volume, wide (${theme}): the slider beside Mute sets the real level by keys and pointer; zero is silent, a positive level unmutes, Mute keeps the level, a remount keeps both; no seek`, async ({ browser }) => {
+      const ctx = await context(browser, 1440, 900, false);
+      await setThemeCookie(ctx, theme);
+      try {
+        const page = await ctx.newPage();
+        const { postId, assetId } = await pick(page, 'video');
+        const { dialog, media } = await openOn(page, postId, assetId);
+        await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${theme}\\b`));
+        const slider = bar(dialog).getByTestId('viewer-transport-volume');
+        await expect(slider).toBeVisible();
+        await expect(slider).toHaveAttribute('aria-label', 'Volume');
+        await expect(bar(dialog).getByTestId('viewer-transport-volume-item')).toHaveCount(0);
+        const sb = (await slider.boundingBox())!;
+        const mb = (await bar(dialog).getByTestId('viewer-transport-mute').boundingBox())!;
+        expect(sb.x, 'beside Mute').toBeGreaterThan(mb.x);
+        expect(Math.abs((sb.y + sb.height / 2) - (mb.y + mb.height / 2)), 'on the Mute row').toBeLessThanOrEqual(4);
+        expect(sb.height, 'a 36px target').toBeGreaterThanOrEqual(36);
+        expect(await slider.evaluate((el) => getComputedStyle(el).accentColor), 'themed track').not.toBe('auto');
+        await media.evaluate((m) => (m as HTMLMediaElement).pause());
+        const t0 = (await level(media)).t;
+        await slider.focus();
+        await page.keyboard.press('Home');
+        await expect.poll(async () => (await level(media)).volume, { message: 'zero is silent' }).toBe(0);
+        await expect(slider).toHaveAttribute('aria-valuetext', /^0%/);
+        await page.keyboard.press('ArrowRight');
+        await expect.poll(async () => (await level(media)).volume).toBeCloseTo(0.01, 5);
+        expect((await level(media)).muted, 'a positive level can be heard').toBe(false);
+        // Pointer: the middle of the track is about half.
+        await page.mouse.click(sb.x + sb.width / 2, sb.y + sb.height / 2);
+        await expect.poll(async () => Math.abs((await level(media)).volume - 0.5)).toBeLessThan(0.1);
+        const chosen = (await level(media)).volume;
+        // The arrows moved the level only: same time, still paused, dialog open.
+        const after = await level(media);
+        expect(after.t, 'no seek').toBe(t0);
+        expect(after.paused).toBe(true);
+        await expect(dialog).toHaveAttribute('open', '');
+        // Mute keeps the chosen level; the slider says so.
+        await bar(dialog).getByTestId('viewer-transport-mute').click();
+        await expect.poll(async () => (await level(media)).muted).toBe(true);
+        expect((await level(media)).volume).toBe(chosen);
+        await expect(slider).toHaveAttribute('aria-valuetext', `${Math.round(chosen * 100)}%, muted`);
+        // A remount reads both back.
+        await page.reload();
+        const again = await openOn(page, postId, assetId);
+        await expect.poll(async () => (await level(again.media)).muted).toBe(true);
+        expect(Math.abs((await level(again.media)).volume - chosen)).toBeLessThan(1e-6);
+        await expect(bar(again.dialog).getByTestId('viewer-transport-volume')).toHaveValue(String(Math.round(chosen * 100)));
+        await bar(again.dialog).getByTestId('viewer-transport-mute').click();
+        await expect.poll(async () => (await level(again.media)).muted).toBe(false);
+        expect(Math.abs((await level(again.media)).volume - chosen), 'unmute keeps the level').toBeLessThan(1e-6);
+        console.log(`VOLUME-1830 wide-${theme}`, JSON.stringify({ chosen, slider: sb }));
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  const compact = [
+    { w: 320, h: 740, touch: true, mobile: false, kind: 'video' as const, theme: 'dark' as const },
+    { w: 390, h: 844, touch: true, mobile: true, kind: 'audio' as const, theme: 'light' as const },
+    { w: 844, h: 390, touch: true, mobile: true, kind: 'video' as const, theme: 'light' as const },
+  ];
+  for (const vp of compact) {
+    test(`volume, compact ${vp.w}x${vp.h} ${vp.kind} (${vp.theme}): Playback settings, Volume opens a panel on screen; touch and keys set the real level; Escape returns to Playback settings and keeps the viewer`, async ({ browser }) => {
+      const ctx = await context(browser, vp.w, vp.h, vp.touch, vp.mobile);
+      await setThemeCookie(ctx, vp.theme);
+      try {
+        const page = await ctx.newPage();
+        const { postId, assetId } = await pick(page, vp.kind);
+        const { dialog, media } = await openOn(page, postId, assetId);
+        await expect(bar(dialog).getByTestId('viewer-transport-volume'), 'no inline slider here').toHaveCount(0);
+        await expect(bar(dialog).getByTestId('viewer-transport-mute'), 'Mute stays direct').toBeVisible();
+        await media.evaluate((m) => (m as HTMLMediaElement).pause());
+        const t0 = (await level(media)).t;
+        const settings = bar(dialog).getByTestId('viewer-transport-settings');
+        await settings.click();
+        const item = page.getByTestId('viewer-transport-volume-item');
+        await expect(item).toBeVisible();
+        await expect(item).toHaveAttribute('aria-haspopup', 'dialog');
+        await item.click();
+        const panel = page.getByTestId('viewer-volume-panel');
+        await expect(panel).toBeVisible();
+        await expect(panel).toHaveAttribute('role', 'dialog');
+        const slider = page.getByTestId('viewer-volume-slider');
+        await expect(slider).toBeFocused();
+        const pb = await panel.evaluate((el) => { const r = el.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom, vw: document.documentElement.clientWidth, vh: window.innerHeight }; });
+        expect(pb.l >= 0 && pb.r <= pb.vw && pb.t >= 0 && pb.b <= pb.vh, `panel on screen ${JSON.stringify(pb)}`).toBe(true);
+        expect(await textContrast(panel.getByText('Volume', { exact: true })), `${vp.theme} label contrast`).toBeGreaterThanOrEqual(4.5);
+        // Keys: the slider's own, never the viewer's seek.
+        await page.keyboard.press('End');
+        await expect.poll(async () => (await level(media)).volume).toBe(1);
+        await page.keyboard.press('PageDown');
+        await expect.poll(async () => (await level(media)).volume).toBeLessThan(1);
+        // Touch: a tap near the start of the track sets a low level.
+        const sb = (await slider.boundingBox())!;
+        await page.touchscreen.tap(sb.x + sb.width * 0.2, sb.y + sb.height / 2);
+        await expect.poll(async () => Math.abs((await level(media)).volume - 0.2)).toBeLessThan(0.12);
+        expect((await level(media)).t, 'no seek').toBe(t0);
+        // Escape closes the panel only; focus returns to Playback settings.
+        await slider.focus();
+        await page.keyboard.press('Escape');
+        await expect(panel).toHaveCount(0);
+        await expect(settings).toBeFocused();
+        await expect(dialog).toHaveAttribute('open', '');
+        console.log(`VOLUME-1830 compact-${vp.w}x${vp.h}-${vp.kind}`, JSON.stringify({ panel: pb, volume: (await level(media)).volume }));
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('volume: a level write the browser ignores keeps mute and the real level, and the thumb and value text stay truthful; a real write unmutes', async ({ browser }) => {
+    const ctx = await context(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      // A browser-local volume setter that ignores writes while a flag is
+      // set (the native getter and mute stay real).
+      await page.addInitScript(() => {
+        const d = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'volume')!;
+        Object.defineProperty(HTMLMediaElement.prototype, 'volume', {
+          configurable: true,
+          get(this: HTMLMediaElement) { return d.get!.call(this); },
+          set(this: HTMLMediaElement, v: number) {
+            if ((window as unknown as { __aaIgnoreVolume?: boolean }).__aaIgnoreVolume) return;
+            d.set!.call(this, v);
+          },
+        });
+      });
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog, media } = await openOn(page, postId, assetId);
+      const slider = bar(dialog).getByTestId('viewer-transport-volume');
+      await expect.poll(async () => await level(media)).toMatchObject({ volume: 1, muted: true });
+      await page.evaluate(() => { (window as unknown as { __aaIgnoreVolume: boolean }).__aaIgnoreVolume = true; });
+      await slider.focus();
+      await page.keyboard.press('PageDown');
+      await expect(slider, 'the thumb goes back to the real level').toHaveValue('100');
+      await expect(slider).toHaveAttribute('aria-valuetext', '100%, muted');
+      expect(await level(media), 'still muted at the real level').toMatchObject({ volume: 1, muted: true });
+      // A write the element takes: the level applies and can be heard.
+      await page.evaluate(() => { (window as unknown as { __aaIgnoreVolume: boolean }).__aaIgnoreVolume = false; });
+      await page.keyboard.press('PageDown');
+      await expect.poll(async () => (await level(media)).volume).toBeCloseTo(0.9, 5);
+      expect((await level(media)).muted).toBe(false);
+      await expect(slider).toHaveValue('90');
+      await expect(slider).toHaveAttribute('aria-valuetext', '90%');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('volume: compact panel, widen to the inline slider, narrow again: the panel never reopens and focus follows (inline slider, then Playback settings)', async ({ browser }) => {
+    const ctx = await context(browser, 390, 844, false);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog } = await openOn(page, postId, assetId);
+      await bar(dialog).getByTestId('viewer-transport-settings').click();
+      await page.getByTestId('viewer-transport-volume-item').click();
+      await expect(page.getByTestId('viewer-volume-slider')).toBeFocused();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect(page.getByTestId('viewer-volume-panel')).toHaveCount(0);
+      const inline = bar(dialog).getByTestId('viewer-transport-volume');
+      await expect(inline).toBeVisible();
+      await expect(inline, 'focus moves to the inline slider').toBeFocused();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(inline).toHaveCount(0);
+      await expect(bar(dialog).getByTestId('viewer-transport-settings'), 'focus lands on Playback settings').toBeFocused();
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await expect(page.getByTestId('viewer-volume-panel'), 'no stale reopen').toHaveCount(0);
+      await expect(dialog).toHaveAttribute('open', '');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('volume: the compact panel is not a trap: Shift+Tab stays inside, Tab out closes it and keeps the new focus; Close returns to Playback settings; the viewer stays open', async ({ browser }) => {
+    const ctx = await context(browser, 390, 844, true);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog } = await openOn(page, postId, assetId);
+      const settings = bar(dialog).getByTestId('viewer-transport-settings');
+      const panel = page.getByTestId('viewer-volume-panel');
+      await settings.click();
+      await page.getByTestId('viewer-transport-volume-item').click();
+      await expect(page.getByTestId('viewer-volume-slider')).toBeFocused();
+      await page.keyboard.press('Shift+Tab');
+      await expect(page.getByTestId('viewer-volume-close')).toBeFocused();
+      await expect(panel).toBeVisible();
+      await page.keyboard.press('Tab');
+      await expect(page.getByTestId('viewer-volume-slider')).toBeFocused();
+      await page.keyboard.press('Tab');
+      await expect(panel, 'focus left: the panel closes').toHaveCount(0);
+      await expect(bar(dialog).getByTestId('viewer-transport-fullscreen'), 'the new focus is kept').toBeFocused();
+      await expect(dialog).toHaveAttribute('open', '');
+      // Close from inside returns to Playback settings.
+      await settings.click();
+      await page.getByTestId('viewer-transport-volume-item').click();
+      await expect(panel).toBeVisible();
+      await page.getByTestId('viewer-volume-close').click();
+      await expect(panel).toHaveCount(0);
+      await expect(settings).toBeFocused();
+      await expect(dialog).toHaveAttribute('open', '');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('volume: an invalid stored level falls back to full', async ({ browser }) => {
+    const ctx = await context(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      await page.addInitScript(() => { try { localStorage.setItem('media.volume', 'NaN-garbage'); } catch { /* */ } });
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog, media } = await openOn(page, postId, assetId);
+      await expect.poll(async () => (await level(media)).volume).toBe(1);
+      await expect(bar(dialog).getByTestId('viewer-transport-volume')).toHaveValue('100');
+    } finally {
+      await ctx.close();
+    }
+  });
+
   // 320 portrait as a narrowed desktop browser with touch (classic
   // scrollbars take width, which is what shifts the anchor left); 568x320
   // as a phone in landscape (mobile emulation).
@@ -2842,6 +3105,7 @@ test.describe('UI-15 #1830 media transport', () => {
     await expect(dialog).toHaveAttribute('open', '');
     await expect(dialog.getByTestId('viewer-scrubber')).toBeVisible({ timeout: 20_000 });
     await expect(dialog.getByRole('button', { name: /^(Mute|Unmute)$/ })).toHaveCount(0);
+    await expect(dialog.getByRole('slider', { name: 'Volume' }), 'no volume on a non-media timeline').toHaveCount(0);
     await expect(dialog.getByTestId('viewer-transport')).toHaveCount(0);
     await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toBeVisible();
     // The intercepted read can still be in flight (the audiobook view keeps

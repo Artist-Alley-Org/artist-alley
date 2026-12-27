@@ -241,8 +241,10 @@
     try {
       const v = localStorage.getItem(VOL_KEY);
       const m = localStorage.getItem(MUTE_KEY);
+      // An unreadable or out-of-range stored level falls back to full.
+      const n = v !== null ? Number(v) : NaN;
       return {
-        vol: v !== null ? Math.max(0, Math.min(1, +v)) : 1,
+        vol: Number.isFinite(n) && n >= 0 && n <= 1 ? n : 1,
         // Audio defaults un-muted (the whole point is to listen);
         // video defaults muted to satisfy browser autoplay policy.
         muted: m === null ? !isAudio : m === '1',
@@ -330,6 +332,23 @@
   function toggleMute() {
     if (!mediaEl) return;
     mediaEl.muted = !mediaEl.muted;
+  }
+  /** Volume (#1830): a bounded level on the element itself. A level above
+   *  zero unmutes, so the change can be heard; zero is silent. The shown
+   *  state is read back from the element, so it stays truthful where the
+   *  browser ignores a programmatic volume. Never seeks or touches play. */
+  function setVolume(v: number) {
+    if (!mediaEl || !Number.isFinite(v)) return;
+    const next = Math.max(0, Math.min(1, v));
+    mediaEl.volume = next;
+    // Unmute only for a positive level the element actually took (to the
+    // slider's 1% precision): where the write is ignored, the old level
+    // would otherwise come back unmuted, at whatever it was.
+    if (next > 0 && mediaEl.muted && Math.abs(mediaEl.volume - next) < 0.005) mediaEl.muted = false;
+    if (controller.mute) {
+      controller.mute.volume = mediaEl.volume;
+      controller.mute.muted = mediaEl.muted;
+    }
   }
   function setRate(r: number) {
     if (!mediaEl) return;
@@ -822,7 +841,7 @@
     const { vol, muted } = readSavedVolume();
     mediaEl.volume = vol;
     mediaEl.muted = muted;
-    controller.mute = { muted: mediaEl.muted, toggle: toggleMute };
+    controller.mute = { muted: mediaEl.muted, volume: mediaEl.volume, toggle: toggleMute, setVolume };
     mediaEl.autoplay = true;
     (mediaEl as HTMLVideoElement).playsInline = true;
     if (!isAudio) {
@@ -842,7 +861,10 @@
     mediaEl.addEventListener('pause', () => (controller.playing = false));
     mediaEl.addEventListener('volumechange', () => {
       if (!mediaEl) return;
-      if (controller.mute) controller.mute.muted = mediaEl.muted;
+      if (controller.mute) {
+        controller.mute.muted = mediaEl.muted;
+        controller.mute.volume = mediaEl.volume;
+      }
       try {
         localStorage.setItem(VOL_KEY, String(mediaEl.volume));
         localStorage.setItem(MUTE_KEY, mediaEl.muted ? '1' : '0');

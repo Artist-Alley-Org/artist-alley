@@ -1426,6 +1426,9 @@
   const FRAME_READOUT_ROOM = 130;
   const FRAME_EDIT_ROOM = 130;
   const FRAME_STATUS_ROOM = 130;
+  // Volume (#1830): the slider sits beside Mute only where the wide tier
+  // also fits its room; below that it lives behind Playback settings.
+  const VOLUME_ROOM = 104;
   const reviewRoom = $derived(
     !frameReview
       ? 0
@@ -1434,6 +1437,9 @@
   );
   const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
   const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
+  const volumeInline = $derived(
+    !!controller.mute && transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom + VOLUME_ROOM,
+  );
   const captionLang = $derived(captions ? captions.tracks[captions.selected]?.lang || undefined : undefined);
   // #1834: audio captions sit just above MediaView's seek strip, whatever
   // height it has (full, or compact on a short canvas): measured, not
@@ -1463,6 +1469,108 @@
   function openJumpFromMenu() {
     setTimeout(() => (goToOpen = true), 0);
   }
+
+  // ---- volume (#1830) ---------------------------------------------------
+  // One native range slider over the media element's own level (via the
+  // sound capability). On a comfortably wide transport it sits beside Mute;
+  // otherwise Playback settings has a Volume item that opens a small
+  // viewer-owned panel with the same slider (never a raw slider inside the
+  // role=menu panel, whose key handling would fight it). Escape closes the
+  // panel, not the viewer, and focus returns to Playback settings.
+  let volumeOpen = $state(false);
+  let volumePanelEl: HTMLElement | undefined = $state();
+  const volumePct = $derived(controller.mute ? Math.round(controller.mute.volume * 100) : 0);
+  const volumeText = $derived(
+    controller.mute?.muted
+      ? t('viewer_menu.transport_volume_muted', { percent: volumePct })
+      : t('viewer_menu.transport_volume_value', { percent: volumePct }),
+  );
+  function onVolumeInput(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    controller.mute?.setVolume(Number(input.value) / 100);
+    // The thumb shows the level the element really has: where a write was
+    // ignored the reactive value did not change, so put the DOM back.
+    const real = String(controller.mute ? Math.round(controller.mute.volume * 100) : 0);
+    if (input.value !== real) input.value = real;
+  }
+  /** The slider's own keys move the level and go no further (no seek,
+   *  frame step or post navigation). */
+  function onVolumeKey(e: KeyboardEvent) {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+      e.stopPropagation();
+    }
+  }
+  function openVolumeFromMenu() {
+    // After the menu has closed and restored its own focus; not for another
+    // asset, a lost sound capability, or a layout that went wide meanwhile.
+    const id = asset.id;
+    setTimeout(async () => {
+      if (asset.id !== id || !controller.mute || volumeInline) return;
+      volumeOpen = true;
+      await tick();
+      volumePanelEl?.querySelector<HTMLInputElement>('input[type="range"]')?.focus();
+    }, 0);
+  }
+  /** A non-modal surface: when keyboard focus moves outside it (Tab), it
+   *  closes and leaves the new focus where it is. */
+  function onVolumePanelFocusOut(e: FocusEvent) {
+    const to = e.relatedTarget;
+    if (to instanceof Node && !(e.currentTarget as HTMLElement).contains(to)) volumeOpen = false;
+  }
+  // Layout or capability changes: the compact panel never survives a switch
+  // to the inline slider (or the loss of sound), and focus follows. A PRE
+  // effect: it runs before the DOM update, while the control that is about
+  // to go away still holds focus.
+  $effect.pre(() => {
+    const inline = volumeInline;
+    const hasSound = !!controller.mute;
+    untrack(() => {
+      const a = document.activeElement;
+      if (volumeOpen && (inline || !hasSound)) {
+        const hadFocus = !!volumePanelEl && !!a && volumePanelEl.contains(a);
+        volumeOpen = false;
+        if (hadFocus) {
+          void tick().then(() => {
+            const target = inline
+              ? transportEl?.querySelector<HTMLElement>('[data-testid="viewer-transport-volume"]')
+              : transportMenuAnchor?.querySelector<HTMLElement>('[data-testid="viewer-transport-settings"]');
+            target?.focus();
+          });
+        }
+      } else if (!inline && a instanceof HTMLElement && a.dataset.testid === 'viewer-transport-volume') {
+        // The focused inline slider is going away with the wide layout.
+        void tick().then(() => transportMenuAnchor?.querySelector<HTMLElement>('[data-testid="viewer-transport-settings"]')?.focus());
+      }
+    });
+  });
+  async function closeVolume(focusSettings: boolean) {
+    volumeOpen = false;
+    if (!focusSettings) return;
+    await tick();
+    transportMenuAnchor?.querySelector<HTMLElement>('[data-testid="viewer-transport-settings"]')?.focus();
+  }
+  function onVolumePanelKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      // The panel's Escape: not the viewer's, not the dialog's cancel.
+      e.preventDefault();
+      e.stopPropagation();
+      void closeVolume(true);
+    }
+  }
+  // A press outside the panel closes it (focus stays where it went).
+  $effect(() => {
+    if (!volumeOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (volumePanelEl && !volumePanelEl.contains(e.target as Node)) volumeOpen = false;
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  });
+  // Another asset closes it.
+  $effect(() => {
+    void asset.id;
+    untrack(() => (volumeOpen = false));
+  });
 
   // Playback settings placement (#1830). The panel opens UPWARD from its
   // anchor, so its usable height is the room between the anchor and the
@@ -1981,6 +2089,21 @@
          seeks or steps, Jump, clear loop and the shortcut hints, and a
          group with nothing in it is not drawn. Below the one-row width the
          clock takes a compact row of its own above the buttons. -->
+    {#snippet volumeSlider(testId: string, widthClass: string)}
+      <input
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        value={volumePct}
+        oninput={onVolumeInput}
+        onkeydown={onVolumeKey}
+        aria-label={t('viewer_menu.transport_volume')}
+        aria-valuetext={volumeText}
+        class={`h-9 shrink-0 cursor-pointer rounded-md accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${widthClass}`}
+        data-testid={testId}
+      />
+    {/snippet}
     {#snippet frameCounter()}
       {#if frameReview}
         {#if frameEditing}
@@ -2165,6 +2288,9 @@
               <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg>
             {/if}
           </button>
+          {#if volumeInline}
+            {@render volumeSlider('viewer-transport-volume', 'w-24')}
+          {/if}
         {/if}
         <!-- Width: right-aligned to this anchor, which sits left of the
              Fullscreen control. The same reserve as the compact header's
@@ -2177,7 +2303,7 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <span
           bind:this={transportMenuAnchor}
-          class="inline-flex shrink-0"
+          class="relative inline-flex shrink-0"
           onpointerdown={measureTransportMenuRoom}
           onfocusin={measureTransportMenuRoom}
         >
@@ -2209,6 +2335,13 @@
                 {/if}
               </button>
             </div>
+            <div class="my-1 h-px bg-border"></div>
+          {/if}
+          {#if controller.mute && !volumeInline}
+            <button type="button" role="menuitem" aria-haspopup="dialog" onclick={openVolumeFromMenu} class={TRANSPORT_ITEM} data-testid="viewer-transport-volume-item">
+              <span>{t('viewer_menu.transport_volume')}</span>
+              <span class="font-mono text-xs text-fg-muted">{volumeText}</span>
+            </button>
             <div class="my-1 h-px bg-border"></div>
           {/if}
           <div role="group" aria-labelledby="viewer-transport-speed">
@@ -2288,6 +2421,36 @@
             })}
           </p>
         </Menu>
+        {#if volumeOpen && controller.mute && !volumeInline}
+          <!-- Volume panel (#1830): viewer-owned, opened from Playback
+               settings; same placement and width rule as that menu. -->
+          <div
+            bind:this={volumePanelEl}
+            role="dialog"
+            aria-label={t('viewer_menu.transport_volume')}
+            tabindex="-1"
+            class="absolute bottom-full right-0 z-40 mb-1 w-[min(17rem,calc(100vw-4.5rem))] rounded-md border border-border bg-surface-elevated p-2 text-fg shadow-lg"
+            onkeydown={onVolumePanelKey}
+            onfocusout={onVolumePanelFocusOut}
+            data-testid="viewer-volume-panel"
+          >
+            <div class="flex items-center gap-2">
+              <span class="pl-1 text-sm font-medium">{t('viewer_menu.transport_volume')}</span>
+              <span class="flex-1 text-right font-mono text-xs text-fg-muted" aria-hidden="true">{volumeText}</span>
+              <button
+                type="button"
+                onclick={() => closeVolume(true)}
+                class={TRANSPORT_CONTROL}
+                aria-label={t('viewer_menu.close')}
+                title={t('viewer_menu.close')}
+                data-testid="viewer-volume-close"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+              </button>
+            </div>
+            {@render volumeSlider('viewer-volume-slider', 'w-full')}
+          </div>
+        {/if}
         </span>
         <button
           type="button"

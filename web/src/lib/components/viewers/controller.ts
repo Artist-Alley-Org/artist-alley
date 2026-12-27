@@ -411,12 +411,14 @@ export interface ViewController {
   // means "no tools for this kind yet" (e.g. placeholder body).
   tools: ViewTools | null;
 
-  // Mute (#1830), only where the mounted body owns a media element it
-  // can silence. `muted` mirrors that element (its volumechange is the
-  // source of truth) and `toggle` flips it without touching the volume.
-  // Null for every other body, which is how the shell knows not to
-  // offer a mute control.
-  mute: { muted: boolean; toggle: () => void } | null;
+  // Sound (#1830), only where the mounted body owns a media element it
+  // can silence. `muted` and `volume` (0..1) mirror that element (its
+  // volumechange is the source of truth); `toggle` flips mute without
+  // touching the level; `setVolume` sets a bounded level (non-finite input
+  // is ignored), and a level above zero unmutes so it can be heard. Null
+  // for every other body, which is how the shell knows not to offer sound
+  // controls.
+  mute: { muted: boolean; volume: number; toggle: () => void; setVolume: (v: number) => void } | null;
 
   // Captions (#1830). Null when the mounted body has no usable subtitle
   // or captions track, which is how the shell knows not to offer them.
