@@ -51,9 +51,14 @@
         the standalone /posts/{id} route omits it since there's no
         sibling context. AssetPlaylist binds ← / → to this. */
     onNavigateSibling?: (dir: 'prev' | 'next') => void;
+    /** Standalone only: where the page goes once this post is deleted
+        (#994). Resolves when the destination is showing; the delete
+        toast is raised after it. Without it the standalone page goes to
+        the browse feed. The overlay never needs it: it closes in place. */
+    onDeleted?: (postId: string) => Promise<void>;
   }
 
-  let { postId, onClose, standalone = false, onNavigateSibling }: Props = $props();
+  let { postId, onClose, standalone = false, onNavigateSibling, onDeleted }: Props = $props();
 
   // ── Source ────────────────────────────────────────────────────────
   // The PostPlaylistSource owns the post fetch + member list. The
@@ -733,8 +738,11 @@
     deleteTarget = null;
 
     // The post is gone; the surface showing it cannot stay. The
-    // standalone route has nowhere to fall back to, so it navigates;
-    // the feed overlay closes back onto the feed underneath.
+    // standalone route navigates away through `onDeleted` (back to where
+    // the user came from, else the feed, replacing the viewer's history
+    // entry, #994); the feed overlay closes back onto the feed underneath.
+    // A failed exit still reaches the toast: the delete happened, and it
+    // is acknowledged exactly once.
     //
     // Before the toast, so the acknowledgement arrives on the surface
     // the user lands on rather than over the one they just left. It is
@@ -744,8 +752,13 @@
     // the dialog is gone, because `onClose` below may be the
     // close-to-origin policy and that `history.back()`s. Surviving a
     // host that ends is $lib/portal's job (#991).
-    if (standalone) await goto('/');
-    else onClose();
+    if (standalone) {
+      try {
+        await (onDeleted ? onDeleted(target.id) : goto('/', { replaceState: true }));
+      } catch {
+        // Wherever routing ended, the deletion is still reported below.
+      }
+    } else onClose();
     await tick();
 
     toasts.push({

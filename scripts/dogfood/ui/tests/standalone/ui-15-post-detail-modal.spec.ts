@@ -10,6 +10,7 @@
 // the test, but a real regression (modal stops opening, sidebar
 // blank) does.
 
+import type { APIRequestContext, Page } from '@playwright/test';
 import { test, expect } from '../../helpers/test';
 import { loginAsAdminViaUI, ADMIN_STATE_PATH } from '../../helpers/auth';
 
@@ -1406,5 +1407,254 @@ test.describe('UI-15 #1831 viewer zoom: phone', () => {
     await more.tap();
     await expect(panel).toBeVisible();
     await expect(panel.getByTestId('viewer-zoom-group')).toHaveCount(0);
+  });
+});
+
+// #994: deleting a post from its standalone page returns to the page the
+// user came from, else the browse feed. Each case makes its own throwaway
+// post (one novel text asset, org-only, owned by the admin) through the
+// API; the afterAll removes them whatever state a case left them in.
+test.describe('UI-15 #994 delete from the standalone post page', () => {
+  const made: Array<{ post: string; asset: string }> = [];
+
+  test.afterAll(async ({ request }) => {
+    for (const m of made.splice(0)) {
+      await request.delete(`/api/v1/posts/${m.post}`).catch(() => undefined);
+      await request.delete(`/api/v1/assets/${m.asset}`).catch(() => undefined);
+    }
+  });
+
+  async function throwaway(request: APIRequestContext, tag: string): Promise<{ post: string; asset: string }> {
+    const title = `ui15-994 ${tag} ${Date.now().toString(36)}`;
+    const up = await request.post('/api/v1/storage/objects', {
+      data: Buffer.from(`ui15-994 bytes for "${title}" ${Math.random()}`),
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Content-Type': 'text/plain' },
+    });
+    expect(up.status(), `uploading bytes for "${title}"`).toBe(201);
+    const hash = String(((await up.json()) as { hash: string }).hash);
+    const a = await request.post('/api/v1/assets', {
+      data: { title, asset_type: 2, file_extension: 'txt', file_hash: hash, original_filename: 'ui15-994.txt' },
+    });
+    expect(a.status(), `creating asset "${title}"`).toBe(201);
+    const asset = String(((await a.json()) as { id: string }).id);
+    const p = await request.post('/api/v1/posts', {
+      data: { title, description: 'ui15-994', visibility: 'org-only', members: [{ asset_id: asset }] },
+    });
+    expect(p.status(), `creating post "${title}"`).toBe(201);
+    const m = { post: String(((await p.json()) as { id: string }).id), asset };
+    made.push(m);
+    return m;
+  }
+
+  /** A real in-app link click into the standalone route: an anchor the
+   *  SvelteKit router intercepts, clicked from script so a modal open on
+   *  the origin page cannot intercept the pointer. */
+  async function followInApp(page: Page, href: string) {
+    await page.evaluate((h) => {
+      const a = document.createElement('a');
+      a.href = h;
+      a.textContent = 'ui15-994 link';
+      a.setAttribute('data-testid', 'ui15-994-link');
+      document.body.appendChild(a);
+      a.click();
+    }, href);
+    await page.waitForURL((u) => u.pathname === href);
+  }
+
+  /** Post actions → Delete post… → confirm, on whichever surface shows it. */
+  async function deleteThroughUi(page: Page) {
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    await dialog.getByRole('button', { name: 'Post actions' }).click();
+    await page.getByTestId('post-delete').click();
+    await page.getByTestId('delete-confirm-submit').click();
+  }
+
+  /** The one delete toast, with its trash link and Undo. */
+  async function expectDeletedToast(page: Page) {
+    const toast = page.getByTestId('toast').filter({ hasText: 'Post deleted.' });
+    await expect(toast).toHaveCount(1);
+    await expect(toast.getByTestId('toast-link')).toHaveText('View trash');
+    await expect(toast.getByTestId('toast-action')).toHaveText('Undo');
+    return toast;
+  }
+
+  async function postStatus(request: APIRequestContext, id: string) {
+    return (await request.get(`/api/v1/posts/${id}`)).status();
+  }
+
+  test('in-app entry from a non-Browse page returns there with its query and hash; Undo restores', async ({
+    page,
+    request,
+  }) => {
+    const { post, asset } = await throwaway(request, 'origin');
+    const origin = `/assets/${asset}/usage?ui15=994#ui15-994`;
+    await page.goto(origin);
+    await expect(page.getByTestId('asset-usage-heading')).toBeVisible();
+    await followInApp(page, `/posts/${post}`);
+
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === `/assets/${asset}/usage`);
+    const url = new URL(page.url());
+    expect(url.pathname + url.search + url.hash).toBe(origin);
+    await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+    await expect(page.getByTestId('asset-usage-heading')).toBeVisible();
+    const toast = await expectDeletedToast(page);
+    expect(await postStatus(request, post)).toBe(404);
+
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, post), { message: 'Undo did not restore the post' }).toBe(200);
+
+    // The viewer's history entry was replaced: neither Back nor Forward
+    // lands on the deleted post's page.
+    await page.goBack();
+    await expect.poll(() => new URL(page.url()).pathname).not.toBe(`/posts/${post}`);
+    await page.goForward();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`/assets/${asset}/usage`);
+  });
+
+  test('cold entry returns to Browse with the toast; Undo restores', async ({ page, request }) => {
+    const { post } = await throwaway(request, 'cold');
+    await page.goto(`/posts/${post}`);
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === '/' && u.search === '' && u.hash === '');
+    const toast = await expectDeletedToast(page);
+    expect(await postStatus(request, post)).toBe(404);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, post)).toBe(200);
+  });
+
+  test('an origin that now resolves to an error page falls back to Browse, toast once', async ({
+    page,
+    request,
+  }) => {
+    const { post, asset } = await throwaway(request, 'errored');
+    await page.goto(`/assets/${asset}/usage`);
+    await expect(page.getByTestId('asset-usage-heading')).toBeVisible();
+    await followInApp(page, `/posts/${post}`);
+    // From here on the origin's own load is refused, so returning to it
+    // would render the 404 page.
+    await page.route(
+      (u) => u.pathname === `/api/v1/assets/${asset}/posts`,
+      (route) => route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' }),
+    );
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === '/' && u.search === '');
+    await expectDeletedToast(page);
+    expect(await postStatus(request, post)).toBe(404);
+  });
+
+  test('an origin showing the deleted post as its overlay returns without the overlay parameter', async ({
+    page,
+    request,
+  }) => {
+    const { post } = await throwaway(request, 'overlay-origin');
+    await page.goto(`/?post=${post}&ui15=994#ui15-994`);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await followInApp(page, `/posts/${post}`);
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === '/' && u.searchParams.get('ui15') === '994');
+    const url = new URL(page.url());
+    expect(url.searchParams.has('post'), 'the deleted post is still the overlay parameter').toBe(false);
+    expect(url.hash).toBe('#ui15-994');
+    await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+    await expectDeletedToast(page);
+  });
+
+  test('controls: Close still returns to the origin, and the overlay delete still closes in place', async ({
+    page,
+    request,
+  }) => {
+    const { post, asset } = await throwaway(request, 'controls');
+    const origin = `/assets/${asset}/usage?ui15=close`;
+    await page.goto(origin);
+    await expect(page.getByTestId('asset-usage-heading')).toBeVisible();
+    await followInApp(page, `/posts/${post}`);
+    await page.getByTestId('asset-playlist').getByRole('button', { name: 'Close (Esc)' }).click();
+    await page.waitForURL((u) => u.pathname === `/assets/${asset}/usage`);
+    expect(new URL(page.url()).search).toBe('?ui15=close');
+
+    await page.goto(`/?post=${post}&ui15=overlay`);
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === '/' && !u.searchParams.has('post'));
+    expect(new URL(page.url()).searchParams.get('ui15')).toBe('overlay');
+    await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+    const toast = await expectDeletedToast(page);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, post)).toBe(200);
+  });
+
+  /** From here on the post's own read answers 404, exactly as a post
+   *  that was deleted or withdrawn meanwhile would. */
+  async function refuseRead(page: Page, id: string) {
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${id}`,
+      (route) =>
+        route.request().method() === 'GET'
+          ? route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' })
+          : route.continue(),
+    );
+  }
+
+  test('a prior standalone post that became unreadable falls back to Browse; toast once, Undo works', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'prior-gone');
+    const second = await throwaway(request, 'prior-gone-del');
+    await page.goto(`/posts/${first.post}?ui15=prior#ui15-994`);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await followInApp(page, `/posts/${second.post}`);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await refuseRead(page, first.post);
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === '/' && u.search === '' && u.hash === '');
+    await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+    await expect(page.getByRole('alert').filter({ hasText: /not found|could not|unavailable/i })).toHaveCount(0);
+    const toast = await expectDeletedToast(page);
+    expect(await postStatus(request, second.post)).toBe(404);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, second.post), { message: 'Undo did not restore the post' }).toBe(200);
+  });
+
+  test('control: a prior standalone post that is still readable stays the destination with its URL state', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'prior-ok');
+    const second = await throwaway(request, 'prior-ok-del');
+    const origin = `/posts/${first.post}?ui15=prior#ui15-994`;
+    await page.goto(origin);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await followInApp(page, `/posts/${second.post}`);
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === `/posts/${first.post}`);
+    const url = new URL(page.url());
+    expect(url.pathname + url.search + url.hash).toBe(origin);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await expect(page.getByTestId('asset-playlist').getByRole('alert')).toHaveCount(0);
+    await expectDeletedToast(page);
+    expect(await postStatus(request, second.post)).toBe(404);
+  });
+
+  test('an origin whose overlay post became unreadable returns to the page without that overlay', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'overlay-gone');
+    const second = await throwaway(request, 'overlay-gone-del');
+    await page.goto(`/?post=${first.post}&ui15=overlay#ui15-994`);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await followInApp(page, `/posts/${second.post}`);
+    await refuseRead(page, first.post);
+    await deleteThroughUi(page);
+    await page.waitForURL((u) => u.pathname === '/' && u.searchParams.get('ui15') === 'overlay');
+    const url = new URL(page.url());
+    expect(url.searchParams.has('post'), 'the unreadable post is still the overlay parameter').toBe(false);
+    expect(url.hash).toBe('#ui15-994');
+    await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+    const toast = await expectDeletedToast(page);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, second.post)).toBe(200);
   });
 });
