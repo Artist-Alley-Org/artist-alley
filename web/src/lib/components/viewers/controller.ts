@@ -133,6 +133,12 @@ export interface ViewAsset {
    *  who receives the row, so unlike `restricted` it is present on every
    *  readable payload and needs no withholding discipline. */
   ai_provenance?: string | null;
+  /** #1835 — server-computed for THIS caller: every configured preview
+   *  rung exists for the asset and the caller may read it (see the Asset
+   *  schema). Unlike `preview_available`, which promises only the cropped
+   *  `col`, this is what licenses requesting a contain rung. Absent or
+   *  false: no rung beyond `col` may be assumed. */
+  ladder_available?: boolean | null;
   /** #1830 — the asset's uploaded WebVTT tracks, from the authorized
    *  `GET /assets/{id}` (the only response that attaches them; it never
    *  does on a withheld placeholder). `undefined` means NOT KNOWN for this
@@ -438,6 +444,10 @@ const IMAGE_EXTS = new Set([
   // Vector + Photoshop sources — backend preview workers
   // rasterise these to a WEBP hires variant.
   'eps', 'ps', 'psd', 'psb',
+  // Layered work files (#1835): Krita / OpenRaster. The worker renders
+  // the ladder from their saved composite; ImageView shows a contain
+  // rung of it, never the original (see LAYERED_WORK_EXTS).
+  'kra', 'ora',
   // Comic + MOBI — cover thumbnail only for now. ComicView
   // (page-by-page reader) is its own future view body. MOBI is
   // included optimistically — backend support lands when the
@@ -542,6 +552,21 @@ const MODEL_EXTS = new Set([
   'md2', 'md3', 'mdl', 'ms3d',
   'mb', 'ma', 'max',
 ]);
+
+// Layered work files with a saved composite (#1835): Krita .kra and
+// OpenRaster .ora. They are `image` kind, but the original is a ZIP work
+// file no <img> can open, so ImageView draws the server's contain rung
+// (from the configured ladder) and never requests `/file` for them. The
+// Go mirror is preview/dispatch.LayeredImageExts.
+const LAYERED_WORK_EXTS = new Set(['kra', 'ora']);
+
+/** True for a layered work file the viewer shows through its derived
+ *  canvas rather than its original (#1835). Normalised like
+ *  kindForExtension: case and one leading dot do not matter. */
+export function isLayeredWorkExt(ext: string | null | undefined): boolean {
+  if (!ext) return false;
+  return LAYERED_WORK_EXTS.has(ext.toLowerCase().replace(/^\./, ''));
+}
 
 export function kindForExtension(ext: string | null | undefined): ViewKind {
   if (!ext) return 'placeholder';

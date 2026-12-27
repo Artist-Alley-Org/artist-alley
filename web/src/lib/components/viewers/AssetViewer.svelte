@@ -51,6 +51,7 @@
   import {
     defaultController,
     formatElapsed,
+    isLayeredWorkExt,
     kindForAsset,
     parseElapsedTime,
     stepUnits,
@@ -227,7 +228,10 @@
   // More. Never for a withheld asset (the playlist does not mount this
   // viewer for one; the check keeps the rule local). Closed whenever the
   // asset changes, so the next member never opens with the form up.
-  const canGenerateVariation = $derived(kind === 'image' && !asset.restricted);
+  // #1835: not for a layered work file (Krita / OpenRaster) either. It is
+  // `image` kind only so its saved canvas shows; variation expects an
+  // original it can read as an image, which a .kra / .ora is not.
+  const canGenerateVariation = $derived(kind === 'image' && !asset.restricted && !isLayeredWorkExt(asset.file_extension));
   let img2imgOpen = $state(false);
   $effect(() => {
     void asset.id;

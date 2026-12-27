@@ -112,6 +112,7 @@ var (
 		"hdr", "exr", "pic",
 		"cr2", "nef", "dng", "arw", "rw2",
 		"eps", "ps", "psd", "psb",
+		"kra", "ora",
 		"mobi",
 		"cbz", "cbr", "cb7",
 	}

@@ -4877,3 +4877,357 @@ test.describe('UI-15 #1834 audio seek surface', () => {
     }
   });
 });
+
+// #1835: Krita / OpenRaster open on their saved canvas, the largest
+// configured CONTAIN rung, never the original. These cases are FRONTEND
+// coverage by response intercept: a real seeded image member (whose real
+// ladder exists) is presented as a `.kra` / `.ora` with a controlled file
+// hash and flags, and `/previews` is replaced where a case needs another
+// ladder. The proof against the actual Go worker on real Krita / MyPaint
+// files is separate (the handoff evidence), not these tests.
+test.describe('UI-15 #1835 layered image canvas', () => {
+  type IM = { asset_id: string; restricted?: boolean; asset?: Record<string, unknown> & { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean; ladder_available?: boolean } };
+  const ctxAt = (browser: import('@playwright/test').Browser, w: number, h: number, touch: boolean) =>
+    browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch });
+  const H1 = 'c1'.repeat(32);
+  const H2 = 'c2'.repeat(32);
+  async function pickImage(page: Page) {
+    const res = await page.request.get('/api/v1/posts?limit=50');
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: IM[] }>;
+    for (const p of posts) {
+      const m = (p.members ?? []).find((x) => !x.restricted && x.asset?.ladder_available === true && /^(png|jpe?g|webp)$/i.test(x.asset.file_extension ?? ''));
+      if (m && (p.members ?? []).length >= 2) return { postId: p.id, assetId: m.asset_id, memberCount: p.members!.length };
+    }
+    throw new Error('no seeded image member with a full ladder in a multi-member post');
+  }
+  type Present = { ext?: string; hash?: string; ladder?: boolean; preview?: boolean; status?: string; withholdOther?: boolean };
+  /** Present the member as a layered file in the post response (and in its
+   *  own GET for the standalone route); record every original and variant
+   *  request for it. */
+  async function presentLayered(page: Page, pick: { postId: string; assetId: string }, p: Present) {
+    const reqs: string[] = [];
+    page.on('request', (r) => {
+      const u = new URL(r.url());
+      if (u.pathname.startsWith(`/api/v1/assets/${pick.assetId}/file`) || u.pathname.startsWith(`/api/v1/assets/${pick.assetId}/variants/`)) reqs.push(u.pathname + u.search);
+    });
+    const patch = (a: Record<string, unknown>) => {
+      a.file_extension = p.ext ?? 'kra';
+      a.file_hash = p.hash ?? H1;
+      if (p.ladder !== undefined) a.ladder_available = p.ladder;
+      if (p.preview !== undefined) a.preview_available = p.preview;
+      if (p.status !== undefined) a.processing_status = p.status;
+    };
+    let withheld = '';
+    await page.route((u) => u.pathname === `/api/v1/posts/${pick.postId}`, async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const r = await route.fetch();
+      const body = (await r.json()) as { cover_asset_id?: string; members?: IM[] };
+      body.cover_asset_id = pick.assetId;
+      for (const m of body.members ?? []) {
+        if (m.asset_id === pick.assetId && m.asset) patch(m.asset);
+        else if (p.withholdOther && !withheld && m.asset) {
+          withheld = m.asset_id;
+          m.restricted = true;
+          delete m.asset;
+        }
+      }
+      await route.fulfill({ response: r, json: body });
+    });
+    await page.route((u) => u.pathname === `/api/v1/assets/${pick.assetId}`, async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const r = await route.fetch();
+      const body = (await r.json()) as Record<string, unknown>;
+      patch(body);
+      await route.fulfill({ response: r, json: body });
+    });
+    return { reqs, withheld: () => withheld };
+  }
+  /** Replace `/previews` with a controlled ladder; renamed rungs are served
+   *  from the member's real `hires` bytes. */
+  async function ladderConfig(page: Page, assetId: string, variants: Array<{ key: string; fit: 'cover' | 'contain'; max_dim: number }>, delayMs = 0) {
+    let release = () => {};
+    const held = delayMs > 0 ? new Promise<void>((r) => (release = r)) : Promise.resolve();
+    await page.route((u) => u.pathname === '/api/v1/previews', async (route) => {
+      await held;
+      await route.fulfill({ json: { variants: variants.map((v) => ({ ...v, format: 'webp', quality: 82, skip_upscale: true })) } });
+    });
+    for (const v of variants) {
+      if (['col', 'preview', 'screen', 'hires'].includes(v.key)) continue;
+      await page.route((u) => u.pathname === `/api/v1/assets/${assetId}/variants/${v.key}`, async (route) => {
+        const real = await page.request.get(`/api/v1/assets/${assetId}/variants/hires`);
+        await route.fulfill({ status: 200, contentType: 'image/webp', body: await real.body() });
+      });
+    }
+    return { release };
+  }
+  const canvasOf = (page: Page) => page.getByTestId('asset-playlist').getByTestId('layered-canvas');
+  async function openPost(page: Page, postId: string) {
+    await page.goto(`/?post=${postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    return dialog;
+  }
+  const noOriginal = (reqs: string[]) => reqs.filter((r) => r.includes('/file'));
+  const canvasReqs = (reqs: string[]) => reqs.filter((r) => /\/variants\/[^/?]+\?v=/.test(r));
+
+  test('default ladder: the canvas is the largest contain rung, versioned by the file hash; no original, no cropped col as canvas; no AI variation', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickImage(page);
+      const { reqs } = await presentLayered(page, pick, { ext: 'kra', ladder: true });
+      const dialog = await openPost(page, pick.postId);
+      const canvas = canvasOf(page);
+      await expect(canvas).toBeVisible({ timeout: 15_000 });
+      await expect.poll(() => canvas.evaluate((i) => (i as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+      const src = await canvas.getAttribute('src');
+      const geo = await canvas.evaluate((i) => {
+        const r = i.getBoundingClientRect();
+        return { w: Math.round(r.width), h: Math.round(r.height), nw: (i as HTMLImageElement).naturalWidth, nh: (i as HTMLImageElement).naturalHeight };
+      });
+      console.log('LAYERED-CANVAS default', JSON.stringify({ src, geo, reqs }));
+      expect(src).toBe(`/api/v1/assets/${pick.assetId}/variants/hires?v=${H1}`);
+      expect(noOriginal(reqs), 'the original was requested').toEqual([]);
+      expect(canvasReqs(reqs)).toEqual([`/api/v1/assets/${pick.assetId}/variants/hires?v=${H1}`]);
+      await expect(dialog.getByTestId('preview-state')).toHaveCount(0);
+      // Canvas zoom still works on it.
+      await dialog.getByTestId('viewer-more-trigger').click();
+      await expect(dialog.getByTestId('viewer-more-panel').getByTestId('viewer-zoom-2')).toBeVisible();
+      await expect(dialog.getByTestId('viewer-more-panel').getByText('Generate variation')).toHaveCount(0);
+      await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-zoom-2').click();
+      await expect(dialog.getByTestId('viewer-hud')).toHaveText(/200%/);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('renamed contain keys and no col: the largest configured contain rung is used; a cover-only ladder shows unavailable without probing', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      let page = await ctx.newPage();
+      let pick = await pickImage(page);
+      await ladderConfig(page, pick.assetId, [
+        { key: 'canvas-small', fit: 'contain', max_dim: 512 },
+        { key: 'canvas-large', fit: 'contain', max_dim: 2400 },
+      ]);
+      let p = await presentLayered(page, pick, { ext: 'ora', ladder: true });
+      await openPost(page, pick.postId);
+      const canvas = canvasOf(page);
+      await expect(canvas).toBeVisible({ timeout: 15_000 });
+      await expect.poll(() => canvas.evaluate((i) => (i as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+      console.log('LAYERED-CANVAS renamed', JSON.stringify({ src: await canvas.getAttribute('src'), reqs: p.reqs }));
+      expect(await canvas.getAttribute('src')).toBe(`/api/v1/assets/${pick.assetId}/variants/canvas-large?v=${H1}`);
+      expect(p.reqs.filter((r) => r.includes('/variants/col') && r.includes('?v='))).toEqual([]);
+      expect(noOriginal(p.reqs)).toEqual([]);
+      await page.close();
+      // Cover-only ladder: nothing uncropped to show.
+      page = await ctx.newPage();
+      pick = await pickImage(page);
+      await ladderConfig(page, pick.assetId, [{ key: 'col', fit: 'cover', max_dim: 320 }]);
+      p = await presentLayered(page, pick, { ext: 'kra', ladder: true });
+      const dialog = await openPost(page, pick.postId);
+      await expect(dialog.getByTestId('preview-state')).toHaveAttribute('data-state', 'unavailable', { timeout: 15_000 });
+      await expect(dialog.getByTestId('preview-state-download')).toHaveAttribute('href', `/api/v1/assets/${pick.assetId}/file`);
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 400)));
+      console.log('LAYERED-CANVAS cover-only', JSON.stringify({ reqs: p.reqs }));
+      expect(canvasReqs(p.reqs), 'a canvas URL was probed').toEqual([]);
+      expect(noOriginal(p.reqs)).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('states: pending shows preparing, failed or a partial ladder shows unavailable with the original download, and nothing flickers while the ladder config loads', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      for (const c of [
+        { name: 'pending', present: { ladder: false, preview: false, status: 'pending' }, want: 'preparing' },
+        { name: 'failed', present: { ladder: false, preview: false, status: 'failed' }, want: 'unavailable' },
+        { name: 'partial ladder (col only)', present: { ladder: false, preview: true, status: 'ready' }, want: 'unavailable' },
+      ] as const) {
+        const page = await ctx.newPage();
+        const pick = await pickImage(page);
+        const p = await presentLayered(page, pick, { ext: 'kra', ...c.present });
+        const dialog = await openPost(page, pick.postId);
+        await expect(dialog.getByTestId('preview-state')).toHaveAttribute('data-state', c.want, { timeout: 15_000 });
+        if (c.want === 'unavailable') {
+          await expect(dialog.getByTestId('preview-state-download')).toBeVisible();
+        }
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 400)));
+        console.log('LAYERED-STATE', c.name, JSON.stringify({ reqs: p.reqs }));
+        expect(canvasReqs(p.reqs), `${c.name}: a canvas URL was requested`).toEqual([]);
+        expect(noOriginal(p.reqs), `${c.name}: the original was requested`).toEqual([]);
+        await page.close();
+      }
+      // Ladder config held: no terminal card while it loads, then the canvas.
+      const page = await ctx.newPage();
+      const pick = await pickImage(page);
+      const { release } = await ladderConfig(page, pick.assetId, [
+        { key: 'col', fit: 'cover', max_dim: 320 },
+        { key: 'hires', fit: 'contain', max_dim: 4096 },
+      ], 1);
+      await presentLayered(page, pick, { ext: 'kra', ladder: true });
+      await page.addInitScript(() => {
+        const w = window as unknown as { __aaStates: string[] };
+        w.__aaStates = [];
+        new MutationObserver(() => {
+          for (const el of Array.from(document.querySelectorAll('[data-testid="preview-state"]'))) w.__aaStates.push(el.getAttribute('data-state') ?? '');
+        }).observe(document, { subtree: true, childList: true, attributes: true });
+      });
+      const dialog = await openPost(page, pick.postId);
+      await expect(dialog.getByTestId('image-view-waiting')).toBeVisible({ timeout: 15_000 });
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 500)));
+      release();
+      await expect(canvasOf(page)).toBeVisible({ timeout: 15_000 });
+      const states = await page.evaluate(() => (window as unknown as { __aaStates: string[] }).__aaStates);
+      console.log('LAYERED-WAITING', JSON.stringify({ states }));
+      expect(states, 'a terminal card flashed while the ladder config loaded').toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('withheld member: plate only, no original, no variant and no download for it', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickImage(page);
+      const p = await presentLayered(page, pick, { ext: 'kra', ladder: true, withholdOther: true });
+      const dialog = await openPost(page, pick.postId);
+      await expect(canvasOf(page)).toBeVisible({ timeout: 15_000 });
+      const withheld = p.withheld();
+      expect(withheld).not.toBe('');
+      const wreqs: string[] = [];
+      page.on('request', (r) => {
+        const u = new URL(r.url());
+        if (u.pathname.startsWith(`/api/v1/assets/${withheld}/`)) wreqs.push(u.pathname + u.search);
+      });
+      // Walk to the withheld member.
+      for (let i = 0; i < pick.memberCount && !(await dialog.getByTestId('preview-state-download').count()) && wreqs.length === 0; i++) {
+        await page.keyboard.press('ArrowDown');
+        const restrictedPlate = await page.evaluate((id) => !!document.querySelector(`[data-asset-id="${id}"]`), withheld);
+        if (restrictedPlate) break;
+      }
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 600)));
+      // The Browse grid behind the modal still shows that post's card from
+      // the unmodified feed, so its `col` may load; the VIEWER must never
+      // ask for the withheld member's original or canvas, nor link it.
+      const inDialog = await dialog.evaluate((d, id) => ({
+        imgs: Array.from(d.querySelectorAll('img')).map((i) => i.getAttribute('src') ?? '').filter((s) => s.includes(id)),
+        links: Array.from(d.querySelectorAll('a[href]')).map((a) => a.getAttribute('href') ?? '').filter((h) => h.includes(id)),
+      }), withheld);
+      console.log('LAYERED-WITHHELD', JSON.stringify({ withheld, wreqs, inDialog }));
+      expect(wreqs.filter((r) => r.includes('/file') || /\/variants\/[^/?]+\?v=/.test(r)), 'the viewer requested the withheld member').toEqual([]);
+      expect(inDialog, 'the viewer shows or links the withheld member').toEqual({ imgs: [], links: [] });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('same asset id, replacement file: the canvas URL and its load/error state follow the new file without a remount', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickImage(page);
+      const other = (((await (await page.request.get('/api/v1/posts?kind=image&limit=50')).json()).items ?? []) as Array<{ id: string }>)
+        .map((p) => p.id).find((id) => id !== pick.postId)!;
+      const { reqs } = await presentLayered(page, pick, { ext: 'kra', hash: H1, ladder: true });
+      let memberA: Record<string, unknown> | null = null;
+      await page.route((u) => u.pathname === `/api/v1/posts/${pick.postId}`, async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string; members?: Array<Record<string, unknown> & { asset_id: string; asset?: Record<string, unknown> }> };
+        body.cover_asset_id = pick.assetId;
+        for (const m of body.members ?? []) {
+          if (m.asset_id === pick.assetId && m.asset) {
+            Object.assign(m.asset, { file_extension: 'kra', file_hash: H1, ladder_available: true });
+            memberA = m;
+          }
+        }
+        await route.fulfill({ response: r, json: body });
+      });
+      await page.route((u) => u.pathname === `/api/v1/posts/${other}`, async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as Record<string, unknown>;
+        const m = JSON.parse(JSON.stringify(memberA)) as { asset: Record<string, unknown> };
+        m.asset.file_hash = H2;
+        body.members = [{ ...m, sort_order: 0 }];
+        body.cover_asset_id = pick.assetId;
+        await route.fulfill({ response: r, json: body });
+      });
+      // The replacement's canvas is BROKEN: a stale success must not stick.
+      await page.route((u) => u.pathname === `/api/v1/assets/${pick.assetId}/variants/hires` && u.searchParams.get('v') === H2,
+        (route) => route.fulfill({ status: 404, json: { error: 'not found' } }));
+      const dialog = await openPost(page, pick.postId);
+      const canvas = canvasOf(page);
+      await expect(canvas).toBeVisible({ timeout: 15_000 });
+      await expect.poll(() => canvas.evaluate((i) => (i as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+      await dialog.locator('div.absolute.inset-0').first().evaluate((el) => ((el as unknown as { __aaTag: string }).__aaTag = 'shell'));
+      await page.evaluate((href) => {
+        const a = document.createElement('a');
+        a.href = href;
+        a.id = 'aa-test-nav';
+        a.textContent = 'nav';
+        a.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647';
+        document.body.appendChild(a);
+      }, `/?post=${other}`);
+      await page.locator('#aa-test-nav').click();
+      await expect.poll(() => new URL(page.url()).searchParams.get('post')).toBe(other);
+      await expect(dialog.getByTestId('preview-state')).toHaveAttribute('data-state', 'unavailable', { timeout: 15_000 });
+      await expect(canvasOf(page)).toHaveCount(0);
+      console.log('LAYERED-REPLACE', JSON.stringify({ reqs: canvasReqs(reqs) }));
+      expect(canvasReqs(reqs)).toEqual([
+        `/api/v1/assets/${pick.assetId}/variants/hires?v=${H1}`,
+        `/api/v1/assets/${pick.assetId}/variants/hires?v=${H2}`,
+      ]);
+      expect(noOriginal(reqs)).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('standalone /assets/{id}: the same canvas from the route read; phone portrait sizing and close', async ({ browser }) => {
+    test.setTimeout(120_000);
+    for (const vp of [{ w: 1440, h: 900, touch: false }, { w: 390, h: 844, touch: true }]) {
+      const ctx = await ctxAt(browser, vp.w, vp.h, vp.touch);
+      try {
+        const page = await ctx.newPage();
+        const pick = await pickImage(page);
+        const { reqs } = await presentLayered(page, pick, { ext: 'ora', ladder: true });
+        if (vp.touch) {
+          // Phone: the post viewer, sized to the screen, then closed.
+          const dialog = await openPost(page, pick.postId);
+          const canvas = canvasOf(page);
+          await expect(canvas).toBeVisible({ timeout: 15_000 });
+          await expect.poll(() => canvas.evaluate((i) => (i as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+          const g = await canvas.evaluate((i) => {
+            const r = i.getBoundingClientRect();
+            return { x: r.left, y: r.top, r: r.right, b: r.bottom, vw: innerWidth, vh: innerHeight };
+          });
+          console.log('LAYERED-PHONE', JSON.stringify(g));
+          expect(g.x).toBeGreaterThanOrEqual(0);
+          expect(g.r).toBeLessThanOrEqual(g.vw + 0.5);
+          expect(g.b).toBeLessThanOrEqual(g.vh + 0.5);
+          await page.keyboard.press('Escape');
+          await expect(dialog).not.toHaveAttribute('open', '', { timeout: 10_000 });
+        } else {
+          await page.goto(`/assets/${pick.assetId}`);
+          const canvas = page.getByTestId('layered-canvas');
+          await expect(canvas).toBeVisible({ timeout: 15_000 });
+          await expect.poll(() => canvas.evaluate((i) => (i as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+          expect(await canvas.getAttribute('src')).toBe(`/api/v1/assets/${pick.assetId}/variants/hires?v=${H1}`);
+        }
+        console.log('LAYERED-STANDALONE/PHONE reqs', `${vp.w}x${vp.h}`, JSON.stringify(reqs));
+        expect(noOriginal(reqs)).toEqual([]);
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+});

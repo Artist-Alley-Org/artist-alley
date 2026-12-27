@@ -53,6 +53,8 @@ export interface AssetForPlaylist {
   /** #1830 — uploaded subtitle tracks. GET /assets/{id} attaches them
    *  when there are any and omits the key when there are none. */
   subtitle_tracks?: ViewAsset['subtitle_tracks'];
+  /** #1835 — every configured rung exists and is readable for the caller. */
+  ladder_available?: boolean;
 }
 
 function toItem(a: AssetForPlaylist): PlaylistItem {
@@ -93,6 +95,9 @@ function toItem(a: AssetForPlaylist): PlaylistItem {
     // "not looked up": the media body must not read the asset again. A
     // withheld payload has none by construction.
     subtitle_tracks: a.restricted ? [] : (a.subtitle_tracks ?? []),
+    // #1835 — passed through as sent; absent stays null (no rung beyond
+    // `col` may be assumed). A withheld payload reports false.
+    ladder_available: a.ladder_available ?? null,
   };
   // #899 — the standalone route reaches the SAME restricted plate the
   // post route has shown since #883. Threading these two through here is

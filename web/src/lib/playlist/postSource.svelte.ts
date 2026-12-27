@@ -76,6 +76,9 @@ export interface PostForPlaylist {
        *  them. Post members do not today (only GET /assets/{id} attaches
        *  them), so this is normally absent, which means NOT KNOWN. */
       subtitle_tracks?: ViewAsset['subtitle_tracks'];
+      /** #1835 — every configured rung exists and is readable for the
+       *  caller (the server sets it per member). */
+      ladder_available?: boolean;
     };
   }>;
   team_id?: string | null;
@@ -223,6 +226,9 @@ export function createPostPlaylistSource(postId: string) {
             // body looks up the one member it mounts. A withheld member
             // has no `asset` and is never mounted as media.
             subtitle_tracks: m.asset?.subtitle_tracks,
+            // #1835 — the member's own caller-scoped flag; absent on a
+            // withheld member (no `asset`), which then assumes no rung.
+            ladder_available: m.asset?.ladder_available ?? null,
           },
         }),
       );
