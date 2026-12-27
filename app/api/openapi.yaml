@@ -7084,6 +7084,20 @@ paths:
               schema: { type: string, format: binary }
         "206":
           description: Partial body (Range honoured)
+          headers:
+            Repr-Digest:
+              description: |
+                Optional (RFC 9530). The SHA-256 digest of the WHOLE
+                original representation, not of the returned range
+                (RFC 9530 Appendix B.3), in the canonical form
+                `sha-256=:<standard base64 of the 32-byte digest>:`. It is
+                rendered from the stored content hash of the original
+                being served, so a client can bind every range to the
+                exact upload it expects. Sent only on a successful,
+                identity-encoded 206; absent when the stored hash is
+                malformed, and never sent on the full 200 download.
+              required: false
+              schema: { type: string }
           content:
             application/octet-stream:
               schema: { type: string, format: binary }

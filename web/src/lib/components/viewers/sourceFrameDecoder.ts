@@ -44,6 +44,17 @@
 // which must itself be under a quarter of a frame, or the request is
 // refused.
 //
+// Source identity. Every 206 (the probe included) must carry
+// `Repr-Digest: sha-256=:<base64>:` (RFC 9530) equal to the digest named by
+// the timing document's source_file_hash, and no Content-Encoding. The
+// server renders that header from the stored hash of the original it is
+// serving, so this binds each response to the exact upload the timing
+// describes, even if the asset is replaced between requests. It is a
+// binding to the server's immutable original identity, not a separate
+// cryptographic check of each partial body. A missing (older server, or a
+// proxy that stripped it), malformed or different digest, or any content
+// coding, is refused as "source_identity" before the body is read.
+//
 // Containers. MP4 only for now: it is the container whose frame identity
 // (timing and pixels) is proven. Others can be added with that evidence.
 //
@@ -95,6 +106,7 @@ export type ExactFrameReason =
   | 'hash_mismatch' // timing names other bytes than expectedFileHash
   | 'unsupported' // no WebCodecs, no video track, or the browser cannot decode it
   | 'http' // a response was not the exact 206 range expected
+  | 'source_identity' // a response is not bound to the expected original (Repr-Digest)
   | 'validator_changed' // ETag or total size changed after opening
   | 'budget' // byte, request or range budget exceeded
   | 'timeline_mismatch' // demuxed first timestamp differs from the document
@@ -225,11 +237,20 @@ function frameGrid(t: ReviewTimingV1) {
   return { tick, period, start, tol };
 }
 
+/** The canonical RFC 9530 Repr-Digest for a lowercase sha-256 hex hash. */
+export function reprDigestFor(hexHash: string): string {
+  if (!HASH_RE.test(hexHash)) throw new ExactFrameUnavailable('invalid_input', 'hash');
+  let bin = '';
+  for (let i = 0; i < 64; i += 2) bin += String.fromCharCode(parseInt(hexHash.slice(i, i + 2), 16));
+  return `sha-256=:${btoa(bin)}:`;
+}
+
 /** The single-range HTTP source for /api/v1/assets/{id}/file. */
 function createRangeSource(
   url: string,
   lifetime: AbortController,
   limits: { maxBytes: number; maxRequests: number; maxRangeBytes: number },
+  expectedDigest: string,
 ) {
   const stats: SourceFrameDecoderStats = { requests: 0, bytes: 0 };
   // Bytes promised to reads that were sent (completed or in flight). Never
@@ -274,6 +295,20 @@ function createRangeSource(
     const cr = CONTENT_RANGE_RE.exec(res.headers.get('Content-Range') ?? '');
     const tag = res.headers.get('ETag') ?? '';
     const clen = res.headers.get('Content-Length');
+    // Source identity first: the response must name the expected original
+    // (canonical shape only) and carry no content coding.
+    const digest = res.headers.get('Repr-Digest');
+    const coding = res.headers.get('Content-Encoding');
+    const identity =
+      res.status !== 206 ? ''
+      : coding !== null && coding.trim().toLowerCase() !== 'identity' ? `Content-Encoding ${coding}`
+      : digest === null ? 'no Repr-Digest'
+      : digest.trim() !== expectedDigest ? 'Repr-Digest does not name the expected original'
+      : '';
+    if (identity) {
+      void res.body?.cancel().catch(() => undefined);
+      fail(new ExactFrameUnavailable('source_identity', identity));
+    }
     const why =
       res.status !== 206 ? `status ${res.status}`
       : res.type !== 'basic' || res.redirected ? 'not same-origin'
@@ -368,7 +403,7 @@ export async function openSourceFrameDecoder(opts: SourceFrameDecoderOptions): P
   if (opts.signal?.aborted) throw new ExactFrameUnavailable('aborted');
 
   const url = `/api/v1/assets/${opts.assetId.toLowerCase()}/file`;
-  const source = createRangeSource(url, lifetime, { maxBytes, maxRequests, maxRangeBytes });
+  const source = createRangeSource(url, lifetime, { maxBytes, maxRequests, maxRangeBytes }, reprDigestFor(timing.source_file_hash));
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let input: any = null;
   let sink: { getSample(t: number): Promise<VideoSample | null> } | null = null;

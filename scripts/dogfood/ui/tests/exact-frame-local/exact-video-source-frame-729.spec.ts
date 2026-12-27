@@ -113,7 +113,13 @@ function buildFixture(dir: string): Fixture {
   };
 }
 
-type Mode = 'ok' | 'status200' | 'badRange' | 'etagAfterOpen';
+type Mode =
+  | 'ok' | 'status200' | 'badRange' | 'etagAfterOpen'
+  | 'digestMissing' | 'digestMalformed' | 'digestWrong' | 'digestAfterOpen' | 'contentEncoding';
+
+/** RFC 9530 Repr-Digest for a sha-256 hex hash, computed independently. */
+const digestFor = (hexHash: string) => `sha-256=:${Buffer.from(hexHash, 'hex').toString('base64')}:`;
+const OTHER_HASH = 'f'.repeat(64);
 interface Served { range: string; status: number; bytes: number }
 
 /** An observing single-range server for the fixture at the expected path. */
@@ -134,12 +140,20 @@ async function serve(page: Page, fx: Fixture, mode: { value: Mode }) {
     const body = fx.bytes.subarray(start, end + 1);
     const tag = mode.value === 'etagAfterOpen' && log.length > 0 ? `"replaced-${fx.hash.slice(0, 8)}"` : etag;
     const cr = mode.value === 'badRange' ? `bytes ${start + 1}-${end}/${total}` : `bytes ${start}-${end}/${total}`;
+    // Source identity: the digest of the WHOLE original on every 206.
+    const digest =
+      mode.value === 'digestMissing' ? null
+      : mode.value === 'digestMalformed' ? 'sha-256=:not base64:'
+      : mode.value === 'digestWrong' ? digestFor(OTHER_HASH)
+      : mode.value === 'digestAfterOpen' && log.length > 0 ? digestFor(OTHER_HASH) // same ETag and size
+      : digestFor(fx.hash);
+    const headers: Record<string, string> = {
+      'Content-Type': 'video/mp4', ETag: tag, 'Accept-Ranges': 'bytes', 'Content-Range': cr, 'Content-Length': String(body.length),
+    };
+    if (digest !== null) headers['Repr-Digest'] = digest;
+    if (mode.value === 'contentEncoding') headers['Content-Encoding'] = 'gzip';
     log.push({ range, status: 206, bytes: body.length });
-    return route.fulfill({
-      status: 206,
-      headers: { 'Content-Type': 'video/mp4', ETag: tag, 'Accept-Ranges': 'bytes', 'Content-Range': cr, 'Content-Length': String(body.length) },
-      body,
-    });
+    return route.fulfill({ status: 206, headers, body });
   });
   return log;
 }
@@ -358,6 +372,30 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
       console.log(`EXACT-729 ${browserName} http`, JSON.stringify({ s200: s200.open, badRange: bad.open, replaced: replaced.open }));
     });
 
+    inBrowser(browserName, 'source identity: a missing, malformed or wrong Repr-Digest, a digest that changes on a later range, or a content coding is refused before any pixel', 60_000, async (page) => {
+      const mode = { value: 'digestMissing' as Mode };
+      const log = await serve(page, fx, mode);
+      await loadModule(page);
+      const out: Record<string, unknown> = {};
+      for (const m of ['digestMissing', 'digestMalformed', 'digestWrong', 'contentEncoding'] as const) {
+        mode.value = m;
+        log.length = 0;
+        const r = await runInPage(page, { timing: fx.timing, hash: fx.hash, ops: [{ ordinal: 1 }] });
+        out[m] = { open: r.open, results: r.results, requests: log.length };
+        expect(r.open, `${m}: refused at the first response`).toBe('source_identity');
+        expect(log.length, `${m}: nothing after the probe`).toBe(1);
+      }
+      // Valid probe, then the original changes under the same ETag and size.
+      mode.value = 'digestAfterOpen';
+      log.length = 0;
+      const later = await runInPage(page, { timing: fx.timing, hash: fx.hash, ops: [{ ordinal: 1 }, { ordinal: 2 }] });
+      out.digestAfterOpen = { open: later.open, results: later.results };
+      const refusedLater = later.open === 'source_identity' || later.results.every((x) => x.reason === 'source_identity');
+      expect(refusedLater, `changed digest on a later range is refused: ${JSON.stringify(later)}`).toBe(true);
+      for (const x of later.results) expect(x.painted, 'no pixels from a refused original').toBe(255);
+      console.log(`EXACT-729 ${browserName} identity`, JSON.stringify(out));
+    });
+
     inBrowser(browserName, 'timing that does not hold, out-of-range or coerced ordinals, and a budget are refused', 60_000, async (page) => {
       await serve(page, fx, { value: 'ok' });
       await loadModule(page);
@@ -521,6 +559,11 @@ test.describe('#729 the real original endpoint (read-only)', () => {
     expect(h1['content-range']).toBe(h0['content-range'].replace('0-0', '0-15'));
     expect((await probe.body()).length).toBe(1);
     expect((await tiny.body()).length).toBe(16);
-    console.log('EXACT-729 real-endpoint', JSON.stringify({ asset: asset!.id, etag: h0['etag'], range0: h0['content-range'], range16: h1['content-range'], acceptRanges: h0['accept-ranges'] }));
+    // Source identity: both ranges name the asset's own file hash, exactly.
+    const want = digestFor(asset!.file_hash!);
+    expect(h0['repr-digest'], 'probe Repr-Digest equals the asset file_hash').toBe(want);
+    expect(h1['repr-digest'], 'range Repr-Digest equals the asset file_hash').toBe(want);
+    expect(h0['content-encoding'] ?? '').toBe('');
+    console.log('EXACT-729 real-endpoint', JSON.stringify({ asset: asset!.id, file_hash: asset!.file_hash, etag: h0['etag'], range0: h0['content-range'], range16: h1['content-range'], acceptRanges: h0['accept-ranges'], reprDigest0: h0['repr-digest'] ?? null, reprDigest16: h1['repr-digest'] ?? null, expected: want }));
   });
 });
