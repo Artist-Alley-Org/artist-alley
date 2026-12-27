@@ -109,65 +109,327 @@ test.describe('UI-15 post detail', () => {
   // playlist's is on window and added first; the viewer's is on
   // document), so ↓ in More also changed the member and Escape closed
   // the whole viewer. Both now defer to a menu that has focus.
-  test('#1828 at 390px the viewer header shows a readable title, does not overflow, and reaches More by keyboard', async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 390, height: 844 });
-    const list = await page.request.get('/api/v1/posts?limit=20');
+  /** A post with a long title and three or more openable, titled members. */
+  async function pickLongTitledPost(page: import('@playwright/test').Page) {
+    const list = await page.request.get('/api/v1/posts?limit=50');
     expect(list.status()).toBe(200);
     const items = ((await list.json()).items ?? []) as Array<{
       id: string;
       title?: string;
-      members?: Array<{ restricted?: boolean }>;
+      members?: Array<{ restricted?: boolean; asset?: { title?: string } }>;
     }>;
-    const titled = items.find(
-      (p) =>
-        (p.title ?? '').trim().length > 0 &&
-        (p.members ?? []).length >= 3 &&
-        (p.members ?? []).every((m) => !m.restricted),
-    );
-    expect(
-      titled,
-      'none of the newest 20 posts has a title and three or more openable members; seed the instance',
-    ).toBeTruthy();
-    const title = titled!.title!.trim();
+    const ms = (p: (typeof items)[number]) => p.members ?? [];
+    const pick =
+      items.find(
+        (p) =>
+          (p.title ?? '').trim().length >= 40 &&
+          ms(p).length >= 3 &&
+          ms(p).every((m) => !m.restricted && (m.asset?.title ?? '').trim() !== ''),
+      ) ??
+      items.find((p) => (p.title ?? '').trim().length > 0 && ms(p).length >= 3 && ms(p).every((m) => !m.restricted));
+    expect(pick, 'none of the newest 50 posts has a title and three or more openable members; seed the instance').toBeTruthy();
+    return { id: pick!.id, title: pick!.title!.trim() };
+  }
 
-    await page.goto(`/?post=${titled!.id}`);
+  /** The header as laid out: one row or not, its height and the room the title gets. */
+  async function headerGeometry(dialog: import('@playwright/test').Locator) {
+    return dialog.getByTestId('viewer-header').evaluate((h) => {
+      const box = (el: Element | null) => (el ? el.getBoundingClientRect() : null);
+      const title = h.querySelector('[data-testid="viewer-title"]');
+      const actions = h.querySelector('[data-testid="viewer-actions"]');
+      const primary = h.querySelector('[data-testid="viewer-title-primary"]');
+      const secondary = h.querySelector('[data-testid="viewer-title-secondary"]');
+      const r = h.getBoundingClientRect();
+      const tr = box(title)!;
+      const ar = box(actions)!;
+      const buttons = Array.from(actions!.querySelectorAll('button')).filter((b) => {
+        const bb = b.getBoundingClientRect();
+        return bb.width > 0 && bb.height > 0;
+      });
+      return {
+        height: Math.round(r.height * 10) / 10,
+        sameRow: Math.abs((tr.top + tr.bottom) / 2 - (ar.top + ar.bottom) / 2) < 4 && tr.bottom <= ar.bottom + 4 && ar.top <= tr.bottom,
+        scrollWidth: h.scrollWidth,
+        clientWidth: h.clientWidth,
+        right: Math.round(r.right),
+        titleWidth: Math.round(tr.width),
+        primaryWidth: Math.round(box(primary)?.width ?? 0),
+        primaryText: (primary?.textContent ?? '').trim(),
+        primaryTitle: primary?.getAttribute('title') ?? '',
+        secondaryText: (secondary?.textContent ?? '').replace(/^\s*·\s*/, '').replace(/\s+/g, ' ').trim(),
+        smallestTarget: Math.round(Math.min(...buttons.map((b) => Math.min(b.getBoundingClientRect().width, b.getBoundingClientRect().height)))),
+        actionLabels: buttons.map((b) => b.getAttribute('aria-label') || b.textContent?.trim() || ''),
+      };
+    });
+  }
+
+  for (const vp of [
+    { name: '1440x900', width: 1440, height: 900, touch: false },
+    { name: '844x390 touch', width: 844, height: 390, touch: true },
+    { name: '390x844 touch', width: 390, height: 844, touch: true },
+  ]) {
+    test(`#1828 compact header at ${vp.name}: one slim row, full title, actions in reach`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        const page = await ctx.newPage();
+        const post = await pickLongTitledPost(page);
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect(dialog.getByTestId('viewer-actions')).toBeVisible();
+        await page.waitForLoadState('networkidle');
+        // Measured (and logged) before any layout assertion.
+        console.log('HEADER-METRICS', vp.name, JSON.stringify(await headerGeometry(dialog)));
+        await expect(dialog.getByTestId('viewer-title-secondary')).not.toHaveText('');
+        const g = await headerGeometry(dialog);
+        expect(g.sameRow, 'the title and the actions are not on one row').toBe(true);
+        expect(g.height, 'the header is not a single slim row').toBeLessThanOrEqual(50);
+        expect(g.scrollWidth, 'the viewer header overflows horizontally').toBeLessThanOrEqual(g.clientWidth);
+        expect(g.right, 'the viewer header runs past the viewport').toBeLessThanOrEqual(vp.width);
+        expect(g.titleWidth, 'the title has no room to be read').toBeGreaterThanOrEqual(Math.min(0.4 * vp.width, 400));
+        expect(g.primaryWidth, 'the primary title was squeezed before the secondary').toBeGreaterThanOrEqual(Math.min(150, g.titleWidth));
+        expect(g.primaryText).toBe(post.title);
+        expect(g.primaryTitle).toBe(post.title);
+        expect(g.secondaryText, 'the current member is not named').not.toBe('');
+        expect(g.smallestTarget, 'a header control is smaller than 36px').toBeGreaterThanOrEqual(36);
+        // More and Close are always in the row; Details is reachable.
+        const more = dialog.getByTestId('viewer-more-trigger');
+        await expect(more).toBeVisible();
+        await expect(dialog.getByRole('button', { name: 'Close (Esc)' })).toBeVisible();
+        if (vp.touch) {
+          await expect(dialog.getByTestId('viewer-details-open')).toBeVisible();
+          // The least-used view controls live in More on a phone, once.
+          await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Reset view (R)' })).toHaveCount(0);
+          await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toHaveCount(0);
+          await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Maximize|Restore)$/ })).toHaveCount(0);
+          await more.click();
+          const panel = dialog.getByTestId('viewer-more-panel');
+          await expect(panel.getByTestId('viewer-view-group')).toBeVisible();
+          await expect(panel.getByTestId('viewer-menu-fullscreen')).toHaveCount(1);
+          await expect(panel.getByTestId('viewer-menu-maximize')).toHaveCount(1);
+          const box = (await panel.boundingBox())!;
+          expect(box.x).toBeGreaterThanOrEqual(0);
+          expect(box.x + box.width).toBeLessThanOrEqual(vp.width);
+          await page.keyboard.press('Escape');
+          await expect(panel).toHaveCount(0);
+        } else {
+          await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Reset view (R)' })).toBeVisible();
+          await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toBeVisible();
+          await expect(dialog.getByTestId('viewer-view-group')).toHaveCount(0);
+        }
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  for (const lang of ['en', 'es'] as const) {
+    test(`#1828 compact header at 320x740 touch (${lang}): one row, and More stays on screen windowed and maximized`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: 320, height: 740 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      try {
+        const page = await ctx.newPage();
+        await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+        if (lang === 'es') {
+          // The account language, for this browser context only.
+          await page.route(
+            (u) => u.pathname === '/api/v1/auth/me',
+            async (route) => {
+              const r = await route.fetch();
+              const body = (await r.json()) as Record<string, unknown>;
+              await route.fulfill({ response: r, json: { ...body, language: 'es' } });
+            },
+          );
+          await page.route(
+            (u) => /^\/api\/v1\/users\/[^/]+$/.test(u.pathname),
+            (route) => (route.request().method() === 'PATCH' ? route.fulfill({ status: 200, json: {} }) : route.continue()),
+          );
+        }
+        const post = await pickLongTitledPost(page);
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect.poll(() => dialog.evaluate((d) => d.matches(':modal'))).toBe(false);
+        await expect(dialog.getByTestId('viewer-actions')).toBeVisible();
+        await page.waitForLoadState('networkidle');
+        const g = await headerGeometry(dialog);
+        console.log('HEADER-METRICS', `320x740 ${lang}`, JSON.stringify(g));
+        const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        expect(pageOverflow, 'the page scrolls sideways').toBeLessThanOrEqual(0);
+        expect(g.scrollWidth, 'the viewer header overflows horizontally').toBeLessThanOrEqual(g.clientWidth);
+        expect(g.right).toBeLessThanOrEqual(320);
+        expect(g.sameRow, 'the header wrapped at 320px').toBe(true);
+        expect(g.height).toBeLessThanOrEqual(50);
+        expect(g.primaryWidth, 'no useful room for the post title').toBeGreaterThanOrEqual(90);
+        expect(g.primaryText).toBe(post.title);
+        expect(g.smallestTarget).toBeGreaterThanOrEqual(36);
+        await expect(dialog.getByRole('button', { name: 'Close (Esc)' })).toBeVisible();
+        await expect(dialog.getByTestId('viewer-details-open')).toBeVisible();
+
+        const more = dialog.getByTestId('viewer-more-trigger');
+        const panel = dialog.getByTestId('viewer-more-panel');
+        /** Open More by keyboard and check every menu control lies on screen. */
+        const openAndMeasure = async (when: string) => {
+          await more.focus();
+          await page.keyboard.press('Enter');
+          await expect(panel).toBeVisible();
+          const m = await panel.evaluate((p) => {
+            const r = p.getBoundingClientRect();
+            const items = Array.from(p.querySelectorAll('[role="menuitem"]')).map((i) => i.getBoundingClientRect());
+            return {
+              left: Math.round(r.left * 10) / 10,
+              right: Math.round(r.right * 10) / 10,
+              width: Math.round(r.width),
+              items: items.length,
+              itemsOff: items.filter((b) => b.left < 0 || b.right > window.innerWidth).length,
+            };
+          });
+          console.log('MORE-GEOMETRY', `320x740 ${lang} ${when}`, JSON.stringify(m));
+          expect(m.left, `${when}: the More menu opens off the left edge`).toBeGreaterThanOrEqual(0);
+          expect(m.right, `${when}: the More menu opens off the right edge`).toBeLessThanOrEqual(320);
+          expect(m.itemsOff, `${when}: menu controls lie off screen`).toBe(0);
+          return m;
+        };
+
+        // Windowed: reach Maximize by keyboard and activate it.
+        await openAndMeasure('windowed');
+        const maximize = panel.getByTestId('viewer-menu-maximize');
+        for (let i = 0; i < 30; i += 1) {
+          if (await maximize.evaluate((el) => el === document.activeElement)) break;
+          await page.keyboard.press('ArrowDown');
+        }
+        await expect(maximize, 'Maximize was not reachable by keyboard').toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect.poll(() => dialog.evaluate((d) => d.matches(':modal'))).toBe(true);
+
+        // Maximized: the menu still fits, Fullscreen is reachable by keyboard,
+        // and Escape closes only the menu.
+        await openAndMeasure('maximized');
+        const fullscreen = panel.getByTestId('viewer-menu-fullscreen');
+        for (let i = 0; i < 30; i += 1) {
+          if (await fullscreen.evaluate((el) => el === document.activeElement)) break;
+          await page.keyboard.press('ArrowDown');
+        }
+        await expect(fullscreen, 'Fullscreen was not reachable by keyboard').toBeFocused();
+        await page.keyboard.press('Escape');
+        await expect(panel).toHaveCount(0);
+        await expect(more).toBeFocused();
+        await expect(dialog).toHaveAttribute('open', '');
+        const g2 = await headerGeometry(dialog);
+        expect(g2.sameRow, 'the maximized header wrapped at 320px').toBe(true);
+        expect(g2.scrollWidth).toBeLessThanOrEqual(g2.clientWidth);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('#1828 compact header in Spanish at 390px: one row, translated controls, no overflow', async ({ browser }) => {
+    const ctx = await browser.newContext({
+      storageState: ADMIN_STATE_PATH,
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await ctx.newPage();
+      // The account language, for this browser context only: rewrite the
+      // read that carries it, and swallow any profile write.
+      await page.route(
+        (u) => u.pathname === '/api/v1/auth/me',
+        async (route) => {
+          const r = await route.fetch();
+          const body = (await r.json()) as Record<string, unknown>;
+          await route.fulfill({ response: r, json: { ...body, language: 'es' } });
+        },
+      );
+      await page.route(
+        (u) => /^\/api\/v1\/users\/[^/]+$/.test(u.pathname),
+        (route) => (route.request().method() === 'PATCH' ? route.fulfill({ status: 200, json: {} }) : route.continue()),
+      );
+      const post = await pickLongTitledPost(page);
+      await page.goto(`/?post=${post.id}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await expect(dialog.getByTestId('viewer-details-open')).toHaveText('Detalles');
+      await expect(dialog.getByTestId('viewer-more-trigger').locator('[aria-label]').first()).toHaveAttribute('aria-label', 'Más acciones');
+      const g = await headerGeometry(dialog);
+      console.log('HEADER-METRICS', '390x844 es', JSON.stringify(g));
+      expect(g.sameRow).toBe(true);
+      expect(g.height).toBeLessThanOrEqual(50);
+      expect(g.scrollWidth).toBeLessThanOrEqual(g.clientWidth);
+      expect(g.titleWidth).toBeGreaterThanOrEqual(156);
+      expect(g.primaryText).toBe(post.title);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('#1828 compact header, standalone asset: the asset title with type and size inline, one row', async ({ browser }) => {
+    for (const vp of [
+      { width: 1440, height: 900, touch: false },
+      { width: 390, height: 844, touch: true },
+    ]) {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        const page = await ctx.newPage();
+        const list = await page.request.get('/api/v1/posts?limit=20');
+        const members = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string; file_extension?: string; preview_available?: boolean } }> }>)
+          .flatMap((p) => p.members ?? [])
+          .filter((m) => !m.restricted && m.asset?.preview_available && ['jpg', 'jpeg', 'png'].includes((m.asset.file_extension ?? '').toLowerCase()));
+        expect(members.length, 'no readable seeded raster among the newest 20 posts').toBeGreaterThan(0);
+        const a = members[0].asset!;
+        await page.goto(`/assets/${a.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect(dialog.getByTestId('viewer-actions')).toBeVisible();
+        await page.waitForLoadState('networkidle');
+        console.log('HEADER-METRICS', `standalone ${vp.width}x${vp.height}`, JSON.stringify(await headerGeometry(dialog)));
+        await expect(dialog.getByTestId('viewer-title-secondary')).toContainText(/PNG|JPG|JPEG/i);
+        const g = await headerGeometry(dialog);
+        expect(g.sameRow).toBe(true);
+        expect(g.height).toBeLessThanOrEqual(50);
+        expect(g.scrollWidth).toBeLessThanOrEqual(g.clientWidth);
+        expect(g.primaryText.length).toBeGreaterThan(0);
+        expect(g.primaryTitle).toBe(g.primaryText);
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+
+  test('#1828 at 390px: member identity follows ↓, More stays on screen, and arrow and Escape keep their scope', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const post = await pickLongTitledPost(page);
+    await page.goto(`/?post=${post.id}`);
     const dialog = page.getByTestId('asset-playlist');
     await expect(dialog).toHaveAttribute('open', '');
     const header = dialog.getByTestId('viewer-header');
     await expect(header).toBeVisible();
+    const g = await headerGeometry(dialog);
+    expect(g.sameRow).toBe(true);
+    expect(g.scrollWidth, 'the viewer header overflows horizontally').toBeLessThanOrEqual(g.clientWidth);
+    expect(g.primaryText).toBe(post.title);
+    expect(g.primaryTitle).toBe(post.title);
 
-    const m = await header.evaluate((h) => {
-      const t = h.querySelector('[data-testid="viewer-title"]') as HTMLElement | null;
-      const primary = t?.firstElementChild as HTMLElement | null;
-      return {
-        scrollWidth: h.scrollWidth,
-        clientWidth: h.clientWidth,
-        right: h.getBoundingClientRect().right,
-        titleWidth: t ? t.getBoundingClientRect().width : 0,
-        primaryText: primary?.textContent?.trim() ?? '',
-        primaryTitle: primary?.getAttribute('title') ?? '',
-      };
-    });
-    expect(m.scrollWidth, 'the viewer header overflows horizontally').toBeLessThanOrEqual(
-      m.clientWidth,
-    );
-    expect(m.right, 'the viewer header runs past the viewport').toBeLessThanOrEqual(390);
-    expect(m.titleWidth, 'the title has no room to be read').toBeGreaterThanOrEqual(200);
-    // The full title is in the DOM and in `title`, even when it
-    // ellipsizes on screen.
-    expect(m.primaryText).toBe(title);
-    expect(m.primaryTitle).toBe(title);
-
-    /** The member under the cursor: the title block's secondary line. */
-    const member = () =>
-      header.evaluate(
-        (h) =>
-          (h.querySelector('[data-testid="viewer-title"]')?.children[1]?.textContent ?? '')
-            .replace(/\s+/g, ' ')
-            .trim(),
-      );
+    /** The member under the cursor: the title row's secondary text. */
+    const member = async () => (await headerGeometry(dialog)).secondaryText;
     const startMember = await member();
     expect(startMember, 'the header shows no current member').not.toBe('');
 
@@ -221,7 +483,8 @@ test.describe('UI-15 post detail', () => {
       .toBe(page.url());
 
     // With the menu CLOSED the viewer's own keys still work: ↓ from the
-    // (collapsed) More trigger moves to the next member.
+    // (collapsed) More trigger moves to the next member, and the header's
+    // member text follows.
     await expect(more).toHaveAttribute('aria-expanded', 'false');
     await page.keyboard.press('ArrowDown');
     await expect
@@ -231,7 +494,9 @@ test.describe('UI-15 post detail', () => {
     // The maximized window contract is unchanged: Escape in More closes
     // only More (the modal dialog stays open and modal), and Escape
     // outside a menu still closes the viewer.
-    await dialog.getByRole('button', { name: 'Maximize' }).click();
+    // On the phone layout Maximize lives in More's View section (#1828).
+    await more.click();
+    await panel.getByTestId('viewer-menu-maximize').click();
     await expect.poll(() => dialog.evaluate((d) => d.matches(':modal'))).toBe(true);
     await more.focus();
     await page.keyboard.press('Enter');
@@ -587,7 +852,9 @@ test('#1828 Generate variation opens from More on an image only, and Escape clos
 
   // 2. Maximized, same image: the modal form sits in the top layer with
   //    the viewer and Escape still closes only the form.
-  await dialog.getByRole('button', { name: 'Maximize' }).click();
+  // 390px phone layout: Maximize lives in More's View section (#1828).
+  await dialog.getByTestId('viewer-more-trigger').click();
+  await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-menu-maximize').click();
   await expect.poll(() => dialog.evaluate((d) => d.matches(':modal'))).toBe(true);
   await openForm();
   await escapeForm(true);
@@ -609,7 +876,9 @@ test('#1828 Generate variation opens from More on an image only, and Escape clos
         fullscreen: !!document.fullscreenElement,
       };
     });
-  await dialog.getByRole('button', { name: 'Fullscreen (F)' }).click();
+  // 390px phone layout: Fullscreen lives in More's View section (#1828).
+  await dialog.getByTestId('viewer-more-trigger').click();
+  await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-menu-fullscreen').click();
   await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(true);
   //   Open, check, and DISMISS inside fullscreen: focus back on More.
   await openForm();

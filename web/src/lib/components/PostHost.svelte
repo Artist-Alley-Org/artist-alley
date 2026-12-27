@@ -893,39 +893,38 @@
   />
 {/if}
 
-<!-- The viewer header's title block (#1828): the post title is the
-     primary line; the secondary line is the current member (or
-     "Whiteboard" while the whiteboard is open) and the author. Each
-     piece truncates on its own, with the full text in `title`, so a
-     long title on a phone still leaves the author readable. The author
-     link follows the /users/by-username/ route the sidebar uses. -->
+<!-- The viewer header's title block (#1828, compact): ONE line inside the
+     viewer's title area. The post title is primary and keeps its room;
+     the current member (or "Whiteboard" while the whiteboard is open)
+     follows as muted secondary text that gives way first, and changes
+     with ↑ / ↓. Each piece keeps its full text in the DOM and in `title`.
+     The author is no longer repeated here: it is the first thing in the
+     post Details identity block (postSocialPane, below). -->
 {#snippet postTitleSlot()}
   {#if post}
     <span
       class="truncate text-sm font-medium text-fg sm:text-base"
+      style="flex: 0 1 auto; min-width: min(100%, 10rem)"
       title={post.title || t('viewer_menu.untitled')}
+      data-testid="viewer-title-primary"
     >
       {post.title || t('viewer_menu.untitled')}
     </span>
-    {#if whiteboardOpen || showAssetSubtitle || author}
-      <span class="flex min-w-0 items-baseline gap-1.5 text-xs text-fg-muted">
-        {#if whiteboardOpen}
-          <span class="truncate">{t('whiteboard.title_slot_label')}</span>
-        {:else if showAssetSubtitle}
-          <!-- The member under the cursor; changes with ↑ / ↓. -->
-          <span class="truncate" title={currentAssetTitle}>{currentAssetTitle}</span>
-        {/if}
-        {#if author}
-          {#if whiteboardOpen || showAssetSubtitle}<span aria-hidden="true">·</span>{/if}
-          <a
-            href="/users/by-username/{author.username}"
-            class="max-w-[60%] shrink-0 truncate hover:text-fg hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            title={author.display_name}
-          >
-            {author.display_name}
-          </a>
-        {/if}
-      </span>
+    {#if whiteboardOpen}
+      <span
+        class="truncate text-xs text-fg-muted sm:text-sm"
+        style="flex: 0 1000 auto; min-width: 0"
+        data-testid="viewer-title-secondary"
+        ><span aria-hidden="true">· </span>{t('whiteboard.title_slot_label')}</span
+      >
+    {:else if showAssetSubtitle}
+      <span
+        class="truncate text-xs text-fg-muted sm:text-sm"
+        style="flex: 0 1000 auto; min-width: 0"
+        title={currentAssetTitle}
+        data-testid="viewer-title-secondary"
+        ><span aria-hidden="true">· </span>{currentAssetTitle}</span
+      >
     {/if}
   {/if}
 {/snippet}

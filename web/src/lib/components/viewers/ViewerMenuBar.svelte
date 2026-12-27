@@ -234,27 +234,43 @@
     'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-fg-muted';
 </script>
 
+<!-- #1828 compact header: ONE slim row at every normal width. The title
+     area takes whatever the actions leave (`flex: 1 1 0` with a 6rem
+     floor, so a long title never claims its own line); the row wraps only
+     as a fallback when the actions plus that floor cannot fit, as at
+     extreme text scaling. -->
 <div
   data-testid="viewer-header"
-  class="relative z-30 flex shrink-0 flex-col gap-y-1 border-b border-border bg-surface-elevated px-2 py-1.5 text-fg sm:flex-row sm:items-center sm:gap-x-3 sm:px-3"
+  class="relative z-30 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border bg-surface-elevated px-2 py-1 text-fg sm:gap-x-3 sm:px-3"
 >
-  <!-- Title block. `id` is what the playlist dialog's aria-labelledby
-       has always pointed at, so the dialog is named by its title. Full
-       text stays in the DOM and in `title`; only the paint ellipsizes. -->
-  <div class="flex min-w-0 flex-1 items-center gap-2">
+  <!-- Title block, one line. `id` is what the playlist dialog's
+       aria-labelledby has always pointed at, so the dialog is named by
+       its title. The primary text comes first and keeps its room; the
+       secondary (current member, whiteboard, or type and dimensions) is
+       muted and gives way first. Full text stays in the DOM and in
+       `title`; only the paint ellipsizes. -->
+  <div class="flex min-w-[6rem] grow basis-0 items-center gap-2">
     <div
       id="asset-playlist-title"
       data-testid="viewer-title"
-      class="flex min-w-0 flex-1 flex-col justify-center leading-tight"
+      class="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden whitespace-nowrap leading-tight"
     >
       {#if titleSlot}
         {@render titleSlot()}
       {:else}
-        <span class="truncate text-sm font-medium text-fg" title={filename()}>{filename()}</span>
+        <span
+          class="truncate text-sm font-medium text-fg"
+          style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+          title={filename()}
+          data-testid="viewer-title-primary">{filename()}</span
+        >
         {#if extLabel || dimensions}
-          <span class="truncate text-xs text-fg-muted">
-            {[extLabel, dimensions].filter(Boolean).join(' · ')}
-          </span>
+          <span
+            class="truncate text-xs text-fg-muted"
+            style="flex: 0 1000 auto; min-width: 0"
+            data-testid="viewer-title-secondary"
+            ><span aria-hidden="true">· </span>{[extLabel, dimensions].filter(Boolean).join(' · ')}</span
+          >
         {/if}
       {/if}
     </div>
@@ -266,14 +282,17 @@
     <AiProvenanceBadge value={asset.ai_provenance} variant="label" />
   </div>
 
-  <!-- One controlled row of actions. Never wraps; on a phone it sits on
-       its own row under the title, right-aligned like the desktop end. -->
-  <div class="flex shrink-0 items-center justify-end gap-0.5" data-testid="viewer-actions">
+  <!-- One controlled group of actions, on the title's row. On a phone
+       layout the least-used view and window controls (tile, reset view,
+       fullscreen, maximize/restore) move into More's View section
+       instead, so the title keeps a readable width and nothing is
+       duplicated; Edit, Details, More and Close stay here at full size. -->
+  <div class="ml-auto flex shrink-0 items-center justify-end gap-0.5" data-testid="viewer-actions">
     {#if hasEditActions}
       <Menu align="left" panelClass="max-w-[calc(100vw-1rem)]" triggerClass={MENU_TRIGGER_BOX}>
         {#snippet trigger({ open })}
           <span
-            class={`inline-flex h-9 items-center rounded-md px-3 text-sm hover:bg-state-hover ${open ? 'bg-state-selected text-fg' : 'text-fg-muted'}`}
+            class={`inline-flex h-9 min-w-9 items-center justify-center rounded-md px-2 text-sm hover:bg-state-hover sm:px-3 ${open ? 'bg-state-selected text-fg' : 'text-fg-muted'}`}
             >{t('viewer_menu.edit')}</span
           >
         {/snippet}
@@ -307,7 +326,7 @@
       </Menu>
     {/if}
 
-    {#if canTile}
+    {#if canTile && !phoneLayout}
       {@const tileTitle = tileMode === 'tile' ? t('viewer_menu.tile_on') : t('viewer_menu.tile_off')}
       <button
         type="button"
@@ -325,6 +344,7 @@
         </svg>
       </button>
     {/if}
+    {#if !phoneLayout}
     <button
       type="button"
       onclick={onResetView}
@@ -361,13 +381,14 @@
         </svg>
       {/if}
     </button>
+    {/if}
     {#if paneEnabled && phoneLayout && onOpenDetails}
       <!-- #1829: text, not an icon — on a phone this is THE way to the
            details, so it has to say what it is. Opens a dialog. -->
       <button
         type="button"
         onclick={onOpenDetails}
-        class={`inline-flex h-9 shrink-0 items-center rounded-md px-3 text-sm hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${detailsOpen ? 'bg-state-selected text-accent' : 'text-fg-muted'}`}
+        class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-2 text-sm hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-3 ${detailsOpen ? 'bg-state-selected text-accent' : 'text-fg-muted'}`}
         aria-haspopup="dialog"
         aria-expanded={detailsOpen}
         data-testid="viewer-details-open"
@@ -391,13 +412,19 @@
     {/if}
 
     <!-- More: the side-panel tool picker, the file actions and the file
-         info (formerly Tools, File and About). Right-aligned and capped
-         to the viewport so it opens on screen at any width. -->
+         info (formerly Tools, File and About). Right-aligned to its
+         trigger, which sits left of Close. The width therefore leaves room
+         for everything to the trigger's right (Close 36px, the gap, the
+         header padding; the windowed viewer has no side inset) plus a
+         margin, so the panel's LEFT edge stays on screen too: 18rem
+         wherever the viewport allows it (every desktop and anything wider
+         than 360px), 100vw - 4.5rem below that (#1828: 248px at 320px,
+         where a fixed 18rem started 14-29px off the left edge). -->
     <Menu
       align="right"
       triggerTestId="viewer-more-trigger"
       panelTestId="viewer-more-panel"
-      panelClass="w-72 max-w-[calc(100vw-1rem)] max-h-[min(70vh,32rem)] overflow-y-auto"
+      panelClass="w-[min(18rem,calc(100vw-4.5rem))] max-h-[min(70vh,32rem)] overflow-y-auto"
       triggerClass={MENU_TRIGGER_BOX}
     >
       {#snippet trigger({ open })}
@@ -413,6 +440,50 @@
           </svg>
         </span>
       {/snippet}
+
+      {#if phoneLayout}
+        <!-- #1828: the phone header's least-used view controls, here
+             instead of in the row (never both). Reset view is left out
+             when the Zoom group below offers Fit, which is the same
+             command. -->
+        <div role="group" aria-labelledby="viewer-view-heading" data-testid="viewer-view-group">
+          <div class={SECTION} id="viewer-view-heading">{t('shortcuts.group.view')}</div>
+          <button
+            type="button"
+            role="menuitem"
+            onclick={() => onToggleFullscreen?.()}
+            class={ITEM}
+            data-testid="viewer-menu-fullscreen"
+          >
+            {isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+          </button>
+          {#if !(zoomPresets && zoomPresets.length > 0 && onZoomPreset)}
+            <button type="button" role="menuitem" onclick={() => onResetView?.()} class={ITEM}>
+              {t('viewer_menu.reset_view')}
+            </button>
+          {/if}
+          {#if onToggleMaximize}
+            <button type="button" role="menuitem" onclick={onToggleMaximize} class={ITEM} data-testid="viewer-menu-maximize">
+              {maximized ? t('viewer_menu.window_restore') : t('viewer_menu.window_maximize')}
+            </button>
+          {/if}
+          {#if canTile}
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => onToggleTileMode?.()}
+              class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${tileMode === 'tile' ? 'text-accent' : 'text-fg'}`}
+            >
+              <span>{tileMode === 'tile' ? t('viewer_menu.tile_on') : t('viewer_menu.tile_off')}</span>
+              {#if tileMode === 'tile'}
+                <span aria-hidden="true">✓</span>
+                <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+              {/if}
+            </button>
+          {/if}
+        </div>
+        <div class="my-1 h-px bg-border"></div>
+      {/if}
 
       {#if sidePanelTools.length > 0 && sidePanelToolCtx}
         <div class={SECTION}>{t('viewer_menu.side_panel')}</div>
@@ -548,7 +619,7 @@
 
     <!-- Window controls, last: the rightmost icons belong to the window,
          not the document. -->
-    {#if onToggleMaximize}
+    {#if onToggleMaximize && !phoneLayout}
       <button
         type="button"
         onclick={onToggleMaximize}
