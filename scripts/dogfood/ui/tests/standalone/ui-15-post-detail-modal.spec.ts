@@ -2013,7 +2013,7 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await expect.poll(() => media(page).evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
 
     // No FPS, frame index or frame count: elapsed time only.
-    const hud = dialog.getByTestId('viewer-hud');
+    const hud = dialog.getByTestId('viewer-transport-time');
     await expect(hud).toHaveText(ELAPSED);
     await expect(hud).not.toHaveText(/\bf\d|fps/i);
     await dialog.getByTestId('viewer-more-trigger').click();
@@ -2024,15 +2024,16 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await page.keyboard.press('Escape');
     await expect(panel).toHaveCount(0);
 
-    // Time-labelled controls, in Playback settings since #1830.
+    // Time-labelled controls (#1830): the short seeks are direct on the
+    // transport; the long seeks and Jump are in Playback settings.
     const settings = dialog.getByTestId('viewer-transport-settings');
     const tmenu = page.getByTestId('viewer-transport-menu');
+    await expect(dialog.getByTestId('viewer-seek-back')).toHaveAttribute('aria-label', 'Back 1 s');
+    await expect(dialog.getByTestId('viewer-seek-forward')).toHaveAttribute('aria-label', 'Forward 1 s');
     await settings.click();
     await expect(tmenu).toBeVisible();
     for (const [id, name] of [
       ['viewer-seek-back-long', 'Back 10 s'],
-      ['viewer-seek-back', 'Back 1 s'],
-      ['viewer-seek-forward', 'Forward 1 s'],
       ['viewer-seek-forward-long', 'Forward 10 s'],
     ] as const) {
       await expect(tmenu.getByTestId(id)).toHaveText(new RegExp(`^${name}`));
@@ -2069,12 +2070,10 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await expect(selected).toHaveAttribute('aria-label', selectedLabel ?? '');
     await expect(media(page)).toHaveCount(1);
 
-    // The settings seek items use the same rule.
-    await settings.click();
-    await tmenu.getByTestId('viewer-seek-forward').click();
+    // The direct seek buttons use the same rule.
+    await dialog.getByTestId('viewer-seek-forward').click();
     await expect.poll(() => now(page)).toBeCloseTo(1, 1);
-    await settings.click();
-    await tmenu.getByTestId('viewer-seek-back').click();
+    await dialog.getByTestId('viewer-seek-back').click();
     await expect.poll(() => now(page)).toBeCloseTo(0, 1);
 
     // A bounded loop, labelled by time, holds playback inside it.
@@ -2082,11 +2081,9 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await page.keyboard.press('i');
     await jumpTo(page, '2');
     await page.keyboard.press('o');
-    await settings.click();
-    await expect(tmenu.getByTestId('viewer-loop-in')).toHaveText(/Mark loop in \(I\)\s*\(0:01\.\d{3}\)/);
-    await expect(tmenu.getByTestId('viewer-loop-out')).toHaveText(/Mark loop out \(O\)\s*\(0:02\.\d{3}\)/);
-    await page.keyboard.press('Escape');
-    await expect(tmenu).toHaveCount(0);
+    // Desktop: loop in / out are direct transport buttons (#1830).
+    await expect(dialog.getByTestId('viewer-loop-in')).toHaveText(/\(0:01\.\d{3}\)/);
+    await expect(dialog.getByTestId('viewer-loop-out')).toHaveText(/\(0:02\.\d{3}\)/);
     await jumpTo(page, '1');
     await page.keyboard.press('l');
     await expect.poll(() => media(page).evaluate((m) => (m as HTMLMediaElement).paused)).toBe(false);
@@ -2109,7 +2106,7 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
       const { postId, assetId } = await pickPostWith(page, 'video');
       const dialog = await openOn(page, postId, assetId);
       await loaded(page);
-      const hud = dialog.getByTestId('viewer-hud');
+      const hud = dialog.getByTestId('viewer-transport-time');
       await expect(hud).toHaveText(ELAPSED);
       await expect(hud).not.toHaveText(/\bf\d|fps/i);
       // Jump lives in Playback settings since #1830; both stay on screen.
@@ -2151,7 +2148,7 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     const t1 = await now(page);
     await page.keyboard.press('Shift+ArrowRight');
     await expect.poll(() => now(page)).toBeCloseTo(t1 + 0.01, 3);
-    await expect(dialog.getByTestId('viewer-hud')).toHaveText(ELAPSED);
+    await expect(dialog.getByTestId('viewer-transport-time')).toHaveText(ELAPSED);
     await expect(dialog.getByRole('button', { name: 'Forward 1 s', exact: true })).toHaveCount(0);
   });
 });
@@ -2224,7 +2221,7 @@ test.describe('UI-15 #1836 video pointer scrub', () => {
     const { dialog, video, rail, duration } = await openVideo(page);
     await page.keyboard.press('k');
     await expect.poll(() => paused(video)).toBe(true);
-    const hud = dialog.getByTestId('viewer-hud');
+    const hud = dialog.getByTestId('viewer-transport-time');
     const times: Record<string, number> = { duration, before_press: await t(video) };
 
     const a = await railPoint(rail, 0.2);
@@ -2366,7 +2363,7 @@ test.describe('UI-15 #1836 video pointer scrub', () => {
     const { dialog, video, rail, duration } = await openVideo(page);
     await page.keyboard.press('k');
     await expect.poll(() => paused(video)).toBe(true);
-    const hud = dialog.getByTestId('viewer-hud');
+    const hud = dialog.getByTestId('viewer-transport-time');
 
     // A real presented frame from BEFORE any seek: keep its metadata.
     await expect.poll(() => page.evaluate(() => (window as unknown as { __rvfc: { last: unknown } }).__rvfc.last !== null)).toBe(true);
@@ -2633,14 +2630,15 @@ test.describe('UI-15 #1830 media transport', () => {
       // Fullscreen appears once, on the transport.
       await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toHaveCount(0);
 
-      // Keyboard: Tab-reachable settings, then speed 2x.
+      // Keyboard: settings reachable, then speed 4x (2x is a direct chip
+      // on desktop since the direct-controls follow-up).
       const settings = bar(dialog).getByRole('button', { name: 'Playback settings' });
       await settings.focus();
       await page.keyboard.press('Enter');
       const menu = page.getByTestId('viewer-transport-menu');
       await expect(menu).toBeVisible();
       const urlBefore = page.url();
-      const two = menu.getByRole('menuitem', { name: /^2×/ });
+      const two = menu.getByRole('menuitem', { name: /^4×/ });
       for (let i = 0; i < 20; i += 1) {
         if (await two.evaluate((el) => el === document.activeElement)) break;
         await page.keyboard.press('ArrowDown');
@@ -2648,10 +2646,10 @@ test.describe('UI-15 #1830 media transport', () => {
       await expect(two).toBeFocused();
       expect(page.url(), 'arrows inside the menu navigated').toBe(urlBefore);
       await page.keyboard.press('Enter');
-      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).playbackRate)).toBe(2);
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).playbackRate)).toBe(4);
       await expect(menu).toHaveCount(0);
 
-      // Loop through the menu: in at 1 s, out at 2 s, labelled by time.
+      // Loop by the direct buttons: in at 1 s, out at 2 s, labelled by time.
       const openMenu = async () => {
         await settings.click();
         await expect(menu).toBeVisible();
@@ -2664,14 +2662,12 @@ test.describe('UI-15 #1830 media transport', () => {
         await expect(input).toHaveCount(0);
       };
       await jump('1');
-      await openMenu();
-      await menu.getByTestId('viewer-loop-in').click();
+      await bar(dialog).getByTestId('viewer-loop-in').click();
       await jump('2');
+      await bar(dialog).getByTestId('viewer-loop-out').click();
+      await expect(bar(dialog).getByTestId('viewer-loop-in')).toHaveText(/\(0:01\.\d{3}\)/);
+      await expect(bar(dialog).getByTestId('viewer-loop-out')).toHaveText(/\(0:02\.\d{3}\)/);
       await openMenu();
-      await menu.getByTestId('viewer-loop-out').click();
-      await openMenu();
-      await expect(menu.getByTestId('viewer-loop-in')).toHaveText(/\(0:01\.\d{3}\)/);
-      await expect(menu.getByTestId('viewer-loop-out')).toHaveText(/\(0:02\.\d{3}\)/);
       await expect(menu.getByTestId('viewer-transport-shortcuts')).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(menu).toHaveCount(0);
@@ -2849,5 +2845,495 @@ test.describe('UI-15 #1830 media transport', () => {
     // The intercepted read can still be in flight (the audiobook view keeps
     // fetching); never let it end up in the next test on this worker.
     await page.unrouteAll({ behavior: 'ignoreErrors' });
+  });
+});
+
+// #1830 follow-up (owner: "too many of the video controls" hidden; repeated
+// counts and clocks). Short seek is always one click; speed and loop are
+// direct where the transport has room; one clock; one position counter;
+// the displayed time never passes the duration.
+test.describe('UI-15 #1830 direct playback controls', () => {
+  type DMember = {
+    restricted?: boolean;
+    asset?: { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+  };
+  async function pickVideo(page: Page) {
+    const res = await page.request.get('/api/v1/posts?kind=video&limit=50');
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: DMember[] }>;
+    for (const p of posts) {
+      const m = (p.members ?? []).find(
+        (x) => !x.restricted && !!x.asset?.file_hash && !!x.asset.preview_available &&
+          ['mp4', 'webm', 'mov', 'mkv', 'm4v'].includes((x.asset.file_extension ?? '').toLowerCase()),
+      );
+      if (m) return { postId: p.id, assetId: m.asset!.id };
+    }
+    throw new Error('no readable seeded video among the newest 50 video posts');
+  }
+  async function openVideo(page: Page) {
+    const { postId, assetId } = await pickVideo(page);
+    await page.route(
+      (url) => url.pathname === `/api/v1/posts/${postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string };
+        body.cover_asset_id = assetId;
+        await route.fulfill({ response: r, json: body });
+      },
+    );
+    await page.goto(`/?post=${postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const media = dialog.locator('video').first();
+    await expect
+      .poll(() => media.evaluate((m) => ((m as HTMLMediaElement).readyState >= 1 ? (m as HTMLMediaElement).duration : 0)), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+    await page.keyboard.press('k');
+    await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+    return { dialog, media, postId };
+  }
+  const ctxFor = (browser: import('@playwright/test').Browser, w: number, h: number, touch: boolean) =>
+    browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch });
+  const now = (media: import('@playwright/test').Locator) => media.evaluate((m) => (m as HTMLMediaElement).currentTime);
+  /** The transport clock as [elapsed, total] in seconds. */
+  async function clock(dialog: import('@playwright/test').Locator): Promise<[number, number]> {
+    const txt = (await dialog.getByTestId('viewer-transport-time').textContent()) ?? '';
+    const parse = (s: string) => {
+      const m = s.match(/(?:(\d+):)?(\d+):(\d{2})\.(\d{3})/);
+      return m ? (m[1] ? +m[1] * 3600 : 0) + +m[2] * 60 + +m[3] + +m[4] / 1000 : NaN;
+    };
+    const [a, b] = txt.split('/');
+    return [parse(a ?? ''), parse(b ?? '')];
+  }
+
+  for (const vp of [
+    { w: 320, h: 740 },
+    { w: 390, h: 844 },
+  ]) {
+    test(`${vp.w}x${vp.h}: short back and forward seek are one tap, with play, the clock, mute, settings and fullscreen, and nothing overflows`, async ({ browser }) => {
+      test.setTimeout(90_000);
+      const ctx = await ctxFor(browser, vp.w, vp.h, true);
+      try {
+        const page = await ctx.newPage();
+        const { dialog, media } = await openVideo(page);
+        const bar = dialog.getByTestId('viewer-transport');
+        for (const name of [/^(Play|Pause)$/, /^Back 1 s$/, /^Forward 1 s$/, /^(Mute|Unmute)$/, /^Playback settings$/, /^(Fullscreen|Exit fullscreen) \(F\)$/]) {
+          const b = bar.getByRole('button', { name });
+          await expect(b, `missing direct control ${name}`).toBeVisible();
+          const bb = (await b.boundingBox())!;
+          expect(bb.x).toBeGreaterThanOrEqual(0);
+          expect(bb.x + bb.width).toBeLessThanOrEqual(vp.w);
+          expect(Math.min(bb.width, bb.height)).toBeGreaterThanOrEqual(36);
+        }
+        await expect(bar.getByTestId('viewer-transport-time')).toBeVisible();
+        const g = await bar.evaluate((b) => ({ sw: b.scrollWidth, cw: b.clientWidth, h: Math.round(b.getBoundingClientRect().height) }));
+        console.log('DIRECT-GEOMETRY', `${vp.w}x${vp.h}`, JSON.stringify(g));
+        expect(g.sw).toBeLessThanOrEqual(g.cw);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+        // One tap each, one action each.
+        const t0 = await now(media);
+        await bar.getByRole('button', { name: /^Forward 1 s$/ }).tap();
+        await expect.poll(() => now(media)).toBeCloseTo(t0 + 1, 1);
+        await bar.getByRole('button', { name: /^Back 1 s$/ }).tap();
+        await expect.poll(() => now(media)).toBeCloseTo(t0, 1);
+        // Settings keeps only what is not direct: no short seek in it.
+        await bar.getByRole('button', { name: 'Playback settings' }).tap();
+        const menu = page.getByTestId('viewer-transport-menu');
+        await expect(menu).toBeVisible();
+        await expect(menu.getByText(/^Back 1 s/)).toHaveCount(0);
+        await expect(menu.getByText(/^Back 10 s/)).toHaveCount(1);
+        await page.keyboard.press('Escape');
+        // Details opened and closed: the transport is still whole.
+        await dialog.getByTestId('viewer-details-open').click();
+        await page.keyboard.press('Escape');
+        const g2 = await bar.evaluate((b) => ({ sw: b.scrollWidth, cw: b.clientWidth }));
+        expect(g2.sw).toBeLessThanOrEqual(g2.cw);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('desktop: speed choices and loop in/out are direct, settings holds only the rest, and each acts once', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openVideo(page);
+      const bar = dialog.getByTestId('viewer-transport');
+      const speed = bar.getByRole('group', { name: 'Speed' });
+      await expect(speed).toBeVisible();
+      for (const r of ['0.5×', '1×', '2×']) await expect(speed.getByRole('button', { name: r, exact: true })).toBeVisible();
+      await speed.getByRole('button', { name: '2×', exact: true }).click();
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).playbackRate)).toBe(2);
+      await expect(speed.getByRole('button', { name: '2×', exact: true })).toHaveAttribute('aria-pressed', 'true');
+      // Loop in at 1 s, out at 2 s, by the direct buttons.
+      const jump = async (v: string) => {
+        await page.keyboard.press('g');
+        const input = dialog.getByTestId('viewer-jump-input');
+        await input.fill(v);
+        await input.press('Enter');
+        await expect(input).toHaveCount(0);
+      };
+      await jump('1');
+      await bar.getByTestId('viewer-loop-in').click();
+      await jump('2');
+      await bar.getByTestId('viewer-loop-out').click();
+      await expect(bar.getByTestId('viewer-loop-in')).toHaveText(/\(0:01\.\d{3}\)/);
+      await expect(bar.getByTestId('viewer-loop-out')).toHaveText(/\(0:02\.\d{3}\)/);
+      // Settings: only the remaining rates, extended seek, Jump, clear loop,
+      // shortcuts. Nothing that is already direct; no empty group.
+      await bar.getByRole('button', { name: 'Playback settings' }).click();
+      const menu = page.getByTestId('viewer-transport-menu');
+      await expect(menu).toBeVisible();
+      await expect(menu.getByRole('menuitem', { name: /^2×/ })).toHaveCount(0);
+      await expect(menu.getByRole('menuitem', { name: /^4×/ })).toHaveCount(1);
+      await expect(menu.getByTestId('viewer-loop-in')).toHaveCount(0);
+      await expect(menu.getByText(/^Back 1 s/)).toHaveCount(0);
+      await expect(menu.getByRole('menuitem', { name: /^Clear loop/ })).toHaveCount(1);
+      const emptyGroups = await menu.evaluate((m) =>
+        Array.from(m.querySelectorAll('[role="group"]')).filter((g) => g.querySelectorAll('[role="menuitem"]').length === 0).length,
+      );
+      expect(emptyGroups, 'an empty settings group').toBe(0);
+      await menu.getByRole('menuitem', { name: /^4×/ }).click();
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).playbackRate)).toBe(4);
+      // Clear loop stays in settings and clears both direct markers (an
+      // active 1-2 s loop would wrap the next seek back to loop in).
+      await bar.getByRole('button', { name: 'Playback settings' }).click();
+      await menu.getByRole('menuitem', { name: /^Clear loop/ }).click();
+      await expect(bar.getByTestId('viewer-loop-in')).not.toHaveText(/\(\d/);
+      await expect(bar.getByTestId('viewer-loop-out')).not.toHaveText(/\(\d/);
+      // Short seek is direct here too, and acts once.
+      const t0 = await now(media);
+      await bar.getByRole('button', { name: /^Forward 1 s$/ }).click();
+      await expect.poll(() => now(media)).toBeCloseTo(t0 + 1, 1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('one clock: no canvas time for media; the HUD shows only zoom when zoomed', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog } = await openVideo(page);
+      await expect(dialog.getByTestId('viewer-transport-time')).toBeVisible();
+      await expect(dialog.getByTestId('viewer-hud')).toHaveCount(0);
+      await dialog.getByTestId('viewer-more-trigger').click();
+      await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-zoom-2').click();
+      await expect(dialog.getByTestId('viewer-hud')).toHaveText(/^\s*200%\s*$/);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('one position counter with the strip expanded and collapsed, and it follows the member', async ({ page }) => {
+    const list = await page.request.get('/api/v1/posts?limit=30');
+    const posts = ((await list.json()).items ?? []) as Array<{ id: string; members?: Array<{ restricted?: boolean }> }>;
+    const post = posts.find((p) => (p.members ?? []).length >= 3 && (p.members ?? []).every((m) => !m.restricted));
+    expect(post, 'no post with three or more openable members').toBeTruthy();
+    await page.goto(`/?post=${post!.id}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    // A post-position counter reads "n / <member count>". A document page
+    // counter on a member ("1 / 36") is a different quantity and is not counted.
+    const n = post!.members!.length;
+    const counters = () =>
+      dialog.evaluate((d, n) =>
+        Array.from(d.querySelectorAll('*'))
+          .filter((el) => el.children.length === 0 && new RegExp(`^\\d+ / ${n}$`).test((el.textContent ?? '').trim()))
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+          })
+          .map((el) => (el.textContent ?? '').trim()), n);
+    const toggle = dialog.getByRole('button', { name: /^(Hide|Show) asset strip$/ });
+    await expect(toggle).toBeVisible();
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(await counters(), 'strip expanded').toHaveLength(1);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    const collapsed = await counters();
+    expect(collapsed, 'strip collapsed').toHaveLength(1);
+    await page.keyboard.press('ArrowDown');
+    await expect.poll(async () => (await counters())[0]).not.toBe(collapsed[0]);
+    expect(await counters()).toHaveLength(1);
+    await toggle.click();
+  });
+
+  test('elapsed never passes the duration, and a corrected duration is adopted; an unknown one is not published', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openVideo(page);
+      const rail = dialog.getByTestId('viewer-scrubber');
+      const real = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      // A shorter reported duration, as an HLS playlist can report, then the
+      // playhead past it (the element's own position; nothing is clamped in
+      // the media).
+      await media.evaluate((m, d) => {
+        Object.defineProperty(m, 'duration', { configurable: true, get: () => d });
+        m.dispatchEvent(new Event('loadedmetadata'));
+        m.dispatchEvent(new Event('durationchange'));
+      }, real - 1);
+      await media.evaluate((m, t) => ((m as HTMLMediaElement).currentTime = t), real - 0.2);
+      await expect.poll(() => now(media)).toBeCloseTo(real - 0.2, 1);
+      // Wait for the clock to reflect that position (the old build then
+      // showed it as is, past the total; it must not pass it).
+      await expect.poll(async () => (await clock(dialog))[0], { timeout: 10_000 }).toBeGreaterThan(real - 2);
+      const [a1, b1] = await clock(dialog);
+      const v1 = Number(await rail.getAttribute('aria-valuenow'));
+      const m1 = Number(await rail.getAttribute('aria-valuemax'));
+      console.log('DURATION-EDGE short', JSON.stringify({ real, elapsed: a1, total: b1, valuenow: v1, valuemax: m1, media: await now(media) }));
+      expect(a1, 'the shown elapsed passed the shown total').toBeLessThanOrEqual(b1);
+      expect(v1, 'the slider value passed its maximum').toBeLessThanOrEqual(m1);
+      // The corrected (real) duration arrives: adopted.
+      await media.evaluate((m, d) => {
+        Object.defineProperty(m, 'duration', { configurable: true, get: () => d });
+        m.dispatchEvent(new Event('durationchange'));
+      }, real);
+      await expect.poll(async () => (await clock(dialog))[1]).toBeCloseTo(real, 2);
+      await expect.poll(async () => (await clock(dialog))[0]).toBeCloseTo(real - 0.2, 1);
+      // An unknown duration is not published.
+      await media.evaluate((m) => {
+        Object.defineProperty(m, 'duration', { configurable: true, get: () => Infinity });
+        m.dispatchEvent(new Event('durationchange'));
+      });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      expect((await clock(dialog))[1]).toBeCloseTo(real, 2);
+      expect(await media.evaluate((m) => (m as HTMLMediaElement).paused), 'the clamp paused or moved the media').toBe(true);
+      // C2: a fractional-millisecond duration (1.2346 s, which rounds UP to
+      // 1.235) with the paused playhead beyond it. The clock and every rail
+      // value use the same millisecond basis, and rendering the bound does
+      // not seek the media.
+      await media.evaluate((m) => ((m as HTMLMediaElement).currentTime = 1.3));
+      await expect.poll(() => now(media)).toBeCloseTo(1.3, 2);
+      await media.evaluate((m) => {
+        const w = window as unknown as { __aaSeeks: number };
+        w.__aaSeeks = 0;
+        m.addEventListener('seeking', () => (w.__aaSeeks += 1));
+        Object.defineProperty(m, 'duration', { configurable: true, get: () => 1.2346 });
+        m.dispatchEvent(new Event('durationchange'));
+      });
+      await expect(dialog.getByTestId('viewer-transport-time')).toHaveText('0:01.235 / 0:01.235');
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const endpoint = await rail.evaluate((r) => ({
+        valuenow: r.getAttribute('aria-valuenow'),
+        valuemax: r.getAttribute('aria-valuemax'),
+        valuetext: r.getAttribute('aria-valuetext'),
+      }));
+      const after = await media.evaluate((m) => ({
+        currentTime: (m as HTMLMediaElement).currentTime,
+        paused: (m as HTMLMediaElement).paused,
+        seeks: (window as unknown as { __aaSeeks: number }).__aaSeeks,
+      }));
+      console.log('DURATION-EDGE fractional', JSON.stringify({ clock: await dialog.getByTestId('viewer-transport-time').textContent(), ...endpoint, media: after }));
+      expect(endpoint.valuemax, 'the slider maximum is not on the clock basis').toBe('1.235');
+      expect(endpoint.valuenow, 'the slider value is not on the clock basis').toBe('1.235');
+      expect(endpoint.valuetext).toBe('0:01.235 of 0:01.235');
+      expect(after.seeks, 'rendering the bound sought the media').toBe(0);
+      expect(after.currentTime, 'rendering the bound moved the media').toBeCloseTo(1.3, 3);
+      expect(after.paused).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  // ---- C1: the one position count sits clear of the playback bar ----------
+  // The reference post from review (a multi-member post opened on a video),
+  // or else any multi-member post with a readable video.
+  const REFERENCE_POST = 'cca2ae55-c650-55c6-6266-dab506fd6baf';
+  const isVideo = (x: DMember) =>
+    !x.restricted && !!x.asset?.file_hash && !!x.asset.preview_available &&
+    ['mp4', 'webm', 'mov', 'mkv', 'm4v'].includes((x.asset.file_extension ?? '').toLowerCase());
+  async function pickMultiVideo(page: Page) {
+    const ref = await page.request.get(`/api/v1/posts/${REFERENCE_POST}`);
+    if (ref.ok()) {
+      const p = (await ref.json()) as { id: string; members?: DMember[] };
+      const v = (p.members ?? []).find(isVideo);
+      if (v && (p.members ?? []).length >= 3) return { postId: p.id, assetId: v.asset!.id, count: p.members!.length };
+    }
+    const res = await page.request.get('/api/v1/posts?kind=video&limit=50');
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: DMember[] }>;
+    for (const p of posts) {
+      const v = (p.members ?? []).find(isVideo);
+      if (v && (p.members ?? []).length >= 3) return { postId: p.id, assetId: v.asset!.id, count: p.members!.length };
+    }
+    throw new Error('no multi-member post with a readable video');
+  }
+  for (const vp of [
+    { w: 320, h: 740 },
+    { w: 390, h: 844 },
+    { w: 480, h: 740 },
+    { w: 700, h: 740 },
+    { w: 1440, h: 900 },
+  ]) {
+    test(`${vp.w}x${vp.h}: one position count, clear of the playback bar, expanded and collapsed, following ArrowDown`, async ({ browser }) => {
+      test.setTimeout(120_000);
+      const touch = vp.w < 768;
+      const ctx = await ctxFor(browser, vp.w, vp.h, touch);
+      try {
+        const page = await ctx.newPage();
+        const { postId, assetId, count } = await pickMultiVideo(page);
+        await page.route(
+          (url) => url.pathname === `/api/v1/posts/${postId}`,
+          async (route) => {
+            if (route.request().method() !== 'GET') return route.continue();
+            const r = await route.fetch();
+            const body = (await r.json()) as { cover_asset_id?: string };
+            body.cover_asset_id = assetId;
+            await route.fulfill({ response: r, json: body });
+          },
+        );
+        await page.goto(`/?post=${postId}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const bar = dialog.getByTestId('viewer-transport');
+        await expect(bar).toBeVisible({ timeout: 30_000 });
+        // Every visible leaf reading "n / <member count>", with its box and
+        // whether it overlaps the playback bar.
+        const positions = () =>
+          dialog.evaluate((d, n) => {
+            const t = d.querySelector('[data-testid="viewer-transport"]')?.getBoundingClientRect() ?? null;
+            return Array.from(d.querySelectorAll('*'))
+              .filter((el) => el.children.length === 0 && new RegExp(`^\\d+ / ${n}$`).test((el.textContent ?? '').trim()))
+              .map((el) => ({ el, r: el.getBoundingClientRect() }))
+              .filter(({ el, r }) => r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden')
+              .map(({ el, r }) => ({
+                text: (el.textContent ?? '').trim(),
+                box: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+                overlapsBar: !!t && r.left < t.right && t.left < r.right && r.top < t.bottom && t.top < r.bottom,
+                inViewport: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+              }));
+          }, count);
+        const toggle = dialog.getByRole('button', { name: /^(Hide|Show) asset strip$/ });
+        await expect(toggle).toBeVisible();
+        for (const state of ['expanded', 'collapsed'] as const) {
+          const want = state === 'expanded' ? 'true' : 'false';
+          if ((await toggle.getAttribute('aria-expanded')) !== want) await toggle.click();
+          await expect(toggle).toHaveAttribute('aria-expanded', want);
+          await expect(bar).toBeVisible();
+          const tb = (await bar.boundingBox())!;
+          const pos = await positions();
+          console.log('POSITION-GEOMETRY', `${vp.w}x${vp.h}`, state, JSON.stringify({ transport: { x: Math.round(tb.x), y: Math.round(tb.y), w: Math.round(tb.width), h: Math.round(tb.height) }, positions: pos }));
+          expect(pos.map((p) => p.text), `${state}: exactly one current position`).toHaveLength(1);
+          expect(pos[0].overlapsBar, `${state}: the position count paints over the playback bar`).toBe(false);
+          expect(pos[0].inViewport, `${state}: the position count is off screen`).toBe(true);
+          // Follows the member, and stays single.
+          const before = pos[0].text;
+          await page.keyboard.press('ArrowDown');
+          await expect.poll(async () => (await positions()).map((p) => p.text).join('|')).not.toBe(before);
+          expect(await positions(), `${state}: more than one position after ArrowDown`).toHaveLength(1);
+          await page.keyboard.press('ArrowUp');
+          await expect.poll(async () => (await positions()).map((p) => p.text).join('|')).toBe(before);
+          await expect(bar).toBeVisible({ timeout: 30_000 });
+        }
+        // Both member arrows and the accessible toggle remain.
+        await expect(dialog.getByRole('button', { name: 'Previous asset' })).toBeVisible();
+        await expect(dialog.getByRole('button', { name: 'Next asset' })).toBeVisible();
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  // ---- C1: no seek range until the media has a valid duration ------------
+  test('unknown duration from load: elapsed over an unknown total, no seek range, play and mute work; a valid duration restores seeking', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      // Every media element reports an unknown (Infinity) duration from its
+      // first metadata until the test lifts it: a live or growing source.
+      await page.addInitScript(() => {
+        const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'duration')!;
+        (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown = true;
+        Object.defineProperty(HTMLMediaElement.prototype, 'duration', {
+          configurable: true,
+          get() {
+            return (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown ? Infinity : desc.get!.call(this);
+          },
+        });
+      });
+      const { dialog, media } = await openVideo(page);
+      const bar = dialog.getByTestId('viewer-transport');
+      const rail = dialog.getByTestId('viewer-scrubber');
+      const time = bar.getByTestId('viewer-transport-time');
+      await media.evaluate((m) => ((m as HTMLMediaElement).currentTime = 1.5));
+      await expect.poll(() => now(media)).toBeCloseTo(1.5, 1);
+      await expect.poll(async () => (await clock(dialog))[0], { timeout: 10_000 }).toBeGreaterThan(1);
+      const unknownText = ((await time.textContent()) ?? '').trim();
+      const unknownRail = await rail.evaluate((r) => ({
+        role: r.getAttribute('role'),
+        disabled: r.getAttribute('aria-disabled'),
+        valuenow: r.getAttribute('aria-valuenow'),
+        valuemax: r.getAttribute('aria-valuemax'),
+        tabindex: r.getAttribute('tabindex'),
+      }));
+      console.log('UNKNOWN-DURATION before', JSON.stringify({ clock: unknownText, rail: unknownRail }));
+      // Elapsed stays visible; the total is neutral, never 0:00.000.
+      expect(unknownText).toMatch(/^\d+:\d{2}\.\d{3} \/ \u2013$/);
+      expect(unknownRail.role, 'an unknown range is still offered as a slider').not.toBe('slider');
+      expect(unknownRail.disabled).toBe('true');
+      expect(unknownRail.valuemax, 'a zero or invented maximum is exposed').toBeNull();
+      expect(unknownRail.valuenow).toBeNull();
+      for (const id of ['viewer-seek-back', 'viewer-seek-forward', 'viewer-loop-in', 'viewer-loop-out']) {
+        await expect(bar.getByTestId(id), `${id} is usable with no range`).toBeDisabled();
+      }
+      // Pointer input on the rail does not jump to zero (click, then a drag).
+      const rb = (await rail.boundingBox())!;
+      await page.mouse.click(rb.x + rb.width * 0.75, rb.y + rb.height / 2);
+      await page.mouse.move(rb.x + rb.width * 0.2, rb.y + rb.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(rb.x + rb.width * 0.6, rb.y + rb.height / 2, { steps: 4 });
+      await page.mouse.up();
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('ArrowLeft');
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      expect(await now(media), 'pointer or key input moved the media with no range').toBeCloseTo(1.5, 1);
+      // Play and mute are unaffected; fullscreen stays available.
+      await bar.getByRole('button', { name: 'Play', exact: true }).click();
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(false);
+      await bar.getByRole('button', { name: 'Pause', exact: true }).click();
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+      const wasMuted = await media.evaluate((m) => (m as HTMLMediaElement).muted);
+      await bar.getByTestId('viewer-transport-mute').click();
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).muted)).toBe(!wasMuted);
+      await bar.getByTestId('viewer-transport-mute').click();
+      await expect(bar.getByTestId('viewer-transport-fullscreen')).toBeEnabled();
+      // A valid duration arrives: total and seeking come back.
+      const pos = await now(media);
+      await media.evaluate((m) => {
+        (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown = false;
+        m.dispatchEvent(new Event('durationchange'));
+      });
+      const real = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      await expect.poll(async () => (await clock(dialog))[1]).toBeCloseTo(real, 2);
+      const validText = ((await time.textContent()) ?? '').trim();
+      await expect(rail).toHaveAttribute('role', 'slider');
+      await expect(rail).not.toHaveAttribute('aria-disabled', 'true');
+      expect(Number(await rail.getAttribute('aria-valuemax'))).toBeCloseTo(real, 2);
+      console.log('UNKNOWN-DURATION after', JSON.stringify({ clock: validText, real, valuemax: Number(await rail.getAttribute('aria-valuemax')), at: pos }));
+      expect(validText).toMatch(/^\d+:\d{2}\.\d{3} \/ \d+:\d{2}\.\d{3}$/);
+      await expect(bar.getByTestId('viewer-seek-forward')).toBeEnabled();
+      await bar.getByTestId('viewer-seek-forward').click();
+      await expect.poll(() => now(media)).toBeCloseTo(pos + 1, 1);
+      const rb2 = (await rail.boundingBox())!;
+      await page.mouse.click(rb2.x + rb2.width * 0.5, rb2.y + rb2.height / 2);
+      await expect.poll(() => now(media)).toBeCloseTo(real / 2, 0);
+      // A late unknown duration after a valid one keeps the valid total.
+      await media.evaluate((m) => {
+        (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown = true;
+        m.dispatchEvent(new Event('durationchange'));
+      });
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      expect((await clock(dialog))[1]).toBeCloseTo(real, 2);
+      await expect(rail).toHaveAttribute('role', 'slider');
+    } finally {
+      await ctx.close();
+    }
   });
 });

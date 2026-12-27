@@ -410,10 +410,10 @@
           // the time of a frame from BEFORE the latest seek (a held drag,
           // a release); writing that would jump the playhead, HUD and
           // slider backwards while the media is already at the target.
-          controller.currentFrame = Math.round(el.currentTime * detectedFps);
+          controller.currentFrame = toUnits(el.currentTime);
         } else if (typeof meta?.mediaTime === 'number') {
           // Frame-addressed: the presented frame's own time is the truth.
-          controller.currentFrame = Math.round(meta.mediaTime * detectedFps);
+          controller.currentFrame = toUnits(meta.mediaTime);
         }
         (el as any).requestVideoFrameCallback(cb);
       };
@@ -422,7 +422,7 @@
       const tick = () => {
         if (!mediaEl) return;
         const t = mediaEl.currentTime;
-        controller.currentFrame = Math.round(t * detectedFps);
+        controller.currentFrame = toUnits(t);
         if (isAudio && controller.totalFrames > 0) {
           progressPct = (controller.currentFrame / controller.totalFrames) * 100;
         }
@@ -446,10 +446,31 @@
     }
   });
 
+  /** A position in timeline units, never past the known total (#1830).
+   *  Display state only: the element's own position is untouched. HLS can
+   *  report a duration a little shorter than the last presented time,
+   *  which showed as "1:02.750 / 1:02.733". */
+  function toUnits(seconds: number): number {
+    const u = Math.round(seconds * detectedFps);
+    return controller.totalFrames > 0 ? Math.min(u, controller.totalFrames) : u;
+  }
+
+  /** Adopt the element's CURRENT duration when it is a real one (finite and
+   *  positive); an unknown, live or zero duration publishes nothing. Runs on
+   *  loadedmetadata and on every durationchange, so a corrected duration
+   *  replaces the first one, and the shown position follows it. */
+  function applyDuration() {
+    if (!mediaEl) return;
+    const d = mediaEl.duration;
+    if (!Number.isFinite(d) || d <= 0) return;
+    controller.duration = d;
+    controller.totalFrames = Math.round(d * detectedFps);
+    controller.currentFrame = toUnits(mediaEl.currentTime);
+  }
+
   function onLoadedMetadata() {
     if (!mediaEl) return;
-    controller.duration = mediaEl.duration || 0;
-    controller.totalFrames = Math.round((mediaEl.duration || 0) * detectedFps);
+    applyDuration();
     controller.fps = detectedFps;
     if (isAudio) {
       const parts = [
@@ -770,6 +791,7 @@
     <audio
       bind:this={mediaEl}
       onloadedmetadata={onLoadedMetadata}
+      ondurationchange={applyDuration}
       preload="metadata"
       class="sr-only"
     >
@@ -796,6 +818,7 @@
     class="max-h-full max-w-full"
     style="width: 100%; height: 100%; object-fit: contain;"
     onloadedmetadata={onLoadedMetadata}
+    ondurationchange={applyDuration}
     preload="metadata"
     playsinline
   >

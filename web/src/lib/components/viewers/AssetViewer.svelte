@@ -406,6 +406,7 @@
    *  on a time-addressed timeline a short or long time seek. Keys,
    *  transport buttons and the canvas wheel all go through this. */
   function step(dir: 1 | -1, long: boolean) {
+    if (!seekAvailable) return;
     controller.stepFrames(dir * stepUnits(controller, long));
   }
 
@@ -817,6 +818,10 @@
   }
   function updateScrubHover(clientX: number) {
     if (!scrubberEl) return;
+    if (!seekAvailable) {
+      hoverSprite = null;
+      return;
+    }
     const pct = scrubPct(clientX);
     // Pixel offset from the scrubber RAIL's left edge, not a percentage of
     // the zoomed inner track. The tooltip lives outside the scroll
@@ -836,10 +841,11 @@
     hoverSprite = null;
   }
   function seekToPct(pct: number) {
+    if (!seekAvailable) return;
     controller.seekToFrame(Math.round(pct * controller.totalFrames));
   }
   function onScrubberClick(e: MouseEvent) {
-    if (!scrubberEl) return;
+    if (!scrubberEl || !seekAvailable) return;
     // The click that follows a pointer scrub's release: that release
     // already seeked to this point.
     if (suppressScrubClick) {
@@ -871,7 +877,7 @@
   let suppressScrubClick = false;
 
   function onScrubberPointerDown(e: PointerEvent) {
-    if (kind !== 'video' || !controller.hasTimeline || !scrubberEl) return;
+    if (kind !== 'video' || !controller.hasTimeline || !scrubberEl || !seekAvailable) return;
     if (!e.isPrimary || e.button !== 0 || scrubDrag) return;
     try {
       scrubberEl.setPointerCapture(e.pointerId);
@@ -1027,7 +1033,7 @@
   }
 
   function enforceLoop() {
-    if (!controller.hasTimeline) return;
+    if (!controller.hasTimeline || !seekAvailable) return;
     if (controller.loopIn === null || controller.loopOut === null || controller.loopOut <= controller.loopIn) return;
     if (controller.currentFrame > controller.loopOut) controller.seekToFrame(controller.loopIn);
   }
@@ -1039,7 +1045,8 @@
   let goToValue = $state('');
   function commitGoTo() {
     const s = goToValue.trim();
-    if (!s) { goToOpen = false; return; }
+    // No valid total yet: a jump would clamp to zero, so it does nothing.
+    if (!s || !seekAvailable) { goToValue = ''; goToOpen = false; return; }
     let frame = NaN;
     if (timeAddressed) {
       // Elapsed time only: a bare number is seconds, never a frame.
@@ -1145,8 +1152,8 @@
       case 'arrowleft': if (controller.hasTimeline) { own(); step(-1, e.shiftKey); } break;
       case '.':
       case 'arrowright': if (controller.hasTimeline) { own(); step(1, e.shiftKey); } break;
-      case 'i': if (controller.hasTimeline) { own(); controller.loopIn = controller.currentFrame; } break;
-      case 'o': if (controller.hasTimeline) { own(); controller.loopOut = controller.currentFrame; } break;
+      case 'i': if (controller.hasTimeline) { own(); if (seekAvailable) controller.loopIn = controller.currentFrame; } break;
+      case 'o': if (controller.hasTimeline) { own(); if (seekAvailable) controller.loopOut = controller.currentFrame; } break;
       case 'backspace': own(); controller.loopIn = null; controller.loopOut = null; break;
       // Rate keys deliberately do NOT preventDefault (they never did —
       // a digit has no browser default worth suppressing), but they are
@@ -1186,6 +1193,48 @@
   const mediaTransport = $derived(
     controller.hasTimeline && (controller.kind === 'video' || controller.kind === 'audio'),
   );
+  // #1830: audio or video whose duration is not known yet (no finite,
+  // positive total since load) has no seek range. The media layer clamps
+  // every seek to the total, so any seek would jump to zero: the rail,
+  // seeks, Jump and loop marks stand down, and the clock shows elapsed
+  // over an unknown total. Play, mute and fullscreen are unaffected. Both
+  // recover as soon as a valid duration arrives (totalFrames is set from
+  // it). Every other timeline keeps its own total and is always seekable.
+  const seekAvailable = $derived(!mediaTransport || controller.totalFrames > 0);
+  const UNKNOWN_TOTAL = '\u2013';
+  // The time-mode rail's value, maximum and text share the clock's basis
+  // (#1830): whole timeline units (milliseconds), not the raw native
+  // duration, so a clip of 1.2346 s reads 1.235 for both the end position
+  // and the maximum, exactly as the clock does. Display only: playback and
+  // seeks keep the native duration.
+  const railNowS = $derived(Math.round(controller.currentFrame) / controller.fps);
+  const railMaxS = $derived(controller.totalFrames > 0 ? controller.totalFrames / controller.fps : 0);
+  const transportTotal = $derived(seekAvailable ? controller.formatAnchor(controller.totalFrames) : UNKNOWN_TOTAL);
+  // Width tiers for the media transport, measured on the transport bar
+  // itself (its width is the viewer's usable width in every dialog,
+  // maximize and Details configuration). One row needs the six 36px
+  // controls plus a readable clock; the wide tier adds three direct
+  // speed choices and loop in / out.
+  let transportEl: HTMLDivElement | undefined = $state();
+  let transportWidth = $state(0);
+  $effect(() => {
+    const el = transportEl;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      transportWidth = entries[0]?.contentRect.width ?? el.clientWidth;
+    });
+    ro.observe(el);
+    transportWidth = el.clientWidth;
+    return () => ro.disconnect();
+  });
+  const TRANSPORT_ONE_ROW_MIN = 420;
+  const TRANSPORT_WIDE_MIN = 640;
+  const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN);
+  const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN);
+  /** The speeds shown directly when wide; the rest stay in settings. */
+  const DIRECT_RATES = [0.5, 1, 2];
+  const menuRates = $derived(transportWide ? playRateChips.filter((r) => !DIRECT_RATES.includes(r)) : playRateChips);
+
   /** Open Jump after the settings menu has closed and handed focus back. */
   function openJumpFromMenu() {
     setTimeout(() => (goToOpen = true), 0);
@@ -1214,9 +1263,9 @@
     return () => window.removeEventListener('resize', measureTransportMenuRoom);
   });
   const TRANSPORT_CONTROL =
-    'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+    'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-fg-muted';
   const TRANSPORT_ITEM =
-    'flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-sm text-fg hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none';
+    'flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-sm text-fg hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent';
   const TRANSPORT_SECTION =
     'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-fg-muted';
 </script>
@@ -1395,12 +1444,15 @@
          interacts — frame position on timeline kinds, zoom % when
          it's not 100%. Bottom-left so it doesn't fight the toolbar
          or the pane. -->
-    {#if controller.hasTimeline || zoom !== 1}
+    <!-- #1830: an active audio/video transport carries the ONE visible
+         clock, so the HUD drops its position there and appears only for a
+         real zoom readout. Other timelines keep their HUD clock. -->
+    {#if (controller.hasTimeline && !mediaTransport) || zoom !== 1}
       <div
         class="pointer-events-none absolute bottom-3 left-3 rounded bg-black/70 px-2 py-1 font-mono text-xs"
         data-testid="viewer-hud"
       >
-        {#if controller.hasTimeline}
+        {#if controller.hasTimeline && !mediaTransport}
           {controller.formatAnchor(controller.currentFrame)}
           {#if controller.kind !== 'audio' && controller.kind !== 'audiobook' && !timeAddressed}
             <!-- Frame counter — only meaningful for video / pdf / etc.
@@ -1414,7 +1466,7 @@
           {/if}
         {/if}
         {#if zoom !== 1}
-          {controller.hasTimeline ? ' · ' : ''}{Math.round(zoom * 100)}%
+          {controller.hasTimeline && !mediaTransport ? ' · ' : ''}{Math.round(zoom * 100)}%
         {/if}
       </div>
     {/if}
@@ -1578,10 +1630,14 @@
       bind:this={scrubberScrollEl}
       class={`relative overflow-x-auto overflow-y-hidden bg-zinc-900 ${mediaTransport ? 'h-6' : 'h-3'}`}
     >
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+      <!-- The rail is a focusable slider while the media has a seek range;
+           with no valid total yet it is an indeterminate, disabled
+           progressbar with tabindex -1 (#1830). The dynamic role hides
+           that pairing from the static tabindex check. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
       <div
         bind:this={scrubberEl}
-        class="relative h-full cursor-crosshair select-none"
+        class={`relative h-full select-none ${seekAvailable ? 'cursor-crosshair' : 'cursor-default'}`}
         style:width={`${100 * scrubberZoom}%`}
         style:touch-action={kind === 'video' ? 'pan-y' : undefined}
         onmouseenter={() => (scrubberHovering = true)}
@@ -1595,19 +1651,20 @@
         onpointercancel={onScrubberPointerCancel}
         onlostpointercapture={onScrubberPointerCancel}
         data-scrubbing={scrubbing ? 'true' : undefined}
-        role="slider"
-        aria-valuenow={timeAddressed ? Math.round(controller.currentFrame) / controller.fps : controller.currentFrame}
-        aria-valuemin={0}
-        aria-valuemax={timeAddressed ? controller.duration || 0 : controller.totalFrames || 0}
-        aria-valuetext={timeAddressed
+        role={seekAvailable ? 'slider' : 'progressbar'}
+        aria-disabled={seekAvailable ? undefined : 'true'}
+        aria-valuenow={!seekAvailable ? undefined : timeAddressed ? railNowS : controller.currentFrame}
+        aria-valuemin={seekAvailable ? 0 : undefined}
+        aria-valuemax={!seekAvailable ? undefined : timeAddressed ? railMaxS : controller.totalFrames || 0}
+        aria-valuetext={timeAddressed && seekAvailable
           ? t('viewer_menu.scrub_position', {
-              position: formatElapsed(controller.currentFrame / controller.fps),
-              duration: formatElapsed(controller.duration),
+              position: formatElapsed(railNowS),
+              duration: formatElapsed(railMaxS),
             })
           : undefined}
         aria-label="Scrubber"
         data-testid="viewer-scrubber"
-        tabindex="0"
+        tabindex={seekAvailable ? 0 : -1}
       >
         <div class="absolute inset-y-0 left-0 bg-accent/60" style="width: {playheadPct}%"></div>
         {#if loopIn !== null && loopOut !== null && loopOut > loopIn}
@@ -1658,159 +1715,227 @@
     {/if}
     </div>
     {#if mediaTransport}
-    <!-- #1830 media transport. One compact row that never overflows:
-         play/pause, elapsed / total, then mute, Playback settings and
-         fullscreen at the end. The rail above is the seek (24px, with the
-         #1836 drag, hover thumbnail and zoom). Speed, fine seek, Jump,
-         loop and the shortcut hints live in Playback settings, one
-         labelled menu with the shared Menu focus and key handling. -->
+    <!-- #1830 media transport, width-aware. Always one click, at every
+         width down to 320px: play/pause, short back and forward seek, the
+         one elapsed / total clock, mute, Playback settings and fullscreen.
+         Where the transport is wide enough (measured on the transport
+         itself, so the dialog, maximize and the Details pane all count) it
+         also shows direct speed choices and loop in / out. Settings holds
+         only what is not shown directly: the remaining rates, the long
+         seeks or steps, Jump, clear loop and the shortcut hints, and a
+         group with nothing in it is not drawn. Below the one-row width the
+         clock takes a compact row of its own above the buttons. -->
     <div
-      class="flex min-w-0 items-center gap-1 border-t border-border bg-surface-elevated px-2 py-1 text-fg"
+      bind:this={transportEl}
+      class="min-w-0 border-t border-border bg-surface-elevated px-2 py-1 text-fg"
       style:--transport-menu-room={transportMenuRoom !== null ? `${transportMenuRoom}px` : null}
       data-testid="viewer-transport"
+      data-layout={transportWide ? 'wide' : transportOneRow ? 'row' : 'stacked'}
     >
-      <button
-        type="button"
-        onclick={() => controller.togglePlay()}
-        class={TRANSPORT_CONTROL}
-        title="{controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')} (K)"
-        aria-label={controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')}
-        data-testid="viewer-transport-play"
-      >
-        {#if controller.playing}
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
-        {:else}
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z" /></svg>
-        {/if}
-      </button>
-      <span
-        class="min-w-0 truncate px-1 font-mono text-xs tabular-nums text-fg-muted"
-        data-testid="viewer-transport-time"
-        >{controller.formatAnchor(controller.currentFrame)} / {controller.formatAnchor(controller.totalFrames)}</span
-      >
-      <span class="flex-1"></span>
-      {#if controller.mute}
-        {@const muteLabel = controller.mute.muted ? t('viewer_menu.transport_unmute') : t('viewer_menu.transport_mute')}
+      {#if !transportOneRow}
+        <div class="truncate px-1 font-mono text-xs leading-5 tabular-nums text-fg-muted" data-testid="viewer-transport-time"
+          >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</div
+        >
+      {/if}
+      <div class="flex min-w-0 items-center gap-1">
         <button
           type="button"
-          onclick={() => controller.mute?.toggle()}
+          onclick={() => controller.togglePlay()}
           class={TRANSPORT_CONTROL}
-          title={muteLabel}
-          aria-label={muteLabel}
-          data-testid="viewer-transport-mute"
+          title="{controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')} (K)"
+          aria-label={controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')}
+          data-testid="viewer-transport-play"
         >
-          {#if controller.mute.muted}
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><line x1="23" y1="9" x2="17" y2="15" /><line x1="17" y1="9" x2="23" y2="15" /></svg>
+          {#if controller.playing}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
           {:else}
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg>
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z" /></svg>
           {/if}
         </button>
-      {/if}
-      <!-- Width: right-aligned to this anchor, which sits left of the
-           Fullscreen control. The same reserve as the compact header's
-           More (everything to the anchor's right plus a margin) keeps the
-           LEFT edge on screen at 320px too, classic scrollbar included;
-           17rem wherever there is room. Height: see transportMenuRoom. -->
-      <!-- A measuring hook, not a control: the Menu's own button inside is
-           the interactive element; pointerdown/focusin only record the room
-           above before the menu opens. -->
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <span
-        bind:this={transportMenuAnchor}
-        class="inline-flex shrink-0"
-        onpointerdown={measureTransportMenuRoom}
-        onfocusin={measureTransportMenuRoom}
-      >
-      <Menu
-        align="right"
-        triggerTestId="viewer-transport-settings"
-        panelTestId="viewer-transport-menu"
-        panelClass="bottom-full mb-1 w-[min(17rem,calc(100vw-4.5rem))] max-h-[min(var(--transport-menu-room,60vh),60vh,28rem)] overflow-y-auto"
-        triggerClass="inline-flex shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        {#snippet trigger({ open })}
-          <span
-            class={`${TRANSPORT_CONTROL} ${open ? 'bg-state-selected text-fg' : ''}`}
-            title={t('viewer_menu.transport_settings')}
-            aria-label={t('viewer_menu.transport_settings')}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
-          </span>
-        {/snippet}
-
-        <div role="group" aria-labelledby="viewer-transport-speed">
-          <div class={TRANSPORT_SECTION} id="viewer-transport-speed">{t('viewer_menu.transport_speed')}</div>
-          {#each playRateChips as r (r)}
-            <button type="button" role="menuitem" onclick={() => controller.setRate(r)} class={TRANSPORT_ITEM}>
-              <span>{r}×</span>
-              {#if controller.rate === r}
-                <span aria-hidden="true">✓</span>
-                <span class="sr-only">{t('viewer_menu.tool_active')}</span>
-              {/if}
-            </button>
-          {/each}
-        </div>
-        <div class="my-1 h-px bg-border"></div>
-        <div role="group" aria-labelledby="viewer-transport-seek">
-          <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
-          {#if timeAddressed}
-            <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} data-testid="viewer-seek-back-long">{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
-            <button type="button" role="menuitem" onclick={() => step(-1, false)} class={TRANSPORT_ITEM} data-testid="viewer-seek-back">{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })}<span class="font-mono text-xs text-fg-muted">←</span></button>
-            <button type="button" role="menuitem" onclick={() => step(1, false)} class={TRANSPORT_ITEM} data-testid="viewer-seek-forward">{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })}<span class="font-mono text-xs text-fg-muted">→</span></button>
-            <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} data-testid="viewer-seek-forward-long">{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
-          {:else}
-            <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_back_long')}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
-            <button type="button" role="menuitem" onclick={() => step(-1, false)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_back')}<span class="font-mono text-xs text-fg-muted">,</span></button>
-            <button type="button" role="menuitem" onclick={() => step(1, false)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_forward')}<span class="font-mono text-xs text-fg-muted">.</span></button>
-            <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_forward_long')}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
-          {/if}
-          <button type="button" role="menuitem" onclick={openJumpFromMenu} class={TRANSPORT_ITEM} data-testid="viewer-transport-jump">
-            {timeAddressed ? t('viewer_menu.jump_to_time') : t('viewer_menu.transport_jump')}
+        {#if timeAddressed}
+          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
           </button>
-        </div>
-        <div class="my-1 h-px bg-border"></div>
-        <div role="group" aria-labelledby="viewer-transport-loop">
-          <div class={TRANSPORT_SECTION} id="viewer-transport-loop">{t('viewer_menu.transport_loop')}</div>
-          <button type="button" role="menuitem" onclick={() => (controller.loopIn = controller.currentFrame)} class={TRANSPORT_ITEM} data-testid="viewer-loop-in">
-            <span>{t('viewer_menu.transport_loop_in')}</span>
-            {#if loopIn !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopIn)})</span>{/if}
+          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
           </button>
-          <button type="button" role="menuitem" onclick={() => (controller.loopOut = controller.currentFrame)} class={TRANSPORT_ITEM} data-testid="viewer-loop-out">
-            <span>{t('viewer_menu.transport_loop_out')}</span>
-            {#if loopOut !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopOut)})</span>{/if}
-          </button>
-          {#if loopIn !== null || loopOut !== null}
-            <button type="button" role="menuitem" onclick={() => { controller.loopIn = null; controller.loopOut = null; }} class={TRANSPORT_ITEM}>
-              {t('viewer_menu.transport_loop_clear')}
-            </button>
-          {/if}
-        </div>
-        <div class="my-1 h-px bg-border"></div>
-        <div class={TRANSPORT_SECTION}>{t('viewer_menu.transport_shortcuts')}</div>
-        <p class="px-3 pb-2 text-xs leading-relaxed text-fg-muted" data-testid="viewer-transport-shortcuts">
-          {t('viewer_menu.transport_shortcuts_hint', {
-            arrows: timeAddressed
-              ? t('viewer_menu.transport_arrows_time', { short: TIME_STEP_SHORT_S, long: TIME_STEP_LONG_S })
-              : t('viewer_menu.transport_arrows_frames'),
-          })}
-        </p>
-      </Menu>
-      </span>
-      <button
-        type="button"
-        onclick={toggleFullscreen}
-        class={TRANSPORT_CONTROL}
-        title={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
-        aria-label={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
-        aria-pressed={isFullscreen}
-        data-testid="viewer-transport-fullscreen"
-      >
-        {#if isFullscreen}
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3" /><path d="M21 8h-3a2 2 0 0 1-2-2V3" /><path d="M3 16h3a2 2 0 0 1 2 2v3" /><path d="M16 21v-3a2 2 0 0 1 2-2h3" /></svg>
         {:else}
-          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V3h4" /><path d="M21 7V3h-4" /><path d="M3 17v4h4" /><path d="M21 17v4h-4" /></svg>
+          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.transport_step_back')} (,)" aria-label={t('viewer_menu.transport_step_back')} data-testid="viewer-seek-back">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
+          </button>
+          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.transport_step_forward')} (.)" aria-label={t('viewer_menu.transport_step_forward')} data-testid="viewer-seek-forward">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
+          </button>
         {/if}
-      </button>
+        {#if transportOneRow}
+          <span
+            class="min-w-0 truncate px-1 font-mono text-xs tabular-nums text-fg-muted"
+            data-testid="viewer-transport-time"
+            >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</span
+          >
+        {/if}
+        <span class="flex-1"></span>
+        {#if transportWide}
+          <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label={t('viewer_menu.transport_speed')}>
+            {#each DIRECT_RATES as r (r)}
+              <button
+                type="button"
+                onclick={() => controller.setRate(r)}
+                class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-1.5 font-mono text-xs hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${controller.rate === r ? 'bg-state-selected text-accent' : 'text-fg-muted'}`}
+                aria-pressed={controller.rate === r}
+                >{r}×</button
+              >
+            {/each}
+          </div>
+          <span class="mx-1 h-5 w-px shrink-0 bg-border" aria-hidden="true"></span>
+          <button
+            type="button"
+            onclick={() => (controller.loopIn = controller.currentFrame)}
+            disabled={!seekAvailable}
+            class={`${TRANSPORT_CONTROL} ${loopIn !== null ? 'bg-state-selected text-accent' : ''}`}
+            title={t('viewer_menu.transport_loop_in')}
+            aria-label={t('viewer_menu.transport_loop_in')}
+            data-testid="viewer-loop-in"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H6v16h3" /><path d="M13 12h6" /><polyline points="16 9 19 12 16 15" /></svg>
+            {#if loopIn !== null}<span class="sr-only">({controller.formatAnchor(loopIn)})</span>{/if}
+          </button>
+          <button
+            type="button"
+            onclick={() => (controller.loopOut = controller.currentFrame)}
+            disabled={!seekAvailable}
+            class={`${TRANSPORT_CONTROL} ${loopOut !== null ? 'bg-state-selected text-accent' : ''}`}
+            title={t('viewer_menu.transport_loop_out')}
+            aria-label={t('viewer_menu.transport_loop_out')}
+            data-testid="viewer-loop-out"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4h3v16h-3" /><path d="M5 12h6" /><polyline points="8 9 11 12 8 15" /></svg>
+            {#if loopOut !== null}<span class="sr-only">({controller.formatAnchor(loopOut)})</span>{/if}
+          </button>
+        {/if}
+        {#if controller.mute}
+          {@const muteLabel = controller.mute.muted ? t('viewer_menu.transport_unmute') : t('viewer_menu.transport_mute')}
+          <button
+            type="button"
+            onclick={() => controller.mute?.toggle()}
+            class={TRANSPORT_CONTROL}
+            title={muteLabel}
+            aria-label={muteLabel}
+            data-testid="viewer-transport-mute"
+          >
+            {#if controller.mute.muted}
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><line x1="23" y1="9" x2="17" y2="15" /><line x1="17" y1="9" x2="23" y2="15" /></svg>
+            {:else}
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg>
+            {/if}
+          </button>
+        {/if}
+        <!-- Width: right-aligned to this anchor, which sits left of the
+             Fullscreen control. The same reserve as the compact header's
+             More (everything to the anchor's right plus a margin) keeps the
+             LEFT edge on screen at 320px too, classic scrollbar included;
+             17rem wherever there is room. Height: see transportMenuRoom. -->
+        <!-- A measuring hook, not a control: the Menu's own button inside is
+             the interactive element; pointerdown/focusin only record the room
+             above before the menu opens. -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <span
+          bind:this={transportMenuAnchor}
+          class="inline-flex shrink-0"
+          onpointerdown={measureTransportMenuRoom}
+          onfocusin={measureTransportMenuRoom}
+        >
+        <Menu
+          align="right"
+          triggerTestId="viewer-transport-settings"
+          panelTestId="viewer-transport-menu"
+          panelClass="bottom-full mb-1 w-[min(17rem,calc(100vw-4.5rem))] max-h-[min(var(--transport-menu-room,60vh),60vh,28rem)] overflow-y-auto"
+          triggerClass="inline-flex shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {#snippet trigger({ open })}
+            <span
+              class={`${TRANSPORT_CONTROL} ${open ? 'bg-state-selected text-fg' : ''}`}
+              title={t('viewer_menu.transport_settings')}
+              aria-label={t('viewer_menu.transport_settings')}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+            </span>
+          {/snippet}
+
+          <div role="group" aria-labelledby="viewer-transport-speed">
+            <div class={TRANSPORT_SECTION} id="viewer-transport-speed">{t('viewer_menu.transport_speed')}</div>
+            {#each menuRates as r (r)}
+              <button type="button" role="menuitem" onclick={() => controller.setRate(r)} class={TRANSPORT_ITEM}>
+                <span>{r}×</span>
+                {#if controller.rate === r}
+                  <span aria-hidden="true">✓</span>
+                  <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+          <div class="my-1 h-px bg-border"></div>
+          <div role="group" aria-labelledby="viewer-transport-seek">
+            <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
+            {#if timeAddressed}
+              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-back-long">{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-forward-long">{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+            {:else}
+              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_back_long')}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_forward_long')}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+            {/if}
+            <button type="button" role="menuitem" onclick={openJumpFromMenu} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-transport-jump">
+              {timeAddressed ? t('viewer_menu.jump_to_time') : t('viewer_menu.transport_jump')}
+            </button>
+          </div>
+          {#if !transportWide || loopIn !== null || loopOut !== null}
+            <div class="my-1 h-px bg-border"></div>
+            <div role="group" aria-labelledby="viewer-transport-loop">
+              <div class={TRANSPORT_SECTION} id="viewer-transport-loop">{t('viewer_menu.transport_loop')}</div>
+              {#if !transportWide}
+                <button type="button" role="menuitem" onclick={() => (controller.loopIn = controller.currentFrame)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-loop-in">
+                  <span>{t('viewer_menu.transport_loop_in')}</span>
+                  {#if loopIn !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopIn)})</span>{/if}
+                </button>
+                <button type="button" role="menuitem" onclick={() => (controller.loopOut = controller.currentFrame)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-loop-out">
+                  <span>{t('viewer_menu.transport_loop_out')}</span>
+                  {#if loopOut !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopOut)})</span>{/if}
+                </button>
+              {/if}
+              {#if loopIn !== null || loopOut !== null}
+                <button type="button" role="menuitem" onclick={() => { controller.loopIn = null; controller.loopOut = null; }} class={TRANSPORT_ITEM}>
+                  {t('viewer_menu.transport_loop_clear')}
+                </button>
+              {/if}
+            </div>
+          {/if}
+          <div class="my-1 h-px bg-border"></div>
+          <div class={TRANSPORT_SECTION}>{t('viewer_menu.transport_shortcuts')}</div>
+          <p class="px-3 pb-2 text-xs leading-relaxed text-fg-muted" data-testid="viewer-transport-shortcuts">
+            {t('viewer_menu.transport_shortcuts_hint', {
+              arrows: timeAddressed
+                ? t('viewer_menu.transport_arrows_time', { short: TIME_STEP_SHORT_S, long: TIME_STEP_LONG_S })
+                : t('viewer_menu.transport_arrows_frames'),
+            })}
+          </p>
+        </Menu>
+        </span>
+        <button
+          type="button"
+          onclick={toggleFullscreen}
+          class={TRANSPORT_CONTROL}
+          title={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+          aria-label={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+          aria-pressed={isFullscreen}
+          data-testid="viewer-transport-fullscreen"
+        >
+          {#if isFullscreen}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3" /><path d="M21 8h-3a2 2 0 0 1-2-2V3" /><path d="M3 16h3a2 2 0 0 1 2 2v3" /><path d="M16 21v-3a2 2 0 0 1 2-2h3" /></svg>
+          {:else}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V3h4" /><path d="M21 7V3h-4" /><path d="M3 17v4h4" /><path d="M21 17v4h-4" /></svg>
+          {/if}
+        </button>
+      </div>
     </div>
     {:else}
     <div class="flex items-center gap-3 border-t border-zinc-800 bg-zinc-950 px-3 py-2 text-sm">

@@ -239,6 +239,11 @@
       return ext === 'm4b' || ext === 'aax';
     }),
   );
+  // The thumbnail strip, when there is one, carries the single position
+  // count (#1830): on its toggle, expanded and collapsed. The canvas pill
+  // is only for a multi-member viewer with no strip, because inside the
+  // canvas wrapper it shares space with the playback bar.
+  const hasStrip = $derived(hasMultipleItems && !allAudiobook);
   // Current asset's kind drives the contextual hotkey legend below —
   // we surface different shortcut sections for video/audio (timeline
   // playback + loop) vs static kinds. Falls back to 'placeholder'
@@ -947,10 +952,13 @@
               <path d="m9 18 6-6-6-6" />
             </svg>
           </button>
-          <!-- Position indicator (n / total) — bottom-center. -->
-          <div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur-sm">
-            {source.cursor + 1} / {source.items.length}
-          </div>
+          {#if !hasStrip}
+            <!-- Position indicator (n / total) — bottom-center, only when no
+                 strip carries it (#1830). -->
+            <div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur-sm" data-testid="playlist-position">
+              {source.cursor + 1} / {source.items.length}
+            </div>
+          {/if}
         {/if}
       </div>
 
@@ -962,7 +970,7 @@
              - The chevron row toggles collapsed (no thumbs at all);
              - The handle above it resizes the expanded strip.
            Both persist independently in localStorage. -->
-      {#if hasMultipleItems && !allAudiobook}
+      {#if hasStrip}
         <div
           class="flex shrink-0 flex-col border-t border-border bg-surface-elevated"
           style={stripCollapsed ? '' : `height: ${stripHeight}px`}
@@ -992,12 +1000,15 @@
             aria-expanded={!stripCollapsed}
             aria-label={stripCollapsed ? t('viewer_playlist.show_strip') : t('viewer_playlist.hide_strip')}
           >
+            <!-- The one position count while a strip exists (#1830), in both
+                 states. The canvas pill stands down so it never paints over
+                 the playback bar. -->
             {#if stripCollapsed}
-              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6" /></svg>
-              <span>{source.cursor + 1} / {source.items.length}</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6" /></svg>
             {:else}
-              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
             {/if}
+            <span class="tabular-nums" data-testid="playlist-position">{source.cursor + 1} / {source.items.length}</span>
           </button>
           {#if !stripCollapsed}
             <!-- Thumbnails fill the remaining vertical space inside
