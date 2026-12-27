@@ -21,6 +21,12 @@
 // the page sends any non-GET to those endpoints. Themes come from the
 // aa_theme cookie and the device scheme, never the picker, so the shared
 // account preference is untouched.
+//
+// Phone fit (#1837): below the md breakpoint both panels were 24rem wide
+// and anchored to their trigger's right edge, so they ran off the left
+// of a phone screen (Notifications from x=-67 at 390 px). They now span
+// the header with a gutter each side, at most 24rem, still opening
+// under their own trigger; from md up they keep the trigger alignment.
 
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { ADMIN_STATE_PATH } from '../../helpers/auth';
@@ -186,5 +192,89 @@ test.describe('#1837 header dropdowns, hover and keyboard', () => {
     }
     expect(writes, 'no writes').toEqual([]);
     console.log('HEADER-1837 hover-keyboard', JSON.stringify(res));
+  });
+});
+
+/** Bounds of a trigger, its open panel and the given texts inside it. */
+async function boundsOf(page: Page, label: 'Notifications' | 'Messages', texts: Locator[]) {
+  const t = trigger(page, label);
+  const panel = page.locator(`[role="menu"][aria-labelledby="${await t.getAttribute('id')}"]`);
+  await expect(panel).toBeVisible();
+  const r = async (l: Locator) => {
+    const b = (await l.boundingBox())!;
+    return { left: Math.round(b.x), right: Math.round(b.x + b.width), top: Math.round(b.y), bottom: Math.round(b.y + b.height) };
+  };
+  return { trigger: await r(t), panel: await r(panel), texts: await Promise.all(texts.map(r)) };
+}
+
+test.describe('#1837 header dropdowns fit phone widths', () => {
+  for (const width of [320, 390]) {
+    for (const theme of ['light', 'dark'] as const) {
+      test(`${width} px ${theme}: each panel stays inside the screen with a gutter, opens under its trigger, and its actions are visible and readable`, async ({ page }) => {
+        test.setTimeout(60_000);
+        await page.setViewportSize({ width, height: 844 });
+        const writes = await setup(page, theme, theme);
+        await page.goto('/');
+        await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${theme}\\b`));
+        const res: Record<string, unknown> = {};
+        for (const [label, texts] of [
+          ['Notifications', [page.getByRole('button', { name: 'Mark all read' }), page.getByRole('link', { name: 'See all notifications' })]],
+          ['Messages', [page.getByText('QZ', { exact: true }), page.getByRole('link', { name: 'See all messages' })]],
+        ] as const) {
+          await trigger(page, label).click();
+          await page.mouse.move(1, 1);
+          const b = await boundsOf(page, label, [...texts]);
+          expect(b.panel.left, `${label} left gutter`).toBeGreaterThanOrEqual(8);
+          expect(b.panel.right, `${label} right gutter`).toBeLessThanOrEqual(width - 8);
+          expect(b.panel.right - b.panel.left, `${label} width`).toBeLessThanOrEqual(384);
+          expect(b.panel.top, `${label} opens under its trigger`).toBeGreaterThanOrEqual(b.trigger.bottom);
+          expect(b.panel.top - b.trigger.bottom).toBeLessThanOrEqual(8);
+          for (const [i, tb] of b.texts.entries()) {
+            expect(tb.left >= b.panel.left && tb.right <= b.panel.right && tb.left >= 0 && tb.right <= width, `${label} text ${i} inside panel and screen ${JSON.stringify(tb)}`).toBe(true);
+            const c = await contrastOf(texts[i]);
+            expect.soft(c.ratio, `${label} text ${i} contrast ${c.fg} on ${c.bg}`).toBeGreaterThanOrEqual(MIN);
+          }
+          res[label] = b;
+          await page.keyboard.press('Escape');
+        }
+        expect(writes).toEqual([]);
+        console.log(`HEADER-FIT-1837 ${width}-${theme}`, JSON.stringify(res));
+      });
+    }
+  }
+
+  test('desktop keeps the trigger-aligned 24rem panel; an open panel follows a resize across the breakpoint and Escape returns focus', async ({ page }) => {
+    test.setTimeout(60_000);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const writes = await setup(page, 'light', 'light');
+    await page.goto('/');
+    const res: Record<string, unknown> = {};
+    for (const label of ['Notifications', 'Messages'] as const) {
+      await trigger(page, label).click();
+      const b = await boundsOf(page, label, []);
+      expect(b.panel.right - b.panel.left, `${label} desktop width`).toBe(384);
+      expect(Math.abs(b.panel.right - b.trigger.right), `${label} right-aligned to its trigger`).toBeLessThanOrEqual(1);
+      res[`desktop-${label}`] = b;
+      await page.keyboard.press('Escape');
+    }
+    // Open on desktop, shrink to a phone, widen again: the open panel follows.
+    const t = trigger(page, 'Notifications');
+    await t.focus();
+    await page.keyboard.press('Enter');
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrow = await boundsOf(page, 'Notifications', []);
+    expect(narrow.panel.left).toBeGreaterThanOrEqual(8);
+    expect(narrow.panel.right).toBeLessThanOrEqual(390 - 8);
+    expect(narrow.panel.top).toBeGreaterThanOrEqual(narrow.trigger.bottom);
+    await page.setViewportSize({ width: 1024, height: 768 });
+    const wide = await boundsOf(page, 'Notifications', []);
+    expect(wide.panel.right - wide.panel.left).toBe(384);
+    expect(Math.abs(wide.panel.right - wide.trigger.right)).toBeLessThanOrEqual(1);
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('link', { name: 'See all notifications' })).toBeHidden();
+    expect(await t.evaluate((el) => document.activeElement === el), 'focus returned to the trigger').toBe(true);
+    res.resize = { narrow, wide };
+    expect(writes).toEqual([]);
+    console.log('HEADER-FIT-1837 desktop-resize', JSON.stringify(res));
   });
 });

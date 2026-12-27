@@ -105,6 +105,16 @@
      *  Focusability is pinned by
      *  `scripts/dogfood/ui/tests/standalone/menu-trigger-focus-1109.spec.ts`. */
     triggerClass?: string;
+    /** Opt-in phone fit (#1837) for a wide panel anchored to a trigger
+     *  near the screen edge. Below the `md` breakpoint the wrapper is
+     *  left unpositioned, so the panel is placed against the nearest
+     *  positioned ancestor (the full-width chrome layer for the header),
+     *  spanning it with a 1rem gutter each side, at most 24rem wide and
+     *  pushed to the inline end. The vertical inset stays automatic, so
+     *  the panel still opens directly under its own trigger, even when
+     *  the header wraps. From `md` up nothing changes. Off by default:
+     *  every other menu keeps its trigger-aligned placement. */
+    fitNarrow?: boolean;
   }
 
   let {
@@ -115,6 +125,7 @@
     triggerTestId,
     panelTestId,
     triggerClass = 'inline-flex',
+    fitNarrow = false,
   }: Props = $props();
 
   let open = $state(false);
@@ -204,7 +215,7 @@
   });
 </script>
 
-<div class="relative inline-block">
+<div class={fitNarrow ? 'inline-block md:relative' : 'relative inline-block'}>
   <button
     type="button"
     id={triggerId}
@@ -225,7 +236,8 @@
       data-aa-menu-trigger={triggerId}
       onclick={handlePanelClick}
       data-testid={panelTestId}
-      class={`absolute z-40 mt-1 min-w-[12rem] rounded-md border border-border bg-surface py-1 shadow-lg focus:outline-none ${align === 'right' ? 'right-0' : 'left-0'} ${panelClass}`}
+      class={`absolute z-40 mt-1 min-w-[12rem] rounded-md border border-border bg-surface py-1 shadow-lg focus:outline-none ${align === 'right' ? 'right-0' : 'left-0'} ${panelClass} ${fitNarrow ? 'max-md:inset-x-4 max-md:ms-auto max-md:w-auto max-md:min-w-0 max-md:max-w-[24rem]' : ''}`}
+      data-fit-narrow={fitNarrow ? '' : undefined}
     >
       {@render children()}
     </div>

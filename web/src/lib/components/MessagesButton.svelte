@@ -100,6 +100,7 @@
 <Menu
   align="right"
   panelClass="w-[24rem]"
+  fitNarrow
   triggerClass="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 >
   {#snippet trigger({ open })}
