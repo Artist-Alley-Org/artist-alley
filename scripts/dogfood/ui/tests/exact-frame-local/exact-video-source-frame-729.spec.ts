@@ -491,6 +491,30 @@ function startOpen(page: Page, args: { timing: unknown; hash: string; maxBytes?:
     );
   }, { mod: MOD, asset: FAKE_ASSET, a: args });
 }
+/** Record, in this page only, the Range of every fetch for the fixture's
+ *  original as the decoder issues it (the request intent), passing the
+ *  call through untouched. The wire log (serve) records what reached the
+ *  route; the two are asserted separately. */
+function observeOriginalFetches(page: Page) {
+  return page.evaluate((asset) => {
+    const w = window as unknown as { __aaRequested: string[]; __aaFetchObserved?: boolean };
+    w.__aaRequested = [];
+    if (w.__aaFetchObserved) return;
+    w.__aaFetchObserved = true;
+    const orig = window.fetch;
+    window.fetch = function (this: unknown, input: RequestInfo | URL, init?: RequestInit) {
+      try {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (new URL(url, location.href).pathname === `/api/v1/assets/${asset}/file`) {
+          const h = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+          w.__aaRequested.push(h.get('range') ?? '<none>');
+        }
+      } catch { /* observation only: never alter the call */ }
+      return orig.call(this, input, init);
+    } as typeof window.fetch;
+  }, FAKE_ASSET);
+}
+const requestedRanges = (page: Page) => page.evaluate(() => (window as unknown as { __aaRequested: string[] }).__aaRequested);
 const abortOpen = (page: Page) => page.evaluate(() => ((window as unknown as { __openAbort: AbortController }).__openAbort).abort());
 const openOutcome = (page: Page) =>
   page.evaluate(async () => ({
@@ -548,15 +572,25 @@ test.describe('#729 lifecycle and budget (deterministic, stubbed library)', () =
     const log = await serve(page, fx, { value: 'ok' });
     await stubMediabunny(page);
     await loadModule(page);
+    await observeOriginalFetches(page);
     // After the 1-byte probe, two 8-byte reads at once, with maxBytes 10.
     await startOpen(page, { timing: fx.timing, hash: fx.hash, maxBytes: 10, reads: [[10, 18], [20, 28]] });
     const o = await openOutcome(page);
+    const requested = await requestedRanges(page);
+    const wire = log.map((l) => l.range);
     const served = log.reduce((n, l) => n + l.bytes, 0);
+    console.log('EXACT-729 budget-overlap', JSON.stringify({ result: o.result, stub: o.stub, requested, wire, served }));
     expect(o.result).toBe('budget');
+    // Intent, synchronous and deterministic: the probe, then the first
+    // 8-byte read reserved and dispatched; the overlapping second read is
+    // refused before it is ever asked for.
+    expect(requested, 'requested ranges').toEqual(['bytes=0-0', 'bytes=10-17']);
+    // Wire: the refusal aborts the first read in flight, so it may or may
+    // not reach the route first. Exactly one of these two, in order.
+    expect([['bytes=0-0'], ['bytes=0-0', 'bytes=10-17']], `wire ranges ${JSON.stringify(wire)}`).toContainEqual(wire);
     expect(served, 'bytes on the wire within the cap').toBeLessThanOrEqual(10);
-    expect(log.map((l) => l.range)).toEqual(['bytes=0-0', 'bytes=10-17']);
-    expect(o.stub.inputs).toBe(o.stub.disposed);
-    console.log('EXACT-729 budget-overlap', JSON.stringify({ ...o, served, ranges: log.map((l) => l.range) }));
+    expect(o.stub.inputs, 'one Input acquired').toBe(1);
+    expect(o.stub.disposed, 'and disposed once').toBe(1);
   });
 });
 
