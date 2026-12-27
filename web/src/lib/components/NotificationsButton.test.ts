@@ -25,10 +25,15 @@ const state = vi.hoisted(() => ({
 
 vi.mock('$api/client', () => ({
   api: {
-    GET: async (path: string) => {
-      state.calls.push({ method: 'GET', path });
+    GET: async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
+      state.calls.push({ method: 'GET', path, id: opts?.params?.path?.id });
       if (path === '/account/notifications/unread-count') return { data: { count: state.items.length }, response: { status: 200 } };
       if (path === '/account/notifications') return { data: { items: state.items }, response: { status: 200 } };
+      // The viewer's authorized post read, which a post notice now makes
+      // before opening (notificationPostTarget): readable, for this post only.
+      if (path === '/posts/{id}' && opts?.params?.path?.id === POST) {
+        return { data: { id: POST }, response: { status: 200 } };
+      }
       return { data: undefined, error: { error: 'unexpected' }, response: { status: 500 } };
     },
     POST: async (path: string, opts?: { params?: { path?: { id?: string } } }) => {
@@ -105,5 +110,6 @@ describe('NotificationsButton: the received conversation notice (#1608)', () => 
     await opened();
     await fireEvent.click(screen.getByText('tr:notifications.verb_comment_on_my_post').closest('button')!);
     await waitFor(() => expect(state.gone).toEqual([`/posts/${POST}`]));
+    expect(state.calls).toContainEqual({ method: 'GET', path: '/posts/{id}', id: POST });
   });
 });

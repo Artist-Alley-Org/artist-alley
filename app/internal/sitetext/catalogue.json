@@ -3823,7 +3823,9 @@
     "verb_resource_request_approved": "Your asset access request was approved",
     "verb_resource_request_denied": "Your asset access request was denied",
     "verb_license_expiring_soon": "License expiring soon",
-    "verb_license_expired": "License expired"
+    "verb_license_expired": "License expired",
+    "post_unavailable": "This post is no longer available.",
+    "open_failed": "Couldn't open this notification. Try again."
   },
   "aiedit": {
     "img2img": {

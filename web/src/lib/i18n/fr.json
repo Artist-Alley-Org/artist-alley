@@ -600,7 +600,9 @@
     "banner": "Démo en lecture seule. Vos modifications ne seront pas enregistrées."
   },
   "notifications": {
-    "verb_received_post_comment": "Nouveau commentaire sur une publication partagée avec vous"
+    "verb_received_post_comment": "Nouveau commentaire sur une publication partagée avec vous",
+    "post_unavailable": "Cette publication n’est plus disponible.",
+    "open_failed": "Impossible d’ouvrir cette notification. Réessayez."
   },
   "account": {
     "preferences": {

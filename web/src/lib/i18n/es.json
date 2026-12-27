@@ -26,7 +26,9 @@
     "system_log": "Registro del sistema"
   },
   "notifications": {
-    "verb_received_post_comment": "Nuevo comentario en una publicación compartida contigo"
+    "verb_received_post_comment": "Nuevo comentario en una publicación compartida contigo",
+    "post_unavailable": "Esta publicación ya no está disponible.",
+    "open_failed": "No se pudo abrir esta notificación. Inténtalo de nuevo."
   },
   "account": {
     "preferences": {

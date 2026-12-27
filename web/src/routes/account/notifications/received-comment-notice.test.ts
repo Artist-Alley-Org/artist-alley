@@ -24,6 +24,8 @@ const state = vi.hoisted(() => ({
   items: [] as unknown[],
   gone: [] as string[],
   page: { params: { id: '' } },
+  /** When set, the post read waits for it (the supersession case). */
+  postGate: null as Promise<void> | null,
 }));
 
 vi.mock('$api/client', () => ({
@@ -32,6 +34,12 @@ vi.mock('$api/client', () => ({
       state.calls.push({ method: 'GET', path, id: opts?.params?.path?.id });
       if (path === '/account/notifications') return { data: { items: state.items }, response: { status: 200 } };
       if (path === '/account/notifications/unread-count') return { data: { count: 1 }, response: { status: 200 } };
+      // The viewer's authorized post read, which a post notice now makes
+      // before opening (notificationPostTarget): readable, for this post only.
+      if (path === '/posts/{id}' && opts?.params?.path?.id === POST) {
+        if (state.postGate) await state.postGate;
+        return { data: { id: POST }, response: { status: 200 } };
+      }
       // The received post's own read: the share ended.
       if (path.startsWith('/federation/received-posts/')) {
         return { data: undefined, error: { error: 'received post not found' }, response: { status: 404 } };
@@ -96,8 +104,35 @@ describe('/account/notifications: the received conversation notice (#1608)', () 
   it('keeps the routes of the other kinds: a post goes to the post, a comment stays on the inbox', async () => {
     render(InboxPage);
     await fireEvent.click((await screen.findByText('tr:notifications.verb_comment_on_my_post')).closest('button')!);
-    await fireEvent.click(screen.getByText('tr:notifications.verb_reply_to_my_comment').closest('button')!);
+    // The post opens once its read answers readable...
     await waitFor(() => expect(state.gone).toEqual([`/posts/${POST}`]));
+    expect(state.calls).toContainEqual({ method: 'GET', path: '/posts/{id}', id: POST });
+    // ...and a comment notice still stays on the inbox: no further route.
+    await fireEvent.click(screen.getByText('tr:notifications.verb_reply_to_my_comment').closest('button')!);
+    await waitFor(() =>
+      expect(state.calls.filter((c) => c.method === 'POST').length).toBe(2),
+    );
+    expect(state.gone).toEqual([`/posts/${POST}`]);
+  });
+
+  it('a later selection supersedes a pending post open: no stale navigation, both still marked read', async () => {
+    let release!: () => void;
+    state.postGate = new Promise<void>((r) => (release = r));
+    try {
+      render(InboxPage);
+      await fireEvent.click((await screen.findByText('tr:notifications.verb_comment_on_my_post')).closest('button')!);
+      // The post read is still in flight when the reader picks the comment.
+      await fireEvent.click(screen.getByText('tr:notifications.verb_reply_to_my_comment').closest('button')!);
+      release();
+      await waitFor(() =>
+        expect(state.calls.filter((c) => c.method === 'GET' && c.path === '/posts/{id}').length).toBe(1),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(state.gone).toEqual([]);
+      expect(state.calls.filter((c) => c.method === 'POST').length).toBe(2);
+    } finally {
+      state.postGate = null;
+    }
   });
 
   it('the received post route decides access: an ended share (404) shows "not available" and nothing of the post', async () => {

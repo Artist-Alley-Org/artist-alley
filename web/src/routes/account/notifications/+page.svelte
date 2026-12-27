@@ -7,7 +7,8 @@
   // mark-read + navigate to its target (post, user, etc.). Header
   // shows the unread count + a "Mark all read" button.
 
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { openNotificationPost, supersedeNotificationPost } from '$lib/util/notificationPostTarget';
   import { site } from '$stores/site.svelte';
   import { goto } from '$app/navigation';
   import { api } from '$api/client';
@@ -36,6 +37,7 @@
   onMount(() => {
     void refresh();
   });
+  onDestroy(supersedeNotificationPost);
 
   // Re-fetch from page 1 whenever the unread-only toggle flips. The
   // $effect-of-onlyUnread pattern matches BrowsePage's approach so
@@ -110,8 +112,13 @@
   function clickItem(n: NotificationItem): void {
     void markRead(n.id);
     if (n.target_kind === 'post' && n.target_id) {
-      void goto(`/posts/${n.target_id}`);
-    } else if (n.target_kind === 'user' && n.target_id) {
+      // Same check as the bell: a post that is gone or no longer readable
+      // keeps the reader here with a short message.
+      void openNotificationPost(n.target_id);
+      return;
+    }
+    supersedeNotificationPost();
+    if (n.target_kind === 'user' && n.target_id) {
       void goto(`/users/by-ref/${n.target_id}`);
     } else if (n.target_kind === 'request') {
       // #881 — the request surfaces are both at /account/requests: the
