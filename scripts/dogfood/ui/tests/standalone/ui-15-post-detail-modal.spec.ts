@@ -647,3 +647,181 @@ test('#1828 Generate variation opens from More on an image only, and Escape clos
 
   expect(jobs, 'an image-generation request was made').toEqual([]);
 });
+
+// #1829 — phone Details. On a touch phone, portrait and landscape, the
+// preview is full width and the inspector is a sheet over it, opened
+// from the header's labelled Details action. Opening and closing never
+// resizes the artwork, Escape and Close leave the viewer open with
+// focus back on Details, and none of it writes the DESKTOP pane
+// preferences: widening afterwards shows the docked panel exactly as
+// the desktop preference left it.
+test.describe('UI-15 #1829 phone Details sheet', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test('portrait and landscape: full-width preview, Details sheet, desktop prefs untouched', async ({
+    page,
+  }) => {
+    // A readable seeded raster, by predicate.
+    const list = await page.request.get('/api/v1/posts?limit=20');
+    expect(list.status()).toBe(200);
+    const posts = ((await list.json()).items ?? []) as Array<{
+      members?: Array<{
+        restricted?: boolean;
+        asset?: { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+      }>;
+    }>;
+    const raster = posts
+      .flatMap((p) => p.members ?? [])
+      .find(
+        (m) =>
+          !m.restricted &&
+          !!m.asset?.file_hash &&
+          !!m.asset.preview_available &&
+          ['jpg', 'jpeg', 'png'].includes((m.asset.file_extension ?? '').toLowerCase()),
+      );
+    expect(raster, 'no readable seeded JPG/PNG with a preview among the newest 20 posts').toBeTruthy();
+    const id = raster!.asset!.id;
+
+    // The desktop preferences as a desktop user left them: pane OPEN,
+    // full width, Details active. The phone must start closed anyway
+    // and must leave all three exactly as they are.
+    const PREFS = {
+      'assetPlaylist.paneCollapsed': '0',
+      'aa.viewer.paneCompact': '0',
+      'aa.viewer.activeTool': 'details',
+    };
+    await page.addInitScript((prefs) => {
+      if (sessionStorage.getItem('aa-1829-seeded')) return;
+      for (const [k, v] of Object.entries(prefs)) localStorage.setItem(k, v);
+      sessionStorage.setItem('aa-1829-seeded', '1');
+    }, PREFS);
+    const readPrefs = () =>
+      page.evaluate((keys) => Object.fromEntries(keys.map((k) => [k, localStorage.getItem(k)])), Object.keys(PREFS));
+
+    await page.goto(`/assets/${id}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const docked = dialog.locator('aside[aria-label="Asset tools"]');
+    const details = dialog.getByTestId('viewer-details-open');
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+    const img = dialog.locator(`img[src="/api/v1/assets/${id}/file"]`);
+    const imgBox = async () => {
+      const b = (await img.boundingBox())!;
+      return { x: Math.round(b.x), y: Math.round(b.y), w: Math.round(b.width), h: Math.round(b.height) };
+    };
+
+    for (const vp of [
+      { label: 'portrait', width: 390, height: 844 },
+      { label: 'landscape', width: 844, height: 390 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await expect(docked, `${vp.label}: the docked inspector is still taking canvas width`).toHaveCount(0);
+      await expect(details, `${vp.label}: no Details action in the header`).toBeVisible();
+      await expect(details).toHaveText('Details');
+      await expect(sheet, `${vp.label}: Details starts open`).toHaveCount(0);
+      await expect(img).toBeVisible();
+      const before = await imgBox();
+      if (vp.label === 'portrait') {
+        expect(before.w, 'the preview is not full width on a portrait phone').toBe(vp.width);
+      }
+
+      // Open by keyboard; the sheet is a labelled dialog with Close and
+      // the real Details body, and the artwork does not move.
+      await details.focus();
+      await page.keyboard.press('Enter');
+      await expect(sheet).toBeVisible();
+      await expect(sheet).toHaveAttribute('aria-label', /\S/);
+      await expect(sheet.getByTestId('viewer-details-sheet-body')).toBeVisible();
+      await expect(sheet.getByRole('button', { name: 'Close' })).toBeVisible();
+      await expect(details).toHaveAttribute('aria-expanded', 'true');
+      await expect
+        .poll(() => sheet.evaluate((d) => d.contains(document.activeElement)), {
+          message: `${vp.label}: focus did not move into the sheet`,
+        })
+        .toBe(true);
+      const sheetBox = (await sheet.locator('> div').boundingBox())!;
+      expect(sheetBox.y + sheetBox.height, `${vp.label}: the sheet runs off screen`).toBeLessThanOrEqual(vp.height + 1);
+      expect(await imgBox(), `${vp.label}: opening Details resized the artwork`).toEqual(before);
+
+      // Close: Escape in portrait, the visible Close button in landscape.
+      if (vp.label === 'portrait') await page.keyboard.press('Escape');
+      else await sheet.getByRole('button', { name: 'Close' }).click();
+      await expect(sheet).toHaveCount(0);
+      await expect(details, `${vp.label}: focus did not return to Details`).toBeFocused();
+      await expect(dialog, `${vp.label}: closing Details closed the viewer`).toHaveAttribute('open', '');
+      expect(await imgBox(), `${vp.label}: closing Details resized the artwork`).toEqual(before);
+      expect(await readPrefs(), `${vp.label}: the phone wrote a desktop preference`).toEqual(PREFS);
+    }
+
+    // Widen to a desktop: the docked inspector is back, open, exactly as
+    // the desktop preference says, and the phone action is gone.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(details).toHaveCount(0);
+    await expect(docked, 'the docked inspector did not come back on desktop').toBeVisible();
+    expect(Math.round((await docked.boundingBox())!.width)).toBeGreaterThan(300);
+    expect(await readPrefs()).toEqual(PREFS);
+  });
+
+  // C1: the header's Details action shows DETAILS, whatever specialist is
+  // selected. With the 3D Viewer saved as the active tool, Details used
+  // to open a sheet titled "3D Viewer". The saved selection must survive
+  // opening Details, and More must still open the specialist on demand.
+  test('Details shows Details even with a saved specialist; More still opens the specialist', async ({
+    page,
+  }) => {
+    const list = await page.request.get('/api/v1/posts?limit=20');
+    expect(list.status()).toBe(200);
+    const posts = ((await list.json()).items ?? []) as Array<{
+      members?: Array<{ restricted?: boolean; asset?: { id: string; file_extension?: string; file_hash?: string } }>;
+    }>;
+    const glb = posts
+      .flatMap((p) => p.members ?? [])
+      .find((m) => !m.restricted && !!m.asset?.file_hash && (m.asset.file_extension ?? '').toLowerCase() === 'glb');
+    expect(glb, 'no readable seeded GLB among the newest 20 posts').toBeTruthy();
+    const id = glb!.asset!.id;
+
+    await page.addInitScript(() => {
+      if (sessionStorage.getItem('aa-1829-c1-seeded')) return;
+      localStorage.setItem('aa.viewer.activeTool', 'model');
+      sessionStorage.setItem('aa-1829-c1-seeded', '1');
+    });
+    const savedTool = () => page.evaluate(() => localStorage.getItem('aa.viewer.activeTool'));
+
+    await page.goto(`/assets/${id}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const details = dialog.getByTestId('viewer-details-open');
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+    const more = dialog.getByTestId('viewer-more-trigger');
+    const panel = dialog.getByTestId('viewer-more-panel');
+    const MODEL = '3D Viewer';
+
+    // 1. Details, with the 3D Viewer saved: the real Details body.
+    await details.click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet).toHaveAttribute('aria-label', 'Details');
+    await expect(sheet.getByTestId('viewer-details-sheet-body')).toContainText(id);
+    await sheet.getByRole('button', { name: 'Close' }).click();
+    await expect(sheet).toHaveCount(0);
+    expect(await savedTool(), 'opening Details changed the saved active tool').toBe('model');
+    // ...and the 3D Viewer is still the selected tool.
+    await more.click();
+    await expect(panel.getByRole('menuitem', { name: new RegExp(`^${MODEL}.*\\(active\\)`) })).toBeVisible();
+
+    // 2. More opens the specialist in the sheet, under its own label.
+    await panel.getByRole('menuitem', { name: new RegExp(`^${MODEL}`) }).click();
+    await expect(sheet).toBeVisible();
+    await expect(sheet).toHaveAttribute('aria-label', MODEL);
+    await sheet.getByRole('button', { name: 'Close' }).click();
+    await expect(sheet).toHaveCount(0);
+
+    // 3. Details after the specialist: Details again.
+    await details.click();
+    await expect(sheet).toHaveAttribute('aria-label', 'Details');
+    await expect(sheet.getByTestId('viewer-details-sheet-body')).toContainText(id);
+    await page.keyboard.press('Escape');
+    await expect(sheet).toHaveCount(0);
+    await expect(details).toBeFocused();
+    expect(await savedTool()).toBe('model');
+  });
+});

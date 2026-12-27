@@ -808,7 +808,8 @@
     "find_similar": "Trouver des ressources similaires",
     "tool_active": "(actif)",
     "tile_on": "Aperçu en mosaïque activé (appuyez sur T pour le désactiver)",
-    "tile_off": "Aperçu en mosaïque désactivé (appuyez sur T pour l’activer)"
+    "tile_off": "Aperçu en mosaïque désactivé (appuyez sur T pour l’activer)",
+    "details": "Détails"
   },
   "viewer_preview": {
     "preparing_title": "Préparation de l’aperçu",

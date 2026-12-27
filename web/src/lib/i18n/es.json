@@ -825,7 +825,8 @@
     "find_similar": "Buscar recursos similares",
     "tool_active": "(activo)",
     "tile_on": "Vista en mosaico activada (pulsa T para desactivarla)",
-    "tile_off": "Vista en mosaico desactivada (pulsa T para activarla)"
+    "tile_off": "Vista en mosaico desactivada (pulsa T para activarla)",
+    "details": "Detalles"
   },
   "viewer_preview": {
     "preparing_title": "Preparando la vista previa",

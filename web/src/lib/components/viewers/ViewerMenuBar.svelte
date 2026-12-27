@@ -81,6 +81,12 @@
      *  image it may show; the item is absent otherwise. It opens the
      *  img2img form the viewer keeps mounted outside this menu. */
     onGenerateVariation?: () => void;
+    /** #1829 — phone layout. The docked panel is not shown there, so the
+     *  panel toggle becomes a labelled Details action that opens the
+     *  tools in a sheet. `detailsOpen` reflects that sheet. */
+    phoneLayout?: boolean;
+    detailsOpen?: boolean;
+    onOpenDetails?: () => void;
     /** Side-panel tool picker. Populated by the viewer with the
      *  current asset's available tools (Details / Sprite /
      *  Whiteboard / host-injected, etc). Renders as the top
@@ -135,6 +141,9 @@
     onShareAsset,
     onDeleteAsset,
     onGenerateVariation,
+    phoneLayout = false,
+    detailsOpen = false,
+    onOpenDetails,
     sidePanelTools = [],
     sidePanelToolCtx,
     sidePanelActiveTool,
@@ -341,7 +350,20 @@
         </svg>
       {/if}
     </button>
-    {#if paneEnabled}
+    {#if paneEnabled && phoneLayout && onOpenDetails}
+      <!-- #1829: text, not an icon — on a phone this is THE way to the
+           details, so it has to say what it is. Opens a dialog. -->
+      <button
+        type="button"
+        onclick={onOpenDetails}
+        class={`inline-flex h-9 shrink-0 items-center rounded-md px-3 text-sm hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${detailsOpen ? 'bg-state-selected text-accent' : 'text-fg-muted'}`}
+        aria-haspopup="dialog"
+        aria-expanded={detailsOpen}
+        data-testid="viewer-details-open"
+      >
+        {t('viewer_menu.details')}
+      </button>
+    {:else if paneEnabled}
       <button
         type="button"
         onclick={onTogglePane}

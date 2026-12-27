@@ -34,6 +34,12 @@
      *  hidden behind it. See `fullscreen` in $lib/portal. Off by
      *  default. */
     fullscreenAware?: boolean;
+    /** `center` (default): the centred dialog every caller has today.
+     *  `sheet` (#1829): a full-width panel anchored to the bottom edge
+     *  for the phone viewer's Details, capped in height, with its own
+     *  vertical scroll and safe-area padding. Same dialog semantics,
+     *  Close, Escape, focus trap and focus restore either way. */
+    variant?: 'center' | 'sheet';
   }
 
   let {
@@ -44,7 +50,9 @@
     footer,
     panelClass = 'max-w-lg',
     fullscreenAware = false,
+    variant = 'center',
   }: Props = $props();
+  const sheet = $derived(variant === 'sheet');
 
   let panel: HTMLDivElement | undefined = $state();
   let previousFocus: HTMLElement | null = null;
@@ -282,7 +290,10 @@
     role="dialog"
     aria-modal="true"
     aria-label={title}
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+    class={sheet
+      ? 'fixed inset-0 z-50 flex items-end justify-center bg-black/55 pt-[max(1rem,env(safe-area-inset-top))] backdrop-blur-sm'
+      : 'fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm'}
+    data-variant={variant}
     onclick={(e) => {
       if (e.target === e.currentTarget) onclose();
     }}
@@ -291,9 +302,11 @@
   >
     <div
       bind:this={panel}
-      class="w-full {panelClass} rounded-xl border border-border bg-surface-elevated shadow-xl"
+      class={sheet
+        ? 'flex max-h-[85dvh] w-full flex-col rounded-t-2xl border border-b-0 border-border bg-surface-elevated shadow-xl'
+        : `w-full ${panelClass} rounded-xl border border-border bg-surface-elevated shadow-xl`}
     >
-      <header class="flex items-center justify-between border-b border-border px-5 py-3">
+      <header class="flex shrink-0 items-center justify-between border-b border-border px-5 py-3">
         <h2 class="text-base font-semibold">{title}</h2>
         <button
           type="button"
@@ -307,7 +320,11 @@
           </svg>
         </button>
       </header>
-      <div class="px-5 py-4">
+      <div
+        class={sheet
+          ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[env(safe-area-inset-bottom)]'
+          : 'px-5 py-4'}
+      >
         {@render children()}
       </div>
       {#if footer}

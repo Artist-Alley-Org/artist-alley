@@ -1,5 +1,32 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
+<script lang="ts" module>
+  /** THE phone-viewer predicate (#1829), shared by the viewer and the
+   *  playlist layout around it, so the two can never disagree about
+   *  which layout is on screen.
+   *
+   *  Phone means the layout cannot spare the docked inspector's width:
+   *    - a narrow viewport (below Tailwind's `md`, 768px), any pointer; or
+   *    - a short viewport with a coarse pointer: a phone turned to
+   *      landscape (844x390) is wide but has no height for both.
+   *  Pointer capability and viewport size only; no user-agent sniffing.
+   *  A tablet in portrait (768+ wide) keeps the docked panel. */
+  export const PHONE_VIEWER_QUERY = '(max-width: 767px), (pointer: coarse) and (max-height: 500px)';
+
+  class PhoneViewerMatch {
+    matches = $state(false);
+    constructor() {
+      if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+      const mql = window.matchMedia(PHONE_VIEWER_QUERY);
+      this.matches = mql.matches;
+      // App-lifetime singleton: one listener for every viewer mount.
+      mql.addEventListener('change', (e) => (this.matches = e.matches));
+    }
+  }
+  /** Reactive: read `phoneViewer.matches` inside markup or an effect. */
+  export const phoneViewer = new PhoneViewerMatch();
+</script>
+
 <script lang="ts">
   // Universal asset viewer — one shell for image / video / PDF /
   // audio / 3D / sequence. The shell owns chrome (HUD, scrubber,
@@ -34,6 +61,8 @@
   import PlaceholderView from './PlaceholderView.svelte';
   import ViewerMenuBar from './ViewerMenuBar.svelte';
   import ToolPanelShell from './ToolPanelShell.svelte';
+  import Modal from '$components/Modal.svelte';
+  import { t } from '$stores/lang.svelte';
   import Img2ImgPopover from './Img2ImgPopover.svelte';
   import { TOOLS } from './tools/registry';
   import type { ToolContext, ToolDef } from './tools/contract';
@@ -199,12 +228,44 @@
   const kindHasRichTools = $derived(kind === 'sprite' || kind === '3d' || kind === 'doc' || kind === 'ebook' || kind === 'audiobook' || kind === 'archive');
   let hadRichToolsKind = false;
   $effect(() => {
-    if (kindHasRichTools && !hadRichToolsKind && paneCollapsed) {
+    // Not on a phone (#1829): there is no docked pane to open there, and
+    // flipping the DESKTOP preference just because a tools kind came into
+    // view on a phone would rewrite it behind the user's back.
+    if (kindHasRichTools && !hadRichToolsKind && paneCollapsed && !phoneViewer.matches) {
       paneCollapsed = false;
     }
     hadRichToolsKind = kindHasRichTools;
   });
   const paneOpen = $derived(paneEnabled && !paneCollapsed);
+
+  // ── #1829: phone layout ─────────────────────────────────────────────
+  // On a phone the preview is full width and the inspector is a sheet
+  // over it, opened from the header's Details action. The sheet's open
+  // state is its own and is never persisted: it starts closed whatever
+  // the desktop preference says, and opening, closing or rotating never
+  // writes paneCollapsed, paneCompact or the active tool. Leaving the
+  // phone layout closes it; the docked pane then shows exactly as the
+  // desktop preference left it.
+  const phone = $derived(phoneViewer.matches);
+  let detailsSheetOpen = $state(false);
+  $effect(() => {
+    if (!phone) detailsSheetOpen = false;
+  });
+  // WHICH body the sheet shows, kept apart from `activeToolId` (C1). The
+  // header's Details action always shows Details (the host's replacement
+  // on a post, which registers under the same id), whatever specialist
+  // is selected or saved; More shows the tool it picked. Neither touches
+  // the selected canvas tool or any desktop preference by itself.
+  let sheetToolId = $state('details');
+  function openDetailsSheet() {
+    sheetToolId = 'details';
+    detailsSheetOpen = true;
+  }
+  const sheetToolLabel = $derived.by(() => {
+    const tool = availableTools.find((x) => x.id === sheetToolId);
+    if (!tool) return '';
+    return tool.labelFn ? tool.labelFn(toolCtx) : tool.label;
+  });
 
   function togglePane() {
     paneCollapsed = !paneCollapsed;
@@ -558,6 +619,13 @@
   });
   function selectTool(id: string) {
     activeToolId = id;
+    // On a phone the picked tool has nowhere to show but the sheet, under
+    // its own label. The selection itself (and its side effects) is the
+    // same as on desktop.
+    if (phone) {
+      sheetToolId = id;
+      detailsSheetOpen = true;
+    }
   }
   // Resolved label for the active tool — labelFn overrides label
   // when present so the menubar trigger ("Tools • Details" / "Tools
@@ -924,6 +992,9 @@
     {controller}
     {paneCollapsed}
     {paneEnabled}
+    phoneLayout={phone}
+    detailsOpen={detailsSheetOpen}
+    onOpenDetails={openDetailsSheet}
     {isFullscreen}
     {titleSlot}
     {maximized}
@@ -1153,7 +1224,7 @@
       </div>
     {/if}
 
-    {#if paneEnabled && paneCollapsed}
+    {#if paneEnabled && paneCollapsed && !phone}
       <!-- Re-open tab on the right edge so the user can recover the
            pane after collapsing it. Lives inside the canvas (not the
            aside) because the aside collapses to width=0. -->
@@ -1176,7 +1247,7 @@
          than drifting behind an overlay). Width-animates between
          w-96 (open) and w-0 (collapsed) for the same smooth slide the
          old translate-based overlay gave us. -->
-    {#if paneEnabled}
+    {#if paneEnabled && !phone}
       <ToolPanelShell
         ctx={toolCtx}
         tools={mergedTools}
@@ -1188,6 +1259,37 @@
       />
     {/if}
   </div><!-- /canvas+pane row -->
+
+  <!-- #1829 — phone Details: the same tools and bodies, in a sheet over
+       the full-width preview. Fixed overlay, so opening or closing it
+       never resizes the canvas. Shared Modal: labelled dialog, visible
+       Close, Escape (the viewer stays open; both key handlers defer to
+       an aria-modal dialog), focus trap and restore to the Details
+       button, and the fullscreen-aware portal so it shows inside
+       browser fullscreen. Declared inside containerEl for that reason. -->
+  {#if paneEnabled && phone}
+    <Modal
+      title={sheetToolLabel || t('viewer_menu.details')}
+      open={detailsSheetOpen}
+      onclose={() => (detailsSheetOpen = false)}
+      variant="sheet"
+      fullscreenAware
+    >
+      <!-- One-way `activeToolId`: the sheet DISPLAYS `sheetToolId` and
+           never writes a selection back (the sheet variant skips the
+           fallback write too). -->
+      <ToolPanelShell
+        ctx={toolCtx}
+        tools={mergedTools}
+        activeToolId={sheetToolId}
+        {paneCollapsed}
+        {paneCompact}
+        onTogglePane={() => (detailsSheetOpen = false)}
+        {extraTips}
+        variant="sheet"
+      />
+    </Modal>
+  {/if}
 
   <!-- Transport rail (only when the body has a timeline). Wrapped in
        a horizontally-scrollable container so Ctrl/Cmd + wheel can

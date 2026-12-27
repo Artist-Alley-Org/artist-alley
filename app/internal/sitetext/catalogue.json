@@ -4175,7 +4175,8 @@
     "find_similar": "Find similar assets",
     "tool_active": "(active)",
     "tile_on": "Tile preview on (press T to turn off)",
-    "tile_off": "Tile preview off (press T to turn on)"
+    "tile_off": "Tile preview off (press T to turn on)",
+    "details": "Details"
   },
   "viewer_preview": {
     "preparing_title": "Preparing the preview",

@@ -41,6 +41,8 @@
   import RequestAccessDialog from './RequestAccessDialog.svelte';
   import ConfirmDeleteDialog from './ConfirmDeleteDialog.svelte';
   import PreviewState from './viewers/PreviewState.svelte';
+  // #1829 — the ONE phone-layout predicate, shared with the viewer.
+  import { phoneViewer } from './viewers/AssetViewer.svelte';
   import { toasts } from '$stores/toasts.svelte';
   import { canDelete, deleteEntity, restoreEntity, shouldAskReason } from '$lib/deletable';
   // #1255 — every pane/strip preference below goes through the shared
@@ -487,6 +489,10 @@
         break;
       case 'i':
       case 'I':
+        // #1829 — the desktop pane preference. On a phone there is no
+        // docked pane to toggle (Details is the header action), and the
+        // preference must not change from a phone.
+        if (phoneViewer.matches) break;
         e.preventDefault();
         paneCollapsed = !paneCollapsed;
         break;
@@ -838,8 +844,8 @@
             onclick={() => goTo(source.cursor + 1)}
             disabled={source.cursor === source.items.length - 1}
             class="absolute top-1/2 z-20 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-sm transition-[right] duration-200 hover:bg-black/75 disabled:opacity-30 disabled:hover:bg-black/50"
-            class:right-3={paneCollapsed}
-            class:right-[25rem]={!paneCollapsed}
+            class:right-3={paneCollapsed || phoneViewer.matches}
+            class:right-[25rem]={!paneCollapsed && !phoneViewer.matches}
             aria-label={t('viewer_playlist.next_asset')}
           >
             <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
