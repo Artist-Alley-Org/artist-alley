@@ -122,8 +122,28 @@ const digestFor = (hexHash: string) => `sha-256=:${Buffer.from(hexHash, 'hex').t
 const OTHER_HASH = 'f'.repeat(64);
 interface Served { range: string; status: number; bytes: number }
 
+/** Holds the decoder's explicit range reads (never the <video> element's
+ *  open-ended ones) while `held`, so a decode is deterministically in
+ *  flight until `release()` (#1836). */
+interface RangeGate { held: boolean; readonly waiting: number; wait: () => Promise<void>; release: () => void }
+function rangeGate(): RangeGate {
+  let waiters: Array<() => void> = [];
+  const g: RangeGate = {
+    held: false,
+    get waiting() { return waiters.length; },
+    wait: () => new Promise<void>((r) => waiters.push(r)),
+    release() {
+      g.held = false;
+      const w = waiters;
+      waiters = [];
+      w.forEach((r) => r());
+    },
+  };
+  return g;
+}
+
 /** An observing single-range server for the fixture at the expected path. */
-async function serve(page: Page, fx: Fixture, mode: { value: Mode }) {
+async function serve(page: Page, fx: Fixture, mode: { value: Mode }, gate?: RangeGate) {
   const log: Served[] = [];
   const etag = `"${fx.hash.slice(0, 16)}"`;
   await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/file`, async (route: Route) => {
@@ -136,6 +156,7 @@ async function serve(page: Page, fx: Fixture, mode: { value: Mode }) {
       log.push({ range, status: 200, bytes: total });
       return route.fulfill({ status: 200, headers: { 'Content-Type': 'video/mp4', ETag: etag, 'Accept-Ranges': 'bytes' }, body: fx.bytes });
     }
+    if (gate?.held && m[2] !== '') await gate.wait();
     const start = Number(m[1]);
     const end = m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
     const body = fx.bytes.subarray(start, end + 1);
@@ -154,7 +175,8 @@ async function serve(page: Page, fx: Fixture, mode: { value: Mode }) {
     if (digest !== null) headers['Repr-Digest'] = digest;
     if (mode.value === 'contentEncoding') headers['Content-Encoding'] = 'gzip';
     log.push({ range, status: 206, bytes: body.length });
-    return route.fulfill({ status: 206, headers, body });
+    // A held read can outlive its page.
+    return route.fulfill({ status: 206, headers, body }).catch(() => undefined);
   });
   return log;
 }
@@ -580,7 +602,10 @@ type TimingMode = 'ok' | 'missing' | 'invalid' | 'vfr';
  *  review-timing sidecar, and the original's ranges. Records when the
  *  decoder's code, the library, the sidecar and the decoder's probe are
  *  first requested. */
-async function routeViewer(page: Page, timing: { value: TimingMode }, hold?: { sidecar?: Promise<void> }) {
+async function routeViewer(
+  page: Page, timing: { value: TimingMode }, hold?: { sidecar?: Promise<void> },
+  opts: { gate?: RangeGate; sprites?: boolean } = {},
+) {
   const res = await page.request.get('/api/v1/posts?kind=video&limit=20');
   type M = { restricted?: boolean; asset?: { id: string; file_extension?: string } };
   const posts = ((await res.json()).items ?? []) as Array<{ members?: M[] }>;
@@ -591,8 +616,20 @@ async function routeViewer(page: Page, timing: { value: TimingMode }, hold?: { s
     ...real, id: FAKE_ASSET, title: 'frame review fixture 729', file_hash: fx.hash, file_extension: 'mp4',
     original_basename: 'frame-review-729.mp4', restricted: false, subtitle_tracks: [], processing_status: 'ready',
   };
-  const log = await serve(page, fx, { value: 'ok' });
+  const log = await serve(page, fx, { value: 'ok' }, opts.gate);
   const seen = { decoderModule: 0, library: 0, sidecar: 0 };
+  if (opts.sprites) {
+    // A sampled hover sheet: one 16x10 cell per 0.2 s, like the real one.
+    let vtt = 'WEBVTT\n\n';
+    for (let i = 0; i < 30; i++) {
+      const ts = (x: number) => `00:00:${x.toFixed(3).padStart(6, '0')}`;
+      vtt += `${ts(i * 0.2)} --> ${ts((i + 1) * 0.2)}\nsprites.jpg#xywh=${(i % 10) * 16},${Math.floor(i / 10) * 10},16,10\n\n`;
+    }
+    await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/variants/sprites.vtt`, (r) =>
+      r.fulfill({ status: 200, contentType: 'text/vtt', body: vtt }));
+    await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/variants/sprites.jpg`, (r) =>
+      r.fulfill({ status: 200, contentType: 'image/gif', body: Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64') }));
+  }
   page.on('request', (r) => {
     const path = new URL(r.url()).pathname;
     if (path.endsWith('/viewers/sourceFrameDecoder.ts')) seen.decoderModule++;
@@ -716,13 +753,14 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
       expect(after.vol).toBeCloseTo(0.3, 5);
       expect(after.rate).toBe(0.5);
 
-      // Re-enter, then a time seek on the scrubber leaves review through the time path.
+      // Re-enter, then a Jump to time leaves review through the time path.
+      // (#1836: a rail click inside review is exact and stays in review.)
       await parkAt(video, 2.5);
       await chooseFrameReview(page);
       await expectFrame(page, 60);
-      const rail = page.getByTestId('viewer-scrubber');
-      const box = (await rail.boundingBox())!;
-      await page.mouse.click(box.x + box.width * 0.25, box.y + box.height / 2);
+      await page.keyboard.press('g');
+      await page.getByTestId('viewer-jump-input').fill('1.5');
+      await page.getByTestId('viewer-jump-input').press('Enter');
       await expect(readout(page)).toHaveCount(0);
       await expect.poll(() => reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
       const seekT = await video.evaluate((el) => (el as HTMLVideoElement).currentTime);
@@ -780,6 +818,11 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
         const before = await video.evaluate((el) => (el as HTMLVideoElement).currentTime);
         await page.keyboard.press('ArrowRight');
         await expect.poll(() => video.evaluate((el) => (el as HTMLVideoElement).currentTime)).toBeGreaterThan(before + 0.5);
+        // #1836: the rail stays a true time seek for an unavailable original.
+        const rb = (await page.getByTestId('viewer-scrubber').boundingBox())!;
+        await page.mouse.click(rb.x + rb.width * 0.75, rb.y + rb.height / 2);
+        await expect.poll(() => video.evaluate((el) => (el as HTMLVideoElement).currentTime)).toBeGreaterThan(4);
+        await expect(readout(page)).toHaveCount(0);
         console.log(`EXACT-729 ${browserName} viewer-${mode}`, 'unavailable');
       });
     }
@@ -913,6 +956,378 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
       expect(after.transport.layout).toBe('row');
       assertReachable(after, '470 after');
       console.log(`EXACT-729 ${browserName} layout-threshold`, JSON.stringify({ before: before.transport, during: during.transport, after: after.transport }));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #1836: pointer scrubbing stays exact while Frame review is active.
+// ---------------------------------------------------------------------------
+
+/** A rail point for an elapsed time on the element's own duration;
+ *  seconds outside [0, duration] land outside the rail. */
+async function railPoint(page: Page, seconds: number) {
+  const box = (await page.getByTestId('viewer-scrubber').boundingBox())!;
+  const d = await page.locator('video').first().evaluate((v) => (v as HTMLVideoElement).duration);
+  return { x: box.x + box.width * (seconds / d), y: box.y + box.height / 2, box };
+}
+
+/** Count paints on the review canvas (VideoSample.draw is drawImage). */
+async function countReviewDraws(page: Page) {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __draws: number };
+    w.__draws = 0;
+    const orig = CanvasRenderingContext2D.prototype.drawImage;
+    CanvasRenderingContext2D.prototype.drawImage = function (this: CanvasRenderingContext2D, ...a: unknown[]) {
+      if ((this.canvas as HTMLCanvasElement | undefined)?.dataset?.testid === 'viewer-frame-canvas') w.__draws++;
+      return (orig as (...x: unknown[]) => void).apply(this, a);
+    } as typeof orig;
+  });
+}
+const draws = (page: Page) => page.evaluate(() => (window as unknown as { __draws: number }).__draws);
+
+/** Record every distinct readout text (null when absent), in order. */
+async function recordReadout(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as { __ro: Array<string | null>; __roObs?: MutationObserver };
+    w.__ro = [];
+    const read = () => {
+      const t = document.querySelector('[data-testid="viewer-frame-readout"]')?.textContent?.trim() ?? null;
+      if (w.__ro[w.__ro.length - 1] !== t) w.__ro.push(t);
+    };
+    read();
+    w.__roObs?.disconnect();
+    w.__roObs = new MutationObserver(read);
+    w.__roObs.observe(document.body, { subtree: true, childList: true, characterData: true });
+  });
+}
+const readoutLog = (page: Page) => page.evaluate(() => (window as unknown as { __ro: Array<string | null> }).__ro);
+
+/** Count native seeks the element performs from now on. */
+async function countSeeks(video: import('@playwright/test').Locator) {
+  await video.evaluate((v) => {
+    const el = v as HTMLVideoElement & { __seeks?: number; __seekCounter?: () => void };
+    el.__seeks = 0;
+    if (!el.__seekCounter) {
+      el.__seekCounter = () => { el.__seeks = (el.__seeks ?? 0) + 1; };
+      el.addEventListener('seeking', el.__seekCounter);
+    }
+  });
+}
+const seeks = (video: import('@playwright/test').Locator) =>
+  video.evaluate((v) => (v as HTMLVideoElement & { __seeks?: number }).__seeks ?? 0);
+const elapsed = (video: import('@playwright/test').Locator) =>
+  video.evaluate((v) => ({ t: (v as HTMLVideoElement).currentTime, paused: (v as HTMLVideoElement).paused }));
+const label = (k: number) => `Frame ${k + 1} of ${N}`;
+/** The sampled hover thumbnail: the cell of the sprite sheet under the pointer. */
+const scrubPreview = (page: Page) => page.locator('div[style*="variants/sprites.jpg"]');
+
+/** Real touch input through the browser's own pipeline (CDP), so the rail
+ *  receives genuine touch pointer events, including a cancel. */
+async function touchInput(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+  const at = (x: number, y: number) => [{ x, y, id: 1, radiusX: 1, radiusY: 1, force: 1 }];
+  return {
+    start: (x: number, y: number) => cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: at(x, y) }),
+    move: (x: number, y: number) => cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: at(x, y) }),
+    end: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
+    cancel: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }),
+  };
+}
+
+for (const browserName of ['playwright-chromium', 'chrome'] as const) {
+  test.describe(`#1836 exact pointer scrub in Frame review, ${browserName}`, () => {
+    inBrowser(browserName, 'mouse: press, drag and release paint exact source frames with the readout; no sampled tooltip; one clock sync; release off the rail; Play resumes the same element', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      await routeViewer(page, { value: 'ok' }, undefined, { sprites: true });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 2.5);
+      // Outside review the sampled hover thumbnail is instant, as before.
+      const p0 = await railPoint(page, 1.319);
+      await page.mouse.move(p0.x, p0.y);
+      await expect(scrubPreview(page)).toBeVisible();
+      await page.mouse.move(p0.x, p0.y - 300);
+      await chooseFrameReview(page);
+      await expectFrame(page, 60);
+      await video.evaluate((el) => { (el as HTMLVideoElement & { __mark?: string }).__mark = 'same'; });
+      await countSeeks(video);
+
+      // The first exact gesture: press at 1.319 s, source ordinal 31
+      // (31.66 frames at 24 fps). The readout must stay and agree.
+      await page.mouse.move(p0.x, p0.y);
+      await page.mouse.down();
+      await expectFrame(page, 31);
+      await expect(scrubPreview(page)).toHaveCount(0);
+      const positions: Array<[number, number]> = [[3.02, 72], [0.6, 14], [4.2, 100]];
+      for (const [t, k] of positions) {
+        const p = await railPoint(page, t);
+        await page.mouse.move(p.x, p.y, { steps: 4 });
+        await expectFrame(page, k);
+        await expect(scrubPreview(page)).toHaveCount(0);
+      }
+      const during = await seeks(video);
+      // Release well above the rail at 4.5 s: only the horizontal position counts.
+      const pr = await railPoint(page, 4.5);
+      await page.mouse.move(pr.x, pr.y - 250, { steps: 4 });
+      await page.mouse.up();
+      await expectFrame(page, 108);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 108 / FPS)).toBeLessThan(0.01);
+      const afterRelease = await elapsed(video);
+      expect(afterRelease.paused, 'release stays paused in review').toBe(true);
+      expect(during, 'no native seek per pointer frame while dragging').toBe(0);
+      expect(await seeks(video), 'one clock sync on release').toBe(1);
+      // Plain hover while review stays open: the canvas is the preview, no
+      // sampled tooltip.
+      await page.mouse.move(p0.x, p0.y);
+      await page.waitForTimeout(200);
+      await expect(scrubPreview(page)).toHaveCount(0);
+
+      // Off both ends: clamped to the first and the last source frame.
+      const s0 = await railPoint(page, 1.319);
+      await page.mouse.move(s0.x, s0.y);
+      await page.mouse.down();
+      await expectFrame(page, 31);
+      const right = await railPoint(page, 6.5);
+      await page.mouse.move(right.x + 40, right.y, { steps: 4 });
+      await expectFrame(page, N - 1);
+      const left = await railPoint(page, -0.5);
+      await page.mouse.move(left.x - 40, left.y, { steps: 4 });
+      await expectFrame(page, 0);
+      await page.mouse.up();
+      await expectFrame(page, 0);
+
+      // A real click (down, up, click): one publish, the click is not a second seek.
+      const c = await railPoint(page, 2.0);
+      const d0 = await draws(page);
+      await page.mouse.click(c.x, c.y);
+      await expectFrame(page, 48);
+      await page.waitForTimeout(300);
+      expect(await draws(page) - d0, 'press, release and click on one frame paint once').toBe(1);
+
+      // Play leaves review and resumes the same element from the confirmed point.
+      await page.getByTestId('viewer-transport-play').click();
+      await expect(readout(page)).toHaveCount(0);
+      await expect.poll(() => reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      const played = await video.evaluate((el) => ({ paused: (el as HTMLVideoElement).paused, t: (el as HTMLVideoElement).currentTime, mark: (el as HTMLVideoElement & { __mark?: string }).__mark }));
+      expect(played.mark, 'the same media element').toBe('same');
+      expect(played.paused).toBe(false);
+      expect(played.t).toBeGreaterThanOrEqual(48 / FPS - 0.05);
+      // Hover thumbnails are back with review closed.
+      await page.mouse.move(p0.x, p0.y);
+      await expect(scrubPreview(page)).toBeVisible();
+      console.log(`EXACT-1836 ${browserName} mouse`, JSON.stringify({ seeksDuringDrag: during, afterRelease, played }));
+    });
+
+    inBrowser(browserName, 'latest wins under a held decode: a superseded in-flight frame never paints, the release target paints once, the clock converges once, a release on the pending frame paints once', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      const gate = rangeGate();
+      const v = await routeViewer(page, { value: 'ok' }, undefined, { gate });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 0.2);
+      await chooseFrameReview(page);
+      await expectFrame(page, 4);
+      await recordReadout(page);
+      await countSeeks(video);
+      const reads0 = v.log.length;
+
+      // Hold the decoder's reads; frame 100 lies in a GOP not read yet, so
+      // its decode cannot finish until the gate opens.
+      gate.held = true;
+      const d0 = await draws(page);
+      const p100 = await railPoint(page, 4.19);
+      await page.mouse.move(p100.x, p100.y);
+      await page.mouse.down();
+      await expect.poll(() => gate.waiting, { message: 'a decoder read is held' }).toBeGreaterThan(0);
+      for (const t of [4.6, 5.02]) { // frames 110 and 120 while 100 is in flight
+        const p = await railPoint(page, t);
+        await page.mouse.move(p.x, p.y, { steps: 3 });
+      }
+      const p130 = await railPoint(page, 5.43);
+      await page.mouse.move(p130.x, p130.y, { steps: 3 });
+      await page.mouse.up();
+      // The read is still held, so nothing can have decoded: the last
+      // confirmed frame stays, unpainted over, and no native seek ran.
+      expect(gate.waiting, 'the in-flight read is still held').toBeGreaterThan(0);
+      await expect(readout(page)).toHaveText(label(4));
+      expect(await reviewCanvasState(page)).toEqual({ visible: true, ordinal: 4 });
+      expect(await draws(page)).toBe(d0);
+      expect(await seeks(video), 'no native seek while waiting').toBe(0);
+
+      gate.release();
+      await expectFrame(page, 130);
+      // The clock syncs only when the queue has drained, so after it
+      // converges no decode is left that could still paint.
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 130 / FPS)).toBeLessThan(0.01);
+      await expectFrame(page, 130);
+      const seq = await readoutLog(page);
+      expect(seq, 'the superseded in-flight frame 100 never shows').toEqual([label(4), label(130)]);
+      expect(await draws(page) - d0, 'exactly one new paint').toBe(1);
+      expect(await seeks(video), 'one clock sync, on the final confirmed frame').toBe(1);
+      expect((await elapsed(video)).paused).toBe(true);
+
+      // Duplicate suppression: hold again, press on frame 60 (an unread GOP),
+      // wiggle inside the same frame and release on it: one paint.
+      gate.held = true;
+      const d1 = await draws(page);
+      const p60 = await railPoint(page, 2.52);
+      await page.mouse.move(p60.x, p60.y);
+      await page.mouse.down();
+      await expect.poll(() => gate.waiting).toBeGreaterThan(0);
+      const p60b = await railPoint(page, 2.53);
+      await page.mouse.move(p60b.x, p60b.y);
+      await page.mouse.up();
+      gate.release();
+      await expectFrame(page, 60);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 60 / FPS)).toBeLessThan(0.01);
+      expect(await draws(page) - d1, 'the release on the pending frame requests nothing new').toBe(1);
+      console.log(`EXACT-1836 ${browserName} held`, JSON.stringify({ seq, reads: v.log.length - reads0 }));
+    });
+
+    inBrowser(browserName, 'a step after a held pointer release counts from the release target; a pointer press supersedes a held step; nothing obsolete paints', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      const gate = rangeGate();
+      await routeViewer(page, { value: 'ok' }, undefined, { gate });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 0.2);
+      await chooseFrameReview(page);
+      await expectFrame(page, 4);
+      await recordReadout(page);
+      await countSeeks(video);
+
+      // Held pointer decode for 96 (a GOP not read yet), release at 120,
+      // then ArrowRight while 96 is still held: the step counts from 120.
+      gate.held = true;
+      const d0 = await draws(page);
+      const p96 = await railPoint(page, 4.02);
+      await page.mouse.move(p96.x, p96.y);
+      await page.mouse.down();
+      await expect.poll(() => gate.waiting, { message: 'the 96 read is held' }).toBeGreaterThan(0);
+      const p120 = await railPoint(page, 5.02);
+      await page.mouse.move(p120.x, p120.y, { steps: 3 });
+      await page.mouse.up();
+      await page.keyboard.press('ArrowRight');
+      expect(gate.waiting, 'still held after the step').toBeGreaterThan(0);
+      await expect(readout(page)).toHaveText(label(4));
+      expect(await reviewCanvasState(page)).toEqual({ visible: true, ordinal: 4 });
+      expect(await draws(page)).toBe(d0);
+      expect(await seeks(video), 'no native seek while waiting').toBe(0);
+      gate.release();
+      await expectFrame(page, 121);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 121 / FPS)).toBeLessThan(0.01);
+      await expectFrame(page, 121);
+      const seq1 = await readoutLog(page);
+      expect(seq1, 'neither 96 nor 120 nor 97 shows').toEqual([label(4), label(121)]);
+      expect(await draws(page) - d0, 'exactly one new paint').toBe(1);
+      expect(await seeks(video), 'one clock sync, at the newest confirmed frame').toBe(1);
+      expect((await elapsed(video)).paused).toBe(true);
+
+      // A pointer press after a held step: park on 47, the end of GOP 0, so
+      // the step to 48 needs a read of a GOP not read yet.
+      await page.keyboard.press('Shift+ArrowLeft'); // 111 (cached GOP)
+      await expectFrame(page, 111);
+      const p47 = await railPoint(page, 1.98);
+      await page.mouse.click(p47.x, p47.y);
+      await expectFrame(page, 47);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 47 / FPS)).toBeLessThan(0.01);
+      await recordReadout(page);
+      await countSeeks(video);
+      gate.held = true;
+      const d1 = await draws(page);
+      await page.keyboard.press('ArrowRight');
+      await expect.poll(() => gate.waiting, { message: 'the step to 48 is held' }).toBeGreaterThan(0);
+      const p100 = await railPoint(page, 4.19); // 100, a GOP already read
+      await page.mouse.click(p100.x, p100.y);
+      // 100 cannot decode before the held 48: the producer runs one at a time.
+      expect(gate.waiting).toBeGreaterThan(0);
+      await expect(readout(page)).toHaveText(label(47));
+      expect(await draws(page)).toBe(d1);
+      gate.release();
+      await expectFrame(page, 100);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 100 / FPS)).toBeLessThan(0.01);
+      const seq2 = await readoutLog(page);
+      expect(seq2, 'the superseded step 48 never shows').toEqual([label(47), label(100)]);
+      expect(await draws(page) - d1).toBe(1);
+      expect(await seeks(video), 'one clock sync').toBe(1);
+      console.log(`EXACT-1836 ${browserName} step-after-release`, JSON.stringify({ seq1, seq2 }));
+    });
+
+    inBrowser(browserName, 'touch at 390: press, move and release paint exact frames; a real touch cancel drops the pending frame and keeps the confirmed one', 120_000, async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await countReviewDraws(page);
+      const gate = rangeGate();
+      await routeViewer(page, { value: 'ok' }, undefined, { gate, sprites: true });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await chooseFrameReview(page);
+      await expectFrame(page, 24);
+      const touch = await touchInput(page);
+
+      // Cancel while the target's decode is held.
+      gate.held = true;
+      const d0 = await draws(page);
+      const p100 = await railPoint(page, 4.19);
+      await touch.start(p100.x, p100.y);
+      await expect.poll(() => gate.waiting).toBeGreaterThan(0);
+      await touch.cancel();
+      gate.release();
+      await page.waitForTimeout(500);
+      await expectFrame(page, 24);
+      expect(await draws(page), 'the cancelled frame never paints').toBe(d0);
+      expect(Math.abs((await elapsed(video)).t - 1.0)).toBeLessThan(0.05);
+
+      // A full touch gesture.
+      const p31 = await railPoint(page, 1.319);
+      await touch.start(p31.x, p31.y);
+      await expectFrame(page, 31);
+      await expect(scrubPreview(page)).toHaveCount(0);
+      const p72 = await railPoint(page, 3.02);
+      await touch.move(p72.x, p72.y);
+      await expectFrame(page, 72);
+      const p108 = await railPoint(page, 4.5);
+      await touch.move(p108.x, p108.y);
+      await touch.end();
+      await expectFrame(page, 108);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 108 / FPS)).toBeLessThan(0.01);
+      expect((await elapsed(video)).paused).toBe(true);
+      await expect(scrubPreview(page)).toHaveCount(0);
+      console.log(`EXACT-1836 ${browserName} touch`, JSON.stringify({ final: await readout(page).innerText() }));
+    });
+
+    inBrowser(browserName, 'Play during an in-flight exact drag clears review; the late frame and the release change nothing', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      const gate = rangeGate();
+      await routeViewer(page, { value: 'ok' }, undefined, { gate });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 0.2);
+      await chooseFrameReview(page);
+      await expectFrame(page, 4);
+      gate.held = true;
+      const d0 = await draws(page);
+      const p = await railPoint(page, 4.19);
+      await page.mouse.move(p.x, p.y);
+      await page.mouse.down();
+      await expect.poll(() => gate.waiting).toBeGreaterThan(0);
+      await page.keyboard.press(' ');
+      await expect(readout(page)).toHaveCount(0);
+      await expect.poll(async () => (await elapsed(video)).paused).toBe(false);
+      gate.release();
+      const q = await railPoint(page, 5.0);
+      await page.mouse.move(q.x, q.y, { steps: 3 });
+      await page.mouse.up();
+      await page.waitForTimeout(800);
+      await expect(readout(page)).toHaveCount(0);
+      expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      expect(await draws(page), 'the stale frame never paints').toBe(d0);
+      const a = await elapsed(video);
+      expect(a.paused, 'still playing').toBe(false);
+      // Playing on from the confirmed point (frame 4), not seeked to the release point.
+      expect(a.t).toBeLessThan(4.0);
+      console.log(`EXACT-1836 ${browserName} play-during-drag`, JSON.stringify(a));
     });
   });
 }

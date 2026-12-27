@@ -322,6 +322,22 @@ export interface FrameReviewCapability {
   exit: () => void;
   /** Step by n source frames from the latest requested frame. */
   step: (n: number) => void;
+  /** The exact session a pointer scrub binds to (#1836): set while a
+   *  session is open, null otherwise. A scrub call naming any other
+   *  session is ignored, so a late gesture never reaches a newer asset,
+   *  file or session. */
+  session: number | null;
+  /** Exact pointer scrub (#1836): show the source frame whose interval
+   *  holds `seconds` on the rail (0 and the rail's end clamp to the first
+   *  and last frame). The latest call wins; nothing is painted or labelled
+   *  until decoded, and the media clock is not seeked per call. Returns
+   *  false when `session` is not the active exact session. */
+  scrubTo: (seconds: number, session: number) => boolean;
+  /** End an exact pointer scrub. `commit` (a release) keeps the final
+   *  target and syncs the media clock once when it is confirmed; a cancel
+   *  drops anything unconfirmed and stays on the last confirmed frame.
+   *  Review stays open and paused either way. */
+  endScrub: (commit: boolean, session: number) => void;
 }
 
 export interface ViewController {

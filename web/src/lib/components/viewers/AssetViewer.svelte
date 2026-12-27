@@ -881,6 +881,14 @@
       suppressScrubClick = false;
       return;
     }
+    // In exact Frame review a click targets a source frame and stays in
+    // review (#1836).
+    const exact = exactScrubSession();
+    if (exact !== null) {
+      const fr = controller.frameReview;
+      if (fr?.scrubTo(scrubPct(e.clientX) * controller.duration, exact)) fr.endScrub(true, exact);
+      return;
+    }
     seekToPct(scrubPct(e.clientX));
   }
 
@@ -893,17 +901,42 @@
   // playing clip pauses for the drag and resumes after a release or a
   // cancel, only if the same asset is still open; a paused clip stays
   // paused. Audio, flipbooks and audiobooks keep the plain click.
+  //
+  // In active exact Frame review the same gesture is exact (#1836): every
+  // position targets the source frame whose interval holds it, through the
+  // review session's decoder. Nothing unconfirmed is painted or labelled,
+  // the media clock is synced once when the release's frame is confirmed,
+  // and review stays open and paused. The drag is bound to the session it
+  // started in; once that session ends (Play, a refusal, another file) the
+  // rest of the gesture does nothing.
   interface ScrubDrag {
     pointerId: number;
     assetId: string;
     wasPlaying: boolean;
     pendingPct: number | null;
     raf: number | null;
+    /** The exact review session the drag started in, or null (time). */
+    exact: number | null;
   }
   let scrubDrag: ScrubDrag | null = null;
   /** Reactive mirror of `scrubDrag !== null`, for markup and effects. */
   let scrubbing = $state(false);
   let suppressScrubClick = false;
+
+  /** The active exact review session, when a rail gesture should be exact. */
+  function exactScrubSession(): number | null {
+    const fr = controller.frameReview;
+    return kind === 'video' && fr?.state === 'active' && typeof fr.session === 'number' ? fr.session : null;
+  }
+
+  /** One rail position: exact while the drag's session lives, else time. */
+  function scrubPoint(d: ScrubDrag, pct: number) {
+    if (d.exact !== null) {
+      controller.frameReview?.scrubTo(pct * controller.duration, d.exact);
+      return;
+    }
+    seekToPct(pct);
+  }
 
   function onScrubberPointerDown(e: PointerEvent) {
     if (kind !== 'video' || !controller.hasTimeline || !scrubberEl || !seekAvailable) return;
@@ -913,12 +946,15 @@
     } catch {
       return;
     }
-    scrubDrag = { pointerId: e.pointerId, assetId: asset.id, wasPlaying: controller.playing, pendingPct: null, raf: null };
+    const exact = exactScrubSession();
+    // Exact review is already paused, so there is nothing to resume.
+    const wasPlaying = exact === null && controller.playing;
+    scrubDrag = { pointerId: e.pointerId, assetId: asset.id, wasPlaying, pendingPct: null, raf: null, exact };
     scrubbing = true;
-    if (controller.playing) controller.pause();
+    if (wasPlaying) controller.pause();
     scrubberHovering = true;
     updateScrubHover(e.clientX);
-    seekToPct(scrubPct(e.clientX));
+    scrubPoint(scrubDrag, scrubPct(e.clientX));
   }
 
   function flushScrub() {
@@ -928,7 +964,7 @@
     if (d.assetId !== asset.id || d.pendingPct === null) return;
     const pct = d.pendingPct;
     d.pendingPct = null;
-    seekToPct(pct);
+    scrubPoint(d, pct);
   }
 
   function onScrubberPointerMove(e: PointerEvent) {
@@ -945,13 +981,16 @@
   }
 
   /** End the active drag. `resume` restores the clip's playback when the
-   *  drag paused it and the same asset is still open. */
-  function endScrub(resume: boolean) {
+   *  drag paused it and the same asset is still open; `commit` (a release)
+   *  keeps an exact drag's final frame, anything else cancels it back to
+   *  the last confirmed frame. */
+  function endScrub(resume: boolean, commit = false) {
     const d = scrubDrag;
     if (!d) return;
     scrubDrag = null;
     scrubbing = false;
     if (d.raf !== null) cancelAnimationFrame(d.raf);
+    if (d.exact !== null) controller.frameReview?.endScrub(commit && d.assetId === asset.id, d.exact);
     try {
       if (scrubberEl?.hasPointerCapture(d.pointerId)) scrubberEl.releasePointerCapture(d.pointerId);
     } catch { /* already released */ }
@@ -964,7 +1003,7 @@
     if (d.raf !== null) cancelAnimationFrame(d.raf);
     d.raf = null;
     d.pendingPct = null;
-    if (d.assetId === asset.id) seekToPct(scrubPct(e.clientX));
+    if (d.assetId === asset.id) scrubPoint(d, scrubPct(e.clientX));
     // The click event follows this one in the same dispatch; drop it, and
     // forget the flag afterwards in case no click comes (touch, or a
     // release off the rail).
@@ -974,7 +1013,7 @@
       scrubberHovering = false;
       hoverSprite = null;
     }
-    endScrub(true);
+    endScrub(true, true);
   }
 
   function onScrubberPointerCancel(e: PointerEvent) {
@@ -1791,7 +1830,9 @@
         <div class="absolute inset-y-0 w-px bg-white" style="left: {playheadPct}%"></div>
       </div>
     </div>
-    {#if scrubberHovering && hoverSprite}
+    <!-- In Frame review the full-size canvas is the preview; the sampled
+         sprite (cells at least 0.2 s apart) would disagree with it. -->
+    {#if scrubberHovering && hoverSprite && !reviewing}
       <!-- Sized from the VTT's own `#xywh` rectangle, never from a
            hardcoded cell size — the sheet's cells take the source's
            aspect ratio (#761), so a portrait clip's preview is a

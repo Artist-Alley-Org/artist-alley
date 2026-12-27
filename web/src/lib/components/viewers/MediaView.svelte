@@ -1,5 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
+<script lang="ts" module>
+  // Exact review sessions are numbered across every MediaView mount, so a
+  // session number held by a pointer scrub never names a session of
+  // another mount (#1836).
+  let reviewSessionSeq = 0;
+</script>
+
 <script lang="ts">
   // MediaView — unified body for video AND audio.
   //
@@ -297,7 +304,7 @@
     if (!mediaEl) return;
     // A time seek (scrubber, jump, time step) leaves Frame review and goes
     // through the ordinary time path.
-    if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
+    if (reviewMine() && reviewMine()!.state !== 'off') exitReview(false);
     const f = Math.max(0, Math.min(controller.totalFrames, frame));
     mediaEl.currentTime = f / detectedFps;
     controller.currentFrame = f;
@@ -346,12 +353,33 @@
   const REVIEW_HASH_RE = /^[0-9a-f]{64}$/;
   let reviewCanvas: HTMLCanvasElement | undefined = $state();
   let reviewShown = $state(false);
-  let reviewGen = 0;
+  let reviewGen = ++reviewSessionSeq;
   let reviewDecoder: SourceFrameDecoder | null = null;
   let reviewAbort: AbortController | null = null;
   /** The latest requested ordinal while a frame is being decoded. */
   let reviewPending: number | null = null;
   let reviewRate: { num: number; den: number } | null = null;
+  // Exact requests (#1836): pointer scrub positions AND steps share one
+  // producer. One decode is in flight at a time; the newest intent waits in
+  // scrubNext, replacing any older one.
+  let scrubInflight: number | null = null;
+  /** The gesture the in-flight decode was requested for. */
+  let scrubInflightGesture = 0;
+  let scrubNext: number | null = null;
+  /** The newest accepted exact target (pointer or step), null when the
+   *  confirmed frame is the newest. A decoded frame may paint only while it
+   *  is still this target, and steps count from it. */
+  let scrubTarget: number | null = null;
+  /** Gesture counter: a new gesture and a cancel both advance it, so no
+   *  result of an earlier gesture can paint. */
+  let scrubGesture = 0;
+  /** A pointer scrub is open or still draining: a confirmed frame moves
+   *  the readout and logical playhead only, never the media clock. */
+  let scrubOpen = false;
+  /** The gesture ended; sync the clock once the queue has drained. */
+  let scrubEnded = false;
+  /** The media clock lags the confirmed frame until release or Play. */
+  let clockDeferred = false;
 
   /** This view's capability, when it is the one installed. */
   function reviewMine(): FrameReviewCapability | null {
@@ -381,11 +409,12 @@
       if (!mine) {
         controller.frameReview = {
           state: 'off', ordinal: null, frameCount: null,
-          enter: enterReview, exit: exitReview, step: stepReview,
+          enter: enterReview, exit: () => exitReview(), step: stepReview,
+          session: null, scrubTo: scrubReview, endScrub: endScrubReview,
         };
       }
     } else if (mine) {
-      exitReview();
+      exitReview(false);
       controller.frameReview = null;
     }
   }
@@ -398,34 +427,74 @@
 
   /** End the session: nothing pending can publish after this. */
   function endReviewSession() {
-    reviewGen++;
+    reviewGen = ++reviewSessionSeq;
     reviewAbort?.abort();
     reviewAbort = null;
     try { reviewDecoder?.dispose(); } catch { /* already gone */ }
     reviewDecoder = null;
     reviewPending = null;
     reviewRate = null;
+    scrubInflight = null;
+    scrubNext = null;
+    scrubTarget = null;
+    scrubGesture++;
+    scrubOpen = false;
+    scrubEnded = false;
+    clockDeferred = false;
     clearReviewCanvas();
   }
 
-  function exitReview() {
+  /** Leave review. `sync` first moves the media clock to the last
+   *  confirmed frame when a pointer scrub left it behind (Play, the menu);
+   *  a caller about to seek or replace the media passes false. */
+  function exitReview(sync = true) {
+    if (sync) syncClockToConfirmed();
     endReviewSession();
     const rv = reviewMine();
     if (rv) {
       rv.state = 'off';
       rv.ordinal = null;
       rv.frameCount = null;
+      rv.session = null;
     }
   }
 
   function failReview() {
+    // Ordinary time controls continue from the last confirmed frame.
+    syncClockToConfirmed();
     endReviewSession();
     const rv = reviewMine();
     if (rv) {
       rv.state = 'unavailable';
       rv.ordinal = null;
       rv.frameCount = null;
+      rv.session = null;
     }
+  }
+
+  /** Elapsed time of source frame k, inside the ordinary media bounds. */
+  function confirmedElapsed(k: number, rate: { num: number; den: number }): number {
+    const d = mediaEl && Number.isFinite(mediaEl.duration) ? mediaEl.duration : Infinity;
+    return Math.min((k * rate.den) / rate.num, d);
+  }
+
+  /** True while exact review owns the shown position: frame-presented
+   *  and time callbacks must not overwrite it. */
+  function reviewHoldsClock(): boolean {
+    const rv = reviewMine();
+    return !!rv && rv.state === 'active' && rv.ordinal !== null && reviewRate !== null;
+  }
+
+  /** Move the media clock to the last confirmed exact frame, once, when a
+   *  pointer scrub left it behind. */
+  function syncClockToConfirmed() {
+    const rv = reviewMine();
+    const deferred = clockDeferred;
+    clockDeferred = false;
+    if (!deferred || !mediaEl || !reviewRate || !rv || rv.ordinal === null) return;
+    const t = confirmedElapsed(rv.ordinal, reviewRate);
+    mediaEl.currentTime = t;
+    controller.currentFrame = toUnits(t);
   }
 
   /** The source frame whose interval holds an elapsed time (a hint only:
@@ -448,6 +517,7 @@
     rv.state = 'opening';
     rv.ordinal = null;
     rv.frameCount = null;
+    rv.session = gen;
     mediaEl.pause();
     const startSeconds = mediaEl.currentTime;
     const live = () => gen === reviewGen && !destroyed && fileIdentity === identity && reviewMine() !== null;
@@ -475,8 +545,10 @@
     }
   }
 
-  /** Decode and paint ordinal k; only the newest request may publish. */
-  async function showReviewFrame(k: number, gen: number) {
+  /** Decode and paint ordinal k; only the newest request may publish.
+   *  `current` (pointer scrub) must still hold when the frame is decoded,
+   *  or the frame is closed unpainted. */
+  async function showReviewFrame(k: number, gen: number, current?: () => boolean) {
     const dec = reviewDecoder;
     if (!dec || gen !== reviewGen) return;
     reviewPending = k;
@@ -491,7 +563,7 @@
       return;
     }
     const c = reviewCanvas;
-    if (gen !== reviewGen || reviewPending !== k || !c) {
+    if (gen !== reviewGen || reviewPending !== k || !c || (current && !current())) {
       frame.close();
       return;
     }
@@ -516,21 +588,118 @@
     rv.state = 'active';
     reviewShown = true;
     // Keep elapsed time on the confirmed frame (ordinary media bounds).
+    // During a pointer scrub only the logical playhead moves; the media
+    // clock is synced once on release or Play, not per pointer frame.
     if (mediaEl && reviewRate) {
-      const d = Number.isFinite(mediaEl.duration) ? mediaEl.duration : Infinity;
-      const t = Math.min((k * reviewRate.den) / reviewRate.num, d);
-      mediaEl.currentTime = t;
+      const t = confirmedElapsed(k, reviewRate);
       controller.currentFrame = toUnits(t);
+      if (scrubOpen) {
+        clockDeferred = true;
+      } else {
+        mediaEl.currentTime = t;
+        clockDeferred = false;
+      }
     }
   }
 
+  /** Exact pointer scrub (#1836): the rail position names the source frame
+   *  whose interval holds it, through the same planner and decoder as the
+   *  step controls. */
+  function scrubReview(seconds: number, session: number): boolean {
+    const rv = reviewMine();
+    if (
+      !rv || rv.state !== 'active' || rv.session !== session || session !== reviewGen ||
+      !reviewDecoder || !reviewRate || rv.frameCount === null || !Number.isFinite(seconds)
+    ) return false;
+    const end = controller.duration;
+    const k = seconds <= 0
+      ? 0
+      : end > 0 && seconds >= end
+        ? rv.frameCount - 1
+        : ordinalForSeconds(seconds, rv.frameCount, reviewRate);
+    if (!scrubOpen) scrubGesture++; // a new gesture
+    scrubOpen = true;
+    scrubEnded = false;
+    requestExact(k, session);
+    return true;
+  }
+
+  /** Step by n source frames from the newest accepted target (the last
+   *  confirmed frame only when nothing valid is pending), through the same
+   *  producer as the pointer. */
   function stepReview(n: number) {
     const rv = reviewMine();
     if (!rv || rv.state !== 'active' || !reviewDecoder || rv.frameCount === null || !Number.isSafeInteger(n)) return;
-    const base = reviewPending ?? rv.ordinal ?? 0;
+    const base = scrubTarget ?? rv.ordinal ?? 0;
     const k = Math.max(0, Math.min(rv.frameCount - 1, base + n));
-    if (k === base && reviewPending === null && k === rv.ordinal) return;
-    void showReviewFrame(k, reviewGen);
+    if (k === base) return; // clamped at an end: nothing changes
+    requestExact(k, reviewGen);
+  }
+
+  /** Accept k as the newest exact intent of this session. */
+  function requestExact(k: number, session: number) {
+    const rv = reviewMine();
+    if (!rv || session !== reviewGen) return;
+    scrubTarget = k;
+    if (scrubInflight !== null) {
+      // One decode at a time. The in-flight one covers k only when it was
+      // requested for this gesture; anything else waits as the newest
+      // intent, and the in-flight result is closed unpainted.
+      scrubNext = k === scrubInflight && scrubInflightGesture === scrubGesture ? null : k;
+      return;
+    }
+    scrubNext = null;
+    if (k === rv.ordinal) {
+      scrubTarget = null; // already the confirmed frame
+      return;
+    }
+    void runExact(k, session);
+  }
+
+  async function runExact(k: number, session: number) {
+    const gesture = scrubGesture;
+    scrubInflight = k;
+    scrubInflightGesture = gesture;
+    // Paint only while k is still the newest target of the same gesture,
+    // in the same session (no cancel, no newer position or step).
+    await showReviewFrame(k, session, () => session === reviewGen && scrubGesture === gesture && scrubTarget === k);
+    // A finished session (Play, a refusal, another file) already reset
+    // every field; nothing of it may run on.
+    if (session !== reviewGen) return;
+    scrubInflight = null;
+    // An unpainted result leaves no pending request behind.
+    if (reviewPending === k) reviewPending = null;
+    const rv = reviewMine();
+    const confirmed = rv?.ordinal ?? null;
+    if (scrubTarget === confirmed) scrubTarget = null;
+    const next = scrubNext;
+    scrubNext = null;
+    if (rv && rv.state === 'active' && next !== null && next !== confirmed) {
+      void runExact(next, session);
+      return;
+    }
+    drainScrub();
+  }
+
+  function drainScrub() {
+    if (!scrubEnded || scrubInflight !== null || scrubNext !== null) return;
+    scrubOpen = false;
+    scrubEnded = false;
+    syncClockToConfirmed();
+  }
+
+  function endScrubReview(commit: boolean, session: number) {
+    const rv = reviewMine();
+    if (!rv || rv.session !== session || session !== reviewGen || !scrubOpen) return;
+    scrubEnded = true;
+    if (!commit) {
+      // Cancel: nothing unconfirmed may publish; the last confirmed frame
+      // stays on screen.
+      scrubNext = null;
+      scrubTarget = null;
+      scrubGesture++;
+    }
+    drainScrub();
   }
 
   // Another file (same id, replaced bytes), or losing access, ends the
@@ -539,7 +708,7 @@
     void fileIdentity;
     void asset.restricted;
     untrack(() => {
-      if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
+      if (reviewMine() && reviewMine()!.state !== 'off') exitReview(false);
       syncReviewOffer();
     });
   });
@@ -660,6 +829,11 @@
       const el = mediaEl;
       const cb = (_now: number, meta: any) => {
         if (destroyed || mediaEl !== el) return;
+        if (reviewHoldsClock()) {
+          // Exact review owns the shown position (#1836).
+          (el as any).requestVideoFrameCallback(cb);
+          return;
+        }
         if (addressing === 'time') {
           // Time-addressed video (#1836): progress is the element's live
           // position. A presented-frame callback can arrive late, carrying
@@ -678,7 +852,7 @@
       const tick = () => {
         if (!mediaEl) return;
         const t = mediaEl.currentTime;
-        controller.currentFrame = toUnits(t);
+        if (!reviewHoldsClock()) controller.currentFrame = toUnits(t);
         if (isAudio && controller.totalFrames > 0) {
           progressPct = (controller.currentFrame / controller.totalFrames) * 100;
         }
@@ -909,7 +1083,10 @@
     if (!Number.isFinite(d) || d <= 0) return;
     controller.duration = d;
     controller.totalFrames = Math.round(d * detectedFps);
-    controller.currentFrame = toUnits(mediaEl.currentTime);
+    const rv = reviewMine();
+    controller.currentFrame = reviewHoldsClock() && rv && rv.ordinal !== null && reviewRate
+      ? toUnits(confirmedElapsed(rv.ordinal, reviewRate))
+      : toUnits(mediaEl.currentTime);
     syncReviewOffer();
   }
 
