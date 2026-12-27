@@ -75,6 +75,7 @@
     "gifenc": "^1.0.3",
     "hls.js": "^1.7.5",
     "marked": "^18.4.2",
+    "mediabunny": "1.66.8",
     "openapi-fetch": "^0.17.0",
     "pdfjs-dist": "^6.5.438",
     "perfect-freehand": "^1.2.3",
