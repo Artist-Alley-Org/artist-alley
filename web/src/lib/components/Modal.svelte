@@ -18,6 +18,7 @@
   import { t } from '$stores/lang.svelte';
   import { portal } from '$lib/portal';
   import { modalStack, pushModal, popModal } from './modalStack';
+  import { menuTriggerFor } from './Menu.svelte';
 
   interface Props {
     title: string;
@@ -34,6 +35,23 @@
 
   let panel: HTMLDivElement | undefined = $state();
   let previousFocus: HTMLElement | null = null;
+  /** Where focus goes back to when `previousFocus` cannot take it (#1287).
+   *
+   *  A dialog opened from a Menu item captures that ITEM as its opener,
+   *  and the item is unmounted as soon as the menu closes, which happens
+   *  while the dialog is still opening. Restoring to it focused a node
+   *  that was no longer in the document, so focus fell to the body. The
+   *  fallback is that menu's trigger, resolved AT OPEN while the item and
+   *  its panel still exist; at close there is no panel left to ask. */
+  let restoreFallback: HTMLElement | null = null;
+
+  /** Whether `el` can still receive focus: in the document, rendering a
+   *  box, and not inside an inert subtree. A trigger that was removed,
+   *  or hidden behind a breakpoint since the dialog opened, is skipped
+   *  rather than focused into nowhere. */
+  function canRestoreTo(el: HTMLElement | null): el is HTMLElement {
+    return !!el && el.isConnected && el.getClientRects().length > 0 && !el.closest('[inert]');
+  }
 
   // ── Only the TOP modal answers Escape (#1207) ──────────────────────
   //
@@ -193,14 +211,29 @@
   $effect(() => {
     if (open) {
       pushModal(token);
+      // Captured in the effect, before this dialog's own focus move
+      // (queued below) and while a menu item that opened it is still
+      // mounted: the menu closes on a microtask queued by the same
+      // click. If the menu has already closed, focus is on its trigger
+      // (Menu's close() puts it there), which restores correctly as is.
       previousFocus = document.activeElement as HTMLElement | null;
+      restoreFallback = menuTriggerFor(previousFocus);
       queueMicrotask(() => panel?.querySelector<HTMLElement>('input, textarea, button')?.focus());
     } else {
       popModal(token);
-      if (previousFocus) {
-        previousFocus.focus();
-        previousFocus = null;
-      }
+      // The opener itself when it is still there (a plain button, a
+      // control in a host dialog), restored exactly as before #1287;
+      // otherwise the menu trigger it came from. Neither: leave focus
+      // where it is rather than guess.
+      //
+      // The trigger is focused WITHOUT scrolling. Closing a dialog must
+      // not move the page (#1223, pinned by modal-scroll-lock-1223), and
+      // a menu trigger at the top of a page the reader has since moved
+      // down would otherwise yank it back to the top on Escape.
+      if (canRestoreTo(previousFocus)) previousFocus.focus();
+      else if (canRestoreTo(restoreFallback)) restoreFallback.focus({ preventScroll: true });
+      previousFocus = null;
+      restoreFallback = null;
     }
   });
 

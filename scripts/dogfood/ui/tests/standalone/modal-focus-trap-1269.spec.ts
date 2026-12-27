@@ -251,4 +251,62 @@ test.describe('#1269 the shared Modal keeps focus inside itself', () => {
       'closing the dialog did not put focus back on the button that opened it',
     ).toBe('collection-detail-share-button');
   });
+
+  // ── #1287: A DIALOG OPENED FROM A MENU ITEM ────────────────────────
+  //
+  // The case the test above steps around. The dialog's opener is a menu
+  // ITEM, and activating it closes the menu, which unmounts the item.
+  // Before #1287 the dialog captured that item at open and, on Escape,
+  // focused a node that was no longer in the document, so focus fell to
+  // the body and a keyboard user had to start again from the top of the
+  // page. The restore target is the menu's own trigger: the persistent
+  // control that opened the menu the item lived in.
+  //
+  // Keyboard only, end to end, because that is the user who loses their
+  // place: Enter opens the menu, the menu focuses its first item (Edit),
+  // Enter activates it.
+  test('#1287 closing a dialog opened from a menu item returns focus to the menu trigger', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(`/collections/${collectionId}`);
+    const more = page.getByTestId('collection-detail-more-button');
+    await expect(more, 'the owner sees exactly one More trigger').toHaveCount(1);
+    await more.focus();
+    await page.keyboard.press('Enter');
+    await expect(more).toHaveAttribute('aria-expanded', 'true');
+
+    const edit = page.getByTestId('collection-detail-edit-menuitem');
+    await expect(edit, 'the menu should focus its first item, Edit').toBeFocused();
+    await page.keyboard.press('Enter');
+
+    // The opener is gone: activating the item closed the menu.
+    await expect(edit, 'the menu item is still mounted, so this is not the #1287 case').toHaveCount(
+      0,
+    );
+    await expect(more).toHaveAttribute('aria-expanded', 'false');
+
+    // Focus starts inside the visible edit dialog.
+    const dialog = page.locator('[role="dialog"]').last();
+    await expect(page.getByTestId('collection-cover-section')).toBeVisible();
+    await expect
+      .poll(() => dialog.evaluate((d) => d.contains(document.activeElement)), {
+        message: 'focus did not move into the dialog opened from the menu',
+      })
+      .toBe(true);
+
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[role="dialog"]')).toHaveCount(0);
+
+    const restored = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      return el?.getAttribute('data-testid') ?? el?.tagName ?? 'NONE';
+    });
+    expect(
+      restored,
+      'closing a dialog opened from a menu item did not return focus to the menu trigger',
+    ).toBe('collection-detail-more-button');
+    // The SAME trigger, not merely one with the same test id.
+    expect(await more.evaluate((el) => el === document.activeElement)).toBe(true);
+  });
 });

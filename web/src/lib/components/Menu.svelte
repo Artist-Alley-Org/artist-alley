@@ -1,5 +1,30 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
+<script lang="ts" module>
+  /** The attribute on an open menu's panel naming its trigger's id.
+   *
+   *  It exists for ONE reader, Modal (#1287). A menu item that opens a
+   *  dialog is unmounted the moment the menu closes, so the element the
+   *  dialog captured as its opener is gone by the time the dialog wants
+   *  to give focus back. The control the user actually came from, and
+   *  the one that is still there, is this menu's trigger. The panel
+   *  carries the trigger's id so that relationship is explicit and per
+   *  instance: no "last menu clicked" state, and no guessing from the
+   *  DOM's shape. */
+  const TRIGGER_ATTR = 'data-aa-menu-trigger';
+
+  /** The trigger of the Menu whose panel contains `el`, or null when
+   *  `el` is not inside an open Menu or that trigger is not in the
+   *  document. Read it while `el` is still mounted: once the menu closes
+   *  the panel is gone and so is the answer. */
+  export function menuTriggerFor(el: Element | null | undefined): HTMLElement | null {
+    const id = el?.closest?.(`[${TRIGGER_ATTR}]`)?.getAttribute(TRIGGER_ATTR);
+    if (!id) return null;
+    const trigger = document.getElementById(id);
+    return trigger instanceof HTMLElement && trigger.isConnected ? trigger : null;
+  }
+</script>
+
 <script lang="ts">
   // Accessible dropdown menu primitive.
   //
@@ -28,7 +53,10 @@
   //     with role="menuitem".
   //   * Closes on Escape, on outside click, and on activating any
   //     <a> / <button> inside (via the click bubbling up).
-  //   * Focus returns to the trigger on close.
+  //   * Focus returns to the trigger on close. A dialog opened FROM an
+  //     item returns focus to the trigger when it closes, too: the item
+  //     is gone by then, and Modal resolves the trigger through
+  //     `menuTriggerFor` (#1287).
   //   * Arrow-key navigation moves focus between items.
 
   import { onDestroy } from 'svelte';
@@ -90,6 +118,10 @@
   }: Props = $props();
 
   let open = $state(false);
+  // A stable per-instance id: the panel names its trigger by it, both
+  // for assistive technology (aria-labelledby) and for Modal (#1287).
+  const uid = $props.id();
+  const triggerId = `aa-menu-${uid}`;
   let triggerEl: HTMLElement | undefined = $state();
   let panelEl: HTMLDivElement | undefined = $state();
 
@@ -175,6 +207,7 @@
 <div class="relative inline-block">
   <button
     type="button"
+    id={triggerId}
     onclick={toggle}
     aria-haspopup="menu"
     aria-expanded={open}
@@ -188,6 +221,8 @@
     <div
       bind:this={panelEl}
       role="menu"
+      aria-labelledby={triggerId}
+      data-aa-menu-trigger={triggerId}
       onclick={handlePanelClick}
       data-testid={panelTestId}
       class={`absolute z-40 mt-1 min-w-[12rem] rounded-md border border-border bg-surface py-1 shadow-lg focus:outline-none ${align === 'right' ? 'right-0' : 'left-0'} ${panelClass}`}
