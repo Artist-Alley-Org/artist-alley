@@ -317,6 +317,9 @@ export interface FrameReviewCapability {
   state: 'off' | 'opening' | 'active' | 'unavailable';
   /** The last painted source frame (0-based); null until one is painted. */
   ordinal: number | null;
+  /** The verified source frame count of THIS file once a session opened
+   *  it; kept after leaving review (bounds for a typed frame), cleared for
+   *  another file or after a refusal. */
   frameCount: number | null;
   enter: () => void;
   exit: () => void;
@@ -338,7 +341,21 @@ export interface FrameReviewCapability {
    *  drops anything unconfirmed and stays on the last confirmed frame.
    *  Review stays open and paused either way. */
   endScrub: (commit: boolean, session: number) => void;
+  /** Go to source frame `ordinal` (0-based), typed by the user (#729).
+   *  Active review: the newest target, through the same producer as the
+   *  pointer and steps. Otherwise opens exact review lazily with `ordinal`
+   *  as its FIRST frame. Resolves with the outcome; `out_of_range` names the
+   *  verified last frame, and nothing was painted or seeked. */
+  goTo: (ordinal: number) => Promise<FrameGoToResult>;
 }
+
+/** The outcome of a typed frame request (#729). `superseded`: a newer
+ *  request, Play, another asset or the end of the session took over. */
+export type FrameGoToResult =
+  | { kind: 'ok' }
+  | { kind: 'out_of_range'; max: number }
+  | { kind: 'unavailable' }
+  | { kind: 'superseded' };
 
 export interface ViewController {
   // Identity

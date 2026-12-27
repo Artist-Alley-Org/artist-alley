@@ -46,7 +46,7 @@
   // rooms (1.18.B-5) land, they wire to the shell ONCE; every kind
   // of asset gets them for free.
 
-  import { onMount, onDestroy, type Snippet } from 'svelte';
+  import { onMount, onDestroy, tick, untrack, type Snippet } from 'svelte';
   import type { TimelineAddressing, ViewController } from './controller';
   import {
     defaultController,
@@ -438,6 +438,122 @@
     if (rv.state === 'active' || rv.state === 'opening') rv.exit();
     else rv.enter();
   }
+
+  // ---- direct frame counter (#729) --------------------------------------
+  // For a plausible exact source the transport shows a Go to frame control
+  // beside the clock, even with review off. Activated, it becomes a labelled
+  // field: a whole frame number (0-based, as the source counts) and Enter
+  // goes there through the review capability, which opens exact review
+  // lazily with that frame first. Nothing is fetched until a valid submit.
+  let frameEditing = $state(false);
+  let frameDraft = $state('');
+  let frameError = $state<string | null>(null);
+  let frameInputEl: HTMLInputElement | undefined = $state();
+  let frameOpenerEl: HTMLButtonElement | undefined = $state();
+  let frameEditorEl: HTMLElement | undefined = $state();
+  let frameErrorEl: HTMLElement | undefined = $state();
+  /** Advanced by every submit, a fresh edit and another asset, so only the
+   *  newest submit may report back. */
+  let frameSubmitSeq = 0;
+
+  /** Strict: base-10 digits only (surrounding spaces ignored), a safe
+   *  integer. No sign, fraction or exponent. */
+  function parseFrameNumber(s: string): number | null {
+    const v = s.trim();
+    if (!/^[0-9]+$/.test(v)) return null;
+    const n = Number(v);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
+  async function openFrameEdit(draft = '', error: string | null = null) {
+    frameDraft = draft;
+    frameError = error;
+    frameEditing = true;
+    await tick();
+    frameInputEl?.focus();
+    frameInputEl?.select();
+  }
+
+  async function closeFrameEdit(focusOpener: boolean) {
+    frameEditing = false;
+    frameError = null;
+    frameDraft = '';
+    if (!focusOpener) return;
+    await tick();
+    frameOpenerEl?.focus();
+  }
+
+  async function submitFrame() {
+    const fr = controller.frameReview;
+    if (!fr) return;
+    const k = parseFrameNumber(frameDraft);
+    // Rejected input keeps the typed value and the focus.
+    if (k === null) {
+      frameError = t('viewer_menu.frame_error_format');
+      return;
+    }
+    if (fr.frameCount !== null && k >= fr.frameCount) {
+      frameError = t('viewer_menu.frame_error_range', { max: fr.frameCount - 1 });
+      return;
+    }
+    const seq = ++frameSubmitSeq;
+    const id = asset.id;
+    const hash = asset.file_hash;
+    const draft = frameDraft; // exactly what was submitted
+    await closeFrameEdit(true);
+    const res = await fr.goTo(k);
+    if (seq !== frameSubmitSeq || asset.id !== id || asset.file_hash !== hash || controller.frameReview !== fr) return;
+    // Bounds verified only now (the first open): show them with the value,
+    // verbatim, as the synchronous checks do.
+    if (res.kind === 'out_of_range') void openFrameEdit(draft, t('viewer_menu.frame_error_range', { max: res.max }));
+  }
+
+  function onFrameKey(e: KeyboardEvent) {
+    // The field owns these keys: no viewer shortcut, no enclosing form.
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void submitFrame();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      void closeFrameEdit(true);
+    }
+  }
+
+  function onFrameBlur() {
+    // Leaving the field (Tab, a click elsewhere) is not a trap: an
+    // untouched edit closes; a shown error stays readable.
+    if (frameEditing && frameError === null) void closeFrameEdit(false);
+  }
+
+  // Another asset or file: no edit, error or late answer carries over.
+  $effect(() => {
+    void asset.id;
+    void asset.file_hash;
+    untrack(() => {
+      frameSubmitSeq++;
+      frameEditing = false;
+      frameError = null;
+      frameDraft = '';
+    });
+  });
+
+  // Keep the error bubble inside the viewport (it sits above the field).
+  $effect(() => {
+    const el = frameErrorEl;
+    const host = frameEditorEl;
+    void frameError;
+    if (!el || !host) return;
+    el.style.left = '0px';
+    const vw = document.documentElement.clientWidth;
+    const h = host.getBoundingClientRect();
+    const w = el.getBoundingClientRect().width;
+    let left = 0;
+    if (h.left + w > vw - 8) left = vw - 8 - w - h.left;
+    if (h.left + left < 8) left = 8 - h.left;
+    el.style.left = `${left}px`;
+  });
 
   // ---- pan + zoom (shell-owned) -----------------------------------------
 
@@ -1301,12 +1417,21 @@
   // track; the extra direct control raises both width tiers by its room.
   const captions = $derived(mediaTransport && controller.captions && controller.captions.tracks.length > 0 ? controller.captions : null);
   const CAPTIONS_ROOM = 40;
-  // Frame review (#729): while its readout or status is on screen, one
-  // row also has to fit it ("Frame 144 of 144" is ~121px), so both tiers
-  // rise by its room. Below the one-row tier it sits in the stacked time
-  // row instead, and the control row keeps all of its width.
-  const REVIEW_ROOM = 130;
-  const reviewRoom = $derived(frameReview && frameReview.state !== 'off' ? REVIEW_ROOM : 0);
+  // Frame counter (#729): for an eligible source one row also has to fit
+  // the Go to frame control, the readout ("Frame 143 of 144"), the field
+  // while editing ("0–143" beside it), and the opening/unavailable status,
+  // so both tiers rise by that room. Below the one-row tier it sits in the
+  // stacked time row instead, and the control row keeps all of its width.
+  const FRAME_GOTO_ROOM = 100;
+  const FRAME_READOUT_ROOM = 130;
+  const FRAME_EDIT_ROOM = 130;
+  const FRAME_STATUS_ROOM = 130;
+  const reviewRoom = $derived(
+    !frameReview
+      ? 0
+      : (frameEditing ? FRAME_EDIT_ROOM : frameReview.state === 'active' ? FRAME_READOUT_ROOM : FRAME_GOTO_ROOM) +
+          (frameReview.state === 'opening' || frameReview.state === 'unavailable' ? FRAME_STATUS_ROOM : 0),
+  );
   const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
   const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
   const captionLang = $derived(captions ? captions.tracks[captions.selected]?.lang || undefined : undefined);
@@ -1856,16 +1981,65 @@
          seeks or steps, Jump, clear loop and the shortcut hints, and a
          group with nothing in it is not drawn. Below the one-row width the
          clock takes a compact row of its own above the buttons. -->
-    {#snippet frameReviewBadge()}
-      {#if frameReview?.state === 'active' && frameReview.ordinal !== null && frameReview.frameCount !== null}
-        <!-- The source frame on screen, shown only after it was painted. -->
-        <span class="shrink-0 rounded bg-state-selected px-1.5 font-mono text-xs tabular-nums text-fg" data-testid="viewer-frame-readout"
-          >{t('viewer_menu.frame_readout', { n: frameReview.ordinal + 1, total: frameReview.frameCount })}</span
-        >
-      {:else if frameReview?.state === 'opening'}
-        <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_opening')}</span>
-      {:else if frameReview?.state === 'unavailable'}
-        <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_unavailable')}</span>
+    {#snippet frameCounter()}
+      {#if frameReview}
+        {#if frameEditing}
+          <span bind:this={frameEditorEl} class="relative flex shrink-0 items-center gap-1" data-testid="viewer-frame-editor">
+            <input
+              bind:this={frameInputEl}
+              bind:value={frameDraft}
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label={t('viewer_menu.frame_input_label')}
+              aria-invalid={frameError ? 'true' : undefined}
+              aria-describedby={frameError ? 'viewer-frame-error' : frameReview.frameCount !== null ? 'viewer-frame-range' : undefined}
+              class={`h-9 w-16 rounded border bg-surface px-1.5 font-mono text-xs tabular-nums text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-ring ${frameError ? 'border-danger' : 'border-border focus:border-accent'}`}
+              data-testid="viewer-frame-input"
+              onkeydown={onFrameKey}
+              onblur={onFrameBlur}
+            />
+            {#if frameReview.frameCount !== null}
+              <span id="viewer-frame-range" class="shrink-0 font-mono text-xs text-fg-muted" aria-label={t('viewer_menu.frame_range_label', { max: frameReview.frameCount - 1 })} data-testid="viewer-frame-range"
+                >{t('viewer_menu.frame_range', { max: frameReview.frameCount - 1 })}</span
+              >
+            {/if}
+            {#if frameError}
+              <span
+                bind:this={frameErrorEl}
+                id="viewer-frame-error"
+                role="alert"
+                class="absolute bottom-full z-30 mb-2 w-max max-w-[calc(100vw-1rem)] rounded border border-danger/40 bg-surface-elevated px-2 py-1 text-xs text-danger shadow-lg"
+                data-testid="viewer-frame-error">{frameError}</span
+              >
+            {/if}
+          </span>
+        {:else}
+          {@const shown = frameReview.state === 'active' && frameReview.ordinal !== null && frameReview.frameCount !== null ? frameReview.ordinal : null}
+          <button
+            bind:this={frameOpenerEl}
+            type="button"
+            onclick={() => { frameSubmitSeq++; void openFrameEdit(); }}
+            class={`inline-flex h-9 min-w-9 shrink-0 items-center rounded-md px-1.5 font-mono text-xs tabular-nums hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${shown !== null ? 'bg-state-selected text-fg' : 'border border-border text-fg-muted'}`}
+            title={t('viewer_menu.frame_goto')}
+            aria-label={shown !== null ? t('viewer_menu.frame_goto_current', { n: shown, total: frameReview.frameCount ?? 0 }) : t('viewer_menu.frame_goto')}
+            data-testid="viewer-frame-goto"
+          >
+            {#if shown !== null}
+              <!-- The source frame on screen (0-based) of the verified count,
+                   shown only after it was painted. -->
+              <span data-testid="viewer-frame-readout">{t('viewer_menu.frame_readout', { n: shown, total: frameReview.frameCount ?? 0 })}</span>
+            {:else}
+              {t('viewer_menu.frame_goto')}
+            {/if}
+          </button>
+        {/if}
+        {#if frameReview.state === 'opening'}
+          <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_opening')}</span>
+        {:else if frameReview.state === 'unavailable'}
+          <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_unavailable')}</span>
+        {/if}
       {/if}
     {/snippet}
     <div
@@ -1880,7 +2054,7 @@
           <div class="min-w-0 truncate px-1 font-mono text-xs leading-5 tabular-nums text-fg-muted" data-testid="viewer-transport-time"
             >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</div
           >
-          {@render frameReviewBadge()}
+          {@render frameCounter()}
         </div>
       {/if}
       <div class="flex min-w-0 items-center gap-1">
@@ -1921,7 +2095,7 @@
           >
         {/if}
         {#if transportOneRow}
-          {@render frameReviewBadge()}
+          {@render frameCounter()}
         {/if}
         <span class="flex-1"></span>
         {#if transportWide}

@@ -39,7 +39,7 @@
   import { onMount, onDestroy, tick as svelteTick, untrack } from 'svelte';
   import { api } from '$api/client';
   import { t } from '$stores/lang.svelte';
-  import type { CaptionsCapability, FrameReviewCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
+  import type { CaptionsCapability, FrameGoToResult, FrameReviewCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
   import type { SourceFrameDecoder } from './sourceFrameDecoder';
   import { formatElapsed, kindForExtension, TIME_UNITS_PER_SECOND } from './controller';
 
@@ -295,7 +295,12 @@
     if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
     mediaEl?.play().catch(() => { /* autoplay policy gate; user can recover via play btn */ });
   }
-  function pause() { mediaEl?.pause(); }
+  function pause() {
+    // A pause while a typed frame opens is the user's: a refusal of that
+    // frame must not resume playback over it.
+    if (reviewMine()?.state === 'opening') openTouched = true;
+    mediaEl?.pause();
+  }
   function togglePlay() {
     if (!mediaEl) return;
     if (mediaEl.paused) play(); else pause();
@@ -410,7 +415,7 @@
         controller.frameReview = {
           state: 'off', ordinal: null, frameCount: null,
           enter: enterReview, exit: () => exitReview(), step: stepReview,
-          session: null, scrubTo: scrubReview, endScrub: endScrubReview,
+          session: null, scrubTo: scrubReview, endScrub: endScrubReview, goTo: goToReview,
         };
       }
     } else if (mine) {
@@ -452,9 +457,10 @@
     endReviewSession();
     const rv = reviewMine();
     if (rv) {
+      // The verified count stays: it is a fact about this file, and bounds
+      // a typed frame. Another file clears it.
       rv.state = 'off';
       rv.ordinal = null;
-      rv.frameCount = null;
       rv.session = null;
     }
   }
@@ -462,7 +468,9 @@
   function failReview() {
     // Ordinary time controls continue from the last confirmed frame.
     syncClockToConfirmed();
+    failedSession = reviewGen;
     endReviewSession();
+    failedInto = reviewGen;
     const rv = reviewMine();
     if (rv) {
       rv.state = 'unavailable';
@@ -504,9 +512,30 @@
     return Math.max(0, Math.min(count - 1, k));
   }
 
-  async function enterReview() {
+  /** Typed open in progress: resume playback if its frame is refused. */
+  let openResume = false;
+  /** The user acted on playback during the typed open (a pause). */
+  let openTouched = false;
+  /** The session failReview ended, and the generation it left behind: a
+   *  refusal is this open's own only while nothing newer has started. */
+  let failedSession = 0;
+  let failedInto = 0;
+  /** One native play event is ours (restoring playback after a refused
+   *  typed frame): it must not dismiss the unavailable status. */
+  let restoringPlay = false;
+
+  /** Open exact review: at the current time (the Playback settings entry),
+   *  or with a typed `target` as its FIRST frame (#729), so no current-time
+   *  frame is painted on the way. A typed request while opening restarts
+   *  the open with the newest target. */
+  async function enterReview(target?: number): Promise<FrameGoToResult> {
     const rv = reviewMine();
-    if (!rv || rv.state === 'opening' || rv.state === 'active' || !mediaEl) return;
+    if (!rv || !mediaEl) return { kind: 'unavailable' };
+    const typed = typeof target === 'number';
+    if (rv.state === 'active' || (rv.state === 'opening' && !typed)) return { kind: 'superseded' };
+    // A restarted open carries the effective play state: the one the first
+    // open found, unless the user paused since (that pause wins).
+    const resume = typed && (rv.state === 'opening' ? openResume && !openTouched : !mediaEl.paused);
     endReviewSession();
     const gen = reviewGen;
     const identity = fileIdentity;
@@ -514,35 +543,82 @@
     const hash = asset.file_hash as string;
     const abort = new AbortController();
     reviewAbort = abort;
+    openResume = resume;
+    openTouched = false;
     rv.state = 'opening';
     rv.ordinal = null;
-    rv.frameCount = null;
     rv.session = gen;
     mediaEl.pause();
     const startSeconds = mediaEl.currentTime;
     const live = () => gen === reviewGen && !destroyed && fileIdentity === identity && reviewMine() !== null;
+    /** A refused typed frame: ordinary playback continues as it was before
+     *  the attempt (playing again only if it was playing, nobody paused
+     *  meanwhile, and the same file is still mounted). */
+    const restore = () => {
+      if (!resume || openTouched || destroyed || fileIdentity !== identity || !mediaEl || !mediaEl.paused) return;
+      restoringPlay = true;
+      mediaEl.play().catch(() => { restoringPlay = false; });
+    };
     try {
       const res = await fetch(`/api/v1/assets/${assetId}/variants/review-timing-v1.json`, {
         credentials: 'include', cache: 'no-store', signal: abort.signal,
       });
-      if (!live()) return;
+      if (!live()) return { kind: 'superseded' };
       if (!res.ok) throw new Error(`review timing ${res.status}`);
       const timing: unknown = await res.json();
-      if (!live()) return;
+      if (!live()) return { kind: 'superseded' };
       const mod = await import('./sourceFrameDecoder');
-      if (!live()) return;
+      if (!live()) return { kind: 'superseded' };
       const dec = await mod.openSourceFrameDecoder({ assetId, expectedFileHash: hash, timing, signal: abort.signal });
       if (!live()) {
         dec.dispose();
-        return;
+        return { kind: 'superseded' };
       }
       reviewDecoder = dec;
       reviewRate = dec.frameRate;
       reviewMine()!.frameCount = dec.frameCount;
-      await showReviewFrame(ordinalForSeconds(startSeconds, dec.frameCount, dec.frameRate), gen);
+      if (typed && target >= dec.frameCount) {
+        // Not honoured: back to ordinary playback, where and as it was.
+        exitReview(false);
+        restore();
+        return { kind: 'out_of_range', max: dec.frameCount - 1 };
+      }
+      await showReviewFrame(typed ? target : ordinalForSeconds(startSeconds, dec.frameCount, dec.frameRate), gen);
+      if (live() && reviewMine()?.state === 'active') return { kind: 'ok' };
+      // The first frame was refused (failReview ended THIS session, and
+      // nothing newer started since) or a newer intent took over.
+      const now = reviewMine();
+      if (
+        now?.state === 'unavailable' && failedSession === gen && reviewGen === failedInto &&
+        !destroyed && fileIdentity === identity
+      ) {
+        restore();
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'superseded' };
     } catch {
-      if (live()) failReview();
+      if (live()) {
+        failReview();
+        restore();
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'superseded' };
     }
+  }
+
+  /** A typed frame (#729): the newest target while active, else a lazy
+   *  open with it as the first frame. */
+  function goToReview(k: number): Promise<FrameGoToResult> {
+    const rv = reviewMine();
+    if (!rv || !mediaEl || !Number.isSafeInteger(k) || k < 0) return Promise.resolve({ kind: 'unavailable' });
+    if (rv.frameCount !== null && k >= rv.frameCount) {
+      return Promise.resolve({ kind: 'out_of_range', max: rv.frameCount - 1 });
+    }
+    if (rv.state === 'active') {
+      requestExact(k, reviewGen);
+      return Promise.resolve({ kind: 'ok' });
+    }
+    return enterReview(k);
   }
 
   /** Decode and paint ordinal k; only the newest request may publish.
@@ -709,6 +785,8 @@
     void asset.restricted;
     untrack(() => {
       if (reviewMine() && reviewMine()!.state !== 'off') exitReview(false);
+      const rv = reviewMine();
+      if (rv) rv.frameCount = null; // another file: its count is unknown
       syncReviewOffer();
     });
   });
@@ -753,7 +831,12 @@
 
     mediaEl.addEventListener('play', () => {
       controller.playing = true;
-      // Playback from anywhere leaves Frame review.
+      // Playback from anywhere leaves Frame review, except our own restore
+      // after a refused typed frame: its unavailable status stays.
+      if (restoringPlay) {
+        restoringPlay = false;
+        return;
+      }
       if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
     });
     mediaEl.addEventListener('pause', () => (controller.playing = false));

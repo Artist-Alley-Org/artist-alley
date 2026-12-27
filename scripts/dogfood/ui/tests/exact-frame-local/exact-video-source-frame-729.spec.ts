@@ -667,9 +667,10 @@ function reviewCanvasState(page: Page) {
 
 const readout = (page: Page) => page.getByTestId('viewer-frame-readout');
 
-/** Readout and pixels must agree: "Frame k+1 of 144" over pixels carrying k. */
+/** Readout and pixels must agree: "Frame k of 144" (k 0-based, as the
+ *  source counts) over pixels carrying k. */
 async function expectFrame(page: Page, k: number) {
-  await expect(readout(page)).toHaveText(`Frame ${k + 1} of ${N}`);
+  await expect(readout(page)).toHaveText(`Frame ${k} of ${N}`);
   await expect.poll(() => reviewCanvasState(page)).toEqual({ visible: true, ordinal: k });
 }
 
@@ -859,6 +860,26 @@ function buildTwoTrack(dir: string): Fixture {
   };
 }
 
+/** Geometry and hit tests for the readout and the rightmost controls. */
+async function transportGeometry(page: Page) {
+  const box = async (testId: string) => page.getByTestId(testId).first().evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), hit: !!hit && (el === hit || el.contains(hit) || hit.contains(el)) };
+  });
+  const transport = await page.getByTestId('viewer-transport').evaluate((el) => ({ layout: el.getAttribute('data-layout'), client: el.clientWidth, scroll: el.scrollWidth, right: Math.round(el.getBoundingClientRect().right) }));
+  return { transport, settings: await box('viewer-transport-settings'), fullscreen: await box('viewer-transport-fullscreen'), vw: page.viewportSize()!.width };
+}
+const assertReachable = (g: Awaited<ReturnType<typeof transportGeometry>>, label: string) => {
+  expect(g.transport.scroll, `${label}: the transport does not overflow`).toBeLessThanOrEqual(g.transport.client);
+  for (const k of ['settings', 'fullscreen'] as const) {
+    expect(g[k].right, `${label}: ${k} inside the transport`).toBeLessThanOrEqual(g.transport.right);
+    expect(g[k].right, `${label}: ${k} inside the viewport`).toBeLessThanOrEqual(g.vw);
+    expect(g[k].hit, `${label}: ${k} is the element under its own centre`).toBe(true);
+  }
+};
+
+
 for (const browserName of ['playwright-chromium', 'chrome'] as const) {
   test.describe(`#729 C1 track identity, ${browserName}`, () => {
     inBrowser(browserName, 'a file with two video tracks is refused (the v1 timing names none), never decoded from the default one; a single-track file still decodes', 60_000, async (page) => {
@@ -891,25 +912,6 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
   });
 
   test.describe(`#729 C1 transport while reviewing, ${browserName}`, () => {
-    /** Geometry and hit tests for the readout and the rightmost controls. */
-    async function transportGeometry(page: Page) {
-      const box = async (testId: string) => page.getByTestId(testId).first().evaluate((el) => {
-        const r = el.getBoundingClientRect();
-        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-        return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), hit: !!hit && (el === hit || el.contains(hit) || hit.contains(el)) };
-      });
-      const transport = await page.getByTestId('viewer-transport').evaluate((el) => ({ layout: el.getAttribute('data-layout'), client: el.clientWidth, scroll: el.scrollWidth, right: Math.round(el.getBoundingClientRect().right) }));
-      return { transport, settings: await box('viewer-transport-settings'), fullscreen: await box('viewer-transport-fullscreen'), vw: page.viewportSize()!.width };
-    }
-    const assertReachable = (g: Awaited<ReturnType<typeof transportGeometry>>, label: string) => {
-      expect(g.transport.scroll, `${label}: the transport does not overflow`).toBeLessThanOrEqual(g.transport.client);
-      for (const k of ['settings', 'fullscreen'] as const) {
-        expect(g[k].right, `${label}: ${k} inside the transport`).toBeLessThanOrEqual(g.transport.right);
-        expect(g[k].right, `${label}: ${k} inside the viewport`).toBeLessThanOrEqual(g.vw);
-        expect(g[k].hit, `${label}: ${k} is the element under its own centre`).toBe(true);
-      }
-    };
-
     for (const width of [320, 390]) {
       inBrowser(browserName, `${width}px: the readout sits with the time and Playback settings / Fullscreen stay fully usable, during and after review`, 90_000, async (page) => {
         await page.setViewportSize({ width, height: 844 });
@@ -938,24 +940,35 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
       });
     }
 
-    inBrowser(browserName, 'just above the one-row tier: review moves to the stacked layout with everything reachable, and leaving restores one row', 90_000, async (page) => {
-      await page.setViewportSize({ width: 470, height: 844 });
+    inBrowser(browserName, 'one-row tier: the Go to frame control fits one row just above it; the readout and the field move to the stacked layout with everything reachable; leaving review restores one row', 90_000, async (page) => {
+      // The tiers read the transport's content width (viewport - 31): 534.
+      // One row needs 420 + 100 (the control) = 520; the readout or the
+      // field need 420 + 130 = 550.
+      await page.setViewportSize({ width: 565, height: 844 });
       await routeViewer(page, { value: 'ok' });
       const video = await openFixtureViewer(page);
       await parkAt(video, 1.0);
       const before = await transportGeometry(page);
-      expect(before.transport.layout, 'one row before review').toBe('row');
+      expect(before.transport.layout, 'one row with the Go to frame control').toBe('row');
+      await expect(page.getByTestId('viewer-frame-goto')).toHaveText('Go to frame');
       await chooseFrameReview(page);
       await expectFrame(page, 24);
       const during = await transportGeometry(page);
       expect(during.transport.layout, 'stacked while the readout is shown').toBe('stacked');
-      assertReachable(during, '470 during');
+      assertReachable(during, '565 reviewing');
+      await page.getByTestId('viewer-frame-goto').click();
+      await expect(page.getByTestId('viewer-frame-input')).toBeFocused();
+      const editing = await transportGeometry(page);
+      expect(editing.transport.layout, 'stacked while editing').toBe('stacked');
+      assertReachable(editing, '565 editing');
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('viewer-frame-goto')).toBeFocused();
       await page.getByTestId('viewer-transport-play').click();
       await expect(readout(page)).toHaveCount(0);
       const after = await transportGeometry(page);
-      expect(after.transport.layout).toBe('row');
-      assertReachable(after, '470 after');
-      console.log(`EXACT-729 ${browserName} layout-threshold`, JSON.stringify({ before: before.transport, during: during.transport, after: after.transport }));
+      expect(after.transport.layout, 'one row again after review').toBe('row');
+      assertReachable(after, '565 after');
+      console.log(`EXACT-729 ${browserName} layout-threshold`, JSON.stringify({ before: before.transport, during: during.transport, editing: editing.transport, after: after.transport }));
     });
   });
 }
@@ -1018,7 +1031,7 @@ const seeks = (video: import('@playwright/test').Locator) =>
   video.evaluate((v) => (v as HTMLVideoElement & { __seeks?: number }).__seeks ?? 0);
 const elapsed = (video: import('@playwright/test').Locator) =>
   video.evaluate((v) => ({ t: (v as HTMLVideoElement).currentTime, paused: (v as HTMLVideoElement).paused }));
-const label = (k: number) => `Frame ${k + 1} of ${N}`;
+const label = (k: number) => `Frame ${k} of ${N}`;
 /** The sampled hover thumbnail: the cell of the sprite sheet under the pointer. */
 const scrubPreview = (page: Page) => page.locator('div[style*="variants/sprites.jpg"]');
 
@@ -1329,5 +1342,426 @@ for (const browserName of ['playwright-chromium', 'chrome'] as const) {
       expect(a.t).toBeLessThan(4.0);
       console.log(`EXACT-1836 ${browserName} play-during-drag`, JSON.stringify(a));
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #729: the frame counter is a direct Go to frame control (0-based).
+// ---------------------------------------------------------------------------
+
+const gotoButton = (page: Page) => page.getByTestId('viewer-frame-goto');
+const frameInput = (page: Page) => page.getByTestId('viewer-frame-input');
+const frameError = (page: Page) => page.getByTestId('viewer-frame-error');
+const FORMAT_ERROR = 'Enter a whole frame number, 0 or higher.';
+const rangeError = (max: number) => `Enter a frame from 0 to ${max}.`;
+/** Published readouts: the field hides the readout while editing, so
+ *  absences are dropped and repeats collapsed. Pixels are proven by the
+ *  paint count and expectFrame. */
+const published = (seq: Array<string | null>) =>
+  seq.filter((x): x is string => x !== null).filter((x, i, a) => i === 0 || a[i - 1] !== x);
+const focusedTestId = (page: Page) => page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? null);
+/** The error bubble: inside the viewport and the element under its centre. */
+const errorBox = (page: Page) => frameError(page).evaluate((el) => {
+  const r = el.getBoundingClientRect();
+  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  return { left: Math.round(r.left), right: Math.round(r.right), vw: document.documentElement.clientWidth, hit: !!hit && (el === hit || el.contains(hit)) };
+});
+
+for (const browserName of ['playwright-chromium', 'chrome'] as const) {
+  test.describe(`#729 direct frame counter, ${browserName}`, () => {
+    inBrowser(browserName, 'desktop: Go to frame from ordinary playback opens lazily with the typed frame first (no current-time paint); first and last frame; bounds while editing; focus returns', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      const v = await routeViewer(page, { value: 'ok' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await page.getByTestId('viewer-transport-play').click();
+      await expect.poll(async () => (await elapsed(video)).paused).toBe(false);
+      await expect(gotoButton(page)).toHaveText('Go to frame');
+      await expect(readout(page)).toHaveCount(0);
+      await gotoButton(page).click();
+      await expect(frameInput(page)).toBeFocused();
+      await expect(page.getByTestId('viewer-frame-range'), 'no guessed bounds before verification').toHaveCount(0);
+      expect(v.seen, 'opening the field loads nothing').toEqual({ decoderModule: 0, library: 0, sidecar: 0 });
+      expect(v.probes()).toBe(0);
+
+      await recordReadout(page);
+      await frameInput(page).fill('72');
+      await frameInput(page).press('Enter');
+      await expectFrame(page, 72);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 72 / FPS)).toBeLessThan(0.01);
+      expect(await draws(page), 'the typed frame is the first and only paint').toBe(1);
+      expect(published(await readoutLog(page))).toEqual([label(72)]);
+      expect((await elapsed(video)).paused).toBe(true);
+      expect(await focusedTestId(page), 'focus returns to the control').toBe('viewer-frame-goto');
+      expect(v.seen.sidecar).toBe(1);
+
+      // First and last, with the verified bounds shown while editing.
+      await gotoButton(page).click();
+      await expect(page.getByTestId('viewer-frame-range')).toHaveText('0–143');
+      await expect(frameInput(page)).toHaveAttribute('aria-describedby', 'viewer-frame-range');
+      await frameInput(page).fill('0');
+      await frameInput(page).press('Enter');
+      await expectFrame(page, 0);
+      await gotoButton(page).click();
+      await frameInput(page).fill('143');
+      await frameInput(page).press('Enter');
+      await expectFrame(page, N - 1);
+      await expect(gotoButton(page)).toHaveAttribute('aria-label', 'Go to frame, now on frame 143 of 144');
+      console.log(`EXACT-729 ${browserName} goto-desktop`, JSON.stringify({ seen: v.seen, draws: await draws(page) }));
+    });
+
+    inBrowser(browserName, 'invalid values keep the text and focus with an accessible error and change nothing; typed keys run no shortcut; Escape cancels to the opener; shortcuts work after', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      await routeViewer(page, { value: 'ok' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await chooseFrameReview(page);
+      await expectFrame(page, 24);
+      await countSeeks(video);
+      const d0 = await draws(page);
+      await gotoButton(page).click();
+      for (const bad of ['', '   ', '-1', '1.5', '1e2', '+3', '0x10', '9007199254740993']) {
+        await frameInput(page).fill(bad);
+        await frameInput(page).press('Enter');
+        await expect(frameError(page), `"${bad}"`).toHaveText(FORMAT_ERROR);
+        await expect(frameError(page)).toHaveAttribute('role', 'alert');
+        await expect(frameInput(page)).toHaveValue(bad);
+        await expect(frameInput(page)).toBeFocused();
+        await expect(frameInput(page)).toHaveAttribute('aria-invalid', 'true');
+        await expect(frameInput(page)).toHaveAttribute('aria-describedby', 'viewer-frame-error');
+      }
+      await frameInput(page).fill('144');
+      await frameInput(page).press('Enter');
+      await expect(frameError(page)).toHaveText(rangeError(N - 1));
+      const eb = await errorBox(page);
+      expect(eb.left >= 0 && eb.right <= eb.vw && eb.hit, `error readable ${JSON.stringify(eb)}`).toBe(true);
+      // Keys typed into the field are text, not viewer shortcuts (Space
+      // would play and leave review, K would pause).
+      await frameInput(page).fill('');
+      await frameInput(page).pressSequentially('1 k');
+      await expect(frameInput(page)).toHaveValue('1 k');
+      expect((await elapsed(video)).paused).toBe(true);
+      expect(await reviewCanvasState(page)).toEqual({ visible: true, ordinal: 24 });
+      expect(await draws(page), 'nothing painted').toBe(d0);
+      expect(await seeks(video), 'nothing seeked').toBe(0);
+      // Escape cancels: no seek, the opener has focus, the viewer stays.
+      await page.keyboard.press('Escape');
+      await expect(frameInput(page)).toHaveCount(0);
+      await expect(gotoButton(page)).toBeFocused();
+      await expectFrame(page, 24);
+      await expect(page.getByTestId('viewer-scrubber')).toBeVisible();
+      expect(await seeks(video)).toBe(0);
+      // The ordinary frame keys still work.
+      await page.keyboard.press('ArrowRight');
+      await expectFrame(page, 25);
+      console.log(`EXACT-729 ${browserName} goto-invalid`, JSON.stringify({ errorBox: eb }));
+    });
+
+    inBrowser(browserName, 'a valid-format frame beyond the not-yet-known count: verified, refused with the real bounds, nothing painted, playback resumes where it was', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      const v = await routeViewer(page, { value: 'ok' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await page.getByTestId('viewer-transport-play').click();
+      await expect.poll(async () => (await elapsed(video)).paused).toBe(false);
+      const t0 = (await elapsed(video)).t;
+      await gotoButton(page).click();
+      await frameInput(page).fill('000500');
+      await frameInput(page).press('Enter');
+      // The field comes back with the submitted text, verbatim, and the
+      // verified bounds.
+      await expect(frameError(page)).toHaveText(rangeError(N - 1), { timeout: 15_000 });
+      await expect(frameInput(page)).toHaveValue('000500');
+      await expect(frameInput(page)).toBeFocused();
+      await expect(page.getByTestId('viewer-frame-range')).toHaveText('0–143');
+      expect(await draws(page)).toBe(0);
+      await expect(readout(page)).toHaveCount(0);
+      expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      await expect.poll(async () => (await elapsed(video)).paused, { message: 'playing again' }).toBe(false);
+      expect((await elapsed(video)).t).toBeGreaterThanOrEqual(t0);
+      expect(v.seen.sidecar).toBe(1);
+      // A frame inside the now-known bounds works from here.
+      await frameInput(page).fill('143');
+      await frameInput(page).press('Enter');
+      await expectFrame(page, N - 1);
+      console.log(`EXACT-729 ${browserName} goto-beyond`, JSON.stringify({ t0, seen: v.seen }));
+    });
+
+    inBrowser(browserName, 'a missing timing sidecar: the typed request falls back to the time controls with the short status and no frame number', 90_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await routeViewer(page, { value: 'missing' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.3);
+      await gotoButton(page).click();
+      await frameInput(page).fill('10');
+      await frameInput(page).press('Enter');
+      await expect(page.getByTestId('viewer-frame-status')).toHaveText("Frame review isn't available for this video", { timeout: 15_000 });
+      await expect(readout(page)).toHaveCount(0);
+      await expect(gotoButton(page)).toHaveText('Go to frame');
+      expect((await elapsed(video)).paused, 'previously paused media stays paused').toBe(true);
+      expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      const before = (await elapsed(video)).t;
+      await page.keyboard.press('ArrowRight');
+      await expect.poll(async () => (await elapsed(video)).t).toBeGreaterThan(before + 0.5);
+      console.log(`EXACT-729 ${browserName} goto-missing`, 'fallback');
+    });
+
+    inBrowser(browserName, 'held decodes: a key after a typed frame and a typed frame after a pointer press each win; the superseded frame never paints', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      const gate = rangeGate();
+      await routeViewer(page, { value: 'ok' }, undefined, { gate });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 0.2);
+      await chooseFrameReview(page);
+      await expectFrame(page, 4);
+      await recordReadout(page);
+      await countSeeks(video);
+
+      // Typed 100 (an unread GOP) held, then ArrowRight: 101 wins.
+      gate.held = true;
+      const d0 = await draws(page);
+      await gotoButton(page).click();
+      await frameInput(page).fill('100');
+      await frameInput(page).press('Enter');
+      await expect.poll(() => gate.waiting, { message: 'the typed decode is held' }).toBeGreaterThan(0);
+      await expect(gotoButton(page)).toBeFocused();
+      await page.keyboard.press('ArrowRight');
+      expect(gate.waiting).toBeGreaterThan(0);
+      await expect(readout(page)).toHaveText(label(4));
+      expect(await draws(page)).toBe(d0);
+      gate.release();
+      await expectFrame(page, 101);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 101 / FPS)).toBeLessThan(0.01);
+      expect(published(await readoutLog(page))).toEqual([label(4), label(101)]);
+      expect(await draws(page) - d0).toBe(1);
+
+      // Pointer press on 60 (an unread GOP) held, then typed 20: 20 wins.
+      await recordReadout(page);
+      gate.held = true;
+      const d1 = await draws(page);
+      const p60 = await railPoint(page, 2.52);
+      await page.mouse.click(p60.x, p60.y);
+      await expect.poll(() => gate.waiting, { message: 'the pointer decode is held' }).toBeGreaterThan(0);
+      await gotoButton(page).click();
+      await frameInput(page).fill('20');
+      await frameInput(page).press('Enter');
+      expect(gate.waiting).toBeGreaterThan(0);
+      await expect(readout(page)).toHaveText(label(101));
+      expect(await draws(page)).toBe(d1);
+      gate.release();
+      await expectFrame(page, 20);
+      await expect.poll(async () => Math.abs((await elapsed(video)).t - 20 / FPS)).toBeLessThan(0.01);
+      expect(published(await readoutLog(page))).toEqual([label(101), label(20)]);
+      expect(await draws(page) - d1).toBe(1);
+      console.log(`EXACT-729 ${browserName} goto-held`, JSON.stringify({ seeks: await seeks(video) }));
+    });
+
+    inBrowser(browserName, 'phone 390: the control sits on the clock row, editing keeps Playback settings and Fullscreen usable, a typed frame paints, the error stays on screen', 120_000, async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await routeViewer(page, { value: 'ok' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 0.5);
+      const g = await gotoButton(page).evaluate((el) => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), mid: Math.round(r.top + r.height / 2), h: Math.round(r.height) }; });
+      const timeMid = await page.getByTestId('viewer-transport-time').first().evaluate((el) => { const r = el.getBoundingClientRect(); return Math.round(r.top + r.height / 2); });
+      expect(g.right).toBeLessThanOrEqual(390);
+      expect(g.h, 'a 36px touch target').toBeGreaterThanOrEqual(36);
+      expect(Math.abs(g.mid - timeMid), 'on the clock row').toBeLessThanOrEqual(4);
+      await gotoButton(page).click();
+      await expect(frameInput(page)).toBeFocused();
+      const editing = await transportGeometry(page);
+      assertReachable(editing, '390 editing');
+      const ib = await frameInput(page).evaluate((el) => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right) }; });
+      expect(ib.left >= 0 && ib.right <= 390).toBe(true);
+      await frameInput(page).fill('48');
+      await frameInput(page).press('Enter');
+      await expectFrame(page, 48);
+      await gotoButton(page).click();
+      await frameInput(page).fill('999');
+      await frameInput(page).press('Enter');
+      await expect(frameError(page)).toHaveText(rangeError(N - 1));
+      const eb = await errorBox(page);
+      expect(eb.left >= 0 && eb.right <= eb.vw && eb.hit, `error readable ${JSON.stringify(eb)}`).toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(gotoButton(page)).toBeFocused();
+      console.log(`EXACT-729 ${browserName} goto-phone`, JSON.stringify({ goto: g, input: ib, editing: editing.transport, errorBox: eb }));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #729 C1: a refused typed frame leaves ordinary playback as it was.
+// ---------------------------------------------------------------------------
+
+const UNAVAILABLE = "Frame review isn't available for this video";
+
+for (const browserName of ['playwright-chromium', 'chrome'] as const) {
+  test.describe(`#729 direct frame counter C1, ${browserName}`, () => {
+    // missing: the sidecar answers 404 (the open fails).
+    // vfr: a 25/1 grid passes the open (only the first timestamp is
+    // checked) and the typed frame 19 (0.76 s, between real 24 fps
+    // frames) is refused at its first decode.
+    for (const mode of ['missing', 'vfr'] as const) {
+      inBrowser(browserName, `while playing, a typed frame refused (${mode}) keeps playing from where it was: no paint, no target seek, the unavailable status stays`, 90_000, async (page) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await countReviewDraws(page);
+        const v = await routeViewer(page, { value: mode });
+        const video = await openFixtureViewer(page);
+        await parkAt(video, 1.0);
+        await page.getByTestId('viewer-transport-play').click();
+        await expect.poll(async () => (await elapsed(video)).paused).toBe(false);
+        const t0 = (await elapsed(video)).t;
+        await gotoButton(page).click();
+        await frameInput(page).fill('19');
+        await frameInput(page).press('Enter');
+        await expect(page.getByTestId('viewer-frame-status')).toHaveText(UNAVAILABLE, { timeout: 15_000 });
+        await expect.poll(async () => (await elapsed(video)).paused, { message: 'playing again' }).toBe(false);
+        // Never seeked to the target (0.79 s), never painted.
+        const a = await elapsed(video);
+        expect(a.t, 'continues from where it was').toBeGreaterThanOrEqual(t0);
+        expect(await draws(page)).toBe(0);
+        expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+        await expect(readout(page)).toHaveCount(0);
+        // The status survives our own restore of playback.
+        await expect(page.getByTestId('viewer-frame-status')).toHaveText(UNAVAILABLE);
+        if (mode === 'vfr') expect(v.probes(), 'the decoder opened before the refusal').toBeGreaterThan(0);
+        console.log(`EXACT-729 ${browserName} refused-while-playing-${mode}`, JSON.stringify({ t0, after: a, probes: v.probes(), sidecar: v.seen.sidecar }));
+      });
+    }
+
+    inBrowser(browserName, 'a late refusal after the user paused does not resume; a later edit supersedes an old out-of-range answer', 90_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await countReviewDraws(page);
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const v = await routeViewer(page, { value: 'missing' }, { sidecar: held });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await page.getByTestId('viewer-transport-play').click();
+      await expect.poll(async () => (await elapsed(video)).paused).toBe(false);
+      await gotoButton(page).click();
+      await frameInput(page).fill('19');
+      await frameInput(page).press('Enter');
+      await expect.poll(() => v.seen.sidecar).toBe(1);
+      await expect(gotoButton(page)).toBeFocused();
+      await page.keyboard.press('k'); // the user pauses while it opens
+      release();
+      await expect(page.getByTestId('viewer-frame-status')).toHaveText(UNAVAILABLE, { timeout: 15_000 });
+      expect((await elapsed(video)).paused, 'the user pause wins').toBe(true);
+      expect(await draws(page)).toBe(0);
+      console.log(`EXACT-729 ${browserName} late-refusal-after-pause`, JSON.stringify(await elapsed(video)));
+    });
+
+    inBrowser(browserName, 'a new edit during a first open: the old out-of-range answer never rewrites it', 90_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const v = await routeViewer(page, { value: 'ok' }, { sidecar: held });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await gotoButton(page).click();
+      await frameInput(page).fill('000500');
+      await frameInput(page).press('Enter');
+      await expect.poll(() => v.seen.sidecar).toBe(1);
+      await gotoButton(page).click();
+      await frameInput(page).fill('12');
+      release();
+      // The verified out-of-range answer for 000500 arrives; the new draft
+      // stays untouched, with no error.
+      await expect.poll(async () => (await page.getByTestId('viewer-frame-range').count()), { timeout: 15_000 }).toBe(1);
+      await expect(frameInput(page)).toHaveValue('12');
+      await expect(frameError(page)).toHaveCount(0);
+      await expect(frameInput(page)).toBeFocused();
+      await frameInput(page).press('Enter');
+      await expectFrame(page, 12);
+      console.log(`EXACT-729 ${browserName} new-edit-supersedes`, JSON.stringify({ sidecar: v.seen.sidecar, t: (await elapsed(video)).t }));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #729 C2: a replacing typed request carries the user's pause.
+// ---------------------------------------------------------------------------
+
+for (const browserName of ['playwright-chromium', 'chrome'] as const) {
+  test.describe(`#729 direct frame counter C2, ${browserName}`, () => {
+    // second: how the replacing request is refused. missing: its sidecar
+    // is 404. range: 500 is beyond the verified 144. vfr: a 25/1 grid
+    // refuses frame 20 (0.8 s) at its first decode.
+    const cases: Array<{ second: 'missing' | 'range' | 'vfr'; pause: boolean }> = [
+      { second: 'missing', pause: true },
+      { second: 'range', pause: true },
+      { second: 'vfr', pause: true },
+      { second: 'missing', pause: false },
+    ];
+    for (const { second, pause } of cases) {
+      inBrowser(browserName, `held first request, ${pause ? 'a user Pause, ' : ''}then a replacing request refused (${second}): ${pause ? 'stays paused' : 'playback resumes'}, no paint`, 90_000, async (page) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await countReviewDraws(page);
+        const timing = { value: 'missing' as TimingMode };
+        const v = await routeViewer(page, timing);
+        // Hold only the FIRST sidecar request; later ones pass straight on
+        // (registered after routeViewer's handler, so it runs first).
+        let release!: () => void;
+        const held = new Promise<void>((r) => (release = r));
+        let sidecarRequests = 0;
+        let firstDone!: () => void;
+        const firstSettled = new Promise<void>((r) => (firstDone = r));
+        await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/variants/review-timing-v1.json`, async (r) => {
+          sidecarRequests++;
+          const first = sidecarRequests === 1;
+          if (first) await held;
+          // The superseded first fetch was aborted by the page; its late
+          // answer may have nowhere to go.
+          await r.fallback().catch(() => undefined);
+          if (first) firstDone();
+        });
+        const video = await openFixtureViewer(page);
+        await parkAt(video, 1.0);
+        await page.getByTestId('viewer-transport-play').click();
+        await expect.poll(async () => (await elapsed(video)).paused).toBe(false);
+        await gotoButton(page).click();
+        await frameInput(page).fill('19');
+        await frameInput(page).press('Enter');
+        await expect.poll(() => sidecarRequests, { message: 'the first request is held' }).toBe(1);
+        if (pause) {
+          await expect(gotoButton(page)).toBeFocused();
+          await page.keyboard.press('k');
+          expect((await elapsed(video)).paused).toBe(true);
+        }
+        const t1 = (await elapsed(video)).t;
+        timing.value = second === 'range' ? 'ok' : second;
+        await gotoButton(page).click();
+        await frameInput(page).fill(second === 'range' ? '500' : '20');
+        await frameInput(page).press('Enter');
+        if (second === 'range') {
+          await expect(frameError(page)).toHaveText(rangeError(N - 1), { timeout: 15_000 });
+          await expect(frameInput(page)).toHaveValue('500');
+        } else {
+          await expect(page.getByTestId('viewer-frame-status')).toHaveText(UNAVAILABLE, { timeout: 15_000 });
+        }
+        release(); // the superseded first response lands late
+        if (pause) {
+          // Deterministic: the refusal has been reported; give the late
+          // first response its round trip, then the pause must hold.
+          await firstSettled;
+          await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+          const a = await elapsed(video);
+          expect(a.paused, 'the user pause wins over the refusal').toBe(true);
+          expect(Math.abs(a.t - t1), 'no seek').toBeLessThan(0.05);
+        } else {
+          await expect.poll(async () => (await elapsed(video)).paused, { message: 'playing again' }).toBe(false);
+          expect((await elapsed(video)).t).toBeGreaterThanOrEqual(t1);
+        }
+        expect(await draws(page), 'nothing painted').toBe(0);
+        expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+        await expect(readout(page)).toHaveCount(0);
+        if (second !== 'range') await expect(page.getByTestId('viewer-frame-status')).toHaveText(UNAVAILABLE);
+        console.log(`EXACT-729 ${browserName} replace-${second}-${pause ? 'paused' : 'playing'}`, JSON.stringify({ t1, after: await elapsed(video), sidecarRequests, seen: v.seen }));
+      });
+    }
   });
 }
