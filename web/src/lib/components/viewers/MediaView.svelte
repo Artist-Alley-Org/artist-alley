@@ -31,6 +31,7 @@
 
   import { onMount, onDestroy, tick as svelteTick } from 'svelte';
   import { api } from '$api/client';
+  import { t } from '$stores/lang.svelte';
   import type { CaptionsCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
   import { formatElapsed, kindForExtension, TIME_UNITS_PER_SECOND } from './controller';
 
@@ -192,6 +193,18 @@
   const WAVEFORM_ZOOM_MIN = 1;
   const WAVEFORM_ZOOM_MAX = 16;
   let waveScrollEl: HTMLDivElement | undefined = $state();
+  // The audio seek strip's height: its 1.75rem controls row plus the
+  // slider. A short canvas (short landscape: the header, member strip and
+  // transport leave it a few dozen pixels) gets the compact strip, the
+  // slider alone, never taller than the canvas, so it can never spill over
+  // the transport. AssetViewer measures the strip it gets (data-audio-strip)
+  // to keep captions above it.
+  const AUDIO_STRIP_HEIGHT = 'calc(1.75rem + clamp(2.75rem, 22%, 8rem))';
+  const AUDIO_STRIP_COMPACT = 'min(100%, clamp(1.75rem, calc(100% - 3rem), 4rem))';
+  const AUDIO_COMPACT_BELOW = 150;
+  const AUDIO_INFO_MIN = 96;
+  let audioBodyH = $state(0);
+  const stripCompact = $derived(audioBodyH > 0 && audioBodyH < AUDIO_COMPACT_BELOW);
 
   // Loop derivations from controller — converting frames → percent of
   // total so the same mask + clip-path machinery used for the playhead
@@ -689,117 +702,185 @@
     }
   }
 
-  // ── Audio waveform interactions ──────────────────────────────────
+  // ── Audio seek surface (#1834) ───────────────────────────────────
   //
-  //   plain click          → seek to that x position (+ play if paused)
-  //   shift + drag         → set loop region (in/out clamped to range)
-  //   wheel + Ctrl/Meta    → horizontal zoom (1× ↔ 16×); centered on
-  //                          the pointer so the user can drill into a
-  //                          specific moment without losing their place
-  //   wheel (no modifier)  → falls through to the shell's per-frame
-  //                          scrub (controller.stepFrames via AssetViewer
-  //                          onCanvasWheel), so audio gets the same
-  //                          mouse-wheel scrub video has
+  // For audio this body owns the ONE seek control (the shell draws no
+  // second rail for it). It is a single slider element whose picture is
+  // the server's waveform derivative when that loaded and decoded, and a
+  // plain rail otherwise (pending, missing, unreadable, or still loading),
+  // so focus and playback survive the swap. It seeks through the same
+  // seekToFrame every other control uses, so it agrees with the transport
+  // clock and bounds, and it offers no range while the duration is unknown.
   //
-  // All three are gated on the audio element actually having loaded
-  // duration data; before then we no-op rather than seek to NaN.
+  //   press / tap          → seek there; a paused clip stays paused
+  //   drag                 → follows the pointer, at most one seek per
+  //                          animation frame, exact on release
+  //   shift + drag         → set the loop region (in ≤ out)
+  //   Home / End           → start / end (arrows keep the shell's steps)
+  //   Ctrl/Meta + wheel    → zoom around the pointer; − / + / reset in the
+  //                          strip's own controls do the same around the
+  //                          playhead
+  //   wheel (no modifier)  → falls through to the shell's step scrub
 
-  function ratioFromEvent(e: MouseEvent): number {
-    const inner = (e.currentTarget as HTMLElement);
-    const rect = inner.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const audioSeekable = $derived(controller.totalFrames > 0);
+
+  // The waveform derivative, read once per asset file and decoded before
+  // use. One object URL feeds both mask layers (no second request); it is
+  // revoked, and a read still in flight cancelled, when the file changes
+  // or the body unmounts.
+  let waveStatus = $state<'loading' | 'ready' | 'fallback'>('loading');
+  let waveObjectUrl = $state<string | null>(null);
+  $effect(() => {
+    if (!isAudio) return;
+    void fileIdentity;
+    const url = waveUrl;
+    const ctrl = new AbortController();
+    let made: string | null = null;
+    waveStatus = 'loading';
+    waveObjectUrl = null;
+    void (async () => {
+      try {
+        const res = await fetch(url, { credentials: 'include', signal: ctrl.signal });
+        if (!res.ok) throw new Error(`waveform ${res.status}`);
+        const blob = await res.blob();
+        if (ctrl.signal.aborted) return;
+        made = URL.createObjectURL(blob);
+        const img = new Image();
+        img.src = made;
+        await img.decode();
+        if (ctrl.signal.aborted) return;
+        if (!img.naturalWidth || !img.naturalHeight) throw new Error('waveform empty');
+        waveObjectUrl = made;
+        waveStatus = 'ready';
+      } catch {
+        if (ctrl.signal.aborted) return;
+        if (made) {
+          URL.revokeObjectURL(made);
+          made = null;
+        }
+        waveStatus = 'fallback';
+      }
+    })();
+    return () => {
+      ctrl.abort();
+      if (made) URL.revokeObjectURL(made);
+    };
+  });
+
+  interface WaveDrag {
+    pointerId: number;
+    loop: boolean;
+    startFrame: number;
+    pendingFrame: number | null;
+    raf: number | null;
   }
+  let waveDrag: WaveDrag | null = null;
+  let lastSeekFrame: number | null = null;
 
-  function onWaveformMouseDown(e: MouseEvent) {
-    if (!mediaEl) return;
-    // Stop the shell from interpreting this as a canvas click-to-
-    // toggle-play (AssetViewer's mousedown handler defers a togglePlay
-    // for any mousedown on a timeline kind).
+  function frameAt(el: HTMLElement, clientX: number): number {
+    const rect = el.getBoundingClientRect();
+    const r = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
+    return Math.round(r * controller.totalFrames);
+  }
+  function seekWave(frame: number) {
+    if (!audioSeekable) return;
+    if (frame === lastSeekFrame && mediaEl && Math.round(mediaEl.currentTime * detectedFps) === frame) return;
+    lastSeekFrame = frame;
+    seekToFrame(frame);
+    if (controller.totalFrames > 0) progressPct = (controller.currentFrame / controller.totalFrames) * 100;
+  }
+  function setLoopSpan(a: number, b: number) {
+    controller.loopIn = Math.min(a, b);
+    controller.loopOut = Math.max(a, b);
+  }
+  function onWavePointerDown(e: PointerEvent) {
+    // The canvas below toggles play and pans on a press; never for the strip.
     e.stopPropagation();
-    const dur = mediaEl.duration;
-    if (!Number.isFinite(dur) || dur <= 0) return;
-
-    if (e.shiftKey) {
-      // Shift-drag = mark loop region. Start a drag tracker that
-      // updates loopIn/loopOut as the user drags; commit on mouseup.
-      e.preventDefault();
-      const inner = e.currentTarget as HTMLElement;
-      const rect = inner.getBoundingClientRect();
-      const total = controller.totalFrames;
-      const startRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const startFrame = Math.round(startRatio * total);
-      controller.loopIn = startFrame;
-      controller.loopOut = startFrame;
-      const move = (mv: MouseEvent) => {
-        const r = Math.max(0, Math.min(1, (mv.clientX - rect.left) / rect.width));
-        const f = Math.round(r * total);
-        // Always keep loopIn ≤ loopOut so the enforcer's "if past out
-        // jump to in" stays sensible no matter which direction the
-        // user dragged.
-        if (f < startFrame) {
-          controller.loopIn = f;
-          controller.loopOut = startFrame;
-        } else {
-          controller.loopIn = startFrame;
-          controller.loopOut = f;
-        }
-      };
-      const up = () => {
-        window.removeEventListener('mousemove', move);
-        window.removeEventListener('mouseup', up);
-        // Tiny drags (< 1% of the track) are almost always misclicks
-        // — the user shift-clicked without intending to drag. Clear
-        // the loop in that case so they don't get stuck in a 0-second
-        // loop.
-        if (controller.loopIn !== null
-          && controller.loopOut !== null
-          && (controller.loopOut - controller.loopIn) < Math.max(1, total / 100)) {
-          controller.loopIn = null;
-          controller.loopOut = null;
-        }
-      };
-      window.addEventListener('mousemove', move);
-      window.addEventListener('mouseup', up);
+    if (!audioSeekable || !e.isPrimary || e.button !== 0 || waveDrag) return;
+    const el = e.currentTarget as HTMLElement;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
       return;
     }
-
-    // Plain click → seek. Respect the prior play/pause state — if the
-    // user paused, the click should land them at a new position
-    // *paused*, not yank them back into playback. (Earlier this
-    // auto-played on click; user feedback called it out as wrong.)
-    const r = ratioFromEvent(e);
-    mediaEl.currentTime = r * dur;
+    e.preventDefault();
+    el.focus({ preventScroll: true });
+    const f = frameAt(el, e.clientX);
+    waveDrag = { pointerId: e.pointerId, loop: e.shiftKey, startFrame: f, pendingFrame: null, raf: null };
+    if (e.shiftKey) setLoopSpan(f, f);
+    else seekWave(f);
+  }
+  function onWavePointerMove(e: PointerEvent) {
+    const d = waveDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    const f = frameAt(e.currentTarget as HTMLElement, e.clientX);
+    if (d.loop) {
+      setLoopSpan(d.startFrame, f);
+      return;
+    }
+    d.pendingFrame = f;
+    if (d.raf === null) {
+      d.raf = requestAnimationFrame(() => {
+        d.raf = null;
+        if (waveDrag !== d || d.pendingFrame === null) return;
+        const p = d.pendingFrame;
+        d.pendingFrame = null;
+        seekWave(p);
+      });
+    }
+  }
+  function endWaveDrag(e: PointerEvent, commit: boolean) {
+    const d = waveDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    waveDrag = null;
+    if (d.raf !== null) cancelAnimationFrame(d.raf);
+    const el = e.currentTarget as HTMLElement;
+    if (d.loop) {
+      // A shift-click without a real drag (< 1% of the track) is not a loop.
+      const total = controller.totalFrames;
+      if (controller.loopIn !== null && controller.loopOut !== null
+        && controller.loopOut - controller.loopIn < Math.max(1, total / 100)) {
+        controller.loopIn = null;
+        controller.loopOut = null;
+      }
+    } else if (commit) {
+      seekWave(frameAt(el, e.clientX));
+    }
+    try {
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    } catch { /* ignore */ }
+  }
+  function onWaveKeydown(e: KeyboardEvent) {
+    if (!audioSeekable) return;
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      seekWave(e.key === 'Home' ? 0 : controller.totalFrames);
+    }
   }
 
+  function setWaveformZoom(next: number, anchorRatio: number | null, anchorClientX: number | null) {
+    const prev = waveformZoom;
+    const z = Math.max(WAVEFORM_ZOOM_MIN, Math.min(WAVEFORM_ZOOM_MAX, next));
+    waveformZoom = z;
+    if (prev === z) return;
+    requestAnimationFrame(() => {
+      if (!waveScrollEl) return;
+      const w = waveScrollEl.clientWidth;
+      const ratio = anchorRatio ?? progressPct / 100;
+      const local = anchorClientX !== null ? anchorClientX - waveScrollEl.getBoundingClientRect().left : w / 2;
+      waveScrollEl.scrollLeft = Math.max(0, ratio * w * z - local);
+    });
+  }
   function onWaveformWheel(e: WheelEvent) {
-    // Ctrl/Cmd + wheel = horizontal zoom. Bare wheel falls through to
-    // the shell's onCanvasWheel which scrubs the timeline a frame at
-    // a time — same mental model as video.
+    // Ctrl/Cmd + wheel = horizontal zoom around the pointer. A bare wheel
+    // falls through to the shell's step scrub, the same model as video.
     if (!(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
     e.stopPropagation();
-    if (!waveScrollEl) return;
-    const inner = e.currentTarget as HTMLElement;
-    const innerRect = inner.getBoundingClientRect();
-    // Where the pointer sits in track-percent terms (0–1) before zoom.
-    const pointerRatio = Math.max(0, Math.min(1,
-      (e.clientX - innerRect.left) / innerRect.width));
-    const prevZoom = waveformZoom;
-    const next = Math.max(WAVEFORM_ZOOM_MIN,
-      Math.min(WAVEFORM_ZOOM_MAX,
-        waveformZoom * (e.deltaY > 0 ? 0.8 : 1.25)));
-    waveformZoom = next;
-    if (prevZoom === next) return;
-    // After zooming, keep the pointer's track-position anchored under
-    // the cursor: scroll so the same track-percent stays at the same
-    // viewport-x. This is the same arithmetic image zoom uses.
-    requestAnimationFrame(() => {
-      if (!waveScrollEl) return;
-      const containerW = waveScrollEl.clientWidth;
-      const newInnerW = containerW * next;
-      const pointerLocal = e.clientX - waveScrollEl.getBoundingClientRect().left;
-      waveScrollEl.scrollLeft = (pointerRatio * newInnerW) - pointerLocal;
-    });
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+    setWaveformZoom(waveformZoom * (e.deltaY > 0 ? 0.8 : 1.25), ratio, e.clientX);
   }
 
   // Auto-scroll: keep the playhead visible inside the scroll viewport
@@ -807,7 +888,7 @@
   // visible band (gives a 15% headroom on either side so we're not
   // ping-ponging on every pixel).
   $effect(() => {
-    if (!isAudio || !waveScrollEl || waveformZoom <= 1) return;
+    if (!isAudio || !waveScrollEl || waveformZoom <= 1 || waveDrag) return;
     const viewportW = waveScrollEl.clientWidth;
     const innerW = viewportW * waveformZoom;
     const playheadX = (progressPct / 100) * innerW;
@@ -825,162 +906,201 @@
     waveformZoom = 1;
     if (waveScrollEl) waveScrollEl.scrollLeft = 0;
   }
+  const captionsShown = $derived(!!controller.captions?.enabled);
+  let coverFailed = $state(false);
 </script>
 
 {#if isAudio}
   <!--
-    Audio surface — the "video" is the waveform. Layering top-to-bottom:
-      1. Cover art backdrop (z-0): dimmed + blurred fill so the
-         waveform reads on top.
-      2. Vignette (z-0): subtle gradient so neither pure-white nor
-         pure-black covers wash the waveform out.
-      3. Title card (z-20): centered name/artist/album block. Pointer-
-         events-none so clicks fall through to the waveform.
-      4. Waveform (z-30): full-width clickable seek surface at the
-         bottom. Two stacked CSS-masked divs — "played" (accent) and
-         "unplayed" (muted) — clip-pathed at progressPct. Shared
-         waveform PNG as the alpha mask.
-      5. <audio> element (sr-only): the actual playback; invisible.
+    Audio surface (#1834), top to bottom:
+      1. Cover art backdrop (only with a cover): dimmed + blurred fill.
+      2. Info: the cover itself beside the track title and artist, laid
+         out together and centred in the space above the strip. It makes
+         room at the bottom while captions show (the shell draws them
+         just above the strip).
+      3. The seek strip: its own controls row (loop hint, zoom − / + and
+         reset, outside the scroll area so nothing pushes the waveform),
+         then the one audio seek slider, waveform or plain rail.
+      4. <audio> element (sr-only): the actual playback; invisible.
+    The strip's height is AUDIO_STRIP_HEIGHT, or the compact one on a short
+    canvas; the shell measures it to keep captions above, so they never meet.
   -->
-  <div class="relative h-full w-full overflow-hidden bg-black">
-    {#if showCover}
+  <div class="relative flex h-full w-full flex-col overflow-hidden bg-black" bind:clientHeight={audioBodyH} data-testid="audio-body">
+    {#if showCover && !coverFailed}
       <img
         src={coverUrl}
-        alt={displayAlbum || displayTitle}
-        class="absolute inset-0 h-full w-full object-cover opacity-50 blur-sm"
-        loading="lazy"
-        onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+        alt=""
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-40 blur-md"
+        onerror={() => (coverFailed = true)}
       />
-      <div class="absolute inset-0 bg-gradient-to-b from-black/40 via-black/20 to-black/60"></div>
+      <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/40 via-black/20 to-black/70"></div>
     {/if}
 
-    <!-- Centered title card. Pointer-events-none so the audio surface
-         remains clickable beneath it. -->
-    <div class="pointer-events-none absolute inset-x-0 top-1/2 z-20 -translate-y-1/2 px-6 text-center">
-      {#if showCover}
+    <!-- No room at all for the title (a very short canvas): the strip
+         takes the whole body; the header still names the asset. -->
+    {#if !(stripCompact && audioBodyH < AUDIO_INFO_MIN)}
+    <div
+      class={`pointer-events-none relative z-10 flex min-h-0 flex-1 items-center justify-center gap-4 overflow-hidden px-4 pt-3 ${captionsShown ? 'pb-16' : 'pb-3'}`}
+      data-testid="audio-info"
+    >
+      {#if showCover && !coverFailed}
         <img
           src={coverUrl}
-          alt=""
-          class="mx-auto mb-4 max-h-[40vh] max-w-[40vh] rounded-md object-contain shadow-2xl"
-          loading="lazy"
-          onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+          alt={displayAlbum || displayTitle}
+          class="aspect-square h-full max-h-48 w-auto max-w-[40%] shrink-0 rounded-md object-cover shadow-2xl"
+          data-testid="audio-cover"
+          onerror={() => (coverFailed = true)}
         />
       {/if}
-      <div class="mx-auto inline-block max-w-[min(640px,90%)] rounded-md bg-black/55 px-6 py-3 backdrop-blur-sm">
-        <div class="truncate text-2xl font-semibold text-white">
+      <div class="min-w-0 max-w-[min(640px,100%)] rounded-md bg-black/55 px-4 py-2 backdrop-blur-sm" data-testid="audio-title">
+        <div class="truncate text-lg font-semibold text-white sm:text-2xl">
           {displayTitle || '(untitled)'}
         </div>
         {#if displayArtist || displayAlbum}
-          <div class="mt-1 truncate text-sm text-white/70">
+          <div class="mt-0.5 truncate text-sm text-white/70">
             {displayArtist}
-            {#if displayArtist && displayAlbum} — {/if}
+            {#if displayArtist && displayAlbum} · {/if}
             {displayAlbum}
           </div>
         {/if}
       </div>
     </div>
+    {:else}
+      <div class="min-h-0 flex-1"></div>
+    {/if}
 
-    <!-- Waveform bottom strip — outer container scrolls horizontally
-         when the inner waveform is zoomed beyond 1×. All masked
-         layers (played / unplayed / loop band / playhead) live on
-         the same zoomable inner so they stay perfectly aligned. -->
+    <!-- The seek strip. Presses here never reach the canvas below (play
+         toggle, pan, double-click). -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      bind:this={waveScrollEl}
-      class="absolute inset-x-0 bottom-0 z-30 h-[18vh] overflow-x-auto overflow-y-hidden select-none"
-      style:scrollbar-width="thin"
+      class="relative z-20 flex shrink-0 flex-col border-t border-white/10 bg-black/40"
+      style:height={stripCompact ? AUDIO_STRIP_COMPACT : AUDIO_STRIP_HEIGHT}
+      onmousedown={(e) => e.stopPropagation()}
+      ondblclick={(e) => e.stopPropagation()}
+      data-audio-strip
+      data-compact={stripCompact ? 'true' : undefined}
+      data-testid="audio-strip"
     >
-      <!-- Zoom-reset chip — only visible when zoomed; sits inside
-           the scroll viewport so it's not pushed off when zoomed in.
-           Fixed-position relative to the viewport via sticky. -->
-      {#if waveformZoom > 1}
+      {#if !stripCompact}
+      <div class="flex h-7 shrink-0 items-center justify-end gap-1 px-2 text-[11px] text-white/70" data-testid="audio-strip-controls">
+        <span class="mr-auto hidden truncate sm:inline" id="audio-seek-hint-{asset.id}">{t('viewer_menu.audio_seek_hint')}</span>
+        <button
+          type="button"
+          onclick={() => setWaveformZoom(waveformZoom / 1.5, null, null)}
+          disabled={waveformZoom <= WAVEFORM_ZOOM_MIN}
+          class="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+          title={t('viewer_menu.audio_zoom_out')}
+          aria-label={t('viewer_menu.audio_zoom_out')}
+          data-testid="audio-zoom-out"
+        >−</button>
+        <span class="min-w-[2.5rem] text-center font-mono tabular-nums" data-testid="audio-zoom-level">{waveformZoom.toFixed(1)}×</span>
+        <button
+          type="button"
+          onclick={() => setWaveformZoom(waveformZoom * 1.5, null, null)}
+          disabled={waveformZoom >= WAVEFORM_ZOOM_MAX}
+          class="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+          title={t('viewer_menu.audio_zoom_in')}
+          aria-label={t('viewer_menu.audio_zoom_in')}
+          data-testid="audio-zoom-in"
+        >+</button>
         <button
           type="button"
           onclick={resetWaveformZoom}
-          onmousedown={(e) => e.stopPropagation()}
-          class="sticky left-2 top-2 z-50 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] font-mono text-white/90 hover:bg-black/90"
-          title="Reset waveform zoom (Ctrl/Cmd + Wheel to zoom)"
-        >
-          {waveformZoom.toFixed(1)}× — reset
-        </button>
-      {/if}
-
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-      <div
-        class="relative h-full cursor-pointer"
-        style:width={`${100 * waveformZoom}%`}
-        onmousedown={onWaveformMouseDown}
-        onwheel={onWaveformWheel}
-        role="slider"
-        aria-label="Audio scrubber (shift-drag to set loop region; Ctrl/Cmd + wheel to zoom)"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(progressPct)}
-        tabindex="0"
-      >
-        <!-- Unplayed: muted gray, masked to the waveform shape,
-             clipped to the *right* of the playhead. -->
-        <div
-          class="absolute inset-0 bg-fg-muted/40"
-          style:-webkit-mask-image="url({waveUrl})"
-          style:mask-image="url({waveUrl})"
-          style:-webkit-mask-size="100% 100%"
-          style:mask-size="100% 100%"
-          style:-webkit-mask-repeat="no-repeat"
-          style:mask-repeat="no-repeat"
-          style:-webkit-mask-mode="alpha"
-          style:mask-mode="alpha"
-          style:clip-path={`inset(0 0 0 ${progressPct}%)`}
-        ></div>
-        <!-- Played: accent, same mask, clipped to the *left* of the
-             playhead. -->
-        <div
-          class="absolute inset-0 bg-accent"
-          style:-webkit-mask-image="url({waveUrl})"
-          style:mask-image="url({waveUrl})"
-          style:-webkit-mask-size="100% 100%"
-          style:mask-size="100% 100%"
-          style:-webkit-mask-repeat="no-repeat"
-          style:mask-repeat="no-repeat"
-          style:-webkit-mask-mode="alpha"
-          style:mask-mode="alpha"
-          style:clip-path={`inset(0 ${100 - progressPct}% 0 0)`}
-        ></div>
-
-        <!-- Loop region band — translucent yellow between loop in /
-             out, with thin vertical markers at the boundaries.
-             Pointer-events-none so the user can still click + drag
-             through it to seek or re-mark. -->
-        {#if hasLoop}
-          <div
-            class="pointer-events-none absolute top-0 bottom-0 bg-yellow-400/20 ring-1 ring-yellow-400/60"
-            style:left={`${loopInPct}%`}
-            style:width={`${loopOutPct - loopInPct}%`}
-          ></div>
-          <div
-            class="pointer-events-none absolute top-0 bottom-0 w-px bg-yellow-300"
-            style:left={`${loopInPct}%`}
-          ></div>
-          <div
-            class="pointer-events-none absolute top-0 bottom-0 w-px bg-yellow-300"
-            style:left={`${loopOutPct}%`}
-          ></div>
-        {/if}
-
-        <!-- Playhead bar — precise visual cue regardless of how much
-             is played. -->
-        <div
-          class="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white/90 shadow-[0_0_6px_2px_rgba(255,255,255,0.45)]"
-          style:left={`${progressPct}%`}
-        ></div>
+          disabled={waveformZoom <= WAVEFORM_ZOOM_MIN}
+          class="inline-flex h-6 items-center justify-center rounded px-1.5 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+          title={t('viewer_menu.audio_zoom_reset')}
+          data-testid="audio-zoom-reset"
+        >{t('viewer_menu.audio_zoom_reset')}</button>
       </div>
-    </div>
+      {/if}
+      <div
+        bind:this={waveScrollEl}
+        class="relative min-h-0 flex-1 overflow-x-auto overflow-y-hidden select-none"
+        style:scrollbar-width="thin"
+      >
+        <!-- The one audio seek control: a slider while the duration is
+             known, an inert progress bar until then. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div
+          class={`relative h-full touch-pan-y ${audioSeekable ? 'cursor-pointer' : 'cursor-default'}`}
+          style:width={`${100 * waveformZoom}%`}
+          role={audioSeekable ? 'slider' : 'progressbar'}
+          aria-label={t('viewer_menu.audio_position')}
+          aria-describedby={stripCompact ? undefined : `audio-seek-hint-${asset.id}`}
+          aria-disabled={audioSeekable ? undefined : 'true'}
+          aria-valuemin={audioSeekable ? 0 : undefined}
+          aria-valuemax={audioSeekable ? controller.totalFrames / controller.fps : undefined}
+          aria-valuenow={audioSeekable ? Math.round(controller.currentFrame) / controller.fps : undefined}
+          aria-valuetext={audioSeekable
+            ? t('viewer_menu.scrub_position', {
+                position: controller.formatAnchor(controller.currentFrame),
+                duration: controller.formatAnchor(controller.totalFrames),
+              })
+            : undefined}
+          tabindex={audioSeekable ? 0 : -1}
+          data-testid="audio-seek"
+          data-surface={waveStatus === 'ready' ? 'waveform' : 'rail'}
+          onpointerdown={onWavePointerDown}
+          onpointermove={onWavePointerMove}
+          onpointerup={(e) => endWaveDrag(e, true)}
+          onpointercancel={(e) => endWaveDrag(e, false)}
+          onlostpointercapture={(e) => endWaveDrag(e, false)}
+          onkeydown={onWaveKeydown}
+          onwheel={onWaveformWheel}
+        >
+          {#if waveStatus === 'ready' && waveObjectUrl}
+            <!-- Unplayed: muted, masked to the waveform, right of the playhead. -->
+            <div
+              class="pointer-events-none absolute inset-0 bg-fg-muted/45"
+              style:-webkit-mask-image="url({waveObjectUrl})"
+              style:mask-image="url({waveObjectUrl})"
+              style:-webkit-mask-size="100% 100%"
+              style:mask-size="100% 100%"
+              style:-webkit-mask-repeat="no-repeat"
+              style:mask-repeat="no-repeat"
+              style:-webkit-mask-mode="alpha"
+              style:mask-mode="alpha"
+              style:clip-path={`inset(0 0 0 ${progressPct}%)`}
+            ></div>
+            <!-- Played: accent, same mask, left of the playhead. -->
+            <div
+              class="pointer-events-none absolute inset-0 bg-accent"
+              style:-webkit-mask-image="url({waveObjectUrl})"
+              style:mask-image="url({waveObjectUrl})"
+              style:-webkit-mask-size="100% 100%"
+              style:mask-size="100% 100%"
+              style:-webkit-mask-repeat="no-repeat"
+              style:mask-repeat="no-repeat"
+              style:-webkit-mask-mode="alpha"
+              style:mask-mode="alpha"
+              style:clip-path={`inset(0 ${100 - progressPct}% 0 0)`}
+            ></div>
+          {:else}
+            <!-- Plain rail: waveform pending, missing or unreadable. -->
+            <div class="pointer-events-none absolute inset-x-0 top-1/2 h-2 -translate-y-1/2 rounded-full bg-fg-muted/35" data-testid="audio-rail-track">
+              <div class="h-full rounded-full bg-accent" style:width={`${progressPct}%`}></div>
+            </div>
+          {/if}
 
-    <!-- Tiny help text below the waveform: shift-drag + zoom hint.
-         Only visible until the user has interacted with either; we
-         don't have telemetry of that yet, so leave it always-on for
-         now (it's small + faint). -->
-    <div class="pointer-events-none absolute bottom-[19vh] right-3 z-30 rounded bg-black/55 px-2 py-0.5 text-[10px] text-white/60">
-      ⇧-drag = loop · Ctrl/⌘ + wheel = zoom
+          <!-- Loop band: between loop in and out. -->
+          {#if hasLoop}
+            <div
+              class="pointer-events-none absolute top-0 bottom-0 bg-yellow-400/20 ring-1 ring-yellow-400/60"
+              style:left={`${loopInPct}%`}
+              style:width={`${loopOutPct - loopInPct}%`}
+              data-testid="audio-loop-band"
+            ></div>
+          {/if}
+
+          <!-- Playhead. -->
+          <div
+            class="pointer-events-none absolute top-0 bottom-0 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_6px_2px_rgba(255,255,255,0.45)]"
+            style:left={`${progressPct}%`}
+            data-testid="audio-playhead"
+          ></div>
+        </div>
+      </div>
     </div>
 
     <!-- Actual playback. sr-only keeps the element interactable to

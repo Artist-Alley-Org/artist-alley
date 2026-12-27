@@ -13,18 +13,26 @@
    *  A tablet in portrait (768+ wide) keeps the docked panel. */
   export const PHONE_VIEWER_QUERY = '(max-width: 767px), (pointer: coarse) and (max-height: 500px)';
 
-  class PhoneViewerMatch {
+  /** A short viewport (#1834): a phone in landscape, a short window. The
+   *  playlist gives an audio member's canvas back some of the thumbnail
+   *  strip's height there (display only), so a caption and the seek strip
+   *  both fit. */
+  export const SHORT_VIEWER_QUERY = '(max-height: 420px)';
+
+  class ViewerMatch {
     matches = $state(false);
-    constructor() {
+    constructor(query: string) {
       if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-      const mql = window.matchMedia(PHONE_VIEWER_QUERY);
+      const mql = window.matchMedia(query);
       this.matches = mql.matches;
       // App-lifetime singleton: one listener for every viewer mount.
       mql.addEventListener('change', (e) => (this.matches = e.matches));
     }
   }
   /** Reactive: read `phoneViewer.matches` inside markup or an effect. */
-  export const phoneViewer = new PhoneViewerMatch();
+  export const phoneViewer = new ViewerMatch(PHONE_VIEWER_QUERY);
+  /** Reactive: read `shortViewer.matches` inside markup or an effect. */
+  export const shortViewer = new ViewerMatch(SHORT_VIEWER_QUERY);
 </script>
 
 <script lang="ts">
@@ -1236,6 +1244,26 @@
   const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0));
   const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0));
   const captionLang = $derived(captions ? captions.tracks[captions.selected]?.lang || undefined : undefined);
+  // #1834: audio captions sit just above MediaView's seek strip, whatever
+  // height it has (full, or compact on a short canvas): measured, not
+  // assumed, while captions show.
+  let audioStripH = $state(0);
+  // A short audio canvas (short landscape) gets the compact caption band:
+  // smaller type, at most two lines, close above the strip, so a two-line
+  // cue still fits inside the canvas instead of being clipped above it.
+  let canvasH = $state(0);
+  const AUDIO_CAPTION_COMPACT_BELOW = 160;
+  const compactAudioCaption = $derived(kind === 'audio' && canvasH > 0 && canvasH < AUDIO_CAPTION_COMPACT_BELOW);
+  $effect(() => {
+    if (kind !== 'audio' || !captions?.enabled || !canvasEl) return;
+    const el = canvasEl.querySelector<HTMLElement>('[data-audio-strip]');
+    if (!el) return;
+    const read = () => (audioStripH = el.getBoundingClientRect().height);
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    read();
+    return () => ro.disconnect();
+  });
   /** The speeds shown directly when wide; the rest stay in settings. */
   const DIRECT_RATES = [0.5, 1, 2];
   const menuRates = $derived(transportWide ? playRateChips.filter((r) => !DIRECT_RATES.includes(r)) : playRateChips);
@@ -1328,6 +1356,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     bind:this={canvasEl}
+    bind:clientHeight={canvasH}
     class="relative min-w-0 flex-1 overflow-hidden bg-black"
     class:cursor-grabbing={dragging}
     class:cursor-grab={!dragging && zoom > 1}
@@ -1433,18 +1462,20 @@
     <!-- Captions (#1830): the one caption surface, for video and audio.
          A sibling of the pan/zoom layer so zoom never scales or clips it,
          inside the canvas so it follows fullscreen, and above the audio
-         waveform and its hint. Plain text from the native active cues,
+         seek strip (measured: audioStripH). Plain text from the native active cues,
          escaped by Svelte; pre-line keeps the cue's line breaks. -->
     {#if captions?.enabled}
       <div
         class="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-3"
-        style:bottom={kind === 'audio' ? 'calc(19vh + 1.75rem)' : '0.75rem'}
+        style:bottom={kind === 'audio' ? `${audioStripH + (compactAudioCaption ? 3 : 8)}px` : '0.75rem'}
         aria-live="polite"
         data-testid="viewer-captions"
       >
         {#if captions.cue}
           <div
-            class="max-w-[min(92%,48rem)] whitespace-pre-line rounded bg-black/80 px-3 py-1 text-center text-base leading-snug text-white sm:text-lg"
+            class={compactAudioCaption
+              ? 'line-clamp-2 max-w-[min(96%,48rem)] whitespace-pre-line rounded bg-black/80 px-2 py-0.5 text-center text-xs leading-tight text-white'
+              : 'max-w-[min(92%,48rem)] whitespace-pre-line rounded bg-black/80 px-3 py-1 text-center text-base leading-snug text-white sm:text-lg'}
             lang={captionLang}
             data-testid="viewer-captions-text"
           >{captions.cue}</div>
@@ -1631,6 +1662,10 @@
        controls across video / audio / audiobook. The view itself
        just renders cover + meta + chapter-strip context. -->
   {#if controller.hasTimeline}
+    {#if controller.kind !== 'audio'}
+    <!-- #1834: audio has ONE seek control, the strip MediaView draws in
+         the canvas (waveform, or a plain rail), so no second rail here.
+         Video (#1836) and every other timeline keep this one. -->
     <!-- The rail wrapper exists so the hover thumbnail can escape the
          scroll container below it. `overflow-x-auto` (added with scrubber
          zoom) makes that container a clipping context on BOTH axes — CSS
@@ -1741,6 +1776,7 @@
       </div>
     {/if}
     </div>
+    {/if}
     {#if mediaTransport}
     <!-- #1830 media transport, width-aware. Always one click, at every
          width down to 320px: play/pause, short back and forward seek, the

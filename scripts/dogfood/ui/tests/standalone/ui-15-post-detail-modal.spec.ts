@@ -2537,7 +2537,9 @@ test.describe('UI-15 #1830 media transport', () => {
         const bb = x.getBoundingClientRect();
         return { name: x.getAttribute('aria-label') || x.getAttribute('title') || x.textContent?.trim() || '', left: bb.left, right: bb.right, w: bb.width, h: bb.height };
       });
-      const rail = document.querySelector('[data-testid="viewer-scrubber"]')?.parentElement?.getBoundingClientRect();
+      // Video: the shared rail. Audio (#1834): its one seek strip slider.
+      const rail = (document.querySelector('[data-testid="viewer-scrubber"]')?.parentElement
+        ?? document.querySelector('[data-testid="audio-seek"]'))?.getBoundingClientRect();
       return {
         width: Math.round(r.width),
         clientWidth: b.clientWidth,
@@ -3593,7 +3595,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
       expect(requested).toEqual([`/api/v1/assets/${pick.assetId}/variants/${EN.key}`]);
       const g = await capGeometry(dialog);
-      const wave = await dialog.locator('[aria-label^="Audio scrubber"]').boundingBox();
+      const wave = await dialog.getByTestId('audio-strip').boundingBox();
       console.log('CAPTIONS-GEOMETRY audio 1440', JSON.stringify({ ...g, waveTop: wave ? Math.round(wave.y) : null }));
       expect(inside(g.text, g.canvas)).toBe(true);
       expect(overlaps(g.text, g.transport)).toBe(false);
@@ -3606,6 +3608,112 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await ctx.close();
     }
   });
+
+  // #1834 C1: an audio caption stays visible in a short window. The
+  // reference Ogg post, a browser-local two-line WebVTT cue, the member
+  // strip EXPANDED; the caption must lie wholly inside the canvas that
+  // clips it, clear of the seek strip and the transport.
+  for (const st of [
+    { w: 568, h: 320, mode: 'windowed' as const, label: 'short landscape, windowed, strip expanded' },
+    { w: 390, h: 844, mode: 'windowed' as const, label: 'portrait' },
+    { w: 568, h: 320, mode: 'fullscreen' as const, label: 'short landscape, fullscreen' },
+  ]) {
+    test(`audio caption ${st.label} ${st.w}x${st.h}: visible inside its canvas, clear of the seek strip and transport; seeking paused keeps it`, async ({ browser }) => {
+      test.setTimeout(120_000);
+      const ctx = await ctxFor(browser, st.w, st.h, true);
+      try {
+        const page = await ctx.newPage();
+        // The reference post's longest audio member.
+        const refRes = await page.request.get('/api/v1/posts/b912216a-6edc-67b9-8005-1fd4a07bec7a');
+        type RM = { asset_id: string; restricted?: boolean; asset?: { id: string; file_extension?: string; metadata?: { audio?: { duration_s?: number } } | null } };
+        let pick: { postId: string; assetId: string };
+        if (refRes.ok()) {
+          const ref = (await refRes.json()) as { id: string; members?: RM[] };
+          const m = (ref.members ?? []).filter((x) => !x.restricted && !!x.asset)
+            .sort((a, b) => (b.asset!.metadata?.audio?.duration_s ?? 0) - (a.asset!.metadata?.audio?.duration_s ?? 0))[0];
+          pick = { postId: ref.id, assetId: m.asset!.id };
+        } else {
+          pick = await pickAudio(page);
+        }
+        await declareCaptions(page, pick, 'audio', [EN]);
+        const { dialog, media } = await openMedia(page, pick.postId, 'audio');
+        const prefs = () => page.evaluate(() => Object.fromEntries(Object.keys(localStorage).filter((k) => k.startsWith('assetPlaylist.')).map((k) => [k, localStorage.getItem(k)])));
+        if (st.mode === 'windowed') {
+          const toggle = dialog.getByRole('button', { name: /^(Hide|Show) asset strip$/ });
+          if (await toggle.count()) {
+            if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.tap();
+            await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+          }
+        }
+        const prefs0 = await prefs();
+        const bar = dialog.getByTestId('viewer-transport');
+        if (st.mode === 'fullscreen') {
+          await bar.getByTestId('viewer-transport-fullscreen').tap();
+          await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(true);
+        }
+        await seekTo(media, 1);
+        const cc = bar.getByTestId('viewer-transport-captions');
+        await cc.tap();
+        await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+        const geom = () =>
+          page.evaluate(() => {
+            const box = (el: Element | null | undefined) => {
+              if (!el) return null;
+              const r = el.getBoundingClientRect();
+              return { x: r.left, y: r.top, r: r.right, b: r.bottom, h: Math.round(r.height) };
+            };
+            const text = document.querySelector('[data-testid="viewer-captions-text"]');
+            const canvas = document.querySelector('[data-testid="viewer-captions"]')?.parentElement;
+            const t = box(text), c = box(canvas);
+            const visible = t && c ? Math.max(0, Math.min(t.r, c.r) - Math.max(t.x, c.x)) * Math.max(0, Math.min(t.b, c.b) - Math.max(t.y, c.y)) : 0;
+            const area = t ? (t.r - t.x) * (t.b - t.y) : 0;
+            return {
+              caption: t, canvas: c, visibleRatio: area ? Math.round((visible / area) * 1000) / 1000 : 0,
+              seek: box(document.querySelector('[data-testid="audio-seek"]')),
+              strip: box(document.querySelector('[data-testid="audio-strip"]')),
+              transport: box(document.querySelector('[data-testid="viewer-transport"]')),
+              members: box(document.querySelector('[data-testid="playlist-strip"]')),
+              capped: document.querySelector('[data-testid="playlist-strip"]')?.getAttribute('data-capped') ?? null,
+              lines: text ? Math.round(text.getBoundingClientRect().height / parseFloat(getComputedStyle(text).lineHeight)) : 0,
+            };
+          });
+        type G = Awaited<ReturnType<typeof geom>>;
+        const hits = (a: G['caption'], b: G['caption']) => !!a && !!b && a.x < b.r && b.x < a.r && a.y < b.b && b.y < a.b;
+        const check = (g: G, when: string) => {
+          expect(g.visibleRatio, `${when}: the caption is not wholly visible in its canvas`).toBe(1);
+          expect(hits(g.caption, g.strip), `${when}: caption over the seek strip`).toBe(false);
+          expect(hits(g.caption, g.transport), `${when}: caption over the transport`).toBe(false);
+          expect(hits(g.strip, g.transport), `${when}: seek strip over the transport`).toBe(false);
+          expect(g.seek!.h, `${when}: seek surface too short`).toBeGreaterThanOrEqual(24);
+        };
+        const g1 = await geom();
+        console.log('AUDIO-CAPTION-SHORT', `${st.w}x${st.h}`, st.label, JSON.stringify(g1));
+        check(g1, st.label);
+        expect(g1.lines, 'the two-line cue is not shown as two lines').toBe(2);
+        // Seek while paused: lands there, stays paused, the caption stays clear.
+        const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+        const seek = dialog.getByTestId('audio-seek');
+        const sb = (await seek.boundingBox())!;
+        await seek.tap({ position: { x: sb.width * 0.5, y: sb.height / 2 } });
+        await expect.poll(() => now(media)).toBeCloseTo(dur / 2, 0);
+        expect(await media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+        await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Harbor bell rings & fades');
+        const g2 = await geom();
+        console.log('AUDIO-CAPTION-SHORT after seek', `${st.w}x${st.h}`, st.label, JSON.stringify(g2));
+        check(g2, `${st.label}, after seek`);
+        // CC still clears it; the saved strip preferences were not touched.
+        await cc.tap();
+        await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+        expect(await prefs(), 'saved strip preferences changed').toEqual(prefs0);
+        if (st.mode === 'fullscreen') {
+          await bar.getByTestId('viewer-transport-fullscreen').tap();
+          await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
+        }
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
 
   test('captions: no CC without a usable track (no tracks; video with only its sprite metadata track)', async ({ browser }) => {
     test.setTimeout(90_000);
@@ -4005,7 +4113,9 @@ test.describe('UI-15 #1830 direct playback controls', () => {
     try {
       const page = await ctx.newPage();
       const pick = await pickVideo(page);
-      const list = (((await (await page.request.get('/api/v1/posts?limit=30')).json()).items ?? []) as Array<{ id: string }>)
+      // Other SEEDED posts to navigate to (the newest posts can be other
+      // specs' fixtures, created and deleted while this runs).
+      const list = (((await (await page.request.get('/api/v1/posts?kind=video&limit=50')).json()).items ?? []) as Array<{ id: string }>)
         .map((p) => p.id).filter((id) => id !== pick.postId);
       expect(list.length, 'need two other posts to navigate to').toBeGreaterThanOrEqual(2);
       const [postB, postC] = list;
@@ -4148,6 +4258,620 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       expect(atC.lookups, 'one lookup per file identity').toBe(3);
       expect(new Set(atC.assetReads)).toEqual(new Set([pick.assetId]));
       expect(atC.captionReads).toEqual([`/api/v1/storage/objects/${H_FR}`, `/api/v1/storage/objects/${H_EN}`]);
+    } finally {
+      await ctx.close();
+    }
+  });
+});
+
+// #1834: the audio waveform is audio's ONE seek surface. Real seeded Ogg
+// from the local preview; the waveform derivative, cover art and other
+// formats are controlled in the browser only (no uploads, no writes).
+test.describe('UI-15 #1834 audio seek surface', () => {
+  const REF_AUDIO_POST = 'b912216a-6edc-67b9-8005-1fd4a07bec7a';
+  type AM = { asset_id: string; restricted?: boolean; asset?: { id: string; file_extension?: string; file_hash?: string; metadata?: Record<string, unknown> | null } };
+  const ctxAt = (browser: import('@playwright/test').Browser, w: number, h: number, touch: boolean) =>
+    browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch });
+  const cur = (m: import('@playwright/test').Locator) => m.evaluate((x) => (x as HTMLMediaElement).currentTime);
+  const paused = (m: import('@playwright/test').Locator) => m.evaluate((x) => (x as HTMLMediaElement).paused);
+
+  async function pickAudio(page: Page) {
+    const ref = await page.request.get(`/api/v1/posts/${REF_AUDIO_POST}`);
+    // The longest readable audio member (the reference post's 41.680 s Ogg).
+    const dur = (x: AM) => Number((x.asset?.metadata?.audio as { duration_s?: number } | undefined)?.duration_s ?? 0);
+    const pickFrom = (p: { id: string; members?: AM[] }) => {
+      const m = (p.members ?? [])
+        .filter((x) => !x.restricted && !!x.asset?.file_hash && /^(ogg|mp3|wav|flac|m4a|opus|aac)$/i.test(x.asset.file_extension ?? '') && dur(x) >= 10)
+        .sort((a, b) => dur(b) - dur(a))[0];
+      return m ? { postId: p.id, assetId: m.asset!.id, ext: (m.asset!.file_extension ?? '').toLowerCase(), duration: dur(m) } : null;
+    };
+    if (ref.ok()) {
+      const got = pickFrom(await ref.json());
+      if (got) return got;
+    }
+    const list = ((await (await page.request.get('/api/v1/posts?kind=audio&limit=50')).json()).items ?? []) as Array<{ id: string; members?: AM[] }>;
+    for (const p of list) {
+      const got = pickFrom(p);
+      if (got) return got;
+    }
+    throw new Error('no readable audio post');
+  }
+  type Opts = {
+    wave?: 'real' | '404' | 'garbage' | 'hold';
+    cover?: Buffer | null;
+    tags?: { title?: string; artist?: string };
+    file?: { body: Buffer; type: string };
+  };
+  /** Open the audio member as the cover member, with the controlled
+   *  pieces in `opts`. Counts waveform requests. */
+  async function openAudio(page: Page, opts: Opts = {}) {
+    const pick = await pickAudio(page);
+    const stats = { wave: 0, release: () => {} };
+    let waveGate: Promise<void> = Promise.resolve();
+    if (opts.wave === 'hold') waveGate = new Promise<void>((r) => (stats.release = r));
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${pick.postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string; members?: AM[] };
+        body.cover_asset_id = pick.assetId;
+        for (const m of body.members ?? []) {
+          if (m.asset_id !== pick.assetId || !m.asset) continue;
+          const meta = { ...(m.asset.metadata ?? {}) } as Record<string, Record<string, unknown>>;
+          const audio = { ...(meta.audio ?? {}) };
+          if (opts.cover) audio.has_cover = true;
+          if (opts.tags) audio.tags = { ...(audio.tags as object ?? {}), ...opts.tags };
+          meta.audio = audio;
+          m.asset.metadata = meta;
+        }
+        await route.fulfill({ response: r, json: body });
+      },
+    );
+    await page.route(
+      (u) => u.pathname === `/api/v1/assets/${pick.assetId}/variants/screen`,
+      async (route) => {
+        stats.wave++;
+        if (opts.wave === '404') return route.fulfill({ status: 404, json: { error: 'not found' } });
+        if (opts.wave === 'garbage') return route.fulfill({ status: 200, contentType: 'image/png', body: 'not an image' });
+        if (opts.wave === 'hold') await waveGate;
+        return route.continue();
+      },
+    );
+    if (opts.cover) {
+      const cover = opts.cover;
+      await page.route(
+        (u) => u.pathname === `/api/v1/assets/${pick.assetId}/variants/cover`,
+        (route) => route.fulfill({ status: 200, contentType: 'image/png', body: cover }),
+      );
+    }
+    if (opts.file) {
+      const f = opts.file;
+      // Serve byte ranges, as the real /file does, so the element can seek.
+      await page.route(
+        (u) => u.pathname === `/api/v1/assets/${pick.assetId}/file`,
+        (route) => {
+          const range = route.request().headers()['range'];
+          const m = range?.match(/bytes=(\d+)-(\d*)/);
+          if (!m) return route.fulfill({ status: 200, contentType: f.type, body: f.body, headers: { 'accept-ranges': 'bytes' } });
+          const start = +m[1];
+          const end = m[2] ? Math.min(+m[2], f.body.length - 1) : f.body.length - 1;
+          return route.fulfill({
+            status: 206, contentType: f.type, body: f.body.subarray(start, end + 1),
+            headers: { 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${f.body.length}` },
+          });
+        },
+      );
+    }
+    await page.goto(`/?post=${pick.postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const media = dialog.locator('audio').first();
+    await expect
+      .poll(() => media.evaluate((m) => ((m as HTMLMediaElement).readyState >= 1 ? (m as HTMLMediaElement).duration : 0)), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+    await page.keyboard.press('k');
+    await expect.poll(() => paused(media)).toBe(true);
+    return { dialog, media, pick, stats };
+  }
+  /** Boxes of the audio parts, the transport and the canvas. */
+  const audioGeometry = (dialog: import('@playwright/test').Locator) =>
+    dialog.evaluate((d) => {
+      const box = (sel: string) => {
+        const el = d.querySelector(sel);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left), y: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) };
+      };
+      return {
+        sliders: Array.from(d.querySelectorAll('[role="slider"]')).map((el) => el.getAttribute('data-testid') || el.getAttribute('aria-label')),
+        seek: box('[data-testid="audio-seek"]'),
+        strip: box('[data-testid="audio-strip"]'),
+        title: box('[data-testid="audio-title"]'),
+        cover: box('[data-testid="audio-cover"]'),
+        transport: box('[data-testid="viewer-transport"]'),
+        body: box('[data-testid="audio-body"]'),
+        genericRail: box('[data-testid="viewer-scrubber"]'),
+        surface: d.querySelector('[data-testid="audio-seek"]')?.getAttribute('data-surface') ?? null,
+        vw: innerWidth,
+        vh: innerHeight,
+      };
+    });
+  type B = { x: number; y: number; r: number; b: number } | null;
+  const meets = (a: B, b: B) => !!a && !!b && a.x < b.r && b.x < a.r && a.y < b.b && b.y < a.b;
+  /** The ONE audio seek surface, visible, in the canvas, clear of the rest. */
+  function expectOneSurface(g: Awaited<ReturnType<typeof audioGeometry>>, where: string, surface: 'waveform' | 'rail') {
+    expect(g.genericRail, `${where}: a second (generic) seek rail is drawn for audio`).toBeNull();
+    expect(g.sliders, `${where}: seek sliders`).toEqual(['audio-seek']);
+    expect(g.surface, `${where}: surface`).toBe(surface);
+    expect(g.seek!.h, `${where}: seek surface too short`).toBeGreaterThanOrEqual(24);
+    expect(g.seek!.x).toBeGreaterThanOrEqual(g.body!.x);
+    expect(g.seek!.r).toBeLessThanOrEqual(g.body!.r);
+    expect(meets(g.strip, g.transport), `${where}: strip over the transport`).toBe(false);
+    expect(meets(g.strip, g.title), `${where}: strip over the title`).toBe(false);
+    expect(meets(g.strip, g.cover), `${where}: strip over the cover`).toBe(false);
+  }
+  async function clickAt(page: Page, el: import('@playwright/test').Locator, ratio: number, tap = false) {
+    const b = (await el.boundingBox())!;
+    const pos = { x: Math.max(1, Math.min(b.width - 1, b.width * ratio)), y: b.height / 2 };
+    if (tap) await el.tap({ position: pos });
+    else await el.click({ position: pos });
+  }
+
+  // A small, valid, solid-colour PNG for a controlled cover (built here;
+  // no binary file in the tree).
+  function pngOf(w: number, h: number, rgb: [number, number, number]): Buffer {
+    const zlib = require('node:zlib') as typeof import('node:zlib');
+    const crcTable = Array.from({ length: 256 }, (_, n) => {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      return c >>> 0;
+    });
+    const crc = (buf: Buffer) => {
+      let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const chunk = (type: string, data: Buffer) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length);
+      const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+      const c = Buffer.alloc(4);
+      c.writeUInt32BE(crc(td));
+      return Buffer.concat([len, td, c]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+    const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: w }, () => rgb).flat())]);
+    const raw = Buffer.concat(Array.from({ length: h }, () => row));
+    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+  }
+  // A short synthetic, non-music PCM WAV (a quiet 220 Hz tone), built here.
+  function wavOf(seconds: number, rate = 8000): Buffer {
+    const n = Math.round(seconds * rate);
+    const data = Buffer.alloc(n * 2);
+    for (let i = 0; i < n; i++) data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / rate) * 1500), i * 2);
+    const h = Buffer.alloc(44);
+    h.write('RIFF', 0); h.writeUInt32LE(36 + data.length, 4); h.write('WAVE', 8); h.write('fmt ', 12);
+    h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24);
+    h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(data.length, 40);
+    return Buffer.concat([h, data]);
+  }
+
+  for (const vp of [
+    { w: 390, h: 844, touch: true, details: false, label: 'phone portrait' },
+    { w: 568, h: 320, touch: true, details: false, label: 'short landscape' },
+    { w: 1440, h: 900, touch: false, details: false, label: 'desktop, Details closed' },
+    { w: 1440, h: 900, touch: false, details: true, label: 'desktop, Details open' },
+  ]) {
+    test(`${vp.label} ${vp.w}x${vp.h}: one audio seek surface (the decoded waveform), clear of title and transport`, async ({ browser }) => {
+      test.setTimeout(90_000);
+      const ctx = await ctxAt(browser, vp.w, vp.h, vp.touch);
+      try {
+        const page = await ctx.newPage();
+        const { dialog, stats } = await openAudio(page);
+        // First, before anything waits on the new surface: how many seek
+        // sliders does audio get? (The old source drew two.)
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 1000)));
+        const first = await dialog.evaluate((d) => Array.from(d.querySelectorAll('[role="slider"]')).map((el) => {
+          const r = el.getBoundingClientRect();
+          return { id: el.getAttribute('data-testid') || el.getAttribute('aria-label'), w: Math.round(r.width), h: Math.round(r.height) };
+        }));
+        console.log('AUDIO-SLIDERS', `${vp.w}x${vp.h}`, vp.label, JSON.stringify(first));
+        expect(first.map((x) => x.id), `${vp.label}: audio must have exactly one seek slider`).toEqual(['audio-seek']);
+        const seek = dialog.getByTestId('audio-seek');
+        await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+        if (!vp.touch) {
+          // The Details pane remembers its state; drive it to the one this
+          // case wants (desktop: the pane toggle, pressed = shown).
+          const toggle = dialog.getByRole('button', { name: /^(Show|Hide) panel \(I\)/ });
+          const want = vp.details ? 'true' : 'false';
+          if ((await toggle.getAttribute('aria-pressed', { timeout: 10_000 })) !== want) await toggle.click({ timeout: 10_000 });
+          await expect(toggle).toHaveAttribute('aria-pressed', want);
+          await page.evaluate(() => new Promise((r) => setTimeout(r, 400))); // the pane's width transition
+        }
+        const g = await audioGeometry(dialog);
+        console.log('AUDIO-GEOMETRY', `${vp.w}x${vp.h}`, vp.label, JSON.stringify(g));
+        expectOneSurface(g, vp.label, 'waveform');
+        expect(Math.abs(g.seek!.w - g.body!.w), 'the seek surface does not span the audio canvas').toBeLessThanOrEqual(2);
+        expect(stats.wave, 'the waveform was requested more than once').toBe(1);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('click, drag, tap-free keyboard: the shared position moves, paused stays paused, no duplicate seeks, the canvas does not take the press', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openAudio(page);
+      const seek = dialog.getByTestId('audio-seek');
+      await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+      const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      await media.evaluate((m) => {
+        const w = window as unknown as { __aaSeeks: number };
+        w.__aaSeeks = 0;
+        m.addEventListener('seeking', () => (w.__aaSeeks += 1));
+      });
+      // Click: one seek, paused kept, agrees with the clock and the slider.
+      await clickAt(page, seek, 0.5);
+      await expect.poll(() => cur(media)).toBeCloseTo(dur * 0.5, 0);
+      expect(await paused(media), 'a click started playback').toBe(true);
+      const now1 = await cur(media);
+      await expect.poll(async () => Number(await seek.getAttribute('aria-valuenow'))).toBeCloseTo(Math.round(now1 * 1000) / 1000, 2);
+      const clock = ((await dialog.getByTestId('viewer-transport-time').textContent()) ?? '').trim();
+      console.log('AUDIO-CLICK', JSON.stringify({ dur, now1, clock, valuenow: await seek.getAttribute('aria-valuenow'), valuemax: await seek.getAttribute('aria-valuemax'), valuetext: await seek.getAttribute('aria-valuetext') }));
+      expect(Number(await seek.getAttribute('aria-valuemax'))).toBeCloseTo(dur, 2);
+      expect(await page.evaluate(() => (window as unknown as { __aaSeeks: number }).__aaSeeks), 'a click sought more than once').toBe(1);
+      // Drag 20% → 60%: follows, ends exactly, at most one seek per step.
+      const b = (await seek.boundingBox())!;
+      await page.evaluate(() => ((window as unknown as { __aaSeeks: number }).__aaSeeks = 0));
+      await page.mouse.move(b.x + b.width * 0.2, b.y + b.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(b.x + b.width * 0.4, b.y + b.height / 2, { steps: 4 });
+      await page.mouse.move(b.x + b.width * 0.6, b.y + b.height / 2, { steps: 4 });
+      await page.mouse.up();
+      await expect.poll(() => cur(media)).toBeCloseTo(dur * 0.6, 0);
+      const seeks = await page.evaluate(() => (window as unknown as { __aaSeeks: number }).__aaSeeks);
+      console.log('AUDIO-DRAG', JSON.stringify({ seeks, at: await cur(media) }));
+      expect(seeks, 'duplicate seeks during the drag').toBeLessThanOrEqual(10);
+      expect(seeks).toBeGreaterThanOrEqual(2);
+      expect(await paused(media), 'the drag or the canvas started playback').toBe(true);
+      // Keyboard: End / Home on the focused slider; arrows keep the shell's step.
+      await seek.focus();
+      await page.keyboard.press('End');
+      await expect.poll(() => cur(media)).toBeCloseTo(dur, 1);
+      await page.keyboard.press('Home');
+      await expect.poll(() => cur(media)).toBeCloseTo(0, 2);
+      await page.keyboard.press('ArrowRight');
+      await expect.poll(() => cur(media)).toBeCloseTo(0.001, 3);
+      expect(await paused(media)).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('touch: a tap seeks the shared position and keeps paused (phone portrait)', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 390, 844, true);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openAudio(page);
+      const seek = dialog.getByTestId('audio-seek');
+      await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+      const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      await clickAt(page, seek, 0.25, true);
+      await expect.poll(() => cur(media)).toBeCloseTo(dur * 0.25, 0);
+      expect(await paused(media)).toBe(true);
+      console.log('AUDIO-TAP', JSON.stringify({ dur, at: await cur(media) }));
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('loop and zoom: shift+drag marks the loop; zoom controls are visible, the waveform stays put, reset restores it', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openAudio(page);
+      const seek = dialog.getByTestId('audio-seek');
+      await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+      const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      const b = (await seek.boundingBox())!;
+      const before = await cur(media);
+      await page.keyboard.down('Shift');
+      await page.mouse.move(b.x + b.width * 0.3, b.y + b.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(b.x + b.width * 0.5, b.y + b.height / 2, { steps: 5 });
+      await page.mouse.up();
+      await page.keyboard.up('Shift');
+      await expect(dialog.getByTestId('audio-loop-band')).toBeVisible();
+      expect(await cur(media), 'shift+drag sought').toBeCloseTo(before, 2);
+      const loopIn = await dialog.getByTestId('viewer-loop-in').textContent();
+      const loopOut = await dialog.getByTestId('viewer-loop-out').textContent();
+      const sec = (s: string | null) => {
+        const m = (s ?? '').match(/(\d+):(\d{2})\.(\d{3})/);
+        return m ? +m[1] * 60 + +m[2] + +m[3] / 1000 : NaN;
+      };
+      console.log('AUDIO-LOOP', JSON.stringify({ dur, loopIn, loopOut }));
+      expect(sec(loopIn)).toBeCloseTo(dur * 0.3, 0);
+      expect(sec(loopOut)).toBeCloseTo(dur * 0.5, 0);
+      // Zoom: visible controls; the slider keeps its place and height.
+      await expect(dialog.getByTestId('audio-zoom-in')).toBeVisible();
+      await expect(dialog.getByTestId('audio-zoom-reset')).toBeDisabled();
+      const s0 = (await seek.boundingBox())!;
+      const view0 = (await dialog.getByTestId('audio-strip').boundingBox())!;
+      await dialog.getByTestId('audio-zoom-in').click();
+      await expect(dialog.getByTestId('audio-zoom-level')).toHaveText('1.5×');
+      const s1 = (await seek.boundingBox())!;
+      console.log('AUDIO-ZOOM', JSON.stringify({ before: s0, after: s1, strip: view0 }));
+      expect(Math.round(s1.width)).toBeGreaterThan(Math.round(s0.width * 1.4));
+      expect(Math.round(s1.y), 'zoom pushed the waveform').toBe(Math.round(s0.y));
+      expect(Math.round(s1.height)).toBe(Math.round(s0.height));
+      await expect(dialog.getByTestId('audio-zoom-reset')).toBeEnabled();
+      await dialog.getByTestId('audio-zoom-reset').click();
+      await expect(dialog.getByTestId('audio-zoom-level')).toHaveText('1.0×');
+      expect(Math.round((await seek.boundingBox())!.width)).toBe(Math.round(s0.width));
+      // Clearing the loop through the shell clears the band too.
+      await page.keyboard.press('Backspace');
+      await expect(dialog.getByTestId('audio-loop-band')).toHaveCount(0);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  for (const mode of ['404', 'garbage'] as const) {
+    test(`fallback: a ${mode === '404' ? 'missing' : 'undecodable'} waveform derivative gives a visible plain rail that still seeks`, async ({ browser }) => {
+      test.setTimeout(90_000);
+      const ctx = await ctxAt(browser, 1440, 900, false);
+      try {
+        const page = await ctx.newPage();
+        const { dialog, media, stats } = await openAudio(page, { wave: mode });
+        // Before waiting on the new surface: is there any plain rail to see?
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 1000)));
+        const visibleRail = await dialog.evaluate((d) => {
+          const el = d.querySelector('[data-testid="audio-rail-track"]');
+          const r = el?.getBoundingClientRect();
+          return { railElement: !!el, w: r ? Math.round(r.width) : 0, h: r ? Math.round(r.height) : 0,
+            sliders: Array.from(d.querySelectorAll('[role="slider"]')).map((x) => x.getAttribute('data-testid') || x.getAttribute('aria-label')) };
+        });
+        console.log('AUDIO-FALLBACK-FIRST', mode, JSON.stringify(visibleRail));
+        expect(visibleRail.railElement, `waveform ${mode}: no visible plain rail; the control is left empty`).toBe(true);
+        const seek = dialog.getByTestId('audio-seek');
+        await expect(seek).toHaveAttribute('data-surface', 'rail', { timeout: 10_000 });
+        await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
+        await expect(dialog.getByTestId('audio-rail-track')).toBeVisible();
+        const g = await audioGeometry(dialog);
+        console.log('AUDIO-FALLBACK', mode, JSON.stringify({ surface: g.surface, seek: g.seek, waveRequests: stats.wave }));
+        expectOneSurface(g, `fallback ${mode}`, 'rail');
+        const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+        await clickAt(page, seek, 0.75);
+        await expect.poll(() => cur(media)).toBeCloseTo(dur * 0.75, 0);
+        expect(await paused(media)).toBe(true);
+        expect(stats.wave).toBe(1);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('waveform arriving late: the rail becomes the waveform in place, focus and playback unchanged', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media, stats } = await openAudio(page, { wave: 'hold' });
+      const seek = dialog.getByTestId('audio-seek');
+      await expect(seek).toHaveAttribute('data-surface', 'rail');
+      await seek.focus();
+      await media.evaluate((m) => {
+        const w = window as unknown as { __aaReset: string[] };
+        w.__aaReset = [];
+        (m as unknown as { __aaTag: string }).__aaTag = 'one';
+        for (const ev of ['emptied', 'loadstart', 'abort', 'play']) m.addEventListener(ev, () => w.__aaReset.push(ev));
+      });
+      await media.evaluate((m) => ((m as HTMLMediaElement).currentTime = 2));
+      await expect.poll(() => cur(media)).toBeCloseTo(2, 2);
+      stats.release();
+      await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+      const after = await page.evaluate(() => ({
+        focused: document.activeElement?.getAttribute('data-testid'),
+        reset: (window as unknown as { __aaReset: string[] }).__aaReset,
+        same: (document.querySelector('[data-testid="asset-playlist"] audio') as unknown as { __aaTag?: string })?.__aaTag === 'one',
+      }));
+      console.log('AUDIO-SWAP', JSON.stringify({ ...after, at: await cur(media), waveRequests: stats.wave }));
+      expect(after).toEqual({ focused: 'audio-seek', reset: [], same: true });
+      expect(await cur(media)).toBeCloseTo(2, 2);
+      expect(await paused(media)).toBe(true);
+      expect(stats.wave).toBe(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('cover and no cover: the cover sits with the title above the strip; without one the title stands alone', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      let page = await ctx.newPage();
+      let open = await openAudio(page, { cover: pngOf(64, 64, [180, 90, 40]), tags: { title: 'Lantern test tone', artist: 'Harbor test' } });
+      await expect(open.dialog.getByTestId('audio-cover')).toBeVisible();
+      await expect(open.dialog.getByTestId('audio-title')).toContainText('Lantern test tone');
+      await expect(open.dialog.getByTestId('audio-title')).toContainText('Harbor test');
+      let g = await audioGeometry(open.dialog);
+      console.log('AUDIO-COVER with', JSON.stringify({ cover: g.cover, title: g.title, strip: g.strip }));
+      expectOneSurface(g, 'with cover', 'waveform');
+      expect(meets(g.cover, g.title), 'cover over the title').toBe(false);
+      expect(Math.abs((g.cover!.y + g.cover!.b) / 2 - (g.title!.y + g.title!.b) / 2), 'cover and title are not laid out together').toBeLessThanOrEqual(g.cover!.b - g.cover!.y);
+      await page.close();
+      page = await ctx.newPage();
+      open = await openAudio(page);
+      await expect(open.dialog.getByTestId('audio-seek')).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+      await expect(open.dialog.getByTestId('audio-cover')).toHaveCount(0);
+      g = await audioGeometry(open.dialog);
+      console.log('AUDIO-COVER without', JSON.stringify({ title: g.title, strip: g.strip }));
+      expectOneSurface(g, 'without cover', 'waveform');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('synthetic WAV playback: the surface reads its duration and seeks it (format check, browser-local)', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openAudio(page, { file: { body: wavOf(3), type: 'audio/wav' }, wave: '404' });
+      const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      expect(dur).toBeCloseTo(3, 1);
+      const seek = dialog.getByTestId('audio-seek');
+      await expect(seek).toHaveAttribute('data-surface', 'rail', { timeout: 10_000 });
+      await expect.poll(async () => Number(await seek.getAttribute('aria-valuemax'))).toBeCloseTo(3, 1);
+      await clickAt(page, seek, 0.5);
+      await expect.poll(() => cur(media)).toBeCloseTo(1.5, 0);
+      console.log('AUDIO-FORMAT wav', JSON.stringify({ dur, at: await cur(media) }));
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('unknown duration: an inert progress bar, no seek to zero; a valid duration makes it a slider', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      await page.addInitScript(() => {
+        const desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'duration')!;
+        (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown = true;
+        Object.defineProperty(HTMLMediaElement.prototype, 'duration', {
+          configurable: true,
+          get() {
+            return (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown ? Infinity : desc.get!.call(this);
+          },
+        });
+      });
+      const { dialog, media } = await openAudio(page);
+      const seek = dialog.getByTestId('audio-seek');
+      await media.evaluate((m) => ((m as HTMLMediaElement).currentTime = 1.5));
+      await expect.poll(() => cur(media)).toBeCloseTo(1.5, 2);
+      await expect(seek).toHaveAttribute('role', 'progressbar');
+      await expect(seek).toHaveAttribute('aria-disabled', 'true');
+      expect(await seek.getAttribute('aria-valuemax')).toBeNull();
+      await clickAt(page, seek, 0.75);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      expect(await cur(media), 'a press sought with no range').toBeCloseTo(1.5, 2);
+      await media.evaluate((m) => {
+        (window as unknown as { __aaDurationUnknown: boolean }).__aaDurationUnknown = false;
+        m.dispatchEvent(new Event('durationchange'));
+      });
+      await expect(seek).toHaveAttribute('role', 'slider');
+      const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
+      await clickAt(page, seek, 0.5);
+      await expect.poll(() => cur(media)).toBeCloseTo(dur / 2, 0);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('same asset id, replacement file: one waveform read per file, a late old read never paints the new file', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickAudio(page);
+      // Another SEEDED post to navigate to (the newest posts can be other
+      // specs' fixtures, created and deleted while this runs).
+      const other = (((await (await page.request.get('/api/v1/posts?kind=audio&limit=50')).json()).items ?? []) as Array<{ id: string }>)
+        .map((p) => p.id).find((id) => id !== pick.postId)!;
+      let memberA: Record<string, unknown> | null = null;
+      await page.route((u) => u.pathname === `/api/v1/posts/${pick.postId}`, async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string; members?: Array<Record<string, unknown> & { asset_id: string }> };
+        body.cover_asset_id = pick.assetId;
+        memberA = (body.members ?? []).find((m) => m.asset_id === pick.assetId) ?? null;
+        await route.fulfill({ response: r, json: body });
+      });
+      await page.route((u) => u.pathname === `/api/v1/posts/${other}`, async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as Record<string, unknown>;
+        const m = JSON.parse(JSON.stringify(memberA)) as { asset: Record<string, unknown> };
+        m.asset.file_hash = 'ab'.repeat(32);
+        body.members = [{ ...m, sort_order: 0 }];
+        body.cover_asset_id = pick.assetId;
+        await route.fulfill({ response: r, json: body });
+      });
+      let release = () => {};
+      const held = new Promise<void>((r) => (release = r));
+      let reads = 0;
+      await page.route((u) => u.pathname === `/api/v1/assets/${pick.assetId}/variants/screen`, async (route) => {
+        reads++;
+        if (reads === 1) await held; // the first file's read lands late
+        try { await route.continue(); } catch { /* cancelled by the page */ }
+      });
+      await page.goto(`/?post=${pick.postId}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      const seek = dialog.getByTestId('audio-seek');
+      await expect(seek).toHaveAttribute('data-surface', 'rail');
+      await expect.poll(() => reads).toBe(1);
+      await dialog.locator('audio').first().evaluate((m) => ((m as unknown as { __aaTag: string }).__aaTag = 'one'));
+      await page.evaluate((href) => {
+        const a = document.createElement('a');
+        a.href = href;
+        a.id = 'aa-test-nav';
+        a.textContent = 'nav';
+        a.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647';
+        document.body.appendChild(a);
+      }, `/?post=${other}`);
+      await page.locator('#aa-test-nav').click();
+      await expect.poll(() => new URL(page.url()).searchParams.get('post')).toBe(other);
+      await expect.poll(() => reads, 'the replacement file\'s waveform was not read').toBe(2);
+      await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
+      const maskOf = () => seek.evaluate((el) => {
+        const layer = el.querySelector('div') as HTMLElement | null;
+        return layer ? (layer.style.maskImage || layer.style.webkitMaskImage || '') : '';
+      });
+      const mask1 = await maskOf();
+      release();
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 600)));
+      const mask2 = await maskOf();
+      const same = await dialog.locator('audio').first().evaluate((m) => (m as unknown as { __aaTag?: string }).__aaTag === 'one');
+      console.log('AUDIO-IDENTITY', JSON.stringify({ reads, mask1, mask2, same }));
+      expect(mask2, 'a late read for the old file replaced the waveform').toBe(mask1);
+      expect(reads).toBe(2);
+      expect(same, 'the audio element was remounted').toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('video is unchanged: its shared rail stays, no audio strip', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxAt(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const res = await page.request.get('/api/v1/posts?kind=video&limit=50');
+      const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: AM[] }>;
+      const p = posts.find((x) => (x.members ?? []).some((m) => !m.restricted && /^(mp4|webm|mov|mkv|m4v)$/i.test(m.asset?.file_extension ?? '')))!;
+      const m = p.members!.find((x) => !x.restricted && /^(mp4|webm|mov|mkv|m4v)$/i.test(x.asset?.file_extension ?? ''))!;
+      await page.route((u) => u.pathname === `/api/v1/posts/${p.id}`, async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string };
+        body.cover_asset_id = m.asset_id;
+        await route.fulfill({ response: r, json: body });
+      });
+      await page.goto(`/?post=${p.id}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog.getByTestId('viewer-scrubber')).toHaveAttribute('role', 'slider', { timeout: 30_000 });
+      await expect(dialog.getByTestId('audio-strip')).toHaveCount(0);
     } finally {
       await ctx.close();
     }

@@ -43,7 +43,7 @@
   import PreviewState from './viewers/PreviewState.svelte';
   import Modal from './Modal.svelte';
   // #1829 — the ONE phone-layout predicate, shared with the viewer.
-  import { phoneViewer } from './viewers/AssetViewer.svelte';
+  import { phoneViewer, shortViewer } from './viewers/AssetViewer.svelte';
   import { toasts } from '$stores/toasts.svelte';
   import { canDelete, deleteEntity, restoreEntity, shouldAskReason } from '$lib/deletable';
   // #1255 — every pane/strip preference below goes through the shared
@@ -169,6 +169,13 @@
   const STRIP_MIN = 96;
   const STRIP_DEFAULT = 96;
   let stripHeight = $state(STRIP_DEFAULT);
+  // #1834: on a short viewport an audio member's canvas is a few dozen
+  // pixels between the header, this strip and the transport, too little
+  // for a caption above the seek strip. There the expanded strip SHOWS at
+  // a smaller height (display only: the saved height and collapse state
+  // are untouched, and the resize handle stands down so nothing writes
+  // them). The toggle, the thumbnails and the member arrows all remain.
+  const STRIP_SHORT_AUDIO = 52;
   function stripMax(): number {
     // Re-evaluated on every drag start + window resize — 25vh tracks
     // the live viewport, so resizing the browser doesn't trap the
@@ -252,6 +259,7 @@
     currentItem ? kindForAsset(currentItem.asset) : 'placeholder',
   );
   const isTimelineKind = $derived(currentKind === 'video' || currentKind === 'audio');
+  const stripCapped = $derived(shortViewer.matches && currentKind === 'audio');
   // The mounted viewer's timeline addressing (#729), bound from
   // AssetViewer so the legend below names the steps the viewer actually
   // takes: relative time seeks for a time-addressed video, frame steps
@@ -973,9 +981,11 @@
       {#if hasStrip}
         <div
           class="flex shrink-0 flex-col border-t border-border bg-surface-elevated"
-          style={stripCollapsed ? '' : `height: ${stripHeight}px`}
+          style={stripCollapsed ? '' : `height: ${stripCapped ? Math.min(stripHeight, STRIP_SHORT_AUDIO) : stripHeight}px`}
+          data-testid="playlist-strip"
+          data-capped={stripCapped && !stripCollapsed ? 'true' : undefined}
         >
-          {#if !stripCollapsed}
+          {#if !stripCollapsed && !stripCapped}
             <!-- Resize handle — thin draggable bar at the very top of
                  the strip. cursor: ns-resize signals the gesture; the
                  visible grip widens + tints on hover so the affordance
