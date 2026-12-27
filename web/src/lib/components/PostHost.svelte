@@ -830,41 +830,39 @@
   />
 {/if}
 
-<!-- Centered title for the viewer's title bar — "<post title> — by
-     <author>". Both pieces truncate independently so a long title on
-     a narrow viewport still leaves room for the author. The author
-     link target follows the same /users/by-username/ route the
-     sidebar header uses. -->
+<!-- The viewer header's title block (#1828): the post title is the
+     primary line; the secondary line is the current member (or
+     "Whiteboard" while the whiteboard is open) and the author. Each
+     piece truncates on its own, with the full text in `title`, so a
+     long title on a phone still leaves the author readable. The author
+     link follows the /users/by-username/ route the sidebar uses. -->
 {#snippet postTitleSlot()}
   {#if post}
-    <span class="truncate text-sm font-medium text-white/90" title={post.title || t('viewer_menu.untitled')}>
+    <span
+      class="truncate text-sm font-medium text-fg sm:text-base"
+      title={post.title || t('viewer_menu.untitled')}
+    >
       {post.title || t('viewer_menu.untitled')}
     </span>
-    {#if whiteboardOpen}
-      <!-- Whiteboard mode replaces the asset subtitle with a static
-           "Whiteboard" so the title bar reads "<post> / Whiteboard"
-           and the user knows the right pane is the canvas tool, not
-           an asset viewer. -->
-      <span class="mx-1.5 text-white/30">/</span>
-      <span class="truncate text-xs text-white/70">{t('whiteboard.title_slot_label')}</span>
-    {:else if showAssetSubtitle}
-      <!-- Current asset's title — changes as the cursor moves between
-           assets within the post (↑ / ↓). Slash separator instead of
-           middle-dot to read as "post / asset" hierarchy. -->
-      <span class="mx-1.5 text-white/30">/</span>
-      <span class="truncate text-xs text-white/70" title={currentAssetTitle}>
-        {currentAssetTitle}
+    {#if whiteboardOpen || showAssetSubtitle || author}
+      <span class="flex min-w-0 items-baseline gap-1.5 text-xs text-fg-muted">
+        {#if whiteboardOpen}
+          <span class="truncate">{t('whiteboard.title_slot_label')}</span>
+        {:else if showAssetSubtitle}
+          <!-- The member under the cursor; changes with ↑ / ↓. -->
+          <span class="truncate" title={currentAssetTitle}>{currentAssetTitle}</span>
+        {/if}
+        {#if author}
+          {#if whiteboardOpen || showAssetSubtitle}<span aria-hidden="true">·</span>{/if}
+          <a
+            href="/users/by-username/{author.username}"
+            class="max-w-[60%] shrink-0 truncate hover:text-fg hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            title={author.display_name}
+          >
+            {author.display_name}
+          </a>
+        {/if}
       </span>
-    {/if}
-    {#if author}
-      <span class="mx-1.5 text-white/40">·</span>
-      <a
-        href="/users/by-username/{author.username}"
-        class="truncate text-xs text-white/60 hover:text-white/90"
-        title={author.display_name}
-      >
-        {author.display_name}
-      </a>
     {/if}
   {/if}
 {/snippet}

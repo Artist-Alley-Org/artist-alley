@@ -29,6 +29,10 @@ export interface AssetForPlaylist {
   asset_type?: number | null;
   metadata?: Record<string, unknown> | null;
   preview_available?: boolean;
+  /** #1828 — the Asset schema's pipeline state. The viewer's ONLY
+   *  "preparing" signal; absent or null means no job is known. A
+   *  withheld payload never carries it. */
+  processing_status?: ViewAsset['processing_status'];
   /** #899 — set when the caller may not see this asset's columns.
    *  Every field above is then absent from the payload. */
   restricted?: boolean;
@@ -51,6 +55,10 @@ function toItem(a: AssetForPlaylist): PlaylistItem {
     asset_type: a.asset_type ?? null,
     metadata: a.metadata ?? null,
     preview_available: a.preview_available ?? false,
+    // #1828 — passed through as sent. `?? null`, never a default: an
+    // absent status is "no job known", and inventing `pending` would
+    // put a "preparing" message on an asset nothing is processing.
+    processing_status: a.processing_status ?? null,
     restricted: !!a.restricted,
     owner_display_name: a.owner_display_name ?? null,
     // #981 — carried so a viewer host can decide whether to offer the

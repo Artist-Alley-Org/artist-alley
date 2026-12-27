@@ -1,19 +1,29 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
 <script lang="ts">
-  // Top-of-viewer menubar — Photoshop / OS-style. Renders File / Edit /
-  // About dropdowns, an asset info strip, a Review-mode toggle, and the
-  // quick-action icon row that used to live as a floating column over
-  // the canvas. Hoisting the icons into the bar means they don't
-  // overlap content the user is trying to inspect, and the menus give
-  // a real home for actions (download, copy link, edit metadata, file
-  // info) that previously had no surface.
+  // The viewer's header (#1828): the artwork comes first.
   //
-  // Stays on a single 36px row at all viewport widths — the asset info
-  // strip in the middle truncates with ellipsis rather than wrapping.
-  // The right-side icon group always stays visible because that's the
-  // panel toggle the user needs to find when an unfamiliar layout
-  // has them confused.
+  //   [ title / member · author   AI label ] [ Edit · view toggles · More · window ]
+  //
+  // The title block is the primary text: the post title, or the asset's
+  // own name on the standalone route, with the current member, the
+  // author or the file's type and size underneath. Below `sm` it takes a
+  // row of its own so a phone gets a readable title instead of a
+  // zero-width one squeezed between two menus (it measured 0px at 390px
+  // before #1828, with the bar 10px wider than the screen).
+  //
+  // One row of common actions, at the end on desktop:
+  //   - Edit: a menu of the edit actions the host wired, rendered only
+  //     when there is at least one. A viewer who cannot edit sees no
+  //     disabled "coming soon" stubs.
+  //   - Tile, reset, fullscreen, side panel: direct toggles with pressed
+  //     states. The panel toggle names the tool the panel is showing.
+  //   - More: the side-panel tool picker, the file actions and the file
+  //     info that used to be spread across File, About and Tools.
+  //   - Maximize/Restore and Close: the window's own controls, last.
+  //
+  // Colours come from the theme tokens, so the header follows light and
+  // dark like the rest of the app.
 
   import type { Snippet } from 'svelte';
   import Menu from '$components/Menu.svelte';
@@ -28,8 +38,10 @@
     paneCollapsed: boolean;
     paneEnabled: boolean;
     isFullscreen: boolean;
-    /** Centered title. Overrides the default filename strip — post
-        hosts pass a snippet like "<post title> — by <author>". */
+    /** The header's title block. Replaces the default filename + type
+        and size lines; PostHost passes the post title over the current
+        member and the author. Render a primary line and an optional
+        secondary line: the block stacks them. */
     titleSlot?: Snippet;
     /** Window-chrome state — drives the maximize / restore icon. The
         shell owns the actual dialog mode; the bar just fires the
@@ -39,9 +51,9 @@
     onResetView: () => void;
     onToggleFullscreen: () => void;
     onTogglePane: () => void;
-    /** Optional — when set, ViewerMenuBar shows a close button in the
-        window-controls zone (right edge) AND a "Close" entry in the
-        File menu. Hosts that own their own close affordance omit this. */
+    /** Optional — when set, ViewerMenuBar shows a Close button as the
+        last window control. Hosts that own their own close affordance
+        omit this. */
     onClose?: () => void;
     /* #1185 — the Edit menu's "Add to collection…" item is gone, and so
        is the `onAddToCollection` hook that enabled it. This menu bar is
@@ -56,14 +68,19 @@
         wired. Triggers the host's re-enqueue logic for the current
         asset's preview job. */
     onRecreatePreviews?: () => void;
-    /** Optional per-asset Edit/File menu hooks. Each enables its
-        menu item when the host wires it; without the hook the item
-        stays disabled with a "coming soon" tooltip. */
+    /** Optional per-asset hooks. Each adds its item when the host
+        wires it; without the hook the item is absent (#1828: no
+        disabled stubs). The edit hooks populate the Edit menu, which
+        is not rendered at all when none of them is wired. */
     onEditTags?: () => void;
     onEditMetadata?: () => void;
     onDownloadVariant?: () => void;
     onShareAsset?: () => void;
     onDeleteAsset?: () => void;
+    /** #1828 — Generate variation (AI). The viewer wires it only for an
+     *  image it may show; the item is absent otherwise. It opens the
+     *  img2img form the viewer keeps mounted outside this menu. */
+    onGenerateVariation?: () => void;
     /** Side-panel tool picker. Populated by the viewer with the
      *  current asset's available tools (Details / Sprite /
      *  Whiteboard / host-injected, etc). Renders as the top
@@ -117,6 +134,7 @@
     onDownloadVariant,
     onShareAsset,
     onDeleteAsset,
+    onGenerateVariation,
     sidePanelTools = [],
     sidePanelToolCtx,
     sidePanelActiveTool,
@@ -142,14 +160,18 @@
   // writes into the controller on mount.
   const dimensions = $derived(controller.hudExtra ?? '');
 
-  // Tools-dropdown "any tool currently active" indicator — drives a
-  // subtle tint on the dropdown trigger so the user can see "something
-  // is on" from a closed bar.
-  // Tools-menu trigger highlights when something other than the
-  // default Details tool is active in the side panel — a passive
-  // cue so the user can spot "something's on" from the bar without
-  // opening the menu.
-  const toolsActive = $derived(!!sidePanelActiveTool && sidePanelActiveTool !== 'details');
+  // Any edit action at all. The Edit menu exists only when there is
+  // something in it (#1828): a viewer who cannot edit gets no stubs.
+  const hasEditActions = $derived(
+    !!(onEditTags || onEditMetadata || onRecreatePreviews || onDeleteAsset),
+  );
+
+  // The panel toggle names what the panel holds, so it is honest about
+  // what it will show or hide.
+  const paneLabel = $derived(() => {
+    const action = paneCollapsed ? t('viewer_menu.pane_show') : t('viewer_menu.pane_hide');
+    return sidePanelActiveToolLabel ? `${action} · ${sidePanelActiveToolLabel}` : action;
+  });
 
   // ── Actions ───────────────────────────────────────────────────────
   function downloadOriginal() {
@@ -170,533 +192,325 @@
     window.location.href = `/search?dsl=${encodeURIComponent('similar_to:' + asset.id)}`;
   }
 
-  // Menu-trigger class. Helper exists because Tailwind's slash-syntax
-  // utilities (bg-white/10) break Svelte's `class:` directive parser —
-  // the slash is read as a tag-close. Building the class string in JS
-  // sidesteps the directive entirely.
-  function triggerClass(open: boolean): string {
-    const base = 'inline-block rounded px-2.5 py-1 hover:bg-white/10';
-    return open ? `${base} bg-white/10` : base;
+  // One size and one set of states for every header control: a 36px
+  // square (comfortable for a finger), the theme's hover and focus
+  // ring, and the selected tokens when a toggle is on. Built in JS
+  // because Tailwind's slash utilities trip Svelte's `class:` parser.
+  const CONTROL =
+    'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+  function control(pressed = false): string {
+    return pressed ? `${CONTROL} bg-state-selected text-accent` : `${CONTROL} text-fg-muted`;
   }
 
-  // Class for the BUTTON `Menu` wraps the snippet in (#1109). It must
-  // generate a box — the old `display: contents` default made every
-  // one of these four menus 0×0, unfocusable and untabbable, so the
-  // menubar was pointer-only. The chip above still carries the padding,
-  // radius and hover ground; this carries the box, the matching radius
-  // so the focus ring traces the chip, and a light ring (the menubar
-  // sits on a near-black scrim, where the accent ring reads).
+  // The BUTTON `Menu` wraps each trigger in (#1109): it must generate a
+  // box, and it carries the focus ring. The snippet inside carries the
+  // padding and the hover ground.
   const MENU_TRIGGER_BOX =
-    'inline-flex rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70';
+    'inline-flex shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+  const ITEM =
+    'block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated';
+  const SECTION =
+    'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-fg-muted';
 </script>
 
-<!--
-  Three-zone toolbar — the app-window aesthetic the design brief asks
-  for (macOS / VS Code / Photoshop title-bar shape).
-
-    [ ☰ menus · bulk actions ]   ───   [ title ]   ───   [ controls × ]
-        ↑ left zone                 centered             ↑ right zone
-
-  flex-1 spacers either side of the centered title keep the title
-  optically centred regardless of how much left/right content there is
-  (a long bulk-action row or a missing close button doesn't shift the
-  title off-axis). The center zone truncates with ellipsis so a long
-  post title can't push the right-side controls off-screen.
--->
 <div
-  class="relative z-30 flex h-9 shrink-0 items-center gap-0.5 border-b border-white/10 bg-black/85 px-1 text-xs text-white/90 backdrop-blur"
+  data-testid="viewer-header"
+  class="relative z-30 flex shrink-0 flex-col gap-y-1 border-b border-border bg-surface-elevated px-2 py-1.5 text-fg sm:flex-row sm:items-center sm:gap-x-3 sm:px-3"
 >
-  <!-- File menu -->
-  <Menu align="left" triggerClass={MENU_TRIGGER_BOX}>
-    {#snippet trigger({ open })}
-      <span class={triggerClass(open)}>{t('viewer_menu.file')}</span>
-    {/snippet}
-    <!-- #899 — not offered for an asset the caller cannot open. The
-         bytes 404 for them (ADR 0064 gates the binary plane and always
-         did), so this menu item was an invitation to a dead end. -->
-    {#if !asset.restricted}
-      <button
-        type="button"
-        role="menuitem"
-        onclick={downloadOriginal}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.download_original')}
-      </button>
-    {/if}
-    {#if onDownloadVariant}
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onDownloadVariant}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.download_variant')}
-      </button>
-    {/if}
-    <button
-      type="button"
-      role="menuitem"
-      onclick={copyLink}
-      class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
+  <!-- Title block. `id` is what the playlist dialog's aria-labelledby
+       has always pointed at, so the dialog is named by its title. Full
+       text stays in the DOM and in `title`; only the paint ellipsizes. -->
+  <div class="flex min-w-0 flex-1 items-center gap-2">
+    <div
+      id="asset-playlist-title"
+      data-testid="viewer-title"
+      class="flex min-w-0 flex-1 flex-col justify-center leading-tight"
     >
-      {t('viewer_menu.copy_link')}
-    </button>
-    <button
-      type="button"
-      role="menuitem"
-      onclick={openInNewTab}
-      class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-    >
-      {t('viewer_menu.open_in_new_tab')}
-    </button>
-    <button
-      type="button"
-      role="menuitem"
-      onclick={findSimilar}
-      class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      data-testid="viewer-find-similar"
-    >
-      Find similar assets
-    </button>
-    {#if onShareAsset}
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onShareAsset}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.share_asset')}
-      </button>
-    {/if}
-    {#if onClose}
-      <div class="my-1 h-px bg-border"></div>
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onClose}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.close')}
-      </button>
-    {/if}
-  </Menu>
-
-  <!-- Edit menu — stubs for now. The actual editors land with the
-       per-surface phases (tags / metadata / collections editors). -->
-  <Menu align="left" triggerClass={MENU_TRIGGER_BOX}>
-    {#snippet trigger({ open })}
-      <span class={triggerClass(open)}>{t('viewer_menu.edit')}</span>
-    {/snippet}
-    {#if onEditTags}
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onEditTags}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.edit_tags')}
-      </button>
-    {:else}
-      <button
-        type="button"
-        role="menuitem"
-        disabled
-        class="block w-full cursor-not-allowed px-3 py-1.5 text-left text-sm text-fg-muted opacity-60"
-        title={t('viewer_menu.coming_soon')}
-      >
-        {t('viewer_menu.edit_tags')}
-      </button>
-    {/if}
-    {#if onEditMetadata}
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onEditMetadata}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.edit_metadata')}
-      </button>
-    {:else}
-      <button
-        type="button"
-        role="menuitem"
-        disabled
-        class="block w-full cursor-not-allowed px-3 py-1.5 text-left text-sm text-fg-muted opacity-60"
-        title={t('viewer_menu.coming_soon')}
-      >
-        {t('viewer_menu.edit_metadata')}
-      </button>
-    {/if}
-    {#if onRecreatePreviews}
-      <div class="my-1 h-px bg-border"></div>
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onRecreatePreviews}
-        class="block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-      >
-        {t('viewer_menu.recreate_previews')}
-      </button>
-    {/if}
-    {#if onDeleteAsset}
-      <div class="my-1 h-px bg-border"></div>
-      <button
-        type="button"
-        role="menuitem"
-        onclick={onDeleteAsset}
-        class="block w-full px-3 py-1.5 text-left text-sm text-danger hover:bg-danger-container"
-      >
-        {t('viewer_menu.delete_asset')}
-      </button>
-    {/if}
-  </Menu>
-
-  <!-- About menu — opens an inline file-info panel inside the dropdown.
-       Photoshop calls this "File Info"; "About" matches the OS menubar
-       idiom the user asked for and reads more naturally for end users
-       than "Info". -->
-  <Menu align="left" panelClass="min-w-[18rem]" triggerClass={MENU_TRIGGER_BOX}>
-    {#snippet trigger({ open })}
-      <span class={triggerClass(open)}>{t('viewer_menu.about')}</span>
-    {/snippet}
-    <div class="px-3 py-2 text-xs leading-relaxed text-fg-muted">
-      <div class="mb-2 break-all text-sm font-medium text-fg">{filename()}</div>
-      {#if extLabel}
-        <div><span class="text-fg-muted">{t('viewer_menu.about_type')}:</span> {extLabel}</div>
-      {/if}
-      {#if dimensions}
-        <div>
-          <span class="text-fg-muted">{t('viewer_menu.about_dimensions')}:</span>
-          {dimensions}
-        </div>
-      {/if}
-      {#if controller.hasTimeline && controller.totalFrames > 0}
-        <div>
-          <span class="text-fg-muted">{t('viewer_menu.about_frames')}:</span>
-          {controller.totalFrames}
-        </div>
-        <div>
-          <span class="text-fg-muted">{t('viewer_menu.about_fps')}:</span>
-          {controller.fps}
-        </div>
-      {/if}
-      {#if asset.file_hash}
-        <div class="mt-2 font-mono text-[10px] text-fg-muted">
-          {t('viewer_menu.about_sha256')}: {asset.file_hash.slice(0, 16)}…
-        </div>
+      {#if titleSlot}
+        {@render titleSlot()}
+      {:else}
+        <span class="truncate text-sm font-medium text-fg" title={filename()}>{filename()}</span>
+        {#if extLabel || dimensions}
+          <span class="truncate text-xs text-fg-muted">
+            {[extLabel, dimensions].filter(Boolean).join(' · ')}
+          </span>
+        {/if}
       {/if}
     </div>
-  </Menu>
-
-  <!-- Spacer between left zone and centered title. The left zone is
-       reserved for the *current asset* — File/Edit/About menus that
-       act on whichever asset the cursor is on. Playlist-wide actions
-       (Add all, Download ZIP, etc.) live in the sidebar host menu so
-       the top bar stays single-asset focused. -->
-  <div class="min-w-2 flex-1"></div>
-
-  <!-- Centered title. Hosts pass a snippet (post title + author);
-       fallback is the filename + dimensions strip. Constrained to
-       half the bar so a giant title can't shove the controls. -->
-  <div class="flex min-w-0 max-w-[50%] items-center justify-center gap-2 px-2 text-center">
-    {#if titleSlot}
-      {@render titleSlot()}
-    {:else}
-      <span class="truncate text-white/80" title={filename()}>{filename()}</span>
-      {#if dimensions}
-        <span class="ml-2 hidden whitespace-nowrap text-white/50 sm:inline"
-          >· {dimensions}</span
-        >
-      {/if}
-    {/if}
-    <!-- ═══ #1243: THE VIEWER'S AI LABEL ═══════════════════════════
-         ADR 0094's amendment: "the asset viewer carries the label. A
-         claim about the work belongs where the work is being looked at,
-         not on a thumbnail in a wall of thumbnails." The card's icon is
-         a pointer; this is the sentence.
-
-         OUTSIDE the `titleSlot` branch, and that is the whole reason it
-         is here rather than in the strip above. A host that supplies a
-         title snippet REPLACES the filename strip entirely — PostHost
-         does, with "post title — by author" — so a label written inside
-         that branch would appear on the standalone asset route and
-         vanish on the post route, which is the route the issue is
-         about. One element, both routes, whatever the host does with
-         the title beside it.
-
-         It reads the ASSET under the cursor. In a post that is the
-         member being viewed, not the post: a mixed post's derived value
-         says `generated` because one member does, and stamping it on
-         the member beside it would claim a declaration its maker never
-         made. Navigating the filmstrip re-reads it per member, which is
-         what makes a mixed post visibly mixed.
-
-         `none` and `null` render nothing at all — the component's own
-         gate, not a condition here, so there is one place to get it
-         wrong instead of one per call site. -->
+    <!-- #1243: the viewer's AI label, outside the title slot so it shows
+         on the post route and the standalone route alike. It reads the
+         ASSET under the cursor, not the post: a mixed post's members
+         each say what their own maker declared. `none` and `null`
+         render nothing (the component's own gate). -->
     <AiProvenanceBadge value={asset.ai_provenance} variant="label" />
   </div>
 
-  <!-- Spacer between centered title and right zone. -->
-  <div class="min-w-2 flex-1"></div>
+  <!-- One controlled row of actions. Never wraps; on a phone it sits on
+       its own row under the title, right-aligned like the desktop end. -->
+  <div class="flex shrink-0 items-center justify-end gap-0.5" data-testid="viewer-actions">
+    {#if hasEditActions}
+      <Menu align="left" panelClass="max-w-[calc(100vw-1rem)]" triggerClass={MENU_TRIGGER_BOX}>
+        {#snippet trigger({ open })}
+          <span
+            class={`inline-flex h-9 items-center rounded-md px-3 text-sm hover:bg-state-hover ${open ? 'bg-state-selected text-fg' : 'text-fg-muted'}`}
+            >{t('viewer_menu.edit')}</span
+          >
+        {/snippet}
+        {#if onEditTags}
+          <button type="button" role="menuitem" onclick={onEditTags} class={ITEM}>
+            {t('viewer_menu.edit_tags')}
+          </button>
+        {/if}
+        {#if onEditMetadata}
+          <button type="button" role="menuitem" onclick={onEditMetadata} class={ITEM}>
+            {t('viewer_menu.edit_metadata')}
+          </button>
+        {/if}
+        {#if onRecreatePreviews}
+          {#if onEditTags || onEditMetadata}<div class="my-1 h-px bg-border"></div>{/if}
+          <button type="button" role="menuitem" onclick={onRecreatePreviews} class={ITEM}>
+            {t('viewer_menu.recreate_previews')}
+          </button>
+        {/if}
+        {#if onDeleteAsset}
+          {#if onEditTags || onEditMetadata || onRecreatePreviews}<div class="my-1 h-px bg-border"></div>{/if}
+          <button
+            type="button"
+            role="menuitem"
+            onclick={onDeleteAsset}
+            class="block w-full px-3 py-1.5 text-left text-sm text-danger hover:bg-danger-container"
+          >
+            {t('viewer_menu.delete_asset')}
+          </button>
+        {/if}
+      </Menu>
+    {/if}
 
-  <!-- Tools dropdown — replaces the standalone Review button. Single
-       toolbox glyph opens a small menu with Review · Whiteboard ·
-       (future: Annotate · Compare). The dropdown highlights when any
-       tool inside is active so the user can see "something's on"
-       from the bar itself. -->
-  <Menu align="right" panelClass="min-w-[12rem]" triggerClass={MENU_TRIGGER_BOX}>
-    {#snippet trigger({ open })}
-      <!-- Match the File/Edit/About triggerClass exactly so the
-           hover + open backgrounds look identical across the
-           menubar. The icon sits inside the same padding box; the
-           active-tool name is visible inline so we don't need a
-           heavy bg-accent treatment to signal "something's on" —
-           the text itself is the cue. -->
-      {@const cls = (() => {
-        const base = 'inline-flex items-center gap-1.5 rounded px-2.5 py-1 hover:bg-white/10';
-        return open ? `${base} bg-white/10` : base;
-      })()}
-      <span
-        class={cls}
-        title={t('viewer_menu.tools')}
-        aria-label={t('viewer_menu.tools')}
+    {#if canTile}
+      {@const tileTitle = tileMode === 'tile' ? t('viewer_menu.tile_on') : t('viewer_menu.tile_off')}
+      <button
+        type="button"
+        onclick={() => onToggleTileMode?.()}
+        class={control(tileMode === 'tile')}
+        title={tileTitle}
+        aria-label={tileTitle}
+        aria-pressed={tileMode === 'tile'}
       >
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <!-- Toolbox -->
-          <path d="M3 9h18v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
-          <path d="M8 9V6a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v3" />
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="8" height="8" />
+          <rect x="13" y="3" width="8" height="8" />
+          <rect x="3" y="13" width="8" height="8" />
+          <rect x="13" y="13" width="8" height="8" />
         </svg>
-        <span class="hidden text-xs md:inline-flex md:items-baseline md:gap-1.5">
-          <span>{t('viewer_menu.tools')}</span>
-          {#if sidePanelActiveToolLabel}
-            <span class="text-fg-muted/60">•</span>
-            <span>{sidePanelActiveToolLabel}</span>
-          {/if}
-        </span>
-      </span>
-    {/snippet}
-    <!-- Side-panel tool picker. Each item swaps the active tool in
-         the right-side panel without changing modes / overlays. The
-         picker lives here (not in the panel) so the panel's full
-         width stays available for tool content. Items render the
-         tool's Icon component + label with a check on the active
-         one. Empty list = host didn't wire any tools (placeholder
-         kind, etc.) — render nothing rather than an awkward divider. -->
-    {#if sidePanelTools.length > 0 && sidePanelToolCtx}
-      <div class="px-3 py-1 text-[10px] font-medium uppercase tracking-wider text-fg-muted">{t('viewer_menu.side_panel') ?? 'Side panel'}</div>
-      {#each sidePanelTools as tool (tool.id)}
-        {@const ToolIcon = tool.Icon}
-        <button
-          type="button"
-          role="menuitem"
-          onclick={() => onSelectSidePanelTool?.(tool.id)}
-          class="flex w-full items-center justify-between px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated"
-        >
-          <span class="inline-flex items-center gap-2">
-            <ToolIcon ctx={sidePanelToolCtx} />
-            {tool.label}
-          </span>
-          {#if tool.id === sidePanelActiveTool}
-            <span class="text-accent" aria-label="Active">●</span>
-          {/if}
-        </button>
-      {/each}
-      <div class="my-1 h-px bg-border"></div>
+      </button>
     {/if}
-    <!-- Mode-toggle items retired. The picker above IS the only
-         tool list. Whiteboard absorbed: picker selection fires
-         the host's onActivate hook to open the overlay. Sprite
-         Viewer absorbed: picker availability covers PNG images so
-         "Slice as sprite" is just "pick Sprite Viewer" now.
-         Annotate / Compare will land as new picker entries when
-         their tools ship. -->
-  </Menu>
-
-  <!-- Quick-action icon row -->
-  {#if canTile}
-    <!-- Tile-mode toggle (texture preview). Same 2×2 grid glyph
-         in both states; we just flip the colour to accent when on
-         so the user can tell at a glance whether tile is active. -->
-    {@const tileTitle = tileMode === 'tile'
-      ? 'Tile preview on (press T to turn off)'
-      : 'Tile preview off (press T to turn on)'}
     <button
       type="button"
-      onclick={() => onToggleTileMode?.()}
-      class={`rounded p-1.5 hover:bg-white/10 ${tileMode === 'tile' ? 'text-accent' : ''}`}
-      title={tileTitle}
-      aria-label={tileTitle}
-      aria-pressed={tileMode === 'tile'}
+      onclick={onResetView}
+      class={control()}
+      title={t('viewer_menu.reset_view')}
+      aria-label={t('viewer_menu.reset_view')}
     >
-      <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="3" y="3" width="8" height="8" />
-        <rect x="13" y="3" width="8" height="8" />
-        <rect x="3" y="13" width="8" height="8" />
-        <rect x="13" y="13" width="8" height="8" />
+      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="1 4 1 10 7 10" />
+        <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
       </svg>
     </button>
-  {/if}
-  <button
-    type="button"
-    onclick={onResetView}
-    class="rounded p-1.5 hover:bg-white/10"
-    title={t('viewer_menu.reset_view')}
-    aria-label={t('viewer_menu.reset_view')}
-  >
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-    >
-      <polyline points="1 4 1 10 7 10" />
-      <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
-    </svg>
-  </button>
-  <button
-    type="button"
-    onclick={onToggleFullscreen}
-    class="rounded p-1.5 hover:bg-white/10"
-    title={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
-    aria-label={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
-  >
-    {#if isFullscreen}
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      >
-        <path d="M8 3v3a2 2 0 0 1-2 2H3" />
-        <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
-        <path d="M3 16h3a2 2 0 0 1 2 2v3" />
-        <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
-      </svg>
-    {:else}
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      >
-        <path d="M3 7V3h4" />
-        <path d="M21 7V3h-4" />
-        <path d="M3 17v4h4" />
-        <path d="M21 17v4h-4" />
-      </svg>
-    {/if}
-  </button>
-  {#if paneEnabled}
     <button
       type="button"
-      onclick={onTogglePane}
-      class="rounded p-1.5 hover:bg-white/10"
-      title={paneCollapsed ? t('viewer_menu.pane_show') : t('viewer_menu.pane_hide')}
-      aria-label={paneCollapsed ? t('viewer_menu.pane_show') : t('viewer_menu.pane_hide')}
+      onclick={onToggleFullscreen}
+      class={control(isFullscreen)}
+      title={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+      aria-label={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+      aria-pressed={isFullscreen}
     >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-      >
-        <rect x="3" y="3" width="18" height="18" rx="2" />
-        <line x1="15" y1="3" x2="15" y2="21" />
-      </svg>
-    </button>
-  {/if}
-
-  <!-- Window controls — maximize / restore + close. Mirrors the
-       title-bar idiom of every modern desktop app: rightmost icons
-       are reserved for the window itself, not the document. The
-       maximize icon is two stacked squares when windowed (= "fill")
-       and a single inset square when maximized (= "restore"). -->
-  {#if onToggleMaximize}
-    <button
-      type="button"
-      onclick={onToggleMaximize}
-      class="rounded p-1.5 hover:bg-white/10"
-      title={maximized ? t('viewer_menu.window_restore') : t('viewer_menu.window_maximize')}
-      aria-label={maximized ? t('viewer_menu.window_restore') : t('viewer_menu.window_maximize')}
-    >
-      {#if maximized}
-        <!-- Restore: two overlapping squares (front + offset back). -->
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <rect x="8" y="3" width="13" height="13" rx="1" />
-          <path d="M3 8h2v13h13v-2" />
+      {#if isFullscreen}
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 3v3a2 2 0 0 1-2 2H3" />
+          <path d="M21 8h-3a2 2 0 0 1-2-2V3" />
+          <path d="M3 16h3a2 2 0 0 1 2 2v3" />
+          <path d="M16 21v-3a2 2 0 0 1 2-2h3" />
         </svg>
       {:else}
-        <!-- Maximize: single square. -->
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="14"
-          height="14"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <rect x="3" y="3" width="18" height="18" rx="1" />
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7V3h4" />
+          <path d="M21 7V3h-4" />
+          <path d="M3 17v4h4" />
+          <path d="M21 17v4h-4" />
         </svg>
       {/if}
     </button>
-  {/if}
-  {#if onClose}
-    <button
-      type="button"
-      onclick={onClose}
-      class="rounded p-1.5 hover:bg-danger hover:text-white"
-      title={t('viewer_menu.window_close')}
-      aria-label={t('viewer_menu.window_close')}
-    >
-      <svg
-        xmlns="http://www.w3.org/2000/svg"
-        width="14"
-        height="14"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
+    {#if paneEnabled}
+      <button
+        type="button"
+        onclick={onTogglePane}
+        class={control(!paneCollapsed)}
+        title={paneLabel()}
+        aria-label={paneLabel()}
+        aria-pressed={!paneCollapsed}
       >
-        <line x1="18" y1="6" x2="6" y2="18" />
-        <line x1="6" y1="6" x2="18" y2="18" />
-      </svg>
-    </button>
-  {/if}
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <line x1="15" y1="3" x2="15" y2="21" />
+        </svg>
+      </button>
+    {/if}
+
+    <!-- More: the side-panel tool picker, the file actions and the file
+         info (formerly Tools, File and About). Right-aligned and capped
+         to the viewport so it opens on screen at any width. -->
+    <Menu
+      align="right"
+      triggerTestId="viewer-more-trigger"
+      panelTestId="viewer-more-panel"
+      panelClass="w-72 max-w-[calc(100vw-1rem)] max-h-[min(70vh,32rem)] overflow-y-auto"
+      triggerClass={MENU_TRIGGER_BOX}
+    >
+      {#snippet trigger({ open })}
+        <span
+          class={open ? `${CONTROL} bg-state-selected text-fg` : `${CONTROL} text-fg-muted`}
+          title={t('viewer_menu.more')}
+          aria-label={t('viewer_menu.more')}
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="5" cy="12" r="1" />
+            <circle cx="12" cy="12" r="1" />
+            <circle cx="19" cy="12" r="1" />
+          </svg>
+        </span>
+      {/snippet}
+
+      {#if sidePanelTools.length > 0 && sidePanelToolCtx}
+        <div class={SECTION}>{t('viewer_menu.side_panel')}</div>
+        {#each sidePanelTools as tool (tool.id)}
+          {@const ToolIcon = tool.Icon}
+          <button
+            type="button"
+            role="menuitem"
+            onclick={() => onSelectSidePanelTool?.(tool.id)}
+            class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${tool.id === sidePanelActiveTool ? 'text-accent' : 'text-fg'}`}
+          >
+            <span class="inline-flex items-center gap-2">
+              <ToolIcon ctx={sidePanelToolCtx} />
+              {tool.label}
+            </span>
+            {#if tool.id === sidePanelActiveTool}
+              <span aria-hidden="true">✓</span>
+              <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+            {/if}
+          </button>
+        {/each}
+        <div class="my-1 h-px bg-border"></div>
+      {/if}
+
+      {#if onGenerateVariation}
+        <!-- Image-only, moved here from a floating button on the canvas
+             (#1828). Existing label; server-side permission unchanged. -->
+        <button
+          type="button"
+          role="menuitem"
+          onclick={onGenerateVariation}
+          class={ITEM}
+          title={t('aiedit.img2img.button_title')}
+          data-testid="viewer-generate-variation"
+        >
+          {t('aiedit.img2img.button_label')}
+        </button>
+        <div class="my-1 h-px bg-border"></div>
+      {/if}
+
+      <div class={SECTION}>{t('viewer_menu.file')}</div>
+      <!-- #899 — not offered for an asset the caller cannot open: the
+           bytes 404 for them (ADR 0064 gates the binary plane). -->
+      {#if !asset.restricted}
+        <button type="button" role="menuitem" onclick={downloadOriginal} class={ITEM}>
+          {t('viewer_menu.download_original')}
+        </button>
+      {/if}
+      {#if onDownloadVariant}
+        <button type="button" role="menuitem" onclick={onDownloadVariant} class={ITEM}>
+          {t('viewer_menu.download_variant')}
+        </button>
+      {/if}
+      <button type="button" role="menuitem" onclick={copyLink} class={ITEM}>
+        {t('viewer_menu.copy_link')}
+      </button>
+      <button type="button" role="menuitem" onclick={openInNewTab} class={ITEM}>
+        {t('viewer_menu.open_in_new_tab')}
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        onclick={findSimilar}
+        class={ITEM}
+        data-testid="viewer-find-similar"
+      >
+        {t('viewer_menu.find_similar')}
+      </button>
+      {#if onShareAsset}
+        <button type="button" role="menuitem" onclick={onShareAsset} class={ITEM}>
+          {t('viewer_menu.share_asset')}
+        </button>
+      {/if}
+
+      <div class="my-1 h-px bg-border"></div>
+      <div class={SECTION}>{t('viewer_menu.about')}</div>
+      <div class="px-3 pb-2 text-xs leading-relaxed text-fg-muted">
+        <div class="mb-1 break-all text-sm font-medium text-fg">{filename()}</div>
+        {#if extLabel}
+          <div>{t('viewer_menu.about_type')}: {extLabel}</div>
+        {/if}
+        {#if dimensions}
+          <div>{t('viewer_menu.about_dimensions')}: {dimensions}</div>
+        {/if}
+        {#if controller.hasTimeline && controller.totalFrames > 0}
+          <div>{t('viewer_menu.about_frames')}: {controller.totalFrames}</div>
+          <div>{t('viewer_menu.about_fps')}: {controller.fps}</div>
+        {/if}
+        {#if asset.file_hash}
+          <div class="mt-1 font-mono text-[10px]">
+            {t('viewer_menu.about_sha256')}: {asset.file_hash.slice(0, 16)}…
+          </div>
+        {/if}
+      </div>
+    </Menu>
+
+    <!-- Window controls, last: the rightmost icons belong to the window,
+         not the document. -->
+    {#if onToggleMaximize}
+      <button
+        type="button"
+        onclick={onToggleMaximize}
+        class={control()}
+        title={maximized ? t('viewer_menu.window_restore') : t('viewer_menu.window_maximize')}
+        aria-label={maximized ? t('viewer_menu.window_restore') : t('viewer_menu.window_maximize')}
+      >
+        {#if maximized}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="8" y="3" width="13" height="13" rx="1" />
+            <path d="M3 8h2v13h13v-2" />
+          </svg>
+        {:else}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="1" />
+          </svg>
+        {/if}
+      </button>
+    {/if}
+    {#if onClose}
+      <button
+        type="button"
+        onclick={onClose}
+        class={`${CONTROL} text-fg-muted hover:bg-danger hover:text-on-danger`}
+        title={t('viewer_menu.window_close')}
+        aria-label={t('viewer_menu.window_close')}
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18" />
+          <line x1="6" y1="6" x2="18" y2="18" />
+        </svg>
+      </button>
+    {/if}
+  </div>
 </div>

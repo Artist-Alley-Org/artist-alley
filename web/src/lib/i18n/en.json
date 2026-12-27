@@ -4170,7 +4170,24 @@
     "side_panel": "Side panel",
     "whiteboard": "Whiteboard…",
     "annotate": "Annotate… (soon)",
-    "compare": "Compare versions… (soon)"
+    "compare": "Compare versions… (soon)",
+    "more": "More actions",
+    "find_similar": "Find similar assets",
+    "tool_active": "(active)",
+    "tile_on": "Tile preview on (press T to turn off)",
+    "tile_off": "Tile preview off (press T to turn on)"
+  },
+  "viewer_preview": {
+    "preparing_title": "Preparing the preview",
+    "preparing_body": "This file is still being processed, so there is no preview to show.",
+    "unavailable_title": "Preview unavailable",
+    "unavailable_body": "A preview of this file couldn’t be shown.",
+    "unsupported_title": "No preview for this format",
+    "unsupported_body": "{format} files can’t be previewed here.",
+    "unsupported_body_unknown": "This kind of file can’t be previewed here.",
+    "no_file_title": "No file attached",
+    "no_file_body": "This item has no file, so there is nothing to preview or download.",
+    "download_original": "Download original"
   },
   "collection_fields": {
     "section_title": "Custom fields",

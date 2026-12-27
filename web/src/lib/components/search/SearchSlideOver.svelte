@@ -38,9 +38,11 @@
 
 {#if open}
   <!-- Scrim. Its click closes; the panel stops propagation by being a
-       sibling target check, the same pattern the save dialogs use. -->
+       sibling target check, the same pattern the save dialogs use.
+       z-50 like the panel, which follows it and so wins the tie: the
+       scrim covers the navbar, whose chrome layer is z-[45] (#1418). -->
   <div
-    class="fixed inset-0 z-40 bg-black/40"
+    class="fixed inset-0 z-50 bg-black/40"
     role="presentation"
     onclick={onclose}
   ></div>

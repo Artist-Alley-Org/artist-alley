@@ -29,9 +29,22 @@
     footer?: import('svelte').Snippet;
     /** Optional width override (Tailwind class). */
     panelClass?: string;
+    /** Follow browser fullscreen (#1828): when declared inside the
+     *  active fullscreen element, render inside it, or it would be
+     *  hidden behind it. See `fullscreen` in $lib/portal. Off by
+     *  default. */
+    fullscreenAware?: boolean;
   }
 
-  let { title, open, onclose, children, footer, panelClass = 'max-w-lg' }: Props = $props();
+  let {
+    title,
+    open,
+    onclose,
+    children,
+    footer,
+    panelClass = 'max-w-lg',
+    fullscreenAware = false,
+  }: Props = $props();
 
   let panel: HTMLDivElement | undefined = $state();
   let previousFocus: HTMLElement | null = null;
@@ -242,7 +255,8 @@
   // maximized viewer occupies). `rehome: false`: a modal belongs to the
   // surface that raised it, so when a host dialog closes this should go
   // with it rather than be re-parented to the body and left orphaned.
-  const modalPortal = (node: HTMLElement) => portal(node, { rehome: false });
+  const modalPortal = (node: HTMLElement) =>
+    portal(node, { rehome: false, fullscreen: fullscreenAware });
 </script>
 
 {#if open}

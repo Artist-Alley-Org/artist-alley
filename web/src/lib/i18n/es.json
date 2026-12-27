@@ -819,5 +819,24 @@
     "page_body": "Solo llega a una persona concreta, en un par que haya configurado el cifrado de extremo a extremo con esta instancia, y solo cuando esta instancia tiene la clave de esa persona. Si no es posible, el permiso queda registrado aquí pero no se envía, y nada lo reenvía más tarde por sí solo. La entrega de cada permiso, más abajo, muestra lo que ocurrió realmente.",
     "grant_headline": "Este objeto es {sensitivity}, así que solo se envía cifrado.",
     "grant_body": "Solo llega a la persona indicada abajo, si su par configuró el cifrado de extremo a extremo con esta instancia y esta instancia tiene su clave. Si no, el permiso se registra pero no se envía."
+  },
+  "viewer_menu": {
+    "more": "Más acciones",
+    "find_similar": "Buscar recursos similares",
+    "tool_active": "(activo)",
+    "tile_on": "Vista en mosaico activada (pulsa T para desactivarla)",
+    "tile_off": "Vista en mosaico desactivada (pulsa T para activarla)"
+  },
+  "viewer_preview": {
+    "preparing_title": "Preparando la vista previa",
+    "preparing_body": "Este archivo todavía se está procesando, así que no hay vista previa que mostrar.",
+    "unavailable_title": "Vista previa no disponible",
+    "unavailable_body": "No se ha podido mostrar una vista previa de este archivo.",
+    "unsupported_title": "Sin vista previa para este formato",
+    "unsupported_body": "Los archivos {format} no se pueden previsualizar aquí.",
+    "unsupported_body_unknown": "Este tipo de archivo no se puede previsualizar aquí.",
+    "no_file_title": "Sin archivo adjunto",
+    "no_file_body": "Este elemento no tiene archivo, así que no hay nada que previsualizar ni descargar.",
+    "download_original": "Descargar original"
   }
 }

@@ -86,9 +86,10 @@
 <!-- Scrim + panel are only in the DOM while open, so nothing below `md`
      pays for them at rest. `md:hidden` guarantees that if the viewport
      grows past md while open (rotate, resize), the drawer vanishes and
-     the full bar takes over. -->
+     the full bar takes over. z-50 because it covers the navbar, and
+     the navbar's chrome layer is z-[45] (#1418, see +layout.svelte). -->
 {#if open}
-  <div class="fixed inset-0 z-40 md:hidden" role="presentation">
+  <div class="fixed inset-0 z-50 md:hidden" role="presentation">
     <!-- Scrim. Click closes; transform-free fade honours reduced motion
          via the utility on the panel. -->
     <button

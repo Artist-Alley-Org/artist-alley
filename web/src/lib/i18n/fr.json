@@ -802,5 +802,24 @@
     "page_body": "Il ne part que vers une personne nommée, sur un pair qui a mis en place le chiffrement de bout en bout avec cette instance, et seulement quand cette instance a la clé de cette personne. Sinon, le partage est quand même enregistré ici mais n'est pas envoyé, et rien ne le renvoie plus tard de lui-même. La livraison de chaque partage, plus bas, montre ce qui s'est réellement passé.",
     "grant_headline": "Cet objet est {sensitivity}, il n'est donc envoyé que chiffré.",
     "grant_body": "Il ne part que vers la personne nommée ci-dessous, si son pair a mis en place le chiffrement de bout en bout avec cette instance et que cette instance a sa clé. Sinon, le partage est enregistré mais n'est pas envoyé."
+  },
+  "viewer_menu": {
+    "more": "Plus d’actions",
+    "find_similar": "Trouver des ressources similaires",
+    "tool_active": "(actif)",
+    "tile_on": "Aperçu en mosaïque activé (appuyez sur T pour le désactiver)",
+    "tile_off": "Aperçu en mosaïque désactivé (appuyez sur T pour l’activer)"
+  },
+  "viewer_preview": {
+    "preparing_title": "Préparation de l’aperçu",
+    "preparing_body": "Ce fichier est encore en cours de traitement, il n’y a donc pas d’aperçu à afficher.",
+    "unavailable_title": "Aperçu indisponible",
+    "unavailable_body": "Impossible d’afficher un aperçu de ce fichier.",
+    "unsupported_title": "Pas d’aperçu pour ce format",
+    "unsupported_body": "Les fichiers {format} ne peuvent pas être prévisualisés ici.",
+    "unsupported_body_unknown": "Ce type de fichier ne peut pas être prévisualisé ici.",
+    "no_file_title": "Aucun fichier joint",
+    "no_file_body": "Cet élément n’a pas de fichier : il n’y a rien à prévisualiser ni à télécharger.",
+    "download_original": "Télécharger l’original"
   }
 }

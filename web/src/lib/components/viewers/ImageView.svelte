@@ -3,17 +3,18 @@
 <script lang="ts">
   // Static-image body for the AssetViewer.
   //
-  // Loads the `hires` variant when available, falls back to /file
-  // (original) on 404, then to a tiny "couldn't load" icon. The
-  // backend's VariantCache middleware sets long-immutable cache
-  // headers on the 200, so navigation back to the same asset is
-  // free.
+  // Renders the original (/file) when the caller has a servable preview
+  // and the browser can decode the format; otherwise says why there is
+  // nothing to show (#1828, PreviewState). The backend's VariantCache
+  // middleware sets long-immutable cache headers on the 200, so
+  // navigation back to the same asset is free.
   //
   // Pan + zoom are owned by the AssetViewer shell — this body just
   // renders the <img>.
 
   import { onMount } from 'svelte';
   import type { ViewController } from './controller';
+  import PreviewState, { type PreviewStateKind } from './PreviewState.svelte';
 
   type Asset = import('./controller').ViewAsset;
 
@@ -64,6 +65,28 @@
   // source, or one with no preview, shows the friendly placeholder.
   const showImage = $derived(sourceIsRenderable && !!asset.preview_available);
   const imgSrc = $derived(fileUrl);
+
+  // Why there is no image, when there is none (#1828), in this order:
+  //   a load error          → unavailable (the bytes would not decode)
+  //   a format <img> cannot → unsupported (this view never shows it,
+  //     decode                so "preparing" would promise a preview
+  //                           that is not coming)
+  //   no servable preview   → preparing ONLY while processing_status is
+  //                           `pending`; unavailable otherwise
+  const previewState = $derived<PreviewStateKind | null>(
+    imgError
+      ? 'unavailable'
+      : !sourceIsRenderable
+        ? 'unsupported'
+        : !asset.preview_available
+          ? asset.processing_status === 'pending'
+            ? 'preparing'
+            : 'unavailable'
+          : null,
+  );
+  // The original, for a readable item that has one. Never for a
+  // withheld or file-less row (#899: those bytes 404).
+  const downloadUrl = $derived(!asset.restricted && asset.file_hash ? fileUrl : null);
   $effect(() => {
     void asset.id;
     imgError = false;
@@ -107,32 +130,8 @@
   });
 </script>
 
-{#if imgError || !showImage}
-  <!-- Friendly placeholder when no preview exists. Covers two
-       cases: a true raster that failed to load (broken upload,
-       backend variant missing) and a non-browser-renderable source
-       whose preview pipeline didn't extract a cover (e.g. an
-       EPUB / MOBI shipped without one). Always offers the source
-       download so the user can open it locally. -->
-  <div class="flex h-full w-full flex-col items-center justify-center gap-3 p-8 text-center text-fg-muted">
-    <svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-      <rect x="3" y="3" width="18" height="18" rx="2" />
-      <circle cx="9" cy="9" r="2" />
-      <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
-    </svg>
-    <p class="max-w-md text-sm">
-      {#if sourceExt && !sourceIsRenderable}
-        No preview generated for this <span class="font-mono uppercase">{sourceExt}</span>.
-      {:else}
-        Preview unavailable.
-      {/if}
-    </p>
-    <a
-      href={fileUrl}
-      download
-      class="rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-xs text-fg hover:border-accent"
-    >Download original</a>
-  </div>
+{#if previewState || !showImage}
+  <PreviewState state={previewState ?? 'unavailable'} format={sourceExt} {downloadUrl} />
 {:else if tileMode !== 'off'}
   <!-- Hidden loader IMG keeps natural-size + load-error handling
        working in tile mode (otherwise we'd duplicate the variant /

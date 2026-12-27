@@ -40,6 +40,7 @@
   import { chromeScroll } from '$stores/chromeScroll.svelte';
   import RequestAccessDialog from './RequestAccessDialog.svelte';
   import ConfirmDeleteDialog from './ConfirmDeleteDialog.svelte';
+  import PreviewState from './viewers/PreviewState.svelte';
   import { toasts } from '$stores/toasts.svelte';
   import { canDelete, deleteEntity, restoreEntity, shouldAskReason } from '$lib/deletable';
   // #1255 — every pane/strip preference below goes through the shared
@@ -422,6 +423,27 @@
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) {
       return;
     }
+    // A MENU owns the keyboard while focus is in it (#1828). Its own
+    // listener is on `window` too, but it is added when the menu OPENS,
+    // after this one, so this runs first: ↑ / ↓ moved to another member
+    // while also moving through the menu, and Escape closed the whole
+    // viewer instead of the menu. `defaultPrevented` cannot tell us, so
+    // ask where focus is: inside an open menu panel, or on a trigger
+    // whose menu is open. Viewer menus (Edit, More) and navbar menus
+    // alike; outside a menu nothing changes.
+    // The same for a shared modal dialog raised over the viewer (the
+    // Generate variation form, a delete confirm): its own document-level
+    // handler answers Escape, and this one must not close the viewer
+    // behind it. The playlist's own <dialog> carries no aria-modal, so
+    // it never matches.
+    if (
+      t instanceof Element &&
+      t.closest(
+        '[role="menu"], [aria-haspopup="menu"][aria-expanded="true"], [role="dialog"][aria-modal="true"]',
+      )
+    ) {
+      return;
+    }
     // A modal opened FROM the shell owns the keyboard while it is up
     // (#881). Without this, Escape closes the whole playlist out from
     // under the request dialog instead of dismissing it, and the user
@@ -790,13 +812,10 @@
             />
           </div>
         {:else}
-          <div class="flex h-full w-full items-center justify-center text-fg-muted">
-            <svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="3" width="18" height="18" rx="2" />
-              <circle cx="9" cy="9" r="2" />
-              <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
-            </svg>
-          </div>
+          <!-- #1828 — a READABLE member with no file behind it (no
+               file_hash). No AssetViewer and no byte request; nothing
+               to download either, so no link. -->
+          <PreviewState state="no_file" />
         {/if}
 
         <!-- Member nav arrows: visible only when there's >1 item.
@@ -972,6 +991,11 @@
        request dialog was invisible and every click on its Send button
        was swallowed by the playlist behind it. A descendant of the
        <dialog> shares its top-layer stacking context and behaves.
+
+       That is the MAXIMIZED case (showModal()). Windowed, the dialog is
+       show()n and NOT in the top layer, and Modal's portal sends the
+       request dialog to the body instead (#1418, $lib/portal): inside a
+       z-40 dialog it would paint under the navbar's z-[45] chrome layer.
 
        Keyed on the asset id it was opened for, so walking to another
        restricted member cannot leave a dialog pointed at the previous

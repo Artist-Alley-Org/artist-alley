@@ -253,8 +253,25 @@
          the chrome is up or down has nothing else to read. The box's own
          rectangle is not that signal — it lags the state by a pending
          scroll event and again by the 200ms transition (#1061). -->
+    <!-- z-[45] is a stacking ORDER, not a bigger number (#1418). This
+         layer forms a stacking context, so every navbar overlay inside
+         it (search history, the shared Menu panels) paints exactly as
+         high as the layer does, whatever its own z-index. The windowed
+         asset viewer is a non-modal dialog at 40 outside it, so the
+         layer has to sit above 40 for those overlays to paint over the
+         viewer. The order this fixes, low to high:
+           page content (≤ 30) < windowed viewer (40) < this layer (45)
+             < full-screen overlays that cover the navbar (50: the phone
+               nav drawer, the search slide-over, Modal) < toasts (60)
+         A maximized viewer is showModal(), in the top layer, and covers
+         this layer whatever its number. The layer only occupies the
+         chrome's own box, which the windowed viewer starts below
+         (--aa-chrome-bottom), so the viewer loses nothing but the
+         overflowing dropdowns. A Modal raised from the windowed viewer
+         portals to the body (see $lib/portal) so it still covers the
+         navbar. -->
     <div
-      class="chrome-slide absolute inset-x-0 top-0 z-30 transition-transform duration-200 ease-out"
+      class="chrome-slide absolute inset-x-0 top-0 z-[45] transition-transform duration-200 ease-out"
       class:chrome-hidden-top={chromeHidden}
       data-testid="chrome-layer"
       bind:clientHeight={chromeH}

@@ -1,43 +1,70 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
 <script lang="ts">
-  /* Phase 1.14.E-1 — minimal "Generate variation (AI)" trigger.
+  /* Phase 1.14.E-1 — "Generate variation (AI)", the img2img form.
 
-     Self-contained popover the AssetViewer renders in the top-right
-     corner of the image canvas when the asset is an image. Owns
-     the prompt input, the async-job lifecycle, status feedback, and
-     the redirect-on-success.
+     #1828 moved the TRIGGER off the image canvas: it is an item in the
+     viewer header's More menu (ViewerMenuBar `onGenerateVariation`), so
+     the artwork is unobstructed until someone asks for the tool. This
+     component is now only the form, in the shared Modal, opened by the
+     host through `open`. It lives OUTSIDE the More dropdown on purpose:
+     Menu closes on any item click, and a form inside it would be torn
+     down mid-prompt. Modal brings the portal (top layer when the viewer
+     is maximized), the focus trap, Escape, and focus restore to the
+     menu trigger the item came from (#1287).
 
-     E-2 will fold this into a richer Creative tools panel with
-     mask drawing + inpaint/outpaint/variations/remove-bg; the
-     popover stays as the img2img sub-surface inside that panel. */
+     Still owns the prompt, the async-job lifecycle, status feedback and
+     the redirect on success, unchanged. Dismissing the form does not
+     stop a job that is polling: the host keeps this mounted per asset
+     (keyed on the asset id), and the timer is cleared when the asset
+     changes and this is destroyed, so a late result can never navigate
+     away from an asset the viewer has already left. */
 
+  import { onDestroy } from 'svelte';
   import { api } from '$api/client';
   import { t } from '$stores/lang.svelte';
   import { goto } from '$app/navigation';
+  import Modal from '$components/Modal.svelte';
 
   interface Props {
     /** Source asset id — what the variation derives from. */
     assetId: string;
+    /** Whether the form is showing. The host opens it from More; the
+        form closes itself on Cancel or Escape. */
+    open?: boolean;
     /** Optional callback fired when a derivative asset id is
         known. Default behaviour navigates to the new asset; hosts
         can override (e.g. swap the carousel position). */
     onDerivative?: (id: string) => void;
   }
 
-  let { assetId, onDerivative }: Props = $props();
+  let { assetId, open = $bindable(false), onDerivative }: Props = $props();
 
   /* UI state */
-  let open = $state(false);
   let prompt = $state('');
   let status: 'idle' | 'submitting' | 'polling' | 'done' | 'error' = $state('idle');
   let error = $state<string | null>(null);
   let jobId = $state<string | null>(null);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The asset a submitted job belongs to, and whether this instance is
+   *  still alive. A poll that resolves after either changes does
+   *  nothing: no state update, no navigation. */
+  let jobAssetId: string | null = null;
+  let destroyed = false;
 
-  function toggle() {
-    open = !open;
+  onDestroy(() => {
+    destroyed = true;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = null;
+  });
+
+  // A fresh open starts without the previous error.
+  $effect(() => {
     if (open) error = null;
+  });
+
+  function close() {
+    open = false;
   }
 
   async function submit(e: Event) {
@@ -49,6 +76,7 @@
     }
     status = 'submitting';
     error = null;
+    jobAssetId = assetId;
     try {
       const { data, error: apiErr, response } = await api.POST(
         '/assets/{id}/edit/img2img',
@@ -57,6 +85,9 @@
           body: { prompt: prompt.trim() },
         }
       );
+      // The asset changed (this instance is gone) while the request was
+      // in flight: nothing here is this screen's to update.
+      if (destroyed) return;
       if (apiErr) {
         const code = response?.status ?? 0;
         const msg = (apiErr as { error?: string }).error ?? '';
@@ -68,12 +99,14 @@
       status = 'polling';
       schedulePoll();
     } catch (e) {
+      if (destroyed) return;
       error = (e as Error).message;
       status = 'error';
     }
   }
 
   function schedulePoll() {
+    if (destroyed) return;
     if (pollTimer) clearTimeout(pollTimer);
     pollTimer = setTimeout(() => { void poll(); }, 2000);
   }
@@ -83,6 +116,9 @@
     const { data, error: apiErr } = await api.GET('/jobs/{id}', {
       params: { path: { id: jobId } },
     });
+    // The viewer moved on (or this instance went away) while the request
+    // was in flight: the result is no longer this screen's to act on.
+    if (destroyed || jobAssetId !== assetId) return;
     if (apiErr || !data) {
       // Transient — keep polling, give up after ~5 minutes
       // wall-clock. The job worker's own retry policy handles
@@ -129,96 +165,59 @@
   }
 </script>
 
-<div class="img2img-root">
-  <button
-    type="button"
-    class="trigger"
-    onclick={toggle}
-    aria-expanded={open}
-    aria-label={t('aiedit.img2img.button_label')}
-    title={t('aiedit.img2img.button_title')}
-  >
-    {t('aiedit.img2img.button_label')}
-  </button>
+<!-- fullscreenAware: the viewer's Fullscreen button makes its container
+     the browser's fullscreen element, and the form must render inside it
+     there (#1828). -->
+<Modal title={t('aiedit.img2img.heading')} {open} onclose={close} panelClass="max-w-md" fullscreenAware>
+  <form class="img2img-form" onsubmit={submit} data-testid="img2img-form">
+    <p class="hint">{t('aiedit.img2img.hint')}</p>
 
-  {#if open}
-    <form class="popover" onsubmit={submit}>
-      <h4 class="title">{t('aiedit.img2img.heading')}</h4>
-      <p class="hint">{t('aiedit.img2img.hint')}</p>
+    <label class="block">
+      <span class="label">{t('aiedit.img2img.prompt_label')}</span>
+      <textarea
+        bind:value={prompt}
+        rows="3"
+        maxlength="2000"
+        placeholder={t('aiedit.img2img.prompt_placeholder')}
+        disabled={status === 'submitting' || status === 'polling'}
+      ></textarea>
+    </label>
 
-      <label class="block">
-        <span class="label">{t('aiedit.img2img.prompt_label')}</span>
-        <textarea
-          bind:value={prompt}
-          rows="3"
-          maxlength="2000"
-          placeholder={t('aiedit.img2img.prompt_placeholder')}
-          disabled={status === 'submitting' || status === 'polling'}
-        ></textarea>
-      </label>
+    {#if error}
+      <p role="alert" class="error">{error}</p>
+    {/if}
 
-      {#if error}
-        <p role="alert" class="error">{error}</p>
-      {/if}
+    {#if status === 'polling'}
+      <p class="status">{t('aiedit.img2img.status_polling')}</p>
+    {:else if status === 'done'}
+      <p class="status-ok">{t('aiedit.img2img.status_done')}</p>
+    {/if}
 
-      {#if status === 'polling'}
-        <p class="status">{t('aiedit.img2img.status_polling')}</p>
-      {:else if status === 'done'}
-        <p class="status-ok">{t('aiedit.img2img.status_done')}</p>
-      {/if}
-
-      <div class="row">
-        <button type="button" class="ghost" onclick={toggle} disabled={status === 'polling'}>
-          {t('common.cancel')}
-        </button>
-        <button
-          type="submit"
-          class="primary"
-          disabled={status === 'submitting' || status === 'polling' || status === 'done'}
-        >
-          {#if status === 'submitting'}{t('aiedit.img2img.btn_submitting')}
-          {:else if status === 'polling'}{t('aiedit.img2img.btn_polling')}
-          {:else}{t('aiedit.img2img.btn_submit')}{/if}
-        </button>
-      </div>
-    </form>
-  {/if}
-</div>
+    <div class="row">
+      <button type="button" class="ghost" onclick={close}>
+        {t('common.cancel')}
+      </button>
+      <button
+        type="submit"
+        class="primary"
+        disabled={status === 'submitting' || status === 'polling' || status === 'done'}
+      >
+        {#if status === 'submitting'}{t('aiedit.img2img.btn_submitting')}
+        {:else if status === 'polling'}{t('aiedit.img2img.btn_polling')}
+        {:else}{t('aiedit.img2img.btn_submit')}{/if}
+      </button>
+    </div>
+  </form>
+</Modal>
 
 <style>
-  .img2img-root { position: relative; }
-  .trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.25rem;
-    padding: 0.25rem 0.5rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-surface-elevated);
-    color: var(--color-fg);
-    font-size: 0.75rem;
-    line-height: 1;
-    cursor: pointer;
-  }
-  .trigger:hover { background: var(--color-surface); }
-  .popover {
-    position: absolute;
-    top: calc(100% + 0.25rem);
-    right: 0;
-    width: 20rem;
-    padding: 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.5rem;
-    background: var(--color-surface-elevated);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
-    z-index: 50;
+  .img2img-form {
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
   }
-  .title { margin: 0; font-size: 0.85rem; font-weight: 600; }
-  .hint { margin: 0; font-size: 0.7rem; color: var(--color-fg-muted); }
-  .label { display: block; font-size: 0.7rem; color: var(--color-fg-muted); margin-bottom: 0.25rem; }
+  .hint { margin: 0; font-size: 0.8rem; color: var(--color-fg-muted); }
+  .label { display: block; font-size: 0.75rem; color: var(--color-fg-muted); margin-bottom: 0.25rem; }
   textarea {
     width: 100%;
     padding: 0.375rem 0.5rem;
@@ -226,7 +225,7 @@
     border-radius: 0.25rem;
     background: var(--color-surface);
     color: var(--color-fg);
-    font-size: 0.8rem;
+    font-size: 0.875rem;
     resize: vertical;
   }
   textarea:disabled { opacity: 0.6; cursor: not-allowed; }
@@ -251,9 +250,9 @@
     gap: 0.375rem;
   }
   .ghost, .primary {
-    padding: 0.25rem 0.625rem;
-    border-radius: 0.25rem;
-    font-size: 0.75rem;
+    padding: 0.375rem 0.75rem;
+    border-radius: 0.375rem;
+    font-size: 0.875rem;
     cursor: pointer;
   }
   .ghost {

@@ -59,6 +59,13 @@ export interface ViewAsset {
    *  (ADR 0064). Views gate byte requests on it so a gated / preview-less
    *  asset shows a placeholder rather than 404-ing (#471). */
   preview_available?: boolean;
+  /** The Asset schema's post-upload pipeline state (#1828). `pending`
+   *  means background jobs (variants, extraction) are still running; the
+   *  original may already be served. The ONLY signal for a "preparing"
+   *  message: a missing preview on its own is not evidence that one is
+   *  being made. Optional, because a host that does not map it leaves
+   *  it undefined, which reads as "no job known". */
+  processing_status?: 'pending' | 'ready' | 'failed' | null;
   /** Numeric ref into the asset_types table. Overrides the
       extension-based kind detection when set — important for
       kinds whose extensions overlap with another bucket (a

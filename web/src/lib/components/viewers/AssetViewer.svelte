@@ -171,6 +171,17 @@
   const detectedKind = $derived(kindForAsset(asset));
   const kind = $derived(spriteOverride && detectedKind === 'image' ? 'sprite' : detectedKind);
 
+  // #1828 — Generate variation (AI) is an image-only action, offered from
+  // More. Never for a withheld asset (the playlist does not mount this
+  // viewer for one; the check keeps the rule local). Closed whenever the
+  // asset changes, so the next member never opens with the form up.
+  const canGenerateVariation = $derived(kind === 'image' && !asset.restricted);
+  let img2imgOpen = $state(false);
+  $effect(() => {
+    void asset.id;
+    img2imgOpen = false;
+  });
+
   // The pane shows whenever the registry + host-injected tools
   // have at least one available entry for this asset. Built-in
   // tools (Details) are always available, so the pane shows for
@@ -840,6 +851,20 @@
     // the whiteboard's entire tool keymap.
     if (whiteboardOpen) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    // A menu owns the keyboard while focus is in it (#1828): this
+    // listener is on `document`, ahead of Menu's on `window`, so without
+    // this a letter or an arrow typed in the header's More menu would
+    // also run a viewer shortcut. Focus inside an open menu panel, or on
+    // a trigger whose menu is open. The same goes for a shared modal
+    // dialog (the Generate variation form): its controls own the keys.
+    if (
+      e.target instanceof Element &&
+      e.target.closest(
+        '[role="menu"], [aria-haspopup="menu"][aria-expanded="true"], [role="dialog"][aria-modal="true"]',
+      )
+    ) {
+      return;
+    }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key.toLowerCase();
     let owned = false;
@@ -913,6 +938,7 @@
     {onDownloadVariant}
     {onShareAsset}
     {onDeleteAsset}
+    onGenerateVariation={canGenerateVariation ? () => (img2imgOpen = true) : undefined}
     sidePanelTools={availableTools}
     sidePanelToolCtx={toolCtx}
     sidePanelActiveTool={activeToolId}
@@ -1036,13 +1062,17 @@
     </div>
     {/if}
 
-    <!-- Phase 1.14.E-1 — Generate variation (AI) trigger. Image
-         assets only; the popover handles its own state, auth +
-         server-not-configured errors surface in-popover. -->
-    {#if kind === 'image'}
-      <div class="pointer-events-auto absolute right-3 top-3 z-10">
-        <Img2ImgPopover assetId={asset.id} />
-      </div>
+    <!-- Phase 1.14.E-1 — Generate variation (AI). #1828: no longer a
+         floating button over the image; it opens from the header's More
+         menu (onGenerateVariation below). The form is mounted here, per
+         image asset, OUTSIDE the dropdown, so Menu's item auto-close
+         cannot tear it down; keyed on the asset so a job's polling ends
+         with the asset it belongs to. Server-side permission and
+         configuration errors still surface in the form. -->
+    {#if canGenerateVariation}
+      {#key asset.id}
+        <Img2ImgPopover assetId={asset.id} bind:open={img2imgOpen} />
+      {/key}
     {/if}
 
     <!-- HUD: live frame counter / zoom %. The static asset info
