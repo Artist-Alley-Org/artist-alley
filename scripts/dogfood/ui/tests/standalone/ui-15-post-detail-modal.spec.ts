@@ -1531,6 +1531,18 @@ test.describe('UI-15 #1831 standalone Details: phone', () => {
 test.describe('UI-15 #1831 post Details: phone', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
 
+  // The post and fields routes below rewrite real responses (fetch, then
+  // fulfill). A read can still be inside its handler when a test's last
+  // assertion passes; when the page fixture then closes, that fetch fails
+  // with "Test ended" outside any test and the next test on the worker
+  // never runs. Drain them while the page is still alive: unroute every
+  // handler and wait for the invocations in flight to finish ('wait' does
+  // not swallow their errors, so a real fetch, JSON or fulfil failure
+  // still fails this test).
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: 'wait' });
+  });
+
   type Member = {
     asset_id: string;
     restricted?: boolean;
@@ -1655,10 +1667,16 @@ test.describe('UI-15 #1831 post Details: phone', () => {
     await expect(sheet).toHaveCount(0);
     await expect(dialog).toHaveAttribute('open', '');
     await expect(details).toBeFocused();
+    // Member two's own fields answer, so "no credit" is about its fields
+    // and not about a read still on its way.
+    const twoFields = page.waitForResponse(
+      (r) => r.request().method() === 'GET' && new URL(r.url()).pathname === `/api/v1/assets/${two.asset_id}/fields`,
+    );
     await page.keyboard.press('ArrowDown');
     await expect(dialog.getByTestId('viewer-title')).toContainText(two.asset!.title!.trim());
     await details.tap();
     await expect(sheet.getByTestId('post-member-details')).toContainText(two.asset!.title!.trim());
+    expect((await twoFields).status(), 'member two\'s fields read').toBe(200);
     await expect(sheet.getByTestId('post-member-credit')).toHaveCount(0);
     await expect(sheet).not.toContainText(CREDIT);
   });
