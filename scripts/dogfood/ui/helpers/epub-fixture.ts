@@ -37,6 +37,12 @@
 // must be percent-encoded, referenced from the first chapter as
 // `../images/...`. The image is a real PNG encoded here, so there is no
 // binary in the repository. buildMinimalEpub is unchanged.
+//
+// Its options add pages that are genuinely EMPTY markup (a head with a
+// title and styles, a body of an empty div, a comment, whitespace and a
+// non-breaking space): `leadingEmpty` puts that many before the cover,
+// and `emptyOnly` makes a book of nothing else. With no options the
+// bytes are the same shape as before.
 
 import zlib from 'node:zlib';
 
@@ -204,6 +210,29 @@ export interface CoverEpubFixture extends EpubFixture {
   cover: { bytes: Buffer; width: number; height: number };
   /** Text that appears only in each text chapter, in spine order after the cover. */
   chapterTexts: string[];
+  /** Spine entries, in order: 'empty', 'cover' or 'text'. */
+  spineKinds: Array<'empty' | 'cover' | 'text'>;
+}
+
+export interface CoverEpubOptions {
+  /** Empty-markup pages before the cover page. */
+  leadingEmpty?: number;
+  /** A book of `chapters` empty pages and nothing else (no cover page, no text). */
+  emptyOnly?: boolean;
+}
+
+/** One page of markup that renders nothing. */
+function emptyPage(n: number): Buffer {
+  return Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml">
+  <head><title>Blank ${n}</title><style>.blank { page-break-after: always; }</style></head>
+  <body>
+    <!-- intentionally blank page ${n} -->
+    <div class="blank">   </div>
+    <p>&#160;</p>
+  </body>
+</html>
+`, 'utf8');
 }
 
 /**
@@ -212,20 +241,33 @@ export interface CoverEpubFixture extends EpubFixture {
  * "cover art 1.png" (a space, so the chapter's reference is
  * percent-encoded). Then `chapters` plain text chapters.
  */
-export function buildCoverEpub(title: string, chapters = 2): CoverEpubFixture {
+export function buildCoverEpub(title: string, chapters = 2, opts: CoverEpubOptions = {}): CoverEpubFixture {
   const nonce = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const xml = (str: string) => Buffer.from(str.trim() + '\n', 'utf8');
   const coverName = 'cover art 1.png';
   const width = 160;
   const height = 240;
   const png = encodePng(width, height, nonce);
-  const chapterTexts = Array.from({ length: chapters }, (_, i) => `Chapter ${i + 1} line ${nonce}`);
+  const emptyOnly = !!opts.emptyOnly;
+  const leading = emptyOnly ? chapters : Math.max(0, opts.leadingEmpty ?? 0);
+  const chapterTexts = emptyOnly ? [] : Array.from({ length: chapters }, (_, i) => `Chapter ${i + 1} line ${nonce}`);
+  const blanks = Array.from({ length: leading }, (_, i) => i + 1);
   const items = [
-    `<item id="cover" href="text/cover.xhtml" media-type="application/xhtml+xml"/>`,
+    ...blanks.map((n) => `<item id="blank${n}" href="text/blank${n}.xhtml" media-type="application/xhtml+xml"/>`),
+    ...(emptyOnly ? [] : [`<item id="cover" href="text/cover.xhtml" media-type="application/xhtml+xml"/>`]),
     ...chapterTexts.map((_, i) => `<item id="ch${i + 1}" href="text/ch${i + 1}.xhtml" media-type="application/xhtml+xml"/>`),
     `<item id="cover-image" href="images/${coverName}" media-type="image/png" properties="cover-image"/>`,
   ];
-  const spine = ['<itemref idref="cover"/>', ...chapterTexts.map((_, i) => `<itemref idref="ch${i + 1}"/>`)];
+  const spine = [
+    ...blanks.map((n) => `<itemref idref="blank${n}"/>`),
+    ...(emptyOnly ? [] : ['<itemref idref="cover"/>']),
+    ...chapterTexts.map((_, i) => `<itemref idref="ch${i + 1}"/>`),
+  ];
+  const spineKinds: CoverEpubFixture['spineKinds'] = [
+    ...blanks.map(() => 'empty' as const),
+    ...(emptyOnly ? [] : ['cover' as const]),
+    ...chapterTexts.map(() => 'text' as const),
+  ];
   const entries: Entry[] = [
     { name: 'mimetype', data: Buffer.from('application/epub+zip', 'ascii') },
     {
@@ -257,6 +299,7 @@ export function buildCoverEpub(title: string, chapters = 2): CoverEpubFixture {
   </spine>
 </package>`),
     },
+    ...blanks.map((n) => ({ name: `OEBPS/text/blank${n}.xhtml`, data: emptyPage(n) })),
     {
       name: 'OEBPS/text/cover.xhtml',
       data: xml(`
@@ -283,5 +326,6 @@ export function buildCoverEpub(title: string, chapters = 2): CoverEpubFixture {
     coverZipPath: `OEBPS/images/${coverName}`,
     cover: { bytes: png, width, height },
     chapterTexts,
+    spineKinds,
   };
 }
