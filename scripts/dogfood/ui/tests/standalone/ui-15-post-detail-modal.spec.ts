@@ -1864,3 +1864,324 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await expect(dialog.getByRole('button', { name: 'Forward 1 s', exact: true })).toHaveCount(0);
   });
 });
+
+// #1836: press-and-drag on the video timeline follows the pointer. Real
+// playable video (seeded HLS), real pointer input: the media element's
+// own currentTime is the measure, and it must move while the button or
+// finger is still down.
+test.describe('UI-15 #1836 video pointer scrub', () => {
+  type SMember = {
+    restricted?: boolean;
+    asset?: { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+  };
+
+  async function openVideo(page: Page) {
+    const res = await page.request.get('/api/v1/posts?kind=video&limit=50');
+    expect(res.status()).toBe(200);
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: SMember[] }>;
+    let pick: { postId: string; assetId: string } | null = null;
+    for (const p of posts) {
+      const m = (p.members ?? []).find(
+        (x) =>
+          !x.restricted &&
+          !!x.asset?.file_hash &&
+          !!x.asset.preview_available &&
+          ['mp4', 'webm', 'mov', 'mkv', 'm4v'].includes((x.asset.file_extension ?? '').toLowerCase()),
+      );
+      if (m) {
+        pick = { postId: p.id, assetId: m.asset!.id };
+        break;
+      }
+    }
+    expect(pick, 'no readable seeded video among the newest 50 video posts').toBeTruthy();
+    await page.route(
+      (url) => url.pathname === `/api/v1/posts/${pick!.postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string };
+        body.cover_asset_id = pick!.assetId;
+        await route.fulfill({ response: r, json: body });
+      },
+    );
+    await page.goto(`/?post=${pick!.postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const video = dialog.locator('video').first();
+    await expect
+      .poll(() => video.evaluate((v) => ((v as HTMLVideoElement).readyState >= 1 ? (v as HTMLVideoElement).duration : 0)), {
+        timeout: 30_000,
+      })
+      .toBeGreaterThan(0);
+    const duration = await video.evaluate((v) => (v as HTMLVideoElement).duration);
+    expect(duration, 'fixture: the video must be at least 4 s long').toBeGreaterThanOrEqual(4);
+    const rail = dialog.getByTestId('viewer-scrubber');
+    await expect(rail).toBeVisible();
+    return { dialog, video, rail, duration };
+  }
+
+  const t = (video: import('@playwright/test').Locator) => video.evaluate((v) => (v as HTMLVideoElement).currentTime);
+  const paused = (video: import('@playwright/test').Locator) => video.evaluate((v) => (v as HTMLVideoElement).paused);
+  async function railPoint(rail: import('@playwright/test').Locator, pct: number) {
+    const b = (await rail.boundingBox())!;
+    return { x: b.x + b.width * pct, y: b.y + b.height / 2, box: b };
+  }
+  /** Within 2 % of the clip or 0.3 s, whichever is larger. */
+  const near = (duration: number) => Math.max(0.3, duration * 0.02);
+
+  test('mouse, paused: press seeks, a held drag follows, a move off the rail still applies x, release settles once', async ({ page }) => {
+    const { dialog, video, rail, duration } = await openVideo(page);
+    await page.keyboard.press('k');
+    await expect.poll(() => paused(video)).toBe(true);
+    const hud = dialog.getByTestId('viewer-hud');
+    const times: Record<string, number> = { duration, before_press: await t(video) };
+
+    const a = await railPoint(rail, 0.2);
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await expect.poll(async () => Math.abs((await t(video)) - 0.2 * duration)).toBeLessThan(near(duration));
+    times.after_press_20 = await t(video);
+    const hudAtPress = await hud.textContent();
+
+    // Still held: the media time and the time label follow the pointer.
+    const b = await railPoint(rail, 0.61);
+    await page.mouse.move(b.x, b.y, { steps: 6 });
+    await expect.poll(async () => Math.abs((await t(video)) - 0.61 * duration)).toBeLessThan(near(duration));
+    await expect(hud).not.toHaveText(hudAtPress ?? '');
+    await expect(rail).toHaveAttribute('data-scrubbing', 'true');
+    times.held_at_61 = await t(video);
+
+    // Off the rail vertically: only the horizontal position counts.
+    const c = await railPoint(rail, 0.4);
+    await page.mouse.move(c.x, c.y - 150, { steps: 4 });
+    await expect.poll(async () => Math.abs((await t(video)) - 0.4 * duration)).toBeLessThan(near(duration));
+    times.held_off_rail_at_40 = await t(video);
+
+    // Release there: settles at that point, exactly one seek, still paused.
+    await video.evaluate((v) => {
+      (window as unknown as { __seeks: number }).__seeks = 0;
+      v.addEventListener('seeking', () => ((window as unknown as { __seeks: number }).__seeks += 1));
+    });
+    await page.mouse.up();
+    await expect(rail).not.toHaveAttribute('data-scrubbing', 'true');
+    await expect.poll(async () => Math.abs((await t(video)) - 0.4 * duration)).toBeLessThan(near(duration));
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __seeks: number }).__seeks)).toBeGreaterThanOrEqual(1);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    expect(await page.evaluate(() => (window as unknown as { __seeks: number }).__seeks), 'a click seeked again after the drag').toBe(1);
+    expect(await paused(video)).toBe(true);
+    times.after_release = await t(video);
+    console.log('SCRUB-TIMES', JSON.stringify(times));
+    await expect(dialog.getByTestId('viewer-scrubber')).toHaveAttribute('aria-valuetext', /^\d+:\d{2}\.\d{3} of \d+:\d{2}\.\d{3}$/);
+
+    // An ordinary click still seeks.
+    const d = await railPoint(rail, 0.75);
+    await page.mouse.click(d.x, d.y);
+    await expect.poll(async () => Math.abs((await t(video)) - 0.75 * duration)).toBeLessThan(near(duration));
+  });
+
+  test('mouse, playing: the drag pauses the clip and release resumes it', async ({ page }) => {
+    const { video, rail, duration } = await openVideo(page);
+    await page.keyboard.press('l');
+    await expect.poll(() => paused(video)).toBe(false);
+    const a = await railPoint(rail, 0.3);
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await expect.poll(() => paused(video)).toBe(true);
+    const b = await railPoint(rail, 0.55);
+    await page.mouse.move(b.x, b.y, { steps: 5 });
+    await expect.poll(async () => Math.abs((await t(video)) - 0.55 * duration)).toBeLessThan(near(duration));
+    expect(await paused(video), 'playback ran during the drag').toBe(true);
+    await page.mouse.up();
+    await expect.poll(() => paused(video)).toBe(false);
+    const landed = await t(video);
+    expect(landed).toBeGreaterThanOrEqual(0.55 * duration - near(duration));
+  });
+
+  test('zoomed rail: the pointer maps on the inner track and the rail does not scroll under the drag', async ({ page }) => {
+    const { video, rail, duration } = await openVideo(page);
+    await page.keyboard.press('k');
+    await expect.poll(() => paused(video)).toBe(true);
+    const outer = rail.locator('xpath=..');
+    const ob = (await outer.boundingBox())!;
+    // Zoom around the right side so the inner track is scrolled, not flush left.
+    await page.mouse.move(ob.x + ob.width * 0.8, ob.y + ob.height / 2);
+    // One Ctrl+wheel step (1.25×) through the viewer's own zoom handler.
+    await page.keyboard.down('Control');
+    await page.mouse.wheel(0, -100);
+    await page.keyboard.up('Control');
+    await expect.poll(async () => (await rail.boundingBox())!.width).toBeGreaterThan(ob.width * 1.2);
+    // The zoomed track stays ON the rail (it used to be pushed below it and
+    // clipped, so nothing on a zoomed rail could be pressed).
+    await expect.poll(async () => Math.abs((await rail.boundingBox())!.y - ob.y)).toBeLessThan(1);
+    // The zoom handler scrolls on the next frame: wait until the rail is still.
+    await outer.evaluate(
+      (el) =>
+        new Promise<void>((resolve) => {
+          let last = el.scrollLeft;
+          let still = 0;
+          const tick = () => {
+            if (el.scrollLeft === last) still += 1;
+            else { still = 0; last = el.scrollLeft; }
+            if (still >= 5) resolve();
+            else requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+        }),
+    );
+    const pctAt = async (x: number) => {
+      const ib = (await rail.boundingBox())!;
+      return (x - ib.x) / ib.width;
+    };
+    const y = ob.y + ob.height / 2;
+    const x1 = ob.x + ob.width * 0.3;
+    // Past the auto-scroll margin (85 % of the visible rail): without the
+    // drag guard the rail would scroll to chase the playhead.
+    const x2 = ob.x + ob.width * 0.92;
+    await page.mouse.move(x1, y);
+    await page.mouse.down();
+    const scrollAtPress = await outer.evaluate((el) => el.scrollLeft);
+    await page.mouse.move(x2, y, { steps: 5 });
+    // Measured on the inner track as it stands during the held drag.
+    const p2 = await pctAt(x2);
+    expect(Math.abs(p2 - (x2 - ob.x) / ob.width), 'the zoomed map must differ from the plain rail map').toBeGreaterThan(0.01);
+    await expect.poll(async () => Math.abs((await t(video)) - p2 * duration)).toBeLessThan(near(duration));
+    expect(await outer.evaluate((el) => el.scrollLeft), 'the rail scrolled under the drag').toBe(scrollAtPress);
+    await page.mouse.up();
+    await expect.poll(async () => Math.abs((await t(video)) - p2 * duration)).toBeLessThan(near(duration));
+  });
+
+  test('a late pre-seek frame callback cannot pull the clock back, held or just after release', async ({ page }) => {
+    // Browser-side harness: record each real presented-frame callback, and
+    // on demand HOLD the app's next registration instead of delivering it,
+    // so a pre-seek frame's metadata can be delivered after a later seek.
+    await page.addInitScript(() => {
+      type Cb = (now: number, meta: VideoFrameCallbackMetadata) => void;
+      const w = window as unknown as {
+        __rvfc: { hold: boolean; held: Cb[]; last: VideoFrameCallbackMetadata | null; stale: VideoFrameCallbackMetadata | null };
+      };
+      w.__rvfc = { hold: false, held: [], last: null, stale: null };
+      const native = HTMLVideoElement.prototype.requestVideoFrameCallback;
+      HTMLVideoElement.prototype.requestVideoFrameCallback = function (this: HTMLVideoElement, cb: Cb) {
+        if (w.__rvfc.hold) {
+          w.__rvfc.held.push(cb);
+          return 0;
+        }
+        return native.call(this, (now: number, meta: VideoFrameCallbackMetadata) => {
+          w.__rvfc.last = { ...meta };
+          cb(now, meta);
+        });
+      };
+    });
+    const { dialog, video, rail, duration } = await openVideo(page);
+    await page.keyboard.press('k');
+    await expect.poll(() => paused(video)).toBe(true);
+    const hud = dialog.getByTestId('viewer-hud');
+
+    // A real presented frame from BEFORE any seek: keep its metadata.
+    await expect.poll(() => page.evaluate(() => (window as unknown as { __rvfc: { last: unknown } }).__rvfc.last !== null)).toBe(true);
+    const staleTime = await page.evaluate(() => {
+      const r = (window as unknown as { __rvfc: { last: { mediaTime: number }; stale: unknown } }).__rvfc;
+      r.stale = { ...r.last };
+      return r.last.mediaTime;
+    });
+
+    /** Video time, slider value and HUD time: all three, in seconds. */
+    const clocks = async () => ({
+      media: await t(video),
+      slider: Number(await rail.getAttribute('aria-valuenow')),
+      hud: await hud.textContent().then((txt) => {
+        const m = (txt ?? '').match(/(?:(\d+):)?(\d+):(\d{2})\.(\d{3})/);
+        if (!m) return NaN;
+        return (m[1] ? +m[1] * 3600 : 0) + +m[2] * 60 + +m[3] + +m[4] / 1000;
+      }),
+    });
+    const deliverStale = () =>
+      page.evaluate(() => {
+        const r = (window as unknown as {
+          __rvfc: { hold: boolean; held: Array<(n: number, m: unknown) => void>; stale: unknown };
+        }).__rvfc;
+        // Still holding: the app's re-registration is captured again, so no
+        // fresh frame can correct whatever this stale delivery writes.
+        const cb = r.held.shift()!;
+        cb(performance.now(), r.stale);
+      });
+    const heldCount = () => page.evaluate(() => (window as unknown as { __rvfc: { held: unknown[] } }).__rvfc.held.length);
+    const target = 0.61 * duration;
+    const agree = async (want: number) => {
+      await expect.poll(async () => Math.abs((await clocks()).media - want)).toBeLessThan(near(duration));
+      await expect
+        .poll(async () => {
+          const c = await clocks();
+          return Math.max(Math.abs(c.slider - c.media), Math.abs(c.hud - c.media));
+        }, { message: 'the slider or HUD disagrees with the video (a stale frame time won)' })
+        .toBeLessThan(0.25);
+    };
+
+    // Hold the chain, press at 20 %: the seek's frame re-registers the
+    // app's callback, and that registration is held.
+    await page.evaluate(() => {
+      (window as unknown as { __rvfc: { hold: boolean } }).__rvfc.hold = true;
+    });
+    const a = await railPoint(rail, 0.2);
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await expect.poll(heldCount).toBeGreaterThanOrEqual(1);
+    // Still held, drag to 61 %, then deliver the PRE-seek frame's callback.
+    const b = await railPoint(rail, 0.61);
+    await page.mouse.move(b.x, b.y, { steps: 5 });
+    await expect.poll(async () => Math.abs((await t(video)) - target)).toBeLessThan(near(duration));
+    expect(staleTime, 'fixture: the stale frame must be far from the target').toBeLessThan(target - 2 * near(duration));
+    await deliverStale();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    console.log('STALE-CLOCKS held', JSON.stringify({ staleTime, target, ...(await clocks()) }));
+    await agree(target);
+
+    // Just after release: move to 45 % (still held, callbacks still held),
+    // release there, then deliver the stale frame once more.
+    const target2 = 0.45 * duration;
+    const c = await railPoint(rail, 0.45);
+    await page.mouse.move(c.x, c.y, { steps: 3 });
+    await page.mouse.up();
+    await expect.poll(async () => Math.abs((await t(video)) - target2)).toBeLessThan(near(duration));
+    await expect.poll(heldCount).toBeGreaterThanOrEqual(1);
+    await deliverStale();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    console.log('STALE-CLOCKS released', JSON.stringify({ staleTime, target: target2, ...(await clocks()) }));
+    await agree(target2);
+    expect(await paused(video)).toBe(true);
+  });
+
+  test('touch, 390px: a held finger drag follows and release settles', async ({ browser }) => {
+    const ctx = await browser.newContext({
+      storageState: ADMIN_STATE_PATH,
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await ctx.newPage();
+      const { video, rail, duration } = await openVideo(page);
+      await video.evaluate((v) => (v as HTMLVideoElement).pause());
+      await expect.poll(() => paused(video)).toBe(true);
+      const cdp = await ctx.newCDPSession(page);
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', x: number, y: number) =>
+        cdp.send('Input.dispatchTouchEvent', {
+          type,
+          touchPoints: type === 'touchEnd' ? [] : [{ x: Math.round(x), y: Math.round(y), id: 1 }],
+        });
+      const a = await railPoint(rail, 0.2);
+      await touch('touchStart', a.x, a.y);
+      await expect.poll(async () => Math.abs((await t(video)) - 0.2 * duration)).toBeLessThan(near(duration));
+      for (const pct of [0.3, 0.45, 0.6, 0.7]) {
+        const p = await railPoint(rail, pct);
+        await touch('touchMove', p.x, p.y);
+      }
+      await expect.poll(async () => Math.abs((await t(video)) - 0.7 * duration)).toBeLessThan(near(duration));
+      await touch('touchEnd', 0, 0);
+      await expect.poll(async () => Math.abs((await t(video)) - 0.7 * duration)).toBeLessThan(near(duration));
+      expect(await paused(video)).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+});

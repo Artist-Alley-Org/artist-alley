@@ -389,13 +389,26 @@
     // shell's scrubber tracks the playhead; audio additionally updates
     // progressPct for the waveform mask.
     if (!isAudio && 'requestVideoFrameCallback' in mediaEl) {
+      // The element this chain belongs to. A callback that arrives after
+      // the view is gone, or after the element was replaced, writes
+      // nothing: the controller is shared with whatever is mounted next.
+      const el = mediaEl;
       const cb = (_now: number, meta: any) => {
-        if (typeof meta?.mediaTime === 'number') {
+        if (destroyed || mediaEl !== el) return;
+        if (addressing === 'time') {
+          // Time-addressed video (#1836): progress is the element's live
+          // position. A presented-frame callback can arrive late, carrying
+          // the time of a frame from BEFORE the latest seek (a held drag,
+          // a release); writing that would jump the playhead, HUD and
+          // slider backwards while the media is already at the target.
+          controller.currentFrame = Math.round(el.currentTime * detectedFps);
+        } else if (typeof meta?.mediaTime === 'number') {
+          // Frame-addressed: the presented frame's own time is the truth.
           controller.currentFrame = Math.round(meta.mediaTime * detectedFps);
         }
-        if (mediaEl) (mediaEl as any).requestVideoFrameCallback(cb);
+        (el as any).requestVideoFrameCallback(cb);
       };
-      (mediaEl as any).requestVideoFrameCallback(cb);
+      (el as any).requestVideoFrameCallback(cb);
     } else {
       const tick = () => {
         if (!mediaEl) return;
@@ -410,7 +423,12 @@
     }
   });
 
+  // Set on unmount so late frame callbacks stop writing (see the
+  // requestVideoFrameCallback chain in onMount).
+  let destroyed = false;
+
   onDestroy(() => {
+    destroyed = true;
     if (hls) {
       try { hls.destroy(); } catch { /* ignore */ }
       hls = null;

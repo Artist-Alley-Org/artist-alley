@@ -807,25 +807,155 @@
 
   function clamp(n: number, lo: number, hi: number) { return Math.max(lo, Math.min(hi, n)); }
 
-  function onScrubberMove(e: MouseEvent) {
-    if (!scrubberEl) return;
+  /** Position on the ACTUAL inner track (wider than the rail and
+   *  scrolled when zoomed), clamped to the playable range. */
+  function scrubPct(clientX: number): number {
+    if (!scrubberEl) return 0;
     const rect = scrubberEl.getBoundingClientRect();
-    const pct = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    return rect.width > 0 ? clamp((clientX - rect.left) / rect.width, 0, 1) : 0;
+  }
+  function updateScrubHover(clientX: number) {
+    if (!scrubberEl) return;
+    const pct = scrubPct(clientX);
     // Pixel offset from the scrubber RAIL's left edge, not a percentage of
     // the zoomed inner track. The tooltip lives outside the scroll
     // container (it has to — see the markup), so a percentage would drift
     // from the pointer as soon as the rail is zoomed and scrolled.
-    hoverLeftPx = e.clientX - (scrubberScrollEl?.getBoundingClientRect().left ?? rect.left);
+    hoverLeftPx = clientX - (scrubberScrollEl?.getBoundingClientRect().left ?? scrubberEl.getBoundingClientRect().left);
     hoverTime = pct * controller.duration;
     hoverSprite = sprites.find((c) => hoverTime >= c.start && hoverTime < c.end) ?? null;
   }
-  function onScrubberLeave() { scrubberHovering = false; hoverSprite = null; }
-  function onScrubberClick(e: MouseEvent) {
-    if (!scrubberEl) return;
-    const rect = scrubberEl.getBoundingClientRect();
-    const pct = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+  function onScrubberMove(e: MouseEvent) {
+    updateScrubHover(e.clientX);
+  }
+  function onScrubberLeave() {
+    // Captured drags keep their preview until release.
+    if (scrubDrag) return;
+    scrubberHovering = false;
+    hoverSprite = null;
+  }
+  function seekToPct(pct: number) {
     controller.seekToFrame(Math.round(pct * controller.totalFrames));
   }
+  function onScrubberClick(e: MouseEvent) {
+    if (!scrubberEl) return;
+    // The click that follows a pointer scrub's release: that release
+    // already seeked to this point.
+    if (suppressScrubClick) {
+      suppressScrubClick = false;
+      return;
+    }
+    seekToPct(scrubPct(e.clientX));
+  }
+
+  // ---- pointer scrub (video; #1836) -------------------------------------
+  // Press-and-drag on the timeline follows the pointer. A press seeks at
+  // once; held moves seek at most once per animation frame (the latest
+  // position wins); release cancels any pending frame and seeks exactly
+  // to the release point, wherever the pointer is vertically (the drag
+  // holds pointer capture, and only the horizontal position counts). A
+  // playing clip pauses for the drag and resumes after a release or a
+  // cancel, only if the same asset is still open; a paused clip stays
+  // paused. Audio, flipbooks and audiobooks keep the plain click.
+  interface ScrubDrag {
+    pointerId: number;
+    assetId: string;
+    wasPlaying: boolean;
+    pendingPct: number | null;
+    raf: number | null;
+  }
+  let scrubDrag: ScrubDrag | null = null;
+  /** Reactive mirror of `scrubDrag !== null`, for markup and effects. */
+  let scrubbing = $state(false);
+  let suppressScrubClick = false;
+
+  function onScrubberPointerDown(e: PointerEvent) {
+    if (kind !== 'video' || !controller.hasTimeline || !scrubberEl) return;
+    if (!e.isPrimary || e.button !== 0 || scrubDrag) return;
+    try {
+      scrubberEl.setPointerCapture(e.pointerId);
+    } catch {
+      return;
+    }
+    scrubDrag = { pointerId: e.pointerId, assetId: asset.id, wasPlaying: controller.playing, pendingPct: null, raf: null };
+    scrubbing = true;
+    if (controller.playing) controller.pause();
+    scrubberHovering = true;
+    updateScrubHover(e.clientX);
+    seekToPct(scrubPct(e.clientX));
+  }
+
+  function flushScrub() {
+    const d = scrubDrag;
+    if (!d) return;
+    d.raf = null;
+    if (d.assetId !== asset.id || d.pendingPct === null) return;
+    const pct = d.pendingPct;
+    d.pendingPct = null;
+    seekToPct(pct);
+  }
+
+  function onScrubberPointerMove(e: PointerEvent) {
+    const d = scrubDrag;
+    if (!d || e.pointerId !== d.pointerId) {
+      if (e.pointerType !== 'mouse') return;
+      updateScrubHover(e.clientX);
+      return;
+    }
+    scrubberHovering = true;
+    updateScrubHover(e.clientX);
+    d.pendingPct = scrubPct(e.clientX);
+    if (d.raf === null) d.raf = requestAnimationFrame(flushScrub);
+  }
+
+  /** End the active drag. `resume` restores the clip's playback when the
+   *  drag paused it and the same asset is still open. */
+  function endScrub(resume: boolean) {
+    const d = scrubDrag;
+    if (!d) return;
+    scrubDrag = null;
+    scrubbing = false;
+    if (d.raf !== null) cancelAnimationFrame(d.raf);
+    try {
+      if (scrubberEl?.hasPointerCapture(d.pointerId)) scrubberEl.releasePointerCapture(d.pointerId);
+    } catch { /* already released */ }
+    if (resume && d.wasPlaying && d.assetId === asset.id && kind === 'video') controller.play();
+  }
+
+  function onScrubberPointerUp(e: PointerEvent) {
+    const d = scrubDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    if (d.raf !== null) cancelAnimationFrame(d.raf);
+    d.raf = null;
+    d.pendingPct = null;
+    if (d.assetId === asset.id) seekToPct(scrubPct(e.clientX));
+    // The click event follows this one in the same dispatch; drop it, and
+    // forget the flag afterwards in case no click comes (touch, or a
+    // release off the rail).
+    suppressScrubClick = true;
+    setTimeout(() => (suppressScrubClick = false), 0);
+    if (e.pointerType !== 'mouse') {
+      scrubberHovering = false;
+      hoverSprite = null;
+    }
+    endScrub(true);
+  }
+
+  function onScrubberPointerCancel(e: PointerEvent) {
+    if (!scrubDrag || e.pointerId !== scrubDrag.pointerId) return;
+    scrubberHovering = false;
+    hoverSprite = null;
+    endScrub(true);
+  }
+
+  // A different asset (or kind) under an active drag: drop the drag
+  // without touching the new asset's playback.
+  $effect(() => {
+    const id = asset.id;
+    void kind;
+    if (scrubDrag && (scrubDrag.assetId !== id || kind !== 'video')) endScrub(false);
+  });
+  onDestroy(() => endScrub(false));
 
   // ---- loop region ------------------------------------------------------
 
@@ -874,6 +1004,9 @@
 
   $effect(() => {
     if (!scrubberScrollEl || scrubberZoom <= 1) return;
+    // Never scroll the rail out from under an active drag (#1836): the
+    // pointer would then sit over a different time.
+    if (scrubbing) return;
     const viewportW = scrubberScrollEl.clientWidth;
     const innerW = viewportW * scrubberZoom;
     const playheadX = (playheadPct / 100) * innerW;
@@ -1383,30 +1516,42 @@
          is `h-3`, so a 90-190px tall preview inside it was clipped to 12px
          and never appeared at all. -->
     <div class="relative">
+    <!-- The zoom reset sits OUTSIDE the scroll container (#1836). Inside
+         it, in normal flow, it pushed the inner track onto a second line
+         that the 12px, overflow-hidden rail clipped away, so a zoomed rail
+         could be neither clicked nor dragged. Positioned on the wrapper it
+         stays pinned to the rail's left edge, as `sticky` kept it. -->
+    {#if scrubberZoom > 1}
+      <button
+        type="button"
+        onclick={resetScrubberZoom}
+        class="absolute left-2 top-0 z-30 inline-flex h-3 items-center gap-1 rounded-b bg-black/80 px-1.5 text-[10px] font-mono leading-none text-white/90 hover:bg-black"
+        title="Reset scrubber zoom (Ctrl/Cmd + Wheel to zoom)"
+      >
+        {scrubberZoom.toFixed(1)}× — reset
+      </button>
+    {/if}
     <div
       bind:this={scrubberScrollEl}
       class="relative h-3 overflow-x-auto overflow-y-hidden bg-zinc-900"
     >
-      {#if scrubberZoom > 1}
-        <button
-          type="button"
-          onclick={resetScrubberZoom}
-          class="sticky left-2 top-0 z-30 -mt-0.5 inline-flex h-3 items-center gap-1 rounded-b bg-black/80 px-1.5 text-[10px] font-mono leading-none text-white/90 hover:bg-black"
-          title="Reset scrubber zoom (Ctrl/Cmd + Wheel to zoom)"
-        >
-          {scrubberZoom.toFixed(1)}× — reset
-        </button>
-      {/if}
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <div
         bind:this={scrubberEl}
-        class="relative h-full cursor-crosshair"
+        class="relative h-full cursor-crosshair select-none"
         style:width={`${100 * scrubberZoom}%`}
+        style:touch-action={kind === 'video' ? 'pan-y' : undefined}
         onmouseenter={() => (scrubberHovering = true)}
         onmousemove={onScrubberMove}
         onmouseleave={onScrubberLeave}
         onwheel={onScrubberWheel}
         onclick={onScrubberClick}
+        onpointerdown={onScrubberPointerDown}
+        onpointermove={onScrubberPointerMove}
+        onpointerup={onScrubberPointerUp}
+        onpointercancel={onScrubberPointerCancel}
+        onlostpointercapture={onScrubberPointerCancel}
+        data-scrubbing={scrubbing ? 'true' : undefined}
         role="slider"
         aria-valuenow={timeAddressed ? Math.round(controller.currentFrame) / controller.fps : controller.currentFrame}
         aria-valuemin={0}
