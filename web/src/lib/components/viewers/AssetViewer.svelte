@@ -1848,7 +1848,7 @@
               <button
                 type="button"
                 onclick={() => controller.setRate(r)}
-                class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-1.5 font-mono text-xs hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${controller.rate === r ? 'bg-state-selected text-accent' : 'text-fg-muted'}`}
+                class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-1.5 font-mono text-xs hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${controller.rate === r ? 'bg-state-selected text-on-accent-container' : 'text-fg-muted'}`}
                 aria-pressed={controller.rate === r}
                 >{r}×</button
               >

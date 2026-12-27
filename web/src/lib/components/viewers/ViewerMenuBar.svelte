@@ -222,6 +222,12 @@
   // square (comfortable for a finger), the theme's hover and focus
   // ring, and the selected tokens when a toggle is on. Built in JS
   // because Tailwind's slash utilities trip Svelte's `class:` parser.
+  //
+  // #1837: a selected TEXT label (the Details button, the checked rows
+  // in More) uses on-accent-container, the readable member of the accent
+  // pair: the brand accent itself measured about 4:1 as small text on the
+  // light panel. The icon-only toggles here keep the brand accent, which
+  // clears the 3:1 non-text bar.
   const CONTROL =
     'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
   function control(pressed = false): string {
@@ -396,7 +402,7 @@
       <button
         type="button"
         onclick={onOpenDetails}
-        class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-2 text-sm hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-3 ${detailsOpen ? 'bg-state-selected text-accent' : 'text-fg-muted'}`}
+        class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-2 text-sm hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-3 ${detailsOpen ? 'bg-state-selected text-on-accent-container' : 'text-fg-muted'}`}
         aria-haspopup="dialog"
         aria-expanded={detailsOpen}
         data-testid="viewer-details-open"
@@ -482,7 +488,7 @@
               type="button"
               role="menuitem"
               onclick={() => onToggleTileMode?.()}
-              class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${tileMode === 'tile' ? 'text-accent' : 'text-fg'}`}
+              class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${tileMode === 'tile' ? 'text-on-accent-container' : 'text-fg'}`}
             >
               <span>{tileMode === 'tile' ? t('viewer_menu.tile_on') : t('viewer_menu.tile_off')}</span>
               {#if tileMode === 'tile'}
@@ -503,7 +509,7 @@
             type="button"
             role="menuitem"
             onclick={() => onSelectSidePanelTool?.(tool.id)}
-            class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${tool.id === sidePanelActiveTool ? 'text-accent' : 'text-fg'}`}
+            class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${tool.id === sidePanelActiveTool ? 'text-on-accent-container' : 'text-fg'}`}
           >
             <span class="inline-flex items-center gap-2">
               <ToolIcon ctx={sidePanelToolCtx} />
@@ -533,7 +539,7 @@
               type="button"
               role="menuitem"
               onclick={() => onZoomPreset(p.factor)}
-              class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${current ? 'text-accent' : 'text-fg'}`}
+              class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${current ? 'text-on-accent-container' : 'text-fg'}`}
               data-testid="viewer-zoom-{p.factor ?? 'fit'}"
             >
               <span>{p.label}</span>
