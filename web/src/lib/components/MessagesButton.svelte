@@ -139,7 +139,7 @@
               class:bg-accent-container={thread.unread_count > 0}
               onclick={() => openThread(thread)}
             >
-              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/20 text-xs font-semibold text-accent">
+              <div class="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/20 text-xs font-semibold text-on-accent-container">
                 {#if thread.peer_avatar_url}
                   <img src={thread.peer_avatar_url} alt="" class="h-full w-full rounded-full object-cover" />
                 {:else}
@@ -167,7 +167,7 @@
     {/if}
 
     <footer class="border-t border-border px-3 py-2">
-      <a href="/account/messages" class="block text-center text-xs text-accent hover:underline">
+      <a href="/account/messages" class="block text-center text-xs text-on-accent-container hover:underline">
         {t('messages.see_all')}
       </a>
     </footer>

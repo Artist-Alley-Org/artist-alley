@@ -210,7 +210,7 @@
       {#if unread > 0}
         <button
           type="button"
-          class="text-xs text-accent hover:underline"
+          class="text-xs text-on-accent-container hover:underline"
           onclick={markAll}
         >
           {t('notifications.mark_all_read')}
@@ -249,7 +249,7 @@
     {/if}
 
     <footer class="border-t border-border px-3 py-2">
-      <a href="/account/notifications" class="block text-center text-xs text-accent hover:underline">
+      <a href="/account/notifications" class="block text-center text-xs text-on-accent-container hover:underline">
         {t('notifications.see_all')}
       </a>
     </footer>
