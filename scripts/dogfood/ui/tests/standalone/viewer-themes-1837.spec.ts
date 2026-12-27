@@ -28,8 +28,6 @@ import { ADMIN_STATE_PATH } from '../../helpers/auth';
 
 test.use({ storageState: ADMIN_STATE_PATH });
 
-// The post the issue was reported on (an image post in the seed).
-const IMAGE_POST = '548a3c17-85e1-733b-7031-9cb2c0ba93a3';
 const MIN = 4.5;
 
 async function setTheme(page: Page, value: 'light' | 'dark' | 'system') {
@@ -78,10 +76,66 @@ function contrastOf(loc: Locator): Promise<{ ratio: number; fg: string; bg: stri
   });
 }
 
+type LMember = {
+  asset_id: string;
+  restricted?: boolean;
+  asset?: {
+    id: string; asset_type?: number | null; file_extension?: string; file_hash?: string;
+    preview_available?: boolean; restricted?: boolean; status?: string; pixel_width?: number; pixel_height?: number;
+  };
+};
+// A plain raster the image viewer shows as itself: a browser-native
+// format, not an asset type that routes elsewhere (6 archive, 11
+// audiobook, 13 sprite atlas), readable (not withheld, original hash,
+// servable preview, real pixel size) and in the ordinary active state.
+const RASTER_EXTS = /^(png|jpe?g|webp)$/i;
+const OTHER_VIEW_TYPES = new Set([6, 11, 13]);
+const isPlainRaster = (m: LMember) => {
+  const a = m.asset;
+  return !!a && !m.restricted && !a.restricted && !!a.file_hash && !!a.preview_available && a.status === 'active' &&
+    RASTER_EXTS.test(a.file_extension ?? '') && !(a.asset_type != null && OTHER_VIEW_TYPES.has(a.asset_type)) &&
+    (a.pixel_width ?? 0) > 0 && (a.pixel_height ?? 0) > 0;
+};
+
+/** The image the selected-label checks run on: a real readable raster
+ *  from the current corpus, chosen by what it is rather than by id. The
+ *  list is newest first, so the LAST match is the oldest (seeded) one,
+ *  never a fixture another spec is creating and deleting meanwhile. Its
+ *  real post is opened on it (cover pinned browser-locally, as the
+ *  video specs do), and the test proves the viewer shows that image:
+ *  the More menu's zoom rows (100% among them) only exist once the
+ *  wrapped image is really on screen. */
 async function openImagePost(page: Page) {
-  await page.goto(`/?post=${IMAGE_POST}`);
+  const res = await page.request.get('/api/v1/posts?kind=image&limit=50');
+  expect(res.status()).toBe(200);
+  const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: LMember[] }>;
+  let pick: { postId: string; assetId: string; ext: string } | null = null;
+  for (const p of posts) {
+    const m = (p.members ?? []).find(isPlainRaster);
+    if (m) pick = { postId: p.id, assetId: m.asset!.id, ext: (m.asset!.file_extension ?? '').toLowerCase() };
+  }
+  expect(pick, 'no readable plain raster among the newest 50 image posts').toBeTruthy();
+  const chosen = pick!;
+  await page.route((u) => u.pathname === `/api/v1/posts/${chosen.postId}`, async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const r = await route.fetch();
+    const body = (await r.json()) as { cover_asset_id?: string };
+    body.cover_asset_id = chosen.assetId;
+    await route.fulfill({ response: r, json: body });
+  });
+  await page.goto(`/?post=${chosen.postId}`);
   await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '', { timeout: 30_000 });
   await expect(page.getByTestId('viewer-header')).toBeVisible();
+  await expectImageShown(page, chosen.assetId);
+  console.log('THEME-1837 image', JSON.stringify(chosen));
+  return chosen;
+}
+
+/** The chosen image is the mounted member and has really decoded. */
+async function expectImageShown(page: Page, assetId: string) {
+  const img = page.getByTestId('asset-playlist').locator(`img[src="/api/v1/assets/${assetId}/file"]`);
+  await expect(img).toBeVisible({ timeout: 30_000 });
+  await expect.poll(() => img.evaluate((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), { timeout: 30_000 }).toBe(true);
 }
 
 /** Open More and return its selected rows (the ones carrying a check). */
@@ -108,9 +162,9 @@ for (const theme of ['light', 'dark'] as const) {
       test.setTimeout(90_000);
       await page.setViewportSize({ width: 1440, height: 900 });
       await setTheme(page, theme);
-      await openImagePost(page);
+      const image = await openImagePost(page);
       await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${theme}\\b`));
-      const results: Record<string, unknown> = {};
+      const results: Record<string, unknown> = { image };
       for (const mode of ['windowed', 'maximized'] as const) {
         if (mode === 'maximized') {
           // Desktop: the window control in the header.
@@ -121,6 +175,7 @@ for (const theme of ['light', 'dark'] as const) {
           }
           await max.click();
           await expect(page.getByTestId('viewer-actions').getByRole('button', { name: 'Restore' })).toBeVisible();
+          await expectImageShown(page, image.assetId);
         }
         const rows = await moreSelectedRows(page);
         const m = await measureRows(rows);

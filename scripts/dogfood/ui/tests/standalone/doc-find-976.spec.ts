@@ -17,7 +17,6 @@ import { ADMIN_STATE_PATH } from '../../helpers/auth';
 test.use({ storageState: ADMIN_STATE_PATH });
 
 const DOC_ASSET = '6f88fc10-2b66-5adf-c16a-955ddd92b375';
-const MIXED_POST = '64b60e00-d66c-6a9d-4778-58c07c3126d1'; // nine PNGs and this text asset
 
 // Case-insensitive "8px": lines 1, 3, 4 (twice) and 5 → 5 matches.
 // Case-sensitive: 4 (not line 3). Whole word: 4 (not line 5).
@@ -31,11 +30,11 @@ const TEXT = [
 ].join('\n');
 const MATCH_LINES = [1, 3, 4, 4, 5];
 
-async function serveText(page: Page, body: string, ext?: string) {
-  await page.route((u) => u.pathname === `/api/v1/assets/${DOC_ASSET}/file`, (route) =>
+async function serveText(page: Page, body: string, ext?: string, assetId = DOC_ASSET) {
+  await page.route((u) => u.pathname === `/api/v1/assets/${assetId}/file`, (route) =>
     route.fulfill({ status: 200, contentType: 'text/plain; charset=utf-8', body }));
   if (ext) {
-    await page.route((u) => u.pathname === `/api/v1/assets/${DOC_ASSET}`, async (route) => {
+    await page.route((u) => u.pathname === `/api/v1/assets/${assetId}`, async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       const r = await route.fetch();
       const json = (await r.json()) as Record<string, unknown>;
@@ -110,6 +109,79 @@ function paintedMatches(page: Page) {
     const cur = document.querySelector('.cm-content .cm-searchMatch-selected');
     return { all, current: cur ? [lineNo(cur), offsetIn(cur), cur.textContent] : null };
   });
+}
+
+type LMember = {
+  asset_id: string;
+  restricted?: boolean;
+  sort_order?: number;
+  asset?: {
+    id: string; asset_type?: number | null; file_extension?: string; file_hash?: string;
+    preview_available?: boolean; restricted?: boolean; status?: string; pixel_width?: number; pixel_height?: number;
+  };
+};
+type LPost = { id: string; members?: LMember[] };
+// Readable, ordinary members: not withheld, an original hash, a servable
+// preview, the active state, and no asset type that routes the view
+// elsewhere (6 archive, 11 audiobook, 13 sprite atlas).
+const OTHER_VIEW_TYPES = new Set([6, 11, 13]);
+const readable = (m: LMember) => {
+  const a = m.asset;
+  return !!a && !m.restricted && !a.restricted && !!a.file_hash && !!a.preview_available && a.status === 'active' &&
+    !(a.asset_type != null && OTHER_VIEW_TYPES.has(a.asset_type));
+};
+/** Plain text: the document viewer opens it in its source view. */
+const isSourceDoc = (m: LMember) => readable(m) && /^(txt|log)$/i.test(m.asset!.file_extension ?? '');
+/** A browser-native raster the image viewer shows as itself. */
+const isPlainRaster = (m: LMember) => readable(m) && /^(png|jpe?g|webp)$/i.test(m.asset!.file_extension ?? '') &&
+  (m.asset!.pixel_width ?? 0) > 0 && (m.asset!.pixel_height ?? 0) > 0;
+const lastWith = (posts: LPost[], pred: (m: LMember) => boolean) => {
+  // The lists are newest first: the last match is the oldest (seeded)
+  // one, never a fixture another spec is creating and deleting meanwhile.
+  let hit: { post: LPost; member: LMember } | null = null;
+  for (const p of posts) {
+    const m = (p.members ?? []).find(pred);
+    if (m) hit = { post: p, member: m };
+  }
+  return hit;
+};
+
+/** A real post container with one real source-view document and one real
+ *  raster, chosen by what they are (read-only list and detail reads). The
+ *  container is the document's own post; the raster is its own member
+ *  when it has one (a real mixed post), else one from the image list.
+ *  Either way the test serves [document, raster] browser-locally, so ↓
+ *  from the document always reaches that raster and ↑ returns. */
+async function mixedPost(page: Page) {
+  const list = async (kind: string) => {
+    const res = await page.request.get(`/api/v1/posts?kind=${kind}&limit=50`);
+    expect(res.status()).toBe(200);
+    return ((await res.json()).items ?? []) as LPost[];
+  };
+  const doc = lastWith(await list('doc'), isSourceDoc);
+  expect(doc, 'no readable plain-text document among the newest 50 doc posts').toBeTruthy();
+  const own = (doc!.post.members ?? []).find(isPlainRaster);
+  const raster = own ? { post: doc!.post, member: own } : lastWith(await list('image'), isPlainRaster);
+  expect(raster, 'no readable plain raster among the newest 50 image posts').toBeTruthy();
+  // The members as the post detail carries them, with this session's access.
+  const detail = async (id: string) => {
+    const res = await page.request.get(`/api/v1/posts/${id}`);
+    expect(res.status()).toBe(200);
+    return (await res.json()) as LPost;
+  };
+  const docDetail = await detail(doc!.post.id);
+  const rasterDetail = raster!.post.id === doc!.post.id ? docDetail : await detail(raster!.post.id);
+  const docMember = (docDetail.members ?? []).find((m) => m.asset_id === doc!.member.asset_id);
+  const rasterMember = (rasterDetail.members ?? []).find((m) => m.asset_id === raster!.member.asset_id);
+  expect(docMember && isSourceDoc(docMember), 'the document member as the post detail serves it').toBeTruthy();
+  expect(rasterMember && isPlainRaster(rasterMember), 'the raster member as the post detail serves it').toBeTruthy();
+  const picked = {
+    postId: doc!.post.id, docId: docMember!.asset_id, rasterId: rasterMember!.asset_id,
+    rasterPostId: raster!.post.id, realMixed: !!own,
+    docExt: docMember!.asset!.file_extension, rasterExt: rasterMember!.asset!.file_extension,
+  };
+  console.log('DOC-FIND mixed', JSON.stringify(picked));
+  return { ...picked, docMember: docMember!, rasterMember: rasterMember! };
 }
 
 test.describe('#976 document Find', () => {
@@ -254,15 +326,21 @@ test.describe('#976 document Find', () => {
   test('post Document: Find works in the mixed post; an image member keeps its keys and arrows still move between members', async ({ page }) => {
     test.setTimeout(90_000);
     const errs = watchErrors(page);
-    await serveText(page, TEXT);
-    await page.route((u) => u.pathname === `/api/v1/posts/${MIXED_POST}`, async (route) => {
+    const mixed = await mixedPost(page);
+    await serveText(page, TEXT, undefined, mixed.docId);
+    // The post as the viewer reads it, browser-locally: the real post with
+    // just its document and the raster, in that order, the document as
+    // cover. Both member payloads are the server's own, read with this
+    // session's access; nothing is written and no access is invented.
+    await page.route((u) => u.pathname === `/api/v1/posts/${mixed.postId}`, async (route) => {
       if (route.request().method() !== 'GET') return route.continue();
       const r = await route.fetch();
       const json = (await r.json()) as Record<string, unknown>;
-      json.cover_asset_id = DOC_ASSET;
+      json.members = [{ ...mixed.docMember, sort_order: 0 }, { ...mixed.rasterMember, sort_order: 1 }];
+      json.cover_asset_id = mixed.docId;
       await route.fulfill({ response: r, json });
     });
-    await page.goto(`/?post=${MIXED_POST}`);
+    await page.goto(`/?post=${mixed.postId}`);
     await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
     await openDocumentPanel(page);
     await findBox(page).click();
@@ -277,6 +355,10 @@ test.describe('#976 document Find', () => {
     await page.keyboard.press('ArrowDown');
     await expect(page.locator('.cm-content')).toHaveCount(0, { timeout: 10_000 });
     await expect(findBox(page)).toHaveCount(0);
+    // The raster is the mounted member, really decoded, before its keys are tried.
+    const img = page.getByTestId('asset-playlist').locator(`img[src="/api/v1/assets/${mixed.rasterId}/file"]`);
+    await expect(img, 'the raster member is mounted').toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => img.evaluate((i) => (i as HTMLImageElement).complete && (i as HTMLImageElement).naturalWidth > 0), { timeout: 15_000 }).toBe(true);
     expect(await keyTaken(page, 'ControlOrMeta+g'), 'Ctrl+G taken on an image member').toBe(false);
     await page.keyboard.press('ArrowUp');
     await expect(page.locator('.cm-content')).toBeVisible({ timeout: 15_000 });
