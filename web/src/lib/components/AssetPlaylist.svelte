@@ -62,6 +62,11 @@
         pass a snippet rendering "<post title> — by <author>"; other
         hosts can omit and fall back to the filename. */
     titleSlot?: Snippet;
+    /** The dialog's accessible name while no viewer header is mounted
+        (#1828: withheld member, loading, error, no file): the host's
+        already-visible title (a post title), never a member's. Empty or
+        absent falls back to the generic localized "Asset viewer". */
+    fallbackTitle?: string;
     /** Pass-through to AssetViewer's canvasOverlay slot — host
         renders a brush/annotation surface over the asset canvas
         without losing the sidebar or top toolbar. */
@@ -127,6 +132,7 @@
   let {
     source,
     titleSlot,
+    fallbackTitle,
     canvasOverlay,
     onClose,
     standalone = false,
@@ -201,6 +207,18 @@
   // ---- Derived -------------------------------------------------------------
 
   const currentItem = $derived(source.items[source.cursor] ?? null);
+  // The viewer header (and its #asset-playlist-title) exists only where the
+  // body mounts AssetViewer: the same predicate as the branches below. Any
+  // other state names the dialog from the host's title instead, so the
+  // dialog never points at a label that is not there (#1828).
+  const viewerHeaderMounted = $derived(
+    !(source.loading && source.items.length === 0) &&
+      !source.error &&
+      !!currentItem &&
+      !currentItem.restricted &&
+      !!currentItem.asset.file_hash,
+  );
+  const dialogFallbackName = $derived((fallbackTitle ?? '').trim() || t('shortcuts.group.viewer_nav'));
   const hasMultipleItems = $derived(source.items.length > 1);
 
   // #918 — the host's Details body, reached directly rather than through
@@ -755,7 +773,8 @@
   class="asset-playlist m-0 bg-transparent p-0 outline-none"
   class:max={maximized}
   class:windowed={!maximized}
-  aria-labelledby="asset-playlist-title"
+  aria-labelledby={viewerHeaderMounted ? 'asset-playlist-title' : undefined}
+  aria-label={viewerHeaderMounted ? undefined : dialogFallbackName}
 >
   <div
     class="relative flex h-full w-full flex-col overflow-hidden bg-surface text-fg shadow-2xl"

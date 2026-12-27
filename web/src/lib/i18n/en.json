@@ -4185,6 +4185,7 @@
     "jump_time_placeholder": "seconds, m:ss or h:mm:ss.mmm",
     "go_to": "Go to",
     "go": "Go",
+    "title_in_post": "in {post}",
     "seek_back": "Back {seconds} s",
     "seek_forward": "Forward {seconds} s",
     "scrub_position": "{position} of {duration}",

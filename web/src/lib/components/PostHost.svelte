@@ -302,6 +302,13 @@
   // time it was readable: the plate renders instead, and nothing about
   // the asset may sit beside it.
   const memberWithheld = $derived(!!currentItem?.restricted);
+  // #1828 header identity: the artwork under the cursor leads ("{asset}"
+  // then a lighter "in {post}"), when the selected member is readable and
+  // has its own name. A withheld member contributes nothing, so no title
+  // cached from a readable moment leaks into the header.
+  const headerAssetTitle = $derived(memberWithheld ? '' : currentAssetTitle);
+  const headerPostTitle = $derived((post?.title ?? '').trim());
+  const headerAssetFirst = $derived(headerAssetTitle !== '' && headerAssetTitle !== headerPostTitle);
   const currentFields = $derived<AssetFieldValue[]>(
     currentAssetId && !memberWithheld ? (fieldsByAsset.get(currentAssetId) ?? []) : [],
   );
@@ -819,6 +826,7 @@
   }}
   canvasOverlay={whiteboardOpen && whiteboardSession ? whiteboardCanvasSlot : undefined}
   titleSlot={postTitleSlot}
+  fallbackTitle={headerPostTitle}
   onRecreatePreviews={isOwner ? recreatePreviews : undefined}
   onEditTags={isOwner ? editTags : undefined}
   onEditMetadata={isOwner ? editMetadata : undefined}
@@ -894,37 +902,51 @@
 {/if}
 
 <!-- The viewer header's title block (#1828, compact): ONE line inside the
-     viewer's title area. The post title is primary and keeps its room;
-     the current member (or "Whiteboard" while the whiteboard is open)
-     follows as muted secondary text that gives way first, and changes
-     with ↑ / ↓. Each piece keeps its full text in the DOM and in `title`.
-     The author is no longer repeated here: it is the first thing in the
-     post Details identity block (postSocialPane, below). -->
+     viewer's title area. The artwork under the cursor leads: its own title
+     is primary and keeps its room, and the post follows as lighter context
+     ("in {post}") that gives way first, changing with ↑ / ↓. Without a
+     distinct readable member title (none, the same as the post, withheld)
+     the post title stands alone; an unnamed post leaves the asset alone.
+     While the whiteboard is open the post title leads with "Whiteboard".
+     Each piece keeps its full text in the DOM and in `title`. The author
+     is not repeated here: it leads the post Details identity block. -->
 {#snippet postTitleSlot()}
   {#if post}
-    <span
-      class="truncate text-sm font-medium text-fg sm:text-base"
-      style="flex: 0 1 auto; min-width: min(100%, 10rem)"
-      title={post.title || t('viewer_menu.untitled')}
-      data-testid="viewer-title-primary"
-    >
-      {post.title || t('viewer_menu.untitled')}
-    </span>
-    {#if whiteboardOpen}
+    {#if whiteboardOpen || !headerAssetFirst}
       <span
-        class="truncate text-xs text-fg-muted sm:text-sm"
-        style="flex: 0 1000 auto; min-width: 0"
-        data-testid="viewer-title-secondary"
-        ><span aria-hidden="true">· </span>{t('whiteboard.title_slot_label')}</span
+        class="truncate text-sm font-medium text-fg sm:text-base"
+        style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+        title={headerPostTitle || t('viewer_menu.untitled')}
+        data-testid="viewer-title-primary"
       >
-    {:else if showAssetSubtitle}
+        {headerPostTitle || t('viewer_menu.untitled')}
+      </span>
+      {#if whiteboardOpen}
+        <span
+          class="truncate text-xs text-fg-muted sm:text-sm"
+          style="flex: 0 1000 auto; min-width: 0"
+          data-testid="viewer-title-secondary"
+          ><span aria-hidden="true">· </span>{t('whiteboard.title_slot_label')}</span
+        >
+      {/if}
+    {:else}
       <span
-        class="truncate text-xs text-fg-muted sm:text-sm"
-        style="flex: 0 1000 auto; min-width: 0"
-        title={currentAssetTitle}
-        data-testid="viewer-title-secondary"
-        ><span aria-hidden="true">· </span>{currentAssetTitle}</span
+        class="truncate text-sm font-medium text-fg sm:text-base"
+        style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+        title={headerAssetTitle}
+        data-testid="viewer-title-primary"
       >
+        {headerAssetTitle}
+      </span>
+      {#if headerPostTitle}
+        <span
+          class="truncate text-xs text-fg-muted sm:text-sm"
+          style="flex: 0 1000 auto; min-width: 0"
+          title={headerPostTitle}
+          data-testid="viewer-title-secondary"
+          >{' '}{t('viewer_menu.title_in_post', { post: headerPostTitle })}</span
+        >
+      {/if}
     {/if}
   {/if}
 {/snippet}

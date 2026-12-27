@@ -818,6 +818,7 @@
     "jump_time_placeholder": "secondes, m:ss ou h:mm:ss.mmm",
     "go_to": "Aller à",
     "go": "Aller",
+    "title_in_post": "dans {post}",
     "seek_back": "Reculer de {seconds} s",
     "seek_forward": "Avancer de {seconds} s",
     "scrub_position": "{position} sur {duration}",

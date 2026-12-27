@@ -835,6 +835,7 @@
     "jump_time_placeholder": "segundos, m:ss o h:mm:ss.mmm",
     "go_to": "Ir a",
     "go": "Ir",
+    "title_in_post": "en {post}",
     "seek_back": "Atrás {seconds} s",
     "seek_forward": "Adelante {seconds} s",
     "scrub_position": "{position} de {duration}",

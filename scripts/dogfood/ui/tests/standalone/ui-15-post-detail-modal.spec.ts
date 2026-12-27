@@ -131,6 +131,17 @@ test.describe('UI-15 post detail', () => {
     return { id: pick!.id, title: pick!.title!.trim() };
   }
 
+  /** The member the viewer opens a post on: the pinned cover, else the
+   *  first; its trimmed title, '' when withheld or unnamed. */
+  async function openingMember(page: import('@playwright/test').Page, postId: string) {
+    const r = await page.request.get(`/api/v1/posts/${postId}`);
+    expect(r.status()).toBe(200);
+    const d = (await r.json()) as { cover_asset_id?: string | null; members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string } }> };
+    const ms = d.members ?? [];
+    const m = ms.find((x) => !!d.cover_asset_id && x.asset?.id === d.cover_asset_id) ?? ms[0];
+    return { id: m?.asset?.id ?? '', title: m?.restricted ? '' : (m?.asset?.title ?? '').trim() };
+  }
+
   /** The header as laid out: one row or not, its height and the room the title gets. */
   async function headerGeometry(dialog: import('@playwright/test').Locator) {
     return dialog.getByTestId('viewer-header').evaluate((h) => {
@@ -154,12 +165,205 @@ test.describe('UI-15 post detail', () => {
         right: Math.round(r.right),
         titleWidth: Math.round(tr.width),
         primaryWidth: Math.round(box(primary)?.width ?? 0),
+        primaryNatural: primary ? Math.round((primary as HTMLElement).scrollWidth) : 0,
+        secondaryWidth: Math.round(box(secondary)?.width ?? 0),
         primaryText: (primary?.textContent ?? '').trim(),
         primaryTitle: primary?.getAttribute('title') ?? '',
         secondaryText: (secondary?.textContent ?? '').replace(/^\s*·\s*/, '').replace(/\s+/g, ' ').trim(),
         smallestTarget: Math.round(Math.min(...buttons.map((b) => Math.min(b.getBoundingClientRect().width, b.getBoundingClientRect().height)))),
         actionLabels: buttons.map((b) => b.getAttribute('aria-label') || b.textContent?.trim() || ''),
       };
+    });
+  }
+
+  /** A post with five or more readable members, all titled, the first
+   *  titled differently from the post, for the identity sequence. */
+  async function pickIdentityPost(page: import('@playwright/test').Page) {
+    const list = await page.request.get('/api/v1/posts?limit=50');
+    expect(list.status()).toBe(200);
+    const items = ((await list.json()).items ?? []) as Array<{ id: string; title?: string; members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string } }> }>;
+    const pick = items.find((p) => {
+      const ms = p.members ?? [];
+      const t = (p.title ?? '').trim();
+      const titles = ms.map((m) => (m.asset?.title ?? '').trim());
+      return t.length > 0 && ms.length >= 5 && ms.every((m) => !m.restricted && !!m.asset) &&
+        titles.slice(0, 5).every((x) => x !== '' && x !== t) && new Set(titles.slice(0, 2)).size === 2;
+    });
+    expect(pick, 'none of the newest 50 posts has five readable, titled members; seed the instance').toBeTruthy();
+    return { id: pick!.id, title: (pick!.title ?? '').trim() };
+  }
+  /** Serve the post with a controlled member list: the cover pinned to the
+   *  first member, and `edit` applied to the members and the post. */
+  async function routePost(
+    page: import('@playwright/test').Page, postId: string,
+    edit: (body: { title?: string; cover_asset_id?: string | null; members: Array<{ asset_id?: string; restricted?: boolean; asset?: { id: string; title?: string } }> }) => void,
+  ) {
+    await page.route((u) => u.pathname === `/api/v1/posts/${postId}`, async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const r = await route.fetch();
+      const body = await r.json();
+      body.cover_asset_id = body.members?.[0]?.asset?.id ?? null;
+      edit(body);
+      await route.fulfill({ response: r, json: body });
+    });
+  }
+  const titleTexts = (dialog: import('@playwright/test').Locator) => dialog.getByTestId('viewer-title').evaluate((el) => ({
+    primary: (el.querySelector('[data-testid="viewer-title-primary"]')?.textContent ?? '').trim(),
+    secondary: (el.querySelector('[data-testid="viewer-title-secondary"]')?.textContent ?? '').trim(),
+    all: (el.textContent ?? '').replace(/\s+/g, ' ').trim(),
+  }));
+
+  test('#1828 header identity: the artwork leads with "in {post}"; ↓ through two titled members; duplicate, nameless and withheld members fall back to the post title with no leak; an unnamed post leaves the asset alone', async ({ browser }) => {
+    const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
+    try {
+      const page = await ctx.newPage();
+      const post = await pickIdentityPost(page);
+      const real = await (await page.request.get(`/api/v1/posts/${post.id}`)).json() as { members: Array<{ asset?: { title?: string } }> };
+      const t0 = (real.members[0].asset?.title ?? '').trim();
+      const t1 = (real.members[1].asset?.title ?? '').trim();
+      const t4 = (real.members[4].asset?.title ?? '').trim();
+      await routePost(page, post.id, (b) => {
+        b.members[2].asset!.title = b.title; // duplicate of the post title
+        b.members[3].asset!.title = '   '; // nameless
+        b.members[4] = { asset_id: b.members[4].asset_id, restricted: true }; // withheld: no asset, as served
+      });
+      await page.goto(`/?post=${post.id}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+      expect((await titleTexts(dialog)).secondary).toBe(`in ${post.title}`);
+      await expect(dialog, 'one name from the labelled title').toHaveAccessibleName(`${t0} in ${post.title}`);
+      await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', t0);
+      await expect(dialog.getByTestId('viewer-title-secondary')).toHaveAttribute('title', post.title);
+      const steps: Array<{ primary: string; secondary: string }> = [
+        { primary: t1, secondary: `in ${post.title}` }, // the next titled member
+        { primary: post.title, secondary: '' }, // same as the post: no duplicate
+        { primary: post.title, secondary: '' }, // nameless
+      ];
+      for (const [i, want] of steps.entries()) {
+        await page.keyboard.press('ArrowDown');
+        await expect.poll(async () => (await titleTexts(dialog)).primary, { message: `step ${i + 1}` }).toBe(want.primary);
+        const got = await titleTexts(dialog);
+        expect(got.secondary, `step ${i + 1}`).toBe(want.secondary);
+        expect(got.all.includes(t1) && i > 0, 'no earlier member title leaks').toBe(false);
+        expect(got.all.includes(t4), 'the withheld member is not named').toBe(false);
+      }
+      await expect(dialog).toHaveAccessibleName(post.title);
+      // Withheld: the playlist replaces the viewer with its restricted
+      // plate (no title row at all); nothing names the withheld asset, and
+      // stepping back shows the post title with no leak.
+      await page.keyboard.press('ArrowDown');
+      await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+      await expect(dialog.getByTestId('viewer-title')).toHaveCount(0);
+      expect(await dialog.innerText(), 'the withheld asset is not named').not.toContain(t4);
+      // No header: the dialog is named by the available post title alone,
+      // never by the withheld member or a previous one (#1828 C1).
+      await expect(dialog, 'withheld: the post title names the dialog').toHaveAccessibleName(post.title);
+      expect(await dialog.getAttribute('aria-labelledby'), 'no reference to an absent label').toBeNull();
+      await page.keyboard.press('ArrowUp');
+      await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(post.title);
+      expect((await titleTexts(dialog)).all.includes(t4)).toBe(false);
+      await expect(dialog).toHaveAttribute('aria-labelledby', 'asset-playlist-title');
+      await expect(dialog, 'back to the header name').toHaveAccessibleName(post.title);
+      // Back up to the second titled member: the composed name returns.
+      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('ArrowUp');
+      await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t1);
+      await expect(dialog).toHaveAccessibleName(`${t1} in ${post.title}`);
+      // An unnamed post: the asset stands alone, no padded context.
+      await page.unroute((u) => u.pathname === `/api/v1/posts/${post.id}`);
+      await routePost(page, post.id, (b) => { b.title = ''; });
+      await page.reload();
+      const again = page.getByTestId('asset-playlist');
+      await expect(again).toHaveAttribute('open', '');
+      await expect.poll(async () => (await titleTexts(again)).primary).toBe(t0);
+      await expect(again.getByTestId('viewer-title-secondary')).toHaveCount(0);
+      await expect(again).toHaveAccessibleName(t0);
+      console.log('HEADER-IDENTITY', JSON.stringify({ post: post.title, t0, t1 }));
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('#1828 headerless states name the dialog: a readable member with no file uses the post title, an unnamed post the generic "Asset viewer"; a member with a file restores the header name', async ({ browser }) => {
+    const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
+    try {
+      const page = await ctx.newPage();
+      const post = await pickIdentityPost(page);
+      const real = await (await page.request.get(`/api/v1/posts/${post.id}`)).json() as { members: Array<{ asset?: { title?: string } }> };
+      const t0 = (real.members[0].asset?.title ?? '').trim();
+      const t1 = (real.members[1].asset?.title ?? '').trim();
+      await routePost(page, post.id, (b) => {
+        (b.members[0].asset as Record<string, unknown>).file_hash = null; // readable, no file
+      });
+      await page.goto(`/?post=${post.id}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await expect(dialog.getByTestId('viewer-title')).toHaveCount(0);
+      await expect(dialog, 'no file: the post title names the dialog').toHaveAccessibleName(post.title);
+      expect(await dialog.innerText(), 'not the member title').not.toContain(t0);
+      await page.keyboard.press('ArrowDown');
+      await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t1);
+      await expect(dialog).toHaveAccessibleName(`${t1} in ${post.title}`);
+      // An unnamed post: the generic localized label.
+      await page.unroute((u) => u.pathname === `/api/v1/posts/${post.id}`);
+      await routePost(page, post.id, (b) => {
+        b.title = '';
+        (b.members[0].asset as Record<string, unknown>).file_hash = null;
+      });
+      await page.reload();
+      const again = page.getByTestId('asset-playlist');
+      await expect(again).toHaveAttribute('open', '');
+      await expect(again.getByTestId('viewer-title')).toHaveCount(0);
+      await expect(again).toHaveAccessibleName('Asset viewer');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  for (const vp of [
+    { w: 320, h: 740, touch: true, mobile: false, lang: 'en' },
+    { w: 390, h: 844, touch: true, mobile: true, lang: 'en' },
+    { w: 390, h: 844, touch: true, mobile: true, lang: 'es' },
+  ]) {
+    test(`#1828 header at ${vp.w}x${vp.h} (${vp.lang}): the artwork title keeps usable room before its context, one row, no overflow`, async ({ browser }) => {
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.touch, isMobile: vp.mobile });
+      try {
+        const page = await ctx.newPage();
+        if (vp.lang !== 'en') {
+          // This browser only: the account reports Spanish.
+          await page.route((u) => u.pathname === '/api/v1/auth/me', async (route) => {
+            const r = await route.fetch();
+            const body = await r.json();
+            body.language = vp.lang;
+            await route.fulfill({ response: r, json: body });
+          });
+        }
+        const post = await pickIdentityPost(page);
+        const real = await (await page.request.get(`/api/v1/posts/${post.id}`)).json() as { members: Array<{ asset?: { title?: string } }> };
+        const t0 = (real.members[0].asset?.title ?? '').trim();
+        await routePost(page, post.id, () => undefined);
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await page.waitForLoadState('networkidle');
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        const ctxWord = vp.lang === 'es' ? 'en' : 'in';
+        expect((await titleTexts(dialog)).secondary).toBe(`${ctxWord} ${post.title}`);
+        await expect(dialog).toHaveAccessibleName(`${t0} ${ctxWord} ${post.title}`);
+        const g = await headerGeometry(dialog);
+        console.log('HEADER-METRICS', `${vp.w}x${vp.h} ${vp.lang}`, JSON.stringify(g));
+        expect(g.sameRow).toBe(true);
+        expect(g.height).toBeLessThanOrEqual(50);
+        expect(g.scrollWidth).toBeLessThanOrEqual(g.clientWidth);
+        expect(g.primaryText).toBe(t0);
+        // A useful part of the actual artwork title is painted; the
+        // context gives way first (it may get no width at all).
+        expect(g.primaryWidth, 'the artwork title keeps usable room').toBeGreaterThanOrEqual(Math.min(90, g.primaryNatural));
+        expect(g.primaryWidth).toBeGreaterThanOrEqual(g.secondaryWidth);
+      } finally {
+        await ctx.close();
+      }
     });
   }
 
@@ -178,6 +382,10 @@ test.describe('UI-15 post detail', () => {
       try {
         const page = await ctx.newPage();
         const post = await pickLongTitledPost(page);
+        // The member the viewer opens on (the cover, else the first) leads
+        // the header when it has its own readable title (#1828).
+        const opening = await openingMember(page, post.id);
+        const assetFirst = opening.title !== '' && opening.title !== post.title;
         await page.goto(`/?post=${post.id}`);
         const dialog = page.getByTestId('asset-playlist');
         await expect(dialog).toHaveAttribute('open', '');
@@ -185,17 +393,18 @@ test.describe('UI-15 post detail', () => {
         await page.waitForLoadState('networkidle');
         // Measured (and logged) before any layout assertion.
         console.log('HEADER-METRICS', vp.name, JSON.stringify(await headerGeometry(dialog)));
-        await expect(dialog.getByTestId('viewer-title-secondary')).not.toHaveText('');
+        if (assetFirst) await expect(dialog.getByTestId('viewer-title-secondary')).toHaveText(`in ${post.title}`);
         const g = await headerGeometry(dialog);
         expect(g.sameRow, 'the title and the actions are not on one row').toBe(true);
         expect(g.height, 'the header is not a single slim row').toBeLessThanOrEqual(50);
         expect(g.scrollWidth, 'the viewer header overflows horizontally').toBeLessThanOrEqual(g.clientWidth);
         expect(g.right, 'the viewer header runs past the viewport').toBeLessThanOrEqual(vp.width);
         expect(g.titleWidth, 'the title has no room to be read').toBeGreaterThanOrEqual(Math.min(0.4 * vp.width, 400));
-        expect(g.primaryWidth, 'the primary title was squeezed before the secondary').toBeGreaterThanOrEqual(Math.min(150, g.titleWidth));
-        expect(g.primaryText).toBe(post.title);
-        expect(g.primaryTitle).toBe(post.title);
-        expect(g.secondaryText, 'the current member is not named').not.toBe('');
+        expect(g.primaryWidth, 'the primary title was squeezed before the secondary').toBeGreaterThanOrEqual(Math.min(150, g.titleWidth, g.primaryNatural));
+        const expected = assetFirst ? opening.title : post.title;
+        expect(g.primaryText, 'the artwork under the cursor leads').toBe(expected);
+        expect(g.primaryTitle).toBe(expected);
+        if (assetFirst) expect(g.secondaryText, 'the post follows as context').toBe(`in ${post.title}`);
         expect(g.smallestTarget, 'a header control is smaller than 36px').toBeGreaterThanOrEqual(36);
         // More and Close are always in the row; Details is reachable.
         const more = dialog.getByTestId('viewer-more-trigger');
@@ -269,8 +478,11 @@ test.describe('UI-15 post detail', () => {
         expect(g.right).toBeLessThanOrEqual(320);
         expect(g.sameRow, 'the header wrapped at 320px').toBe(true);
         expect(g.height).toBeLessThanOrEqual(50);
-        expect(g.primaryWidth, 'no useful room for the post title').toBeGreaterThanOrEqual(90);
-        expect(g.primaryText).toBe(post.title);
+        // The artwork under the cursor leads when it has its own title.
+        const opening = await openingMember(page, post.id);
+        const lead = opening.title !== '' && opening.title !== post.title ? opening.title : post.title;
+        expect(g.primaryWidth, 'no useful room for the leading title').toBeGreaterThanOrEqual(Math.min(90, g.primaryNatural));
+        expect(g.primaryText).toBe(lead);
         expect(g.smallestTarget).toBeGreaterThanOrEqual(36);
         await expect(dialog.getByRole('button', { name: 'Close (Esc)' })).toBeVisible();
         await expect(dialog.getByTestId('viewer-details-open')).toBeVisible();
@@ -368,7 +580,10 @@ test.describe('UI-15 post detail', () => {
       expect(g.height).toBeLessThanOrEqual(50);
       expect(g.scrollWidth).toBeLessThanOrEqual(g.clientWidth);
       expect(g.titleWidth).toBeGreaterThanOrEqual(156);
-      expect(g.primaryText).toBe(post.title);
+      const opening = await openingMember(page, post.id);
+      const assetFirst = opening.title !== '' && opening.title !== post.title;
+      expect(g.primaryText).toBe(assetFirst ? opening.title : post.title);
+      if (assetFirst) expect(g.secondaryText, 'the context is translated').toBe(`en ${post.title}`);
     } finally {
       await ctx.close();
     }
@@ -425,11 +640,13 @@ test.describe('UI-15 post detail', () => {
     const g = await headerGeometry(dialog);
     expect(g.sameRow).toBe(true);
     expect(g.scrollWidth, 'the viewer header overflows horizontally').toBeLessThanOrEqual(g.clientWidth);
-    expect(g.primaryText).toBe(post.title);
-    expect(g.primaryTitle).toBe(post.title);
+    const opening = await openingMember(page, post.id);
+    const lead = opening.title !== '' && opening.title !== post.title ? opening.title : post.title;
+    expect(g.primaryText).toBe(lead);
+    expect(g.primaryTitle).toBe(lead);
 
-    /** The member under the cursor: the title row's secondary text. */
-    const member = async () => (await headerGeometry(dialog)).secondaryText;
+    /** The member under the cursor: it leads the title row (#1828). */
+    const member = async () => (await headerGeometry(dialog)).primaryText;
     const startMember = await member();
     expect(startMember, 'the header shows no current member').not.toBe('');
 
