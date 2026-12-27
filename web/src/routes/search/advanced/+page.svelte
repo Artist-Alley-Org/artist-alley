@@ -1348,7 +1348,7 @@
       disabled={!canSubmit}
       data-testid="advanced-submit"
       class="rounded-md bg-accent px-4 py-2 text-sm font-medium text-on-accent
-             hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+             underline-offset-2 enabled:hover:underline disabled:cursor-not-allowed disabled:opacity-50"
     >
       {t('search.advanced_page.submit')}
     </button>

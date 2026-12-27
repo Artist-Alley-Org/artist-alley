@@ -291,7 +291,7 @@
     <p class="text-sm text-fg-muted">{t('account.preferences.intro')}</p>
   </div>
   {#if saved}
-    <p role="status" class="rounded border border-success/40 bg-success-container px-3 py-1.5 text-sm text-success">
+    <p role="status" class="rounded border border-success/40 bg-success-container px-3 py-1.5 text-sm text-on-success-container">
       {t('account.preferences.saved')}
     </p>
   {/if}
@@ -311,7 +311,7 @@
         <button
           type="button"
           onclick={() => pickTheme(opt.code)}
-          class={`rounded-md border px-3 py-1.5 text-sm ${theme.pref === opt.code ? 'border-accent bg-accent/10 text-accent' : 'border-border bg-surface text-fg-muted hover:text-fg'}`}
+          class={`rounded-md border px-3 py-1.5 text-sm ${theme.pref === opt.code ? 'border-accent bg-accent/10 text-on-accent-container' : 'border-border bg-surface text-fg-muted hover:text-fg'}`}
           aria-pressed={theme.pref === opt.code}
         >
           {opt.label}
@@ -327,7 +327,7 @@
       <button
         type="button"
         onclick={() => pickLocale('')}
-        class={`rounded-md border px-3 py-1.5 text-sm ${lang.pref === '' ? 'border-accent bg-accent/10 text-accent' : 'border-border bg-surface text-fg-muted hover:text-fg'}`}
+        class={`rounded-md border px-3 py-1.5 text-sm ${lang.pref === '' ? 'border-accent bg-accent/10 text-on-accent-container' : 'border-border bg-surface text-fg-muted hover:text-fg'}`}
         aria-pressed={lang.pref === ''}
       >
         {t('user_menu.theme_system')}
@@ -336,7 +336,7 @@
         <button
           type="button"
           onclick={() => pickLocale(l.code)}
-          class={`rounded-md border px-3 py-1.5 text-sm ${lang.pref === l.code ? 'border-accent bg-accent/10 text-accent' : 'border-border bg-surface text-fg-muted hover:text-fg'}`}
+          class={`rounded-md border px-3 py-1.5 text-sm ${lang.pref === l.code ? 'border-accent bg-accent/10 text-on-accent-container' : 'border-border bg-surface text-fg-muted hover:text-fg'}`}
           aria-pressed={lang.pref === l.code}
         >
           {l.nativeName}
@@ -361,7 +361,7 @@
     </header>
 
     {#if loadError}
-      <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-danger">{loadError}</p>
+      <p role="alert" class="rounded border border-danger/40 bg-danger/10 px-3 py-2 text-sm text-on-danger-container">{loadError}</p>
     {:else if !prefs}
       <p class="text-xs text-fg-muted">{t('common.loading')}</p>
     {:else}
