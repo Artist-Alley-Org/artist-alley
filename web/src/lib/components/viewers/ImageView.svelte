@@ -28,9 +28,20 @@
      *  with the image repeated both directions at native size so
      *  the user can preview seamless tileability. */
     tileMode?: TileMode;
+    /** #1831 — true only while a real image is ON SCREEN: this asset's
+     *  bytes decoded (`load` fired) and nothing has failed since. False
+     *  for every PreviewState card (no preview, undecodable format, or an
+     *  async decode error) and until the first load. The viewer reads it
+     *  to decide whether canvas zoom applies. Bindable, one-way out. */
+    surfaceReady?: boolean;
   }
 
-  let { asset, controller = $bindable(), tileMode = 'off' }: Props = $props();
+  let {
+    asset,
+    controller = $bindable(),
+    tileMode = 'off',
+    surfaceReady = $bindable(false),
+  }: Props = $props();
 
   const hiresUrl = $derived(`/api/v1/assets/${asset.id}/variants/hires`);
   const fileUrl = $derived(`/api/v1/assets/${asset.id}/file`);
@@ -87,9 +98,17 @@
   // The original, for a readable item that has one. Never for a
   // withheld or file-less row (#899: those bytes 404).
   const downloadUrl = $derived(!asset.restricted && asset.file_hash ? fileUrl : null);
+  // Whether the current asset's image has loaded. Reset with imgError
+  // whenever the asset changes, so a previous asset's load or failure
+  // never speaks for this one.
+  let loaded = $state(false);
   $effect(() => {
     void asset.id;
     imgError = false;
+    loaded = false;
+  });
+  $effect(() => {
+    surfaceReady = previewState === null && showImage && loaded && !imgError;
   });
 
   function onLoad() {
@@ -99,6 +118,7 @@
     // Tell the shell what to put in the HUD subtitle.
     controller.hudExtra =
       naturalW > 0 && naturalH > 0 ? `${naturalW}×${naturalH}` : '';
+    loaded = true;
   }
 
   // Defensive only: preview_available guarantees a servable /file for a

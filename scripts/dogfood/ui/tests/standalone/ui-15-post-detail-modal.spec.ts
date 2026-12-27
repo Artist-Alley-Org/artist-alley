@@ -11,7 +11,7 @@
 // blank) does.
 
 import { test, expect } from '../../helpers/test';
-import { loginAsAdminViaUI } from '../../helpers/auth';
+import { loginAsAdminViaUI, ADMIN_STATE_PATH } from '../../helpers/auth';
 
 test.describe('UI-15 post detail', () => {
   test.beforeEach(async ({ page }) => {
@@ -772,13 +772,25 @@ test.describe('UI-15 #1829 phone Details sheet', () => {
     const list = await page.request.get('/api/v1/posts?limit=20');
     expect(list.status()).toBe(200);
     const posts = ((await list.json()).items ?? []) as Array<{
-      members?: Array<{ restricted?: boolean; asset?: { id: string; file_extension?: string; file_hash?: string } }>;
+      members?: Array<{
+        restricted?: boolean;
+        asset?: { id: string; title?: string; file_extension?: string; file_hash?: string };
+      }>;
     }>;
     const glb = posts
       .flatMap((p) => p.members ?? [])
-      .find((m) => !m.restricted && !!m.asset?.file_hash && (m.asset.file_extension ?? '').toLowerCase() === 'glb');
-    expect(glb, 'no readable seeded GLB among the newest 20 posts').toBeTruthy();
+      .find(
+        (m) =>
+          !m.restricted &&
+          !!m.asset?.file_hash &&
+          (m.asset.title ?? '').trim().length > 0 &&
+          (m.asset.file_extension ?? '').toLowerCase() === 'glb',
+      );
+    expect(glb, 'no readable, titled seeded GLB among the newest 20 posts').toBeTruthy();
     const id = glb!.asset!.id;
+    // The asset's own Details is marked by its title heading (#1831 moved
+    // the raw ID behind a closed Technical details disclosure).
+    const glbTitle = glb!.asset!.title!.trim();
 
     await page.addInitScript(() => {
       if (sessionStorage.getItem('aa-1829-c1-seeded')) return;
@@ -800,7 +812,7 @@ test.describe('UI-15 #1829 phone Details sheet', () => {
     await details.click();
     await expect(sheet).toBeVisible();
     await expect(sheet).toHaveAttribute('aria-label', 'Details');
-    await expect(sheet.getByTestId('viewer-details-sheet-body')).toContainText(id);
+    await expect(sheet.getByTestId('asset-details-title')).toHaveText(glbTitle);
     await sheet.getByRole('button', { name: 'Close' }).click();
     await expect(sheet).toHaveCount(0);
     expect(await savedTool(), 'opening Details changed the saved active tool').toBe('model');
@@ -818,10 +830,581 @@ test.describe('UI-15 #1829 phone Details sheet', () => {
     // 3. Details after the specialist: Details again.
     await details.click();
     await expect(sheet).toHaveAttribute('aria-label', 'Details');
-    await expect(sheet.getByTestId('viewer-details-sheet-body')).toContainText(id);
+    await expect(sheet.getByTestId('asset-details-title')).toHaveText(glbTitle);
     await page.keyboard.press('Escape');
     await expect(sheet).toHaveCount(0);
     await expect(details).toBeFocused();
     expect(await savedTool()).toBe('model');
+  });
+});
+
+// #1831 — the standalone Details body: the work first, the raw ID and
+// hash behind a default-closed Technical details disclosure that opens
+// from the keyboard, and nothing of it (nor the rights read) for a
+// withheld asset.
+test.describe('UI-15 #1831 standalone Details', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  async function pickTitledRaster(page: import('@playwright/test').Page) {
+    const list = await page.request.get('/api/v1/posts?limit=20');
+    expect(list.status()).toBe(200);
+    const posts = ((await list.json()).items ?? []) as Array<{
+      members?: Array<{
+        restricted?: boolean;
+        asset?: { id: string; title?: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+      }>;
+    }>;
+    const m = posts
+      .flatMap((p) => p.members ?? [])
+      .find(
+        (x) =>
+          !x.restricted &&
+          !!x.asset?.file_hash &&
+          !!x.asset.preview_available &&
+          (x.asset.title ?? '').trim().length > 0 &&
+          ['jpg', 'jpeg', 'png'].includes((x.asset.file_extension ?? '').toLowerCase()),
+      );
+    expect(m, 'no readable, titled seeded JPG/PNG among the newest 20 posts').toBeTruthy();
+    return { id: m!.asset!.id, title: m!.asset!.title!.trim(), hash: m!.asset!.file_hash! };
+  }
+
+  test('Technical details starts closed and opens from the keyboard with the full ID and hash', async ({
+    page,
+  }) => {
+    const a = await pickTitledRaster(page);
+    await page.goto(`/assets/${a.id}`);
+    const details = page.getByTestId('asset-details');
+    await expect(details).toBeVisible();
+    await expect(details.getByTestId('asset-details-title')).toHaveText(a.title);
+    // Ordinary facts fit the docked panel (C1).
+    expect(
+      await details.evaluate((d) => d.scrollWidth <= d.clientWidth),
+      'the Details body overflows the desktop panel',
+    ).toBe(true);
+
+    const technical = details.getByTestId('asset-details-technical');
+    await expect(technical).not.toHaveAttribute('open', '');
+    await expect(technical.getByTestId('asset-details-hash')).toBeHidden();
+    await expect(technical.getByTestId('asset-details-id')).toBeHidden();
+
+    await technical.locator('summary').focus();
+    await page.keyboard.press('Enter');
+    await expect(technical).toHaveAttribute('open', '');
+    await expect(technical.getByTestId('asset-details-id')).toHaveText(a.id);
+    // The FULL authorized hash, not a prefix.
+    await expect(technical.getByTestId('asset-details-hash')).toHaveText(a.hash);
+  });
+
+  test('a restricted asset gets no Details body, no Technical details and no rights read', async ({
+    page,
+  }) => {
+    const a = await pickTitledRaster(page);
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${a.id}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const res = await route.fetch();
+        const body = (await res.json()) as Record<string, unknown>;
+        await route.fulfill({
+          response: res,
+          json: { id: body.id, restricted: true, owner_display_name: 'Fixture Owner' },
+        });
+      },
+    );
+    const fieldReads: string[] = [];
+    page.on('request', (r) => {
+      if (new URL(r.url()).pathname === `/api/v1/assets/${a.id}/fields`) fieldReads.push(r.url());
+    });
+    await page.goto(`/assets/${a.id}`);
+    await expect(page.getByTestId('request-access-open')).toBeVisible();
+    await expect(page.getByTestId('asset-details')).toHaveCount(0);
+    await expect(page.getByTestId('asset-details-technical')).toHaveCount(0);
+    await expect(page.getByTestId('asset-playlist')).not.toContainText(a.hash);
+    await expect(page.getByTestId('asset-playlist')).not.toContainText(a.title);
+    expect(fieldReads, 'the rights fields were read for a withheld asset').toEqual([]);
+  });
+});
+
+// #1831 C1 — long unbroken values must wrap inside the phone sheet, not
+// widen it. Deterministic: the exact asset read and its exact /fields
+// read are intercepted to carry a 110-character unbroken credit and a
+// 120-character unbroken original file name; everything else is the
+// seeded asset's own.
+test.describe('UI-15 #1831 standalone Details: phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test('a long unbroken credit and file name wrap inside the Details sheet', async ({ page }) => {
+    const list = await page.request.get('/api/v1/posts?limit=20');
+    expect(list.status()).toBe(200);
+    const posts = ((await list.json()).items ?? []) as Array<{
+      members?: Array<{
+        restricted?: boolean;
+        asset?: { id: string; title?: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+      }>;
+    }>;
+    const m = posts
+      .flatMap((p) => p.members ?? [])
+      .find(
+        (x) =>
+          !x.restricted &&
+          !!x.asset?.file_hash &&
+          !!x.asset.preview_available &&
+          (x.asset.title ?? '').trim().length > 0 &&
+          ['jpg', 'jpeg', 'png'].includes((x.asset.file_extension ?? '').toLowerCase()),
+      );
+    expect(m, 'no readable, titled seeded JPG/PNG among the newest 20 posts').toBeTruthy();
+    const id = m!.asset!.id;
+    const LONG_CREDIT = 'C'.repeat(10) + 'x'.repeat(100); // 110 chars, no break opportunity
+    const LONG_NAME = 'n'.repeat(116) + '.png'; // 120 chars
+    expect(LONG_CREDIT.length).toBe(110);
+
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${id}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const res = await route.fetch();
+        const body = (await res.json()) as Record<string, unknown>;
+        await route.fulfill({ response: res, json: { ...body, original_basename: LONG_NAME } });
+      },
+    );
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${id}/fields`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const res = await route.fetch();
+        const rows = ((await res.json()) as Array<Record<string, unknown>>).filter(
+          (r) => r.field_code !== 'credit',
+        );
+        rows.push({
+          field_id: '00000000-0000-0000-0000-000000001831',
+          field_code: 'credit',
+          field_label: 'Credit',
+          type: 'text',
+          value_text: LONG_CREDIT,
+          set_by: 'fixture',
+          set_at: '2026-12-26T00:00:00Z',
+        });
+        await route.fulfill({ response: res, json: rows });
+      },
+    );
+
+    await page.goto(`/assets/${id}`);
+    await expect(page.getByTestId('asset-playlist')).toHaveAttribute('open', '');
+    await page.getByTestId('viewer-details-open').tap();
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+    await expect(sheet).toBeVisible();
+    const details = sheet.getByTestId('asset-details');
+    const credit = details.getByTestId('asset-details-credit');
+    // The whole value, as plain text.
+    await expect(credit).toHaveText(LONG_CREDIT);
+
+    const fits = () =>
+      sheet.evaluate((d) => {
+        const panel = d.firstElementChild as HTMLElement;
+        const body = d.querySelector('[data-testid="asset-details"]') as HTMLElement;
+        const pr = panel.getBoundingClientRect();
+        const offenders = Array.from(body.querySelectorAll('dd')).filter((dd) => {
+          const r = dd.getBoundingClientRect();
+          return r.width > 0 && (r.right > pr.right + 0.5 || dd.scrollWidth > dd.clientWidth + 1);
+        });
+        return {
+          bodyFits: body.scrollWidth <= body.clientWidth,
+          scrollerFits: (panel.children[1] as HTMLElement).scrollWidth <= (panel.children[1] as HTMLElement).clientWidth,
+          offenders: offenders.map((o) => o.getAttribute('data-testid') ?? o.textContent?.slice(0, 20)),
+        };
+      });
+    expect(await fits(), 'a facts value overflows the phone sheet').toEqual({
+      bodyFits: true,
+      scrollerFits: true,
+      offenders: [],
+    });
+    // It wrapped (several lines), rather than being clipped to one.
+    expect(await credit.evaluate((el) => el.getBoundingClientRect().height)).toBeGreaterThan(30);
+
+    // Technical details: the long file name and the full hash wrap too.
+    const technical = details.getByTestId('asset-details-technical');
+    await technical.locator('summary').tap();
+    await expect(technical).toHaveAttribute('open', '');
+    await expect(technical.getByTestId('asset-details-original-name')).toHaveText(LONG_NAME);
+    expect(await fits(), 'a technical value overflows the phone sheet').toEqual({
+      bodyFits: true,
+      scrollerFits: true,
+      offenders: [],
+    });
+  });
+});
+
+// #1831 — the POST Details (PostHost's pane), on a phone. One labelled
+// Comments action that takes the reader to the thread inside the sheet,
+// the current member's own credit promoted (and not repeated in the
+// Technical details list), and no field carried from one member to the
+// next. Deterministic: the exact post read pins the cover; the exact
+// /fields reads of the two members are rewritten (member one gets a
+// fixture credit, member two none).
+test.describe('UI-15 #1831 post Details: phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  type Member = {
+    asset_id: string;
+    restricted?: boolean;
+    owner_display_name?: string;
+    asset?: { id: string; title?: string; file_hash?: string };
+  };
+
+  /** A post with two consecutive readable, titled members. */
+  async function pickPair(page: import('@playwright/test').Page) {
+    const list = await page.request.get('/api/v1/posts?limit=20');
+    expect(list.status()).toBe(200);
+    const posts = ((await list.json()).items ?? []) as Array<{ id: string; members?: Member[] }>;
+    const ok = (m?: Member) => !!m && !m.restricted && !!m.asset?.file_hash && (m.asset.title ?? '').trim() !== '';
+    for (const p of posts) {
+      const ms = p.members ?? [];
+      for (let i = 0; i + 1 < ms.length; i += 1) {
+        if (ok(ms[i]) && ok(ms[i + 1]) && ms[i].asset!.title!.trim() !== ms[i + 1].asset!.title!.trim()) {
+          return { post: p, one: ms[i], two: ms[i + 1] };
+        }
+      }
+    }
+    throw new Error('no post among the newest 20 has two consecutive readable, titled members');
+  }
+
+  async function pinCover(
+    page: import('@playwright/test').Page,
+    postId: string,
+    coverId: string,
+    withhold?: string,
+  ) {
+    await page.route(
+      (url) => url.pathname === `/api/v1/posts/${postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const res = await route.fetch();
+        const body = (await res.json()) as { cover_asset_id?: string; members?: Member[] };
+        body.cover_asset_id = coverId;
+        if (withhold) {
+          body.members = (body.members ?? []).map((m) =>
+            m.asset_id === withhold
+              ? { asset_id: m.asset_id, sort_order: (m as { sort_order?: number }).sort_order, restricted: true, owner_display_name: 'Fixture Owner' }
+              : m,
+          ) as Member[];
+        }
+        await route.fulfill({ response: res, json: body });
+      },
+    );
+  }
+
+  async function rewriteFields(
+    page: import('@playwright/test').Page,
+    assetId: string,
+    credit: string | null,
+  ) {
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${assetId}/fields`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const res = await route.fetch();
+        const rows = ((await res.json()) as Array<Record<string, unknown>>).filter(
+          (r) => r.field_code !== 'credit' && r.field_code !== 'copyright',
+        );
+        if (credit) {
+          rows.push({
+            field_id: '00000000-0000-0000-0000-000000001831',
+            field_code: 'credit',
+            field_label: 'Credit',
+            type: 'text',
+            value_text: credit,
+            set_by: 'fixture',
+            set_at: '2026-12-26T00:00:00Z',
+          });
+        }
+        await route.fulfill({ response: res, json: rows });
+      },
+    );
+  }
+
+  test('Comments jump focuses the thread in the sheet; member fields do not carry over', async ({ page }) => {
+    const { post, one, two } = await pickPair(page);
+    const CREDIT = 'AA-1831 fixture credit for member one';
+    await pinCover(page, post.id, one.asset_id);
+    await rewriteFields(page, one.asset_id, CREDIT);
+    await rewriteFields(page, two.asset_id, null);
+    await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+
+    await page.goto(`/?post=${post.id}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const url0 = page.url();
+    const details = dialog.getByTestId('viewer-details-open');
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+
+    // Member one: its own credit, promoted, and not repeated below.
+    await details.tap();
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByTestId('post-member-details')).toContainText(one.asset!.title!.trim());
+    await expect(sheet.getByTestId('post-member-credit')).toHaveText(CREDIT);
+    await expect(sheet.getByTestId('post-field-credit')).toHaveCount(0);
+
+    // The Comments action: labelled, and it lands on the thread heading
+    // inside the sheet, with no new overlay and no URL change.
+    const jump = sheet.getByTestId('post-comments-jump');
+    await expect(jump).toContainText('Comments');
+    await jump.tap();
+    const heading = sheet.getByTestId('post-comments-heading');
+    await expect(heading).toBeFocused();
+    expect(
+      await sheet.evaluate((d) => {
+        const h = d.querySelector('[data-testid="post-comments-heading"]')!.getBoundingClientRect();
+        const panel = (d.firstElementChild as HTMLElement).getBoundingClientRect();
+        return h.top >= panel.top && h.bottom <= panel.bottom;
+      }),
+      'the thread heading is not in view inside the sheet',
+    ).toBe(true);
+    await expect(page.locator('[role="dialog"][aria-modal="true"]')).toHaveCount(1);
+    expect(page.url()).toBe(url0);
+
+    // Close (native Escape), move to member two, reopen: member two's
+    // context, and member one's credit is gone.
+    await page.keyboard.press('Escape');
+    await expect(sheet).toHaveCount(0);
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(details).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(dialog.getByTestId('viewer-title')).toContainText(two.asset!.title!.trim());
+    await details.tap();
+    await expect(sheet.getByTestId('post-member-details')).toContainText(two.asset!.title!.trim());
+    await expect(sheet.getByTestId('post-member-credit')).toHaveCount(0);
+    await expect(sheet).not.toContainText(CREDIT);
+  });
+
+  // C2: a menu inside the sheet owns Escape. Modal's handler runs before
+  // Menu's, and used to close the whole sheet on the Escape meant for the
+  // menu. Now: Escape in Post actions closes ONLY the menu (focus back on
+  // its trigger, sheet still open); the next Escape closes ONLY the sheet
+  // (focus back on Details, viewer still open). Both the focused-menuitem
+  // path and the focused-open-trigger path, and the withheld fallback.
+  test('Escape in Post actions closes only the menu, then only the sheet', async ({ page }) => {
+    const { post, one, two } = await pickPair(page);
+    await pinCover(page, post.id, one.asset_id, two.asset_id);
+    await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+    await page.goto(`/?post=${post.id}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+    const menu = sheet.locator('[role="menu"]');
+
+    /** Details → Post actions (menu open), then Escape twice. */
+    async function check(where: string, focusTrigger: boolean) {
+      const details = dialog.getByTestId('viewer-details-open');
+      await details.tap();
+      await expect(sheet, `${where}: the sheet did not open`).toBeVisible();
+      const trigger = sheet.getByRole('button', { name: 'Post actions' });
+      await trigger.tap();
+      await expect(menu).toBeVisible();
+      if (focusTrigger) {
+        await trigger.focus();
+        await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+      } else {
+        await expect
+          .poll(() => menu.evaluate((m) => m.contains(document.activeElement)), {
+            message: `${where}: focus did not move into the menu`,
+          })
+          .toBe(true);
+      }
+      await page.keyboard.press('Escape');
+      await expect(menu, `${where}: Escape left the menu open`).toHaveCount(0);
+      await expect(sheet, `${where}: Escape in the menu closed the sheet`).toBeVisible();
+      await expect(trigger).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(sheet, `${where}: the second Escape did not close the sheet`).toHaveCount(0);
+      await expect(details).toBeFocused();
+      await expect(dialog, `${where}: the second Escape closed the viewer`).toHaveAttribute('open', '');
+    }
+
+    // Readable member: menuitem path, then open-trigger path.
+    await check('readable, focus in menu', false);
+    await check('readable, focus on open trigger', true);
+    // Withheld member (the AssetPlaylist fallback sheet).
+    await page.keyboard.press('ArrowDown');
+    await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+    await check('withheld fallback, focus in menu', false);
+  });
+
+  test('a withheld member is never asked for fields and shows the request-access plate', async ({ page }) => {
+    const { post, one, two } = await pickPair(page);
+    const CREDIT = 'AA-1831 fixture credit for member one';
+    await pinCover(page, post.id, one.asset_id, two.asset_id);
+    await rewriteFields(page, one.asset_id, CREDIT);
+    const withheldReads: string[] = [];
+    page.on('request', (r) => {
+      const path = new URL(r.url()).pathname;
+      // The withheld member's fields, original or any rendition.
+      if (
+        path === `/api/v1/assets/${two.asset_id}/fields` ||
+        path === `/api/v1/assets/${two.asset_id}/file` ||
+        path.startsWith(`/api/v1/assets/${two.asset_id}/variants/`)
+      ) {
+        withheldReads.push(path);
+      }
+    });
+    await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+
+    await page.goto(`/?post=${post.id}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(dialog.getByTestId('viewer-details-open')).toBeVisible();
+    // Member two is withheld: the plate, and no fields read for it.
+    await page.keyboard.press('ArrowDown');
+    await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+    await expect(dialog).not.toContainText(CREDIT);
+
+    // C1: the POST is still reachable beside the plate. The same labelled
+    // Details action opens the post pane in the sheet, its Comments jump
+    // lands on the thread, and Escape closes only the sheet, back on
+    // Details with the plate and its control intact.
+    const details = dialog.getByTestId('viewer-details-open');
+    await expect(details).toBeVisible();
+    await details.tap();
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByTestId('post-member-details')).toHaveCount(0);
+    await sheet.getByTestId('post-comments-jump').tap();
+    await expect(sheet.getByTestId('post-comments-heading')).toBeFocused();
+    await expect(sheet.getByTestId('comments-thread')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(sheet).toHaveCount(0);
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(details).toBeFocused();
+    await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+    // Back to member one: its Details and credit are still there.
+    await page.keyboard.press('ArrowUp');
+    await dialog.getByTestId('viewer-details-open').tap();
+    await expect(page.getByTestId('post-member-credit')).toHaveText(CREDIT);
+    expect(withheldReads, 'the withheld member\'s fields or media were requested').toEqual([]);
+  });
+});
+
+// #1831 — Fit and zoom are header commands now (More → Zoom), not a View
+// block in Details. At phone width, chosen by touch: 200% doubles the
+// raster's on-screen box, Fit brings it back exactly; the Details sheet
+// no longer carries zoom buttons; and a kind that owns its own zoom (a
+// 3D model) gets no Zoom group at all.
+test.describe('UI-15 #1831 viewer zoom: phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test('More → Zoom 200% then Fit changes and restores the raster geometry; 3D has no group', async ({
+    page,
+    browser,
+  }) => {
+    const list = await page.request.get('/api/v1/posts?limit=20');
+    expect(list.status()).toBe(200);
+    const posts = ((await list.json()).items ?? []) as Array<{
+      members?: Array<{
+        restricted?: boolean;
+        asset?: { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+      }>;
+    }>;
+    const members = posts.flatMap((p) => p.members ?? []);
+    const raster = members.find(
+      (m) =>
+        !m.restricted &&
+        !!m.asset?.file_hash &&
+        !!m.asset.preview_available &&
+        ['jpg', 'jpeg', 'png'].includes((m.asset.file_extension ?? '').toLowerCase()),
+    );
+    const glb = members.find(
+      (m) => !m.restricted && !!m.asset?.file_hash && (m.asset.file_extension ?? '').toLowerCase() === 'glb',
+    );
+    expect(raster, 'no readable seeded JPG/PNG with a preview among the newest 20 posts').toBeTruthy();
+    expect(glb, 'no readable seeded GLB among the newest 20 posts').toBeTruthy();
+    const id = raster!.asset!.id;
+    const dialog = page.getByTestId('asset-playlist');
+    const more = dialog.getByTestId('viewer-more-trigger');
+    const panel = dialog.getByTestId('viewer-more-panel');
+
+    // C1: a readable raster whose bytes FAIL to decode. Only its exact
+    // /file GET is fulfilled with synthetic non-image bytes; the detail
+    // still says preview_available. The unavailable card shows and More
+    // has no Zoom group: there is no image to zoom. Its own context, so
+    // the deliberately bad bytes never share an image cache with the
+    // normal flow below.
+    {
+      const bad = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      try {
+        const p2 = await bad.newPage();
+        await p2.route(
+          (url) => url.pathname === `/api/v1/assets/${id}/file`,
+          (route) =>
+            route.request().method() === 'GET'
+              ? route.fulfill({ status: 200, contentType: 'image/png', body: 'not an image, deliberately' })
+              : route.continue(),
+        );
+        await p2.goto(`/assets/${id}`);
+        const d2 = p2.getByTestId('asset-playlist');
+        await expect(d2).toHaveAttribute('open', '');
+        await expect(d2.getByTestId('preview-state')).toHaveAttribute('data-state', 'unavailable');
+        await d2.getByTestId('viewer-more-trigger').tap();
+        const panel2 = d2.getByTestId('viewer-more-panel');
+        await expect(panel2).toBeVisible();
+        await expect(panel2.getByTestId('viewer-zoom-group')).toHaveCount(0);
+      } finally {
+        await bad.close();
+      }
+    }
+
+    // The same raster, decoding normally: zoom works.
+    await page.goto(`/assets/${id}`);
+    await expect(dialog).toHaveAttribute('open', '');
+    const img = dialog.locator(`img[src="/api/v1/assets/${id}/file"]`);
+    await expect(img).toBeVisible();
+    await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+    const box = async () => {
+      const b = (await img.boundingBox())!;
+      return { x: b.x, y: b.y, w: b.width, h: b.height };
+    };
+    const fit = await box();
+    const group = panel.getByTestId('viewer-zoom-group');
+
+    // 200%: the box doubles about the same centre.
+    await more.tap();
+    await expect(group).toBeVisible();
+    // Fit is a command, never a state: at the fitted scale only 100% is
+    // marked active (C1).
+    await expect(group.getByRole('menuitem')).toHaveText(['Fit', '50%', '100% ✓ (active)', '200%', '400%']);
+    await group.getByTestId('viewer-zoom-2').tap();
+    await expect(panel).toHaveCount(0);
+    await expect.poll(async () => Math.round((await box()).w)).toBe(Math.round(fit.w * 2));
+    const zoomed = await box();
+    expect(Math.round(zoomed.h)).toBe(Math.round(fit.h * 2));
+    expect(Math.round(zoomed.x + zoomed.w / 2)).toBe(Math.round(fit.x + fit.w / 2));
+
+    // Fit: exactly the original geometry.
+    await more.tap();
+    await expect(group.getByTestId('viewer-zoom-2')).toContainText('✓');
+    await group.getByTestId('viewer-zoom-fit').tap();
+    await expect.poll(async () => Math.round((await box()).w)).toBe(Math.round(fit.w));
+    const back = await box();
+    expect(Math.round(back.x)).toBe(Math.round(fit.x));
+    expect(Math.round(back.y)).toBe(Math.round(fit.y));
+    expect(Math.round(back.h)).toBe(Math.round(fit.h));
+
+    // The Details sheet is about the work: no duplicate zoom buttons.
+    await dialog.getByTestId('viewer-details-open').tap();
+    const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+    await expect(sheet.getByTestId('asset-details')).toBeVisible();
+    await expect(sheet.getByRole('button', { name: '200%' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(sheet).toHaveCount(0);
+
+    // A 3D model owns its own zoom (orbit): no Zoom group in More.
+    await page.goto(`/assets/${glb!.asset!.id}`);
+    await expect(dialog).toHaveAttribute('open', '');
+    await more.tap();
+    await expect(panel).toBeVisible();
+    await expect(panel.getByTestId('viewer-zoom-group')).toHaveCount(0);
   });
 });

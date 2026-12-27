@@ -546,22 +546,49 @@
     zoom = clamped;
   }
 
-  // Zoom presets the Tools panel renders for any 2D kind. Fit is just
-  // an alias for resetView (the canvas already centres + scales-to-fit
-  // its contents at zoom=1 via the absolute inset-0 wrapper).
-  const zoomPresets = [
-    { label: 'Fit', factor: null as number | null },
+  // Zoom presets, offered from the header's More menu (#1831; they used
+  // to sit in the Details body). Fit is resetView(), which also recentres
+  // the pan; the percentages go through setZoom() like the wheel, and
+  // stay relative to fit (zoom=1 is the scale-to-fit the inset-0 wrapper
+  // already gives). No preference: like the wheel, it resets per asset.
+  const zoomPresets = $derived<Array<{ label: string; factor: number | null }>>([
+    { label: t('viewer_menu.zoom_fit'), factor: null },
     { label: '50%', factor: 0.5 },
     { label: '100%', factor: 1 },
     { label: '200%', factor: 2 },
     { label: '400%', factor: 4 },
-  ];
+  ]);
+  function applyZoomPreset(factor: number | null) {
+    if (factor === null) resetView();
+    else setZoom(factor);
+  }
+  // Only where the media actually renders inside the pan/zoom wrapper
+  // below: a raster image (not tiled, with a servable preview), video or
+  // audio, or a PDF. Never for a withheld or file-less row, and never
+  // for kinds that own their own zoom or layout (3D orbit, sprite,
+  // tiled image, font, document, ebook, audiobook, archive) or that fall
+  // back to a placeholder.
+  // Whether the WRAPPED image (the non-tiled ImageView below) has a real
+  // image on screen: ImageView owns that answer, including a decode
+  // failure after metadata said a preview exists. Reset per asset so a
+  // previous image's load or failure never speaks for a different one;
+  // also when tile mode flips, which mounts a fresh wrapped instance.
+  let imageSurfaceReady = $state(false);
+  $effect(() => {
+    void asset.id;
+    void tileMode;
+    imageSurfaceReady = false;
+  });
+  const imageRendersAsImage = $derived(kind === 'image' && tileMode === 'off' && imageSurfaceReady);
+  const canZoomCanvas = $derived(
+    !asset.restricted &&
+      !!asset.file_hash &&
+      (kind === 'video' || kind === 'audio' || kind === 'pdf' || imageRendersAsImage),
+  );
 
   // ToolPanelShell consumes this. Built fresh on every reactive
   // change so the shell's $derived(isAvailable) fires when sessions
-  // come / go (sprite spin-up, whiteboard open). zoomPresets is
-  // declared above so this $derived can reference it without
-  // tripping TDZ during initial evaluation.
+  // come / go (sprite spin-up, whiteboard open).
   const toolCtx = $derived<ToolContext>({
     asset,
     controller,
@@ -574,11 +601,8 @@
     whiteboardSession,
     hostHooks,
     shellState: {
-      zoom,
-      setZoom,
-      resetView,
-      zoomPresets,
-      // paneCompact is a placeholder here — the shell overrides
+      // #1831: the zoom fields left with the Details body's View block;
+      // zoom is a header command now. paneCompact is a placeholder here — the shell overrides
       // it with the resolved (and tool-gated) value before
       // mounting the active Body so tools don't have to know
       // about supportsCompact.
@@ -1010,6 +1034,9 @@
     {onShareAsset}
     {onDeleteAsset}
     onGenerateVariation={canGenerateVariation ? () => (img2imgOpen = true) : undefined}
+    zoomPresets={canZoomCanvas ? zoomPresets : undefined}
+    {zoom}
+    onZoomPreset={applyZoomPreset}
     sidePanelTools={availableTools}
     sidePanelToolCtx={toolCtx}
     sidePanelActiveTool={activeToolId}
@@ -1121,7 +1148,7 @@
         {#if kind === 'video' || kind === 'audio'}
           <MediaView {asset} bind:controller />
         {:else if kind === 'image'}
-          <ImageView {asset} bind:controller {tileMode} />
+          <ImageView {asset} bind:controller {tileMode} bind:surfaceReady={imageSurfaceReady} />
         {:else if kind === 'pdf'}
           <PDFView {asset} bind:controller />
         {:else if kind === '3d' && SUPPORTED_3D.has((asset.file_extension || '').toLowerCase().replace(/^\./, '')) && modelSession}

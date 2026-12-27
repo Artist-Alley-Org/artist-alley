@@ -809,7 +809,9 @@
     "tool_active": "(actif)",
     "tile_on": "Aperçu en mosaïque activé (appuyez sur T pour le désactiver)",
     "tile_off": "Aperçu en mosaïque désactivé (appuyez sur T pour l’activer)",
-    "details": "Détails"
+    "details": "Détails",
+    "zoom": "Zoom",
+    "zoom_fit": "Ajuster"
   },
   "viewer_preview": {
     "preparing_title": "Préparation de l’aperçu",
@@ -822,5 +824,27 @@
     "no_file_title": "Aucun fichier joint",
     "no_file_body": "Cet élément n’a pas de fichier : il n’y a rien à prévisualiser ni à télécharger.",
     "download_original": "Télécharger l’original"
+  },
+  "asset_details": {
+    "version": "Version",
+    "credit": "Crédit",
+    "copyright": "Droits d’auteur",
+    "technical": "Détails techniques",
+    "asset_id": "ID de la ressource",
+    "file_hash": "Empreinte du fichier (SHA-256)",
+    "original_name": "Nom de fichier d’origine"
+  },
+  "post_host": {
+    "comments_heading": "Commentaires"
+  },
+  "asset": {
+    "similar": {
+      "title": "Ressources similaires",
+      "count": "{n} trouvées",
+      "load_error": "Impossible de charger les ressources similaires.",
+      "embedding_pending": "Pas encore de ressources similaires pour ce fichier.",
+      "empty": "Aucune ressource similaire trouvée.",
+      "distance_label": "distance cosinus : {d}"
+    }
   }
 }

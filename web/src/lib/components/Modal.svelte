@@ -196,6 +196,20 @@
       return;
     }
     if (e.key !== 'Escape') return;
+    // A MENU inside this dialog owns Escape while focus is in it (#1831).
+    // Menu's listener is on `window`; this one is on the document and on
+    // the overlay, so it runs first and used to close the whole dialog
+    // (menu and all) on the Escape meant for the menu. Decided by where
+    // the EVENT came from, never by looking for any open menu on the
+    // page: an unrelated menu elsewhere must not block this dialog's
+    // Escape. The same guard the viewer's key handlers use.
+    const target = e.target;
+    if (
+      target instanceof Element &&
+      target.closest('[role="menu"], [aria-haspopup="menu"][aria-expanded="true"]')
+    ) {
+      return;
+    }
     // ⚠️ TWO GUARDS, AND BOTH ARE NECESSARY. Each covers a case the
     // other cannot, and this was arrived at by instrumenting the real
     // page after the stack alone failed.

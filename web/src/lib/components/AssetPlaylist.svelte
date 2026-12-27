@@ -41,6 +41,7 @@
   import RequestAccessDialog from './RequestAccessDialog.svelte';
   import ConfirmDeleteDialog from './ConfirmDeleteDialog.svelte';
   import PreviewState from './viewers/PreviewState.svelte';
+  import Modal from './Modal.svelte';
   // #1829 — the ONE phone-layout predicate, shared with the viewer.
   import { phoneViewer } from './viewers/AssetViewer.svelte';
   import { toasts } from '$stores/toasts.svelte';
@@ -203,6 +204,26 @@
   const emptyHostPane = $derived(
     (hostHooks?.[snippetToolHookKey('details')] as { body?: Snippet } | undefined)?.body,
   );
+
+  // #1831 — the same host Details beside a WITHHELD member. The plate is
+  // all the viewer may show of the member, but the POST around it is
+  // separately authorized: a reader who can read the post must still
+  // reach its author, actions and comments. Same snippet as the
+  // memberless fallback above, one instance per surface: docked beside
+  // the plate on desktop (honouring the saved collapse preference), or
+  // in the shared Modal sheet behind a Details action on a phone (the
+  // shared phone predicate). Hosts that contribute no Details get the
+  // bare plate, as before. Nothing about the member is mounted: no
+  // AssetViewer, no bytes, no fields.
+  const withheldHostPane = $derived(
+    currentItem?.restricted && emptyHostPane ? emptyHostPane : undefined,
+  );
+  let withheldSheetOpen = $state(false);
+  $effect(() => {
+    // Close the phone sheet the moment its context goes: the member
+    // becomes readable, the layout widens, or the host has no Details.
+    if (!withheldHostPane || !phoneViewer.matches) withheldSheetOpen = false;
+  });
   // When every member of the playlist is an audiobook (.m4b /
   // asset_type=11), the AudiobookTool's Tracks section in the side
   // panel becomes the canonical navigator and the strip below
@@ -746,41 +767,108 @@
                send, and would render an untitled, preview-less asset
                that looks like a failed render rather than a refusal.
                No AssetViewer is mounted, so no byte request is made. -->
+          <div class="flex h-full w-full">
+          <div class="relative min-w-0 flex-1">
           <div class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center text-white/70">
-            <svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="11" width="18" height="11" rx="2" />
-              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-            </svg>
-            <p class="text-sm font-medium uppercase tracking-widest text-white">
-              {t('card.restricted.label')}
-            </p>
-            <p class="text-sm">
-              {currentItem.ownerDisplayName
-                ? t('card.restricted.owner', { owner: currentItem.ownerDisplayName })
-                : t('card.restricted.owner_unknown')}
-            </p>
-            <!-- #881 — the same ask as the grid tile, at the one other
-                 place a restricted member is rendered. Nothing here
-                 names the asset: the id is posted, never printed, and
-                 the label is a fixed string. -->
-            {#if auth.user}
+              <svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <p class="text-sm font-medium uppercase tracking-widest text-white">
+                {t('card.restricted.label')}
+              </p>
+              <p class="text-sm">
+                {currentItem.ownerDisplayName
+                  ? t('card.restricted.owner', { owner: currentItem.ownerDisplayName })
+                  : t('card.restricted.owner_unknown')}
+              </p>
+              <!-- #881 — the same ask as the grid tile, at the one other
+                   place a restricted member is rendered. Nothing here
+                   names the asset: the id is posted, never printed, and
+                   the label is a fixed string. -->
+              {#if auth.user}
+                <button
+                  type="button"
+                  data-testid="request-access-open"
+                  disabled={askedFor.includes(currentItem.asset.id)}
+                  aria-label={askedFor.includes(currentItem.asset.id)
+                    ? t('card.restricted.asked')
+                    : t('card.restricted.ask')}
+                  class="mt-1 rounded-md border border-white/35 px-3 py-1.5 text-sm text-white
+                         hover:bg-white/10 disabled:cursor-default disabled:opacity-60"
+                  onclick={() => (askOpenFor = currentItem.asset.id)}
+                >
+                  {askedFor.includes(currentItem.asset.id)
+                    ? t('card.restricted.asked')
+                    : t('card.restricted.ask')}
+                </button>
+              {/if}
+            </div>
+            {#if withheldHostPane && phoneViewer.matches}
+              <!-- Phone: the post's Details, from the same labelled action
+                   the viewer header offers (there is no header here). -->
               <button
                 type="button"
-                data-testid="request-access-open"
-                disabled={askedFor.includes(currentItem.asset.id)}
-                aria-label={askedFor.includes(currentItem.asset.id)
-                  ? t('card.restricted.asked')
-                  : t('card.restricted.ask')}
-                class="mt-1 rounded-md border border-white/35 px-3 py-1.5 text-sm text-white
-                       hover:bg-white/10 disabled:cursor-default disabled:opacity-60"
-                onclick={() => (askOpenFor = currentItem.asset.id)}
+                onclick={() => (withheldSheetOpen = true)}
+                class="absolute right-3 top-3 z-30 inline-flex h-9 items-center rounded-md border border-white/35 bg-black/50 px-3 text-sm text-white backdrop-blur-sm hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-haspopup="dialog"
+                aria-expanded={withheldSheetOpen}
+                data-testid="viewer-details-open"
               >
-                {askedFor.includes(currentItem.asset.id)
-                  ? t('card.restricted.asked')
-                  : t('card.restricted.ask')}
+                {t('viewer_menu.details')}
+              </button>
+            {:else if withheldHostPane && paneCollapsed}
+              <!-- Desktop, pane collapsed by the saved preference: a way
+                   back, top-right so it never sits on the member arrows. -->
+              <button
+                type="button"
+                onclick={() => (paneCollapsed = false)}
+                class="absolute right-3 top-3 z-30 inline-flex h-9 items-center rounded-md border border-white/35 bg-black/50 px-3 text-sm text-white backdrop-blur-sm hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid="withheld-pane-show"
+              >
+                {t('viewer_menu.pane_show')}
               </button>
             {/if}
           </div>
+          {#if withheldHostPane && !phoneViewer.matches && !paneCollapsed}
+            <!-- Desktop: the post pane docked beside the plate, the same
+                 width as the viewer's own inspector so the member arrows
+                 (offset for it below) clear it. -->
+            <aside
+              class="flex h-full w-96 max-w-[40vw] shrink-0 flex-col border-l border-border bg-surface text-fg"
+              aria-label={t('viewer_menu.details')}
+              data-testid="withheld-host-pane"
+            >
+              <header class="flex shrink-0 items-center justify-between border-b border-border bg-surface-elevated px-3 py-1.5">
+                <span class="text-sm font-medium">{t('viewer_menu.details')}</span>
+                <button
+                  type="button"
+                  onclick={() => (paneCollapsed = true)}
+                  class="inline-flex h-7 w-7 items-center justify-center rounded text-fg-muted hover:bg-surface hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  title={t('viewer_menu.pane_hide')}
+                  aria-label={t('viewer_menu.pane_hide')}
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6" />
+                  </svg>
+                </button>
+              </header>
+              <div class="min-h-0 flex-1 overflow-y-auto">
+                {@render withheldHostPane()}
+              </div>
+            </aside>
+          {/if}
+          </div>
+          {#if withheldHostPane && phoneViewer.matches}
+            <Modal
+              title={t('viewer_menu.details')}
+              open={withheldSheetOpen}
+              onclose={() => (withheldSheetOpen = false)}
+              variant="sheet"
+            >
+              {@render withheldHostPane()}
+            </Modal>
+          {/if}
         {:else if currentItem.asset.file_hash}
           <!-- AssetViewer owns the canvas double-click gesture
                (toggles reviewMode). Wrapping it in another dblclick

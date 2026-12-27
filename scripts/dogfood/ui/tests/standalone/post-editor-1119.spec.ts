@@ -238,8 +238,14 @@ function watchPage(page: Page) {
  *  is reached the way an author reaches it: the post page, the "Post
  *  actions" menu, the item. No route is visited that an author would not
  *  visit, and no state is set up in the page. */
-async function openEditor(page: Page, postId: string) {
+async function openEditor(page: Page, postId: string, opts: { phone?: boolean } = {}) {
   await page.goto(`/posts/${postId}`);
+  // #1829/#1831: at phone width the post pane is in the Details sheet,
+  // opened from the viewer's labelled Details action.
+  if (opts.phone) {
+    await page.getByTestId('viewer-details-open').click();
+    await expect(page.locator('[role="dialog"][data-variant="sheet"]')).toBeVisible();
+  }
   await page.locator('[aria-label="Post actions"]').first().click();
   await page.getByTestId('post-edit').click();
   await expect(page.getByTestId('post-edit-body')).toBeVisible({ timeout: 15_000 });
@@ -700,7 +706,7 @@ test.describe('#1119 the post editor persists what an author changes', () => {
     }, testInfo) => {
       const watched = watchPage(page);
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await openEditor(page, publishedPost);
+      await openEditor(page, publishedPost, { phone: viewport.width < 768 });
 
       // EFFECTIVE visibility, ancestor included, for each control the
       // slice promises. `checkVisibility()` rather than a computed style:
@@ -1030,7 +1036,7 @@ test.describe('#1119 membership removal follows the collection, not the post', (
         .post(`/api/v1/collections/${mineId}/posts`, { data: { post_id: postId } })
         .catch(() => undefined);
 
-      await openEditor(page, postId);
+      await openEditor(page, postId, { phone: true });
       await expect(page.getByTestId('post-edit-membership')).toHaveCount(2, { timeout: 15_000 });
 
       const mine = page.locator(

@@ -96,15 +96,10 @@ export function snippetToolHookKey(toolId: string): string {
   return `tool:${toolId}`;
 }
 
-/** Surface the AssetViewer shell exposes to tools that drive the
- *  canvas (just View today). Method calls flow through the same
- *  setters the shell uses internally so wheel-zoom + tool-button
- *  stay consistent. */
+/** Shell state the AssetViewer passes to tools. (#1831: the zoom
+ *  fields that only the Details body's View block read are gone; zoom
+ *  is a command in the viewer header's More menu now.) */
 export interface ShellState {
-  zoom: number;
-  setZoom(z: number): void;
-  resetView(): void;
-  zoomPresets: Array<{ label: string; factor: number | null }>;
   /** True when the shell is rendering in compact-rail width.
    *  Tools that opt in via `supportsCompact` read this and switch
    *  their Body to a narrow layout. Always false for tools that

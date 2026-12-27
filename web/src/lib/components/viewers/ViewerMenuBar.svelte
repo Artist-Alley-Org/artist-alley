@@ -87,6 +87,13 @@
     phoneLayout?: boolean;
     detailsOpen?: boolean;
     onOpenDetails?: () => void;
+    /** #1831 — canvas Fit and zoom levels, offered in More as one Zoom
+     *  group. The viewer passes them only for media that renders inside
+     *  its pan/zoom transform; absent means no group. `zoom` is the
+     *  current scale (1 = fit), so the matching level can be marked. */
+    zoomPresets?: Array<{ label: string; factor: number | null }>;
+    zoom?: number;
+    onZoomPreset?: (factor: number | null) => void;
     /** Side-panel tool picker. Populated by the viewer with the
      *  current asset's available tools (Details / Sprite /
      *  Whiteboard / host-injected, etc). Renders as the top
@@ -144,6 +151,9 @@
     phoneLayout = false,
     detailsOpen = false,
     onOpenDetails,
+    zoomPresets,
+    zoom = 1,
+    onZoomPreset,
     sidePanelTools = [],
     sidePanelToolCtx,
     sidePanelActiveTool,
@@ -423,6 +433,35 @@
             {/if}
           </button>
         {/each}
+        <div class="my-1 h-px bg-border"></div>
+      {/if}
+
+      {#if zoomPresets && zoomPresets.length > 0 && onZoomPreset}
+        <!-- #1831: Fit and zoom, moved here from the Details body so they
+             sit with the other viewing controls. One labelled group of
+             ordinary menu commands (Menu's own focus, arrows and
+             activation); the current NUMERIC level carries a check.
+             Fit is a command (it resets scale and pan), never a state,
+             so it is never marked: at the fitted scale only 100% is. -->
+        <div role="group" aria-labelledby="viewer-zoom-heading" data-testid="viewer-zoom-group">
+          <div class={SECTION} id="viewer-zoom-heading">{t('viewer_menu.zoom')}</div>
+          {#each zoomPresets as p (p.label)}
+            {@const current = p.factor !== null && Math.abs(zoom - p.factor) < 0.001}
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => onZoomPreset(p.factor)}
+              class={`flex w-full items-center justify-between px-3 py-1.5 text-left text-sm hover:bg-surface-elevated ${current ? 'text-accent' : 'text-fg'}`}
+              data-testid="viewer-zoom-{p.factor ?? 'fit'}"
+            >
+              <span>{p.label}</span>
+              {#if current}
+                <span aria-hidden="true">✓</span>
+                <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
         <div class="my-1 h-px bg-border"></div>
       {/if}
 

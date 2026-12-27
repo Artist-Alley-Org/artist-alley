@@ -152,8 +152,14 @@ function watchPage(page: Page, allow: RegExp[] = []) {
   return { errors, httpErrors };
 }
 
-async function openEditor(page: Page, postId: string) {
+async function openEditor(page: Page, postId: string, opts: { phone?: boolean } = {}) {
   await page.goto(`/posts/${postId}`);
+  // #1829/#1831: at phone width the post pane is in the Details sheet,
+  // opened from the viewer's labelled Details action.
+  if (opts.phone) {
+    await page.getByTestId('viewer-details-open').click();
+    await expect(page.locator('[role="dialog"][data-variant="sheet"]')).toBeVisible();
+  }
   await page.locator('[aria-label="Post actions"]').first().click();
   await page.getByTestId('post-edit').click();
   await expect(page.getByTestId('post-edit-body')).toBeVisible({ timeout: 15_000 });
@@ -547,7 +553,7 @@ test.describe('#1119 21e: an author schedules their own post', () => {
     const page = await ctx.newPage();
     const watched = watchPage(page);
     try {
-      await openEditor(page, post);
+      await openEditor(page, post, { phone: true });
       for (const id of ['post-edit-schedule', 'post-edit-schedule-at', 'post-edit-schedule-submit', 'post-edit-save']) {
         await page.getByTestId(id).scrollIntoViewIfNeeded();
         expect(await reallyVisible(page, id), `${id} must be visible all the way up at 390px`).toBe(true);

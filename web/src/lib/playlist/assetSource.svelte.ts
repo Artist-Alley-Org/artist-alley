@@ -33,6 +33,12 @@ export interface AssetForPlaylist {
    *  "preparing" signal; absent or null means no job is known. A
    *  withheld payload never carries it. */
   processing_status?: ViewAsset['processing_status'];
+  /** #1831 — detail fields for the standalone Details body. */
+  description?: string | null;
+  current_version?: number | null;
+  original_basename?: string | null;
+  pixel_width?: number | null;
+  pixel_height?: number | null;
   /** #899 — set when the caller may not see this asset's columns.
    *  Every field above is then absent from the payload. */
   restricted?: boolean;
@@ -59,6 +65,13 @@ function toItem(a: AssetForPlaylist): PlaylistItem {
     // absent status is "no job known", and inventing `pending` would
     // put a "preparing" message on an asset nothing is processing.
     processing_status: a.processing_status ?? null,
+    // #1831 — passed through as sent; absent stays null and is omitted
+    // by the Details body. A withheld payload carries none of these.
+    description: a.description ?? null,
+    current_version: a.current_version ?? null,
+    original_basename: a.original_basename ?? null,
+    pixel_width: a.pixel_width ?? null,
+    pixel_height: a.pixel_height ?? null,
     restricted: !!a.restricted,
     owner_display_name: a.owner_display_name ?? null,
     // #981 — carried so a viewer host can decide whether to offer the

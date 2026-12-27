@@ -269,8 +269,8 @@
       "title": "Similar assets",
       "count": "{n} found",
       "load_error": "Couldn't load similar assets.",
-      "embedding_pending": "Embedding pending. Check back once the indexer catches up.",
-      "empty": "No similar assets in your library yet.",
+      "embedding_pending": "No similar assets to show for this file yet.",
+      "empty": "No similar assets found.",
       "distance_label": "cosine distance: {d}"
     },
     "edit": {
@@ -4176,7 +4176,9 @@
     "tool_active": "(active)",
     "tile_on": "Tile preview on (press T to turn off)",
     "tile_off": "Tile preview off (press T to turn on)",
-    "details": "Details"
+    "details": "Details",
+    "zoom": "Zoom",
+    "zoom_fit": "Fit"
   },
   "viewer_preview": {
     "preparing_title": "Preparing the preview",
@@ -4189,6 +4191,15 @@
     "no_file_title": "No file attached",
     "no_file_body": "This item has no file, so there is nothing to preview or download.",
     "download_original": "Download original"
+  },
+  "asset_details": {
+    "version": "Version",
+    "credit": "Credit",
+    "copyright": "Copyright",
+    "technical": "Technical details",
+    "asset_id": "Asset ID",
+    "file_hash": "File hash (SHA-256)",
+    "original_name": "Original file name"
   },
   "collection_fields": {
     "section_title": "Custom fields",
@@ -4503,6 +4514,7 @@
     "whiteboards_heading": "Whiteboards",
     "whiteboards_empty": "No whiteboards yet. Click Tools → Whiteboard to sketch.",
     "metadata_heading": "Metadata",
+    "comments_heading": "Comments",
     "like_button": "Like",
     "unlike_button": "Unlike"
   },

@@ -66,6 +66,17 @@ export interface ViewAsset {
    *  being made. Optional, because a host that does not map it leaves
    *  it undefined, which reads as "no job known". */
   processing_status?: 'pending' | 'ready' | 'failed' | null;
+  /** #1831 — documented Asset detail fields the standalone Details body
+   *  shows when the API sends them. All optional and never defaulted: an
+   *  absent value is omitted, not guessed. `current_version` is present
+   *  only for a local asset with a file; `original_basename` is the
+   *  write-once ingest name (untrusted, never a path); pixel sizes are
+   *  the recorded SOURCE dimensions. */
+  description?: string | null;
+  current_version?: number | null;
+  original_basename?: string | null;
+  pixel_width?: number | null;
+  pixel_height?: number | null;
   /** Numeric ref into the asset_types table. Overrides the
       extension-based kind detection when set — important for
       kinds whose extensions overlap with another bucket (a
