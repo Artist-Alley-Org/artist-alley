@@ -3375,6 +3375,122 @@ test.describe('UI-15 #1830 media transport', () => {
 // counts and clocks). Short seek is always one click; speed and loop are
 // direct where the transport has room; one clock; one position counter;
 // the displayed time never passes the duration.
+// ---- Shared browser-local audio fixture (#1830 audio captions, #1834) ----
+// The local corpus' audio is a handful of short sound effects (the longest
+// 1.41 s): too short for the cue positions, seeks and loops these cases
+// check. So a real readable audio member of a real post opens through the
+// normal post and player, and the browser is handed a synthesized,
+// seekable, non-musical PCM WAV at that member's exact /file URL (byte
+// ranges served, as the real /file does). The member's post and asset
+// reads are made to say what the element plays (a mono 8 kHz PCM WAV of
+// the fixture's length). Nothing is written, and no stored audio changes.
+type AudioFxMember = {
+  asset_id: string;
+  restricted?: boolean;
+  asset?: { id: string; file_extension?: string; file_hash?: string; status?: string; metadata?: Record<string, unknown> | null };
+};
+const AUDIO_FX_EXTS = /^(ogg|mp3|wav|flac|m4a|opus|aac)$/i;
+const AUDIO_FX_SECONDS = 16;
+const isReadableAudio = (m: AudioFxMember) =>
+  !!m.asset && !m.restricted && !!m.asset.file_hash && m.asset.status === 'active' && AUDIO_FX_EXTS.test(m.asset.file_extension ?? '');
+/** Real audio posts with a readable audio member, best first: the most
+ *  members (a seeded multi-member post, so the member strip is real),
+ *  then the oldest (the list is newest first; posts other specs create
+ *  while this runs are the newest). Any length: the fixture plays. */
+async function rankAudioPosts(page: Page) {
+  const res = await page.request.get('/api/v1/posts?kind=audio&limit=50');
+  expect(res.status()).toBe(200);
+  const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: AudioFxMember[] }>;
+  const ranked = posts
+    .map((p, i) => ({ p, i, m: (p.members ?? []).find(isReadableAudio) }))
+    .filter((x) => !!x.m)
+    .sort((a, b) => (b.p.members?.length ?? 0) - (a.p.members?.length ?? 0) || b.i - a.i)
+    .map((x) => ({
+      postId: x.p.id, assetId: x.m!.asset!.id, ext: (x.m!.asset!.file_extension ?? '').toLowerCase(), members: x.p.members?.length ?? 0,
+      storedDuration: Number(((x.m!.asset!.metadata?.audio ?? {}) as { duration_s?: number }).duration_s ?? 0),
+    }));
+  expect(ranked.length, 'no readable audio member among the newest 50 audio posts').toBeGreaterThan(0);
+  return ranked;
+}
+// A short synthetic, non-music PCM WAV (a quiet 220 Hz tone), built here.
+function wavOf(seconds: number, rate = 8000): Buffer {
+  const n = Math.round(seconds * rate);
+  const data = Buffer.alloc(n * 2);
+  for (let i = 0; i < n; i++) data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / rate) * 1500), i * 2);
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0); h.writeUInt32LE(36 + data.length, 4); h.write('WAVE', 8); h.write('fmt ', 12);
+  h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24);
+  h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(data.length, 40);
+  return Buffer.concat([h, data]);
+}
+// A small, valid, solid-colour PNG (a controlled cover, or a waveform
+// mask), built here; no binary file in the tree.
+function pngOf(w: number, h: number, rgb: [number, number, number]): Buffer {
+  const zlib = require('node:zlib') as typeof import('node:zlib');
+  const crcTable = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc = (buf: Buffer) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const c = Buffer.alloc(4);
+    c.writeUInt32BE(crc(td));
+    return Buffer.concat([len, td, c]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: w }, () => rgb).flat())]);
+  const raw = Buffer.concat(Array.from({ length: h }, () => row));
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+}
+// The waveform derivative for the success cases: a deterministic mask.
+const WAVE_PNG = pngOf(480, 48, [255, 255, 255]);
+/** The member's asset as the fixture file plays it (in place). */
+function asFixtureAudio(asset: Record<string, unknown>, seconds: number) {
+  const meta = { ...((asset.metadata as Record<string, unknown> | null | undefined) ?? {}) };
+  meta.audio = { ...((meta.audio as Record<string, unknown> | undefined) ?? {}), duration_s: seconds, codec: 'pcm_s16le', sample_rate_hz: 8000, channels: 1, bitrate_kbps: 128 };
+  asset.metadata = meta;
+  asset.file_extension = 'wav';
+}
+/** Serve `body` (a WAV of `seconds`) at the asset's exact /file URL with
+ *  byte ranges, and the asset's own detail read as that file. */
+async function serveAudioFixture(page: Page, assetId: string, body: Buffer, seconds: number) {
+  await page.route(
+    (u) => u.pathname === `/api/v1/assets/${assetId}/file`,
+    (route) => {
+      const range = route.request().headers()['range'];
+      const m = range?.match(/bytes=(\d+)-(\d*)/);
+      if (!m) return route.fulfill({ status: 200, contentType: 'audio/wav', body, headers: { 'accept-ranges': 'bytes' } });
+      const start = +m[1];
+      const end = m[2] ? Math.min(+m[2], body.length - 1) : body.length - 1;
+      return route.fulfill({
+        status: 206, contentType: 'audio/wav', body: body.subarray(start, end + 1),
+        headers: { 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${body.length}` },
+      });
+    },
+  );
+  await page.route(
+    (u) => u.pathname === `/api/v1/assets/${assetId}`,
+    async (route) => {
+      if (route.request().method() !== 'GET') return route.continue();
+      const r = await route.fetch();
+      const json = (await r.json()) as Record<string, unknown>;
+      asFixtureAudio(json, seconds);
+      await route.fulfill({ response: r, json });
+    },
+  );
+}
+
 test.describe('UI-15 #1830 direct playback controls', () => {
   type DMember = {
     restricted?: boolean;
@@ -3878,25 +3994,23 @@ test.describe('UI-15 #1830 direct playback controls', () => {
   type CapTrack = { lang: string; title: string; key: string; body: string };
   const EN: CapTrack = { lang: 'en', title: 'English', key: 'aa-test-cc-en.vtt', body: VTT_EN };
   const FR: CapTrack = { lang: 'fr', title: 'Français', key: 'aa-test-cc-fr.vtt', body: VTT_FR };
-  const AUDIO_EXT = ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'opus'];
+  /** The shared audio fixture (a real audio member, the 16 s WAV at its
+   *  /file, the fixture waveform): long enough for the 1 s cue and the
+   *  mid-file seek onto the second cue. `patch` makes the post read agree. */
   async function pickAudio(page: Page) {
-    const res = await page.request.get('/api/v1/posts?kind=audio&limit=50');
-    type AMember = DMember & { asset?: { metadata?: { audio?: { duration_s?: number } } | null } };
-    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: AMember[] }>;
-    for (const p of posts) {
-      // Long enough for the 1 s and 3 s cue positions.
-      const m = (p.members ?? []).find(
-        (x) => !x.restricted && !!x.asset?.file_hash && AUDIO_EXT.includes((x.asset.file_extension ?? '').toLowerCase()) &&
-          (x.asset.metadata?.audio?.duration_s ?? 0) >= 4,
-      );
-      if (m) return { postId: p.id, assetId: m.asset!.id };
-    }
-    throw new Error('no readable seeded audio of 4 s or more among the newest 50 audio posts');
+    const p = (await rankAudioPosts(page))[0];
+    await serveAudioFixture(page, p.assetId, wavOf(AUDIO_FX_SECONDS), AUDIO_FX_SECONDS);
+    await page.route(
+      (u) => u.pathname === `/api/v1/assets/${p.assetId}/variants/screen`,
+      (route) => route.fulfill({ status: 200, contentType: 'image/png', body: WAVE_PNG }),
+    );
+    console.log('AUDIO-FIXTURE captions', JSON.stringify(p));
+    return { postId: p.postId, assetId: p.assetId, patch: (a: Record<string, unknown>) => asFixtureAudio(a, AUDIO_FX_SECONDS) };
   }
   /** Pin the member as cover, declare `tracks` on it (legacy metadata
    *  shape) and serve each file at its exact variant URL. Returns the
    *  caption URLs the page requested. */
-  async function declareCaptions(page: Page, pick: { postId: string; assetId: string }, metaKey: 'video' | 'audio', tracks: CapTrack[]) {
+  async function declareCaptions(page: Page, pick: { postId: string; assetId: string; patch?: (a: Record<string, unknown>) => void }, metaKey: 'video' | 'audio', tracks: CapTrack[]) {
     const requested: string[] = [];
     await page.route(
       (url) => url.pathname === `/api/v1/posts/${pick.postId}`,
@@ -3907,6 +4021,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
         body.cover_asset_id = pick.assetId;
         for (const m of body.members ?? []) {
           if (m.asset_id !== pick.assetId || !m.asset) continue;
+          pick.patch?.(m.asset as Record<string, unknown>);
           const meta = { ...(m.asset.metadata ?? {}) } as Record<string, Record<string, unknown>>;
           meta[metaKey] = {
             ...(meta[metaKey] ?? {}),
@@ -4131,7 +4246,8 @@ test.describe('UI-15 #1830 direct playback controls', () => {
   });
 
   // #1834 C1: an audio caption stays visible in a short window. The
-  // reference Ogg post, a browser-local two-line WebVTT cue, the member
+  // shared audio fixture (a seeded multi-member audio post, so the member
+  // strip is real), a browser-local two-line WebVTT cue, the member
   // strip EXPANDED; the caption must lie wholly inside the canvas that
   // clips it, clear of the seek strip and the transport.
   for (const st of [
@@ -4144,18 +4260,7 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       const ctx = await ctxFor(browser, st.w, st.h, true);
       try {
         const page = await ctx.newPage();
-        // The reference post's longest audio member.
-        const refRes = await page.request.get('/api/v1/posts/b912216a-6edc-67b9-8005-1fd4a07bec7a');
-        type RM = { asset_id: string; restricted?: boolean; asset?: { id: string; file_extension?: string; metadata?: { audio?: { duration_s?: number } } | null } };
-        let pick: { postId: string; assetId: string };
-        if (refRes.ok()) {
-          const ref = (await refRes.json()) as { id: string; members?: RM[] };
-          const m = (ref.members ?? []).filter((x) => !x.restricted && !!x.asset)
-            .sort((a, b) => (b.asset!.metadata?.audio?.duration_s ?? 0) - (a.asset!.metadata?.audio?.duration_s ?? 0))[0];
-          pick = { postId: ref.id, assetId: m.asset!.id };
-        } else {
-          pick = await pickAudio(page);
-        }
+        const pick = await pickAudio(page);
         await declareCaptions(page, pick, 'audio', [EN]);
         const { dialog, media } = await openMedia(page, pick.postId, 'audio');
         const prefs = () => page.evaluate(() => Object.fromEntries(Object.keys(localStorage).filter((k) => k.startsWith('assetPlaylist.')).map((k) => [k, localStorage.getItem(k)])));
@@ -4807,44 +4912,27 @@ test.describe('UI-15 #1830 direct playback controls', () => {
 // from the local preview; the waveform derivative, cover art and other
 // formats are controlled in the browser only (no uploads, no writes).
 test.describe('UI-15 #1834 audio seek surface', () => {
-  const REF_AUDIO_POST = 'b912216a-6edc-67b9-8005-1fd4a07bec7a';
   type AM = { asset_id: string; restricted?: boolean; asset?: { id: string; file_extension?: string; file_hash?: string; metadata?: Record<string, unknown> | null } };
   const ctxAt = (browser: import('@playwright/test').Browser, w: number, h: number, touch: boolean) =>
     browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: w, height: h }, hasTouch: touch, isMobile: touch });
   const cur = (m: import('@playwright/test').Locator) => m.evaluate((x) => (x as HTMLMediaElement).currentTime);
   const paused = (m: import('@playwright/test').Locator) => m.evaluate((x) => (x as HTMLMediaElement).paused);
 
-  async function pickAudio(page: Page) {
-    const ref = await page.request.get(`/api/v1/posts/${REF_AUDIO_POST}`);
-    // The longest readable audio member (the reference post's 41.680 s Ogg).
-    const dur = (x: AM) => Number((x.asset?.metadata?.audio as { duration_s?: number } | undefined)?.duration_s ?? 0);
-    const pickFrom = (p: { id: string; members?: AM[] }) => {
-      const m = (p.members ?? [])
-        .filter((x) => !x.restricted && !!x.asset?.file_hash && /^(ogg|mp3|wav|flac|m4a|opus|aac)$/i.test(x.asset.file_extension ?? '') && dur(x) >= 10)
-        .sort((a, b) => dur(b) - dur(a))[0];
-      return m ? { postId: p.id, assetId: m.asset!.id, ext: (m.asset!.file_extension ?? '').toLowerCase(), duration: dur(m) } : null;
-    };
-    if (ref.ok()) {
-      const got = pickFrom(await ref.json());
-      if (got) return got;
-    }
-    const list = ((await (await page.request.get('/api/v1/posts?kind=audio&limit=50')).json()).items ?? []) as Array<{ id: string; members?: AM[] }>;
-    for (const p of list) {
-      const got = pickFrom(p);
-      if (got) return got;
-    }
-    throw new Error('no readable audio post');
-  }
   type Opts = {
-    wave?: 'real' | '404' | 'garbage' | 'hold';
+    /** The waveform derivative: the fixture mask (default), missing,
+     *  undecodable, or the fixture mask held until `stats.release()`. */
+    wave?: 'mask' | '404' | 'garbage' | 'hold';
     cover?: Buffer | null;
     tags?: { title?: string; artist?: string };
-    file?: { body: Buffer; type: string };
+    /** The file the element plays; default the shared 16 s fixture WAV. */
+    file?: { body: Buffer; seconds: number };
   };
-  /** Open the audio member as the cover member, with the controlled
-   *  pieces in `opts`. Counts waveform requests. */
+  /** Open the shared audio fixture's member as the cover member, with the
+   *  controlled pieces in `opts` (its cover and tags are exactly these).
+   *  Counts waveform requests. */
   async function openAudio(page: Page, opts: Opts = {}) {
-    const pick = await pickAudio(page);
+    const pick = (await rankAudioPosts(page))[0];
+    const file = opts.file ?? { body: wavOf(AUDIO_FX_SECONDS), seconds: AUDIO_FX_SECONDS };
     const stats = { wave: 0, release: () => {} };
     let waveGate: Promise<void> = Promise.resolve();
     if (opts.wave === 'hold') waveGate = new Promise<void>((r) => (stats.release = r));
@@ -4857,10 +4945,11 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         body.cover_asset_id = pick.assetId;
         for (const m of body.members ?? []) {
           if (m.asset_id !== pick.assetId || !m.asset) continue;
+          asFixtureAudio(m.asset as Record<string, unknown>, file.seconds);
           const meta = { ...(m.asset.metadata ?? {}) } as Record<string, Record<string, unknown>>;
           const audio = { ...(meta.audio ?? {}) };
-          if (opts.cover) audio.has_cover = true;
-          if (opts.tags) audio.tags = { ...(audio.tags as object ?? {}), ...opts.tags };
+          audio.has_cover = !!opts.cover;
+          audio.tags = { ...(opts.tags ?? {}) };
           meta.audio = audio;
           m.asset.metadata = meta;
         }
@@ -4874,7 +4963,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         if (opts.wave === '404') return route.fulfill({ status: 404, json: { error: 'not found' } });
         if (opts.wave === 'garbage') return route.fulfill({ status: 200, contentType: 'image/png', body: 'not an image' });
         if (opts.wave === 'hold') await waveGate;
-        return route.continue();
+        try { await route.fulfill({ status: 200, contentType: 'image/png', body: WAVE_PNG }); } catch { /* cancelled by the page */ }
       },
     );
     if (opts.cover) {
@@ -4884,24 +4973,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         (route) => route.fulfill({ status: 200, contentType: 'image/png', body: cover }),
       );
     }
-    if (opts.file) {
-      const f = opts.file;
-      // Serve byte ranges, as the real /file does, so the element can seek.
-      await page.route(
-        (u) => u.pathname === `/api/v1/assets/${pick.assetId}/file`,
-        (route) => {
-          const range = route.request().headers()['range'];
-          const m = range?.match(/bytes=(\d+)-(\d*)/);
-          if (!m) return route.fulfill({ status: 200, contentType: f.type, body: f.body, headers: { 'accept-ranges': 'bytes' } });
-          const start = +m[1];
-          const end = m[2] ? Math.min(+m[2], f.body.length - 1) : f.body.length - 1;
-          return route.fulfill({
-            status: 206, contentType: f.type, body: f.body.subarray(start, end + 1),
-            headers: { 'accept-ranges': 'bytes', 'content-range': `bytes ${start}-${end}/${f.body.length}` },
-          });
-        },
-      );
-    }
+    await serveAudioFixture(page, pick.assetId, file.body, file.seconds);
     await page.goto(`/?post=${pick.postId}`);
     const dialog = page.getByTestId('asset-playlist');
     await expect(dialog).toHaveAttribute('open', '');
@@ -4911,6 +4983,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       .toBeGreaterThan(0);
     await page.keyboard.press('k');
     await expect.poll(() => paused(media)).toBe(true);
+    console.log('AUDIO-FIXTURE', JSON.stringify({ ...pick, fixtureSeconds: file.seconds, observedDuration: await media.evaluate((m) => (m as HTMLMediaElement).duration) }));
     return { dialog, media, pick, stats };
   }
   /** Boxes of the audio parts, the transport and the canvas. */
@@ -4955,48 +5028,6 @@ test.describe('UI-15 #1834 audio seek surface', () => {
     const pos = { x: Math.max(1, Math.min(b.width - 1, b.width * ratio)), y: b.height / 2 };
     if (tap) await el.tap({ position: pos });
     else await el.click({ position: pos });
-  }
-
-  // A small, valid, solid-colour PNG for a controlled cover (built here;
-  // no binary file in the tree).
-  function pngOf(w: number, h: number, rgb: [number, number, number]): Buffer {
-    const zlib = require('node:zlib') as typeof import('node:zlib');
-    const crcTable = Array.from({ length: 256 }, (_, n) => {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      return c >>> 0;
-    });
-    const crc = (buf: Buffer) => {
-      let c = 0xffffffff;
-      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
-      return (c ^ 0xffffffff) >>> 0;
-    };
-    const chunk = (type: string, data: Buffer) => {
-      const len = Buffer.alloc(4);
-      len.writeUInt32BE(data.length);
-      const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
-      const c = Buffer.alloc(4);
-      c.writeUInt32BE(crc(td));
-      return Buffer.concat([len, td, c]);
-    };
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(w, 0);
-    ihdr.writeUInt32BE(h, 4);
-    ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-    const row = Buffer.concat([Buffer.from([0]), Buffer.from(Array.from({ length: w }, () => rgb).flat())]);
-    const raw = Buffer.concat(Array.from({ length: h }, () => row));
-    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
-  }
-  // A short synthetic, non-music PCM WAV (a quiet 220 Hz tone), built here.
-  function wavOf(seconds: number, rate = 8000): Buffer {
-    const n = Math.round(seconds * rate);
-    const data = Buffer.alloc(n * 2);
-    for (let i = 0; i < n; i++) data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 220 * i) / rate) * 1500), i * 2);
-    const h = Buffer.alloc(44);
-    h.write('RIFF', 0); h.writeUInt32LE(36 + data.length, 4); h.write('WAVE', 8); h.write('fmt ', 12);
-    h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24);
-    h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(data.length, 40);
-    return Buffer.concat([h, data]);
   }
 
   for (const vp of [
@@ -5265,7 +5296,7 @@ test.describe('UI-15 #1834 audio seek surface', () => {
     const ctx = await ctxAt(browser, 1440, 900, false);
     try {
       const page = await ctx.newPage();
-      const { dialog, media } = await openAudio(page, { file: { body: wavOf(3), type: 'audio/wav' }, wave: '404' });
+      const { dialog, media } = await openAudio(page, { file: { body: wavOf(3), seconds: 3 }, wave: '404' });
       const dur = await media.evaluate((m) => (m as HTMLMediaElement).duration);
       expect(dur).toBeCloseTo(3, 1);
       const seek = dialog.getByTestId('audio-seek');
@@ -5322,18 +5353,22 @@ test.describe('UI-15 #1834 audio seek surface', () => {
     const ctx = await ctxAt(browser, 1440, 900, false);
     try {
       const page = await ctx.newPage();
-      const pick = await pickAudio(page);
-      // Another SEEDED post to navigate to (the newest posts can be other
-      // specs' fixtures, created and deleted while this runs).
-      const other = (((await (await page.request.get('/api/v1/posts?kind=audio&limit=50')).json()).items ?? []) as Array<{ id: string }>)
-        .map((p) => p.id).find((id) => id !== pick.postId)!;
+      const ranked = await rankAudioPosts(page);
+      const pick = ranked[0];
+      // Another SEEDED post to navigate to, by the same ranking (the newest
+      // posts can be other specs' fixtures, created and deleted meanwhile).
+      const other = ranked.find((r) => r.postId !== pick.postId)?.postId;
+      expect(other, 'a second readable audio post to navigate to').toBeTruthy();
+      // The same seekable fixture file serves both "files" of this asset.
+      await serveAudioFixture(page, pick.assetId, wavOf(AUDIO_FX_SECONDS), AUDIO_FX_SECONDS);
       let memberA: Record<string, unknown> | null = null;
       await page.route((u) => u.pathname === `/api/v1/posts/${pick.postId}`, async (route) => {
         if (route.request().method() !== 'GET') return route.continue();
         const r = await route.fetch();
-        const body = (await r.json()) as { cover_asset_id?: string; members?: Array<Record<string, unknown> & { asset_id: string }> };
+        const body = (await r.json()) as { cover_asset_id?: string; members?: Array<Record<string, unknown> & { asset_id: string; asset?: Record<string, unknown> }> };
         body.cover_asset_id = pick.assetId;
         memberA = (body.members ?? []).find((m) => m.asset_id === pick.assetId) ?? null;
+        if (memberA?.asset) asFixtureAudio(memberA.asset as Record<string, unknown>, AUDIO_FX_SECONDS);
         await route.fulfill({ response: r, json: body });
       });
       await page.route((u) => u.pathname === `/api/v1/posts/${other}`, async (route) => {
@@ -5349,10 +5384,14 @@ test.describe('UI-15 #1834 audio seek surface', () => {
       let release = () => {};
       const held = new Promise<void>((r) => (release = r));
       let reads = 0;
+      // Distinguishable waveforms: the first file's is 320 px wide, the
+      // replacement's 480 px.
+      const FIRST_WAVE = pngOf(320, 48, [255, 255, 255]);
       await page.route((u) => u.pathname === `/api/v1/assets/${pick.assetId}/variants/screen`, async (route) => {
         reads++;
+        const body = reads === 1 ? FIRST_WAVE : WAVE_PNG;
         if (reads === 1) await held; // the first file's read lands late
-        try { await route.continue(); } catch { /* cancelled by the page */ }
+        try { await route.fulfill({ status: 200, contentType: 'image/png', body }); } catch { /* cancelled by the page */ }
       });
       await page.goto(`/?post=${pick.postId}`);
       const dialog = page.getByTestId('asset-playlist');
@@ -5377,13 +5416,24 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         const layer = el.querySelector('div') as HTMLElement | null;
         return layer ? (layer.style.maskImage || layer.style.webkitMaskImage || '') : '';
       });
+      // Which response a mask shows: the decoded width of its image.
+      const maskWidth = (mask: string) => page.evaluate(async (m) => {
+        const url = m.match(/url\("?([^")]+)"?\)/)?.[1];
+        if (!url) return 0;
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        return img.naturalWidth;
+      }, mask);
       const mask1 = await maskOf();
+      expect(await maskWidth(mask1), 'the confirmed waveform is the replacement file\'s').toBe(480);
       release();
       await page.evaluate(() => new Promise((r) => setTimeout(r, 600)));
       const mask2 = await maskOf();
       const same = await dialog.locator('audio').first().evaluate((m) => (m as unknown as { __aaTag?: string }).__aaTag === 'one');
-      console.log('AUDIO-IDENTITY', JSON.stringify({ reads, mask1, mask2, same }));
+      console.log('AUDIO-IDENTITY', JSON.stringify({ pick, other, reads, mask1, mask2, same, width2: await maskWidth(mask2) }));
       expect(mask2, 'a late read for the old file replaced the waveform').toBe(mask1);
+      expect(await maskWidth(mask2), 'the late first-file waveform is shown').toBe(480);
       expect(reads).toBe(2);
       expect(same, 'the audio element was remounted').toBe(true);
     } finally {
