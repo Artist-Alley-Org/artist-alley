@@ -27,6 +27,12 @@
 // of a phone screen (Notifications from x=-67 at 390 px). They now span
 // the header with a gutter each side, at most 24rem, still opening
 // under their own trigger; from md up they keep the trigger alignment.
+//
+// Account menu (#1837): the selected Theme and Language rows in the
+// desktop user menu used the brand accent as small text (about 4.3:1 on
+// the light panel). Nothing here writes the account: the #1419 case
+// answers the exact theme PATCH in the browser, and every other case
+// fails on any account PATCH at all.
 
 import { test, expect, type Page, type Locator } from '@playwright/test';
 import { ADMIN_STATE_PATH } from '../../helpers/auth';
@@ -277,4 +283,123 @@ test.describe('#1837 header dropdowns fit phone widths', () => {
     expect(writes).toEqual([]);
     console.log('HEADER-FIT-1837 desktop-resize', JSON.stringify(res));
   });
+});
+
+/** Every account write the page sends (users and preferences). */
+function watchAccountWrites(page: Page): string[] {
+  const seen: string[] = [];
+  page.on('request', (r) => {
+    const p = new URL(r.url()).pathname;
+    if (r.method() !== 'GET' && /^\/api\/v1\/(users\/|account\/preferences)/.test(p)) seen.push(`${r.method()} ${p} ${r.postData() ?? ''}`);
+  });
+  return seen;
+}
+
+/** Open the desktop user menu with its Theme and Language lists expanded;
+ *  return the panel and its selected rows. */
+async function openPreferences(page: Page) {
+  await page.getByTestId('nav-user-menu-trigger').click();
+  const panel = page.getByTestId('user-menu-panel');
+  await expect(panel).toBeVisible();
+  await panel.getByRole('menuitem', { name: /^Theme/ }).click();
+  await panel.getByRole('menuitem', { name: /^Language/ }).click();
+  await page.mouse.move(1, 1);
+  const selected = panel.locator('[role="menuitem"]').filter({ has: page.locator('span', { hasText: /^✓$/ }) });
+  await expect(selected).toHaveCount(2); // one theme, one language
+  return { panel, themeRow: selected.nth(0), langRow: selected.nth(1) };
+}
+
+const THEME_LABEL = { light: 'Light', dark: 'Dark', system: 'System' } as const;
+
+test.describe('#1837 account menu: selected Theme and Language', () => {
+  test.use({ viewport: { width: 1440, height: 900 } });
+
+  for (const [pref, device] of [['light', 'dark'], ['dark', 'light']] as const) {
+    test(`${pref} preference on a ${device} device: the selected rows clear ${MIN}:1 at rest, on hover and on focus`, async ({ page }) => {
+      test.setTimeout(60_000);
+      const writes = watchAccountWrites(page);
+      await setup(page, pref, device);
+      await page.goto('/');
+      await expect(page.locator('html')).toHaveClass(new RegExp(`\\b${pref}\\b`));
+      const { themeRow, langRow } = await openPreferences(page);
+      await expect(themeRow).toContainText(THEME_LABEL[pref]);
+      const out: Record<string, unknown> = {};
+      for (const [name, row] of [['theme', themeRow], ['language', langRow]] as const) {
+        const rest = await contrastOf(row);
+        await row.hover();
+        const hover = await contrastOf(row);
+        await page.mouse.move(1, 1);
+        await row.focus();
+        const focus = await contrastOf(row);
+        out[name] = { label: (await row.innerText()).replace(/\s+/g, ' ').trim(), rest, hover, focus };
+        for (const [state, c] of Object.entries({ rest, hover, focus })) {
+          expect.soft(c.ratio, `${pref} ${name} ${state} ${c.fg} on ${c.bg}`).toBeGreaterThanOrEqual(MIN);
+        }
+      }
+      console.log(`ACCOUNT-1837 ${pref}-on-${device}`, JSON.stringify(out));
+      expect(writes, 'no account writes').toEqual([]);
+    });
+  }
+
+  test(`System: the selected row stays readable when the device switches with the menu open`, async ({ page }) => {
+    test.setTimeout(60_000);
+    const writes = watchAccountWrites(page);
+    await setup(page, 'system', 'light');
+    await page.goto('/');
+    await expect(page.locator('html')).toHaveClass(/\blight\b/);
+    const { panel, themeRow } = await openPreferences(page);
+    await expect(themeRow).toContainText('System');
+    const light = await contrastOf(themeRow);
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+    await expect(panel).toBeVisible();
+    const dark = await contrastOf(themeRow);
+    expect.soft(light.ratio, `system/light ${light.fg} on ${light.bg}`).toBeGreaterThanOrEqual(MIN);
+    expect.soft(dark.ratio, `system/dark ${dark.fg} on ${dark.bg}`).toBeGreaterThanOrEqual(MIN);
+    console.log('ACCOUNT-1837 system-switch', JSON.stringify({ light, dark }));
+    expect(writes, 'no account writes').toEqual([]);
+  });
+
+  test('#1419 still holds: picking a theme closes the menu and returns focus to its trigger (the account PATCH is answered in the browser)', async ({ page }) => {
+    test.setTimeout(60_000);
+    const writes = watchAccountWrites(page);
+    await setup(page, 'light', 'light');
+    const answered: string[] = [];
+    await page.route((u) => /^\/api\/v1\/users\/\d+$/.test(u.pathname), (r) => {
+      if (r.request().method() !== 'PATCH') return r.continue();
+      answered.push(r.request().postData() ?? '');
+      return r.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
+    await page.goto('/');
+    const trigger = page.getByTestId('nav-user-menu-trigger');
+    const { panel } = await openPreferences(page);
+    await panel.getByRole('menuitem', { name: /^Dark/ }).click();
+    await expect(panel).toBeHidden();
+    await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+    expect(await trigger.evaluate((el) => document.activeElement === el), 'focus returned to the user menu trigger').toBe(true);
+    await expect.poll(() => answered.length).toBe(1);
+    expect(JSON.parse(answered[0])).toEqual({ theme: 'dark' });
+    expect(writes.length, 'the only account write is the answered theme PATCH').toBe(1);
+  });
+});
+
+test.describe('#1837 mobile drawer theme value (reference, already readable)', () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+  for (const theme of ['light', 'dark'] as const) {
+    test(`${theme}: the drawer's current theme value clears ${MIN}:1`, async ({ page }) => {
+      test.setTimeout(60_000);
+      const writes = watchAccountWrites(page);
+      await setup(page, theme, theme);
+      await page.goto('/');
+      await page.getByRole('button', { name: 'Menu', exact: true }).click();
+      const row = page.getByRole('button', { name: /^Theme/ });
+      await expect(row).toBeVisible();
+      const value = row.locator('span').nth(1);
+      await expect(value).toHaveText(THEME_LABEL[theme]);
+      const c = await contrastOf(value);
+      expect(c.ratio, `drawer ${theme} ${c.fg} on ${c.bg}`).toBeGreaterThanOrEqual(MIN);
+      console.log(`ACCOUNT-1837 drawer-${theme}`, JSON.stringify(c));
+      expect(writes, 'no account writes').toEqual([]);
+    });
+  }
 });

@@ -35,6 +35,9 @@
     await goto('/login');
   }
 
+  // #1837: the selected Theme and Language rows (label and check) use
+  // on-accent-container, the readable member of the accent pair; the
+  // brand accent measured about 4.3:1 as small text on the light panel.
   function pickTheme(p: 'light' | 'dark' | 'system') {
     theme.set(p);
     themeOpen = false;
@@ -122,7 +125,7 @@
             type="button"
             role="menuitem"
             onclick={() => pickTheme(code as 'light' | 'dark' | 'system')}
-            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${theme.pref === code ? 'text-accent' : 'text-fg-muted'}`}
+            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${theme.pref === code ? 'text-on-accent-container' : 'text-fg-muted'}`}
           >
             <span>{label}</span>
             {#if theme.pref === code}<span>✓</span>{/if}
@@ -153,7 +156,7 @@
           type="button"
           role="menuitem"
           onclick={(e) => { e.stopPropagation(); pickLocale(''); }}
-          class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === '' ? 'text-accent' : 'text-fg-muted'}`}
+          class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === '' ? 'text-on-accent-container' : 'text-fg-muted'}`}
         >
           <span>{t('user_menu.theme_system')}</span>
           {#if lang.pref === ''}<span>✓</span>{/if}
@@ -163,7 +166,7 @@
             type="button"
             role="menuitem"
             onclick={(e) => { e.stopPropagation(); pickLocale(l.code); }}
-            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === l.code ? 'text-accent' : 'text-fg-muted'}`}
+            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === l.code ? 'text-on-accent-container' : 'text-fg-muted'}`}
           >
             <span>{l.nativeName}{l.completionPct < 100 ? ` (${l.completionPct}%)` : ''}</span>
             {#if lang.pref === l.code}<span>✓</span>{/if}
