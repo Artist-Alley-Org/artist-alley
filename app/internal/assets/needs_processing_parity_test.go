@@ -30,8 +30,8 @@ func TestNeedsProcessing_MatchesCanPreview(t *testing.T) {
 	for _, set := range []map[string]struct{}{
 		dispatch.ImageExts, dispatch.GifExts, dispatch.VideoExts, dispatch.ModelExts,
 		dispatch.AudioExts, dispatch.PDFExts, dispatch.FontExts, dispatch.EbookExts,
-		dispatch.EPSExts, dispatch.PSDExts, dispatch.ComicExts, dispatch.TextExts,
-		dispatch.ArchiveExts,
+		dispatch.EPSExts, dispatch.PSDExts, dispatch.LayeredImageExts, dispatch.ComicExts,
+		dispatch.TextExts, dispatch.ArchiveExts,
 	} {
 		for e := range set {
 			seen[e] = struct{}{}
@@ -58,6 +58,18 @@ func TestNeedsProcessing_MatchesCanPreview(t *testing.T) {
 		e := e
 		if got, want := needsProcessing(&e), dispatch.CanPreview(&e); got != want {
 			t.Errorf("%q: needsProcessing=%v, CanPreview=%v", e, got, want)
+		}
+	}
+	// #1835: a layered work file needs processing (a preview job is queued
+	// through the normal upload and replace paths) but is NOT an image to
+	// isImageExt, so neither path decodes the whole work file inline.
+	for _, e := range []string{"kra", "ora", "KRA", ".ora"} {
+		e := e
+		if !needsProcessing(&e) {
+			t.Errorf("%q: needsProcessing=false; no preview would be queued", e)
+		}
+		if isImageExt(&e) {
+			t.Errorf("%q: isImageExt=true; upload/replace would decode the work file as an image", e)
 		}
 	}
 	if needsProcessing(nil) != dispatch.CanPreview(nil) {

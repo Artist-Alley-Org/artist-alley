@@ -57,7 +57,7 @@ func parityDomain() []*string {
 	seen := map[string]struct{}{}
 	for _, set := range []map[string]struct{}{
 		ImageExts, GifExts, VideoExts, ModelExts, AudioExts, PDFExts, FontExts,
-		EbookExts, EPSExts, PSDExts, ComicExts, TextExts, ArchiveExts,
+		EbookExts, EPSExts, PSDExts, LayeredImageExts, ComicExts, TextExts, ArchiveExts,
 	} {
 		for e := range set {
 			seen[e] = struct{}{}
@@ -80,6 +80,7 @@ func parityDomain() []*string {
 	// no-`col` extensions and near-misses of real ones.
 	for _, e := range []string{
 		"md", "bin", "mtl", "npz", "docx", "rtf", "zzz", "png2", "pn", "",
+		"kra2", "krita", "oraa",
 		"PNG", ".PNG", "Jpg", ".MP4", "mp4.", "mp 4", "png'; DROP TABLE x;--",
 	} {
 		seen[e] = struct{}{}

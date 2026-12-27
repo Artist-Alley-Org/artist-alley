@@ -46,18 +46,21 @@ var accepts = map[jobs.JobType]func(string) bool{
 
 // routedSets is every extension set the dispatcher routes from.
 var routedSets = map[string]map[string]struct{}{
-	"ImageExts":   dispatch.ImageExts,
-	"VideoExts":   dispatch.VideoExts,
-	"ModelExts":   dispatch.ModelExts,
-	"AudioExts":   dispatch.AudioExts,
-	"PDFExts":     dispatch.PDFExts,
-	"FontExts":    dispatch.FontExts,
-	"EbookExts":   dispatch.EbookExts,
-	"EPSExts":     dispatch.EPSExts,
-	"PSDExts":     dispatch.PSDExts,
-	"ComicExts":   dispatch.ComicExts,
-	"TextExts":    dispatch.TextExts,
-	"ArchiveExts": dispatch.ArchiveExts,
+	"ImageExts": dispatch.ImageExts,
+	"VideoExts": dispatch.VideoExts,
+	"ModelExts": dispatch.ModelExts,
+	"AudioExts": dispatch.AudioExts,
+	"PDFExts":   dispatch.PDFExts,
+	"FontExts":  dispatch.FontExts,
+	"EbookExts": dispatch.EbookExts,
+	"EPSExts":   dispatch.EPSExts,
+	"PSDExts":   dispatch.PSDExts,
+	// #1835: layered work files, rendered by the raster job from their
+	// saved composite.
+	"LayeredImageExts": dispatch.LayeredImageExts,
+	"ComicExts":        dispatch.ComicExts,
+	"TextExts":         dispatch.TextExts,
+	"ArchiveExts":      dispatch.ArchiveExts,
 }
 
 // TestEveryRoutedExtIsAcceptedByItsHandler is the invariant: for every
@@ -132,6 +135,53 @@ func TestCanPreviewGatesUnrenderableExts(t *testing.T) {
 	empty := ""
 	if dispatch.CanPreview(&empty) {
 		t.Error("empty ext reports CanPreview=true — would enqueue a guaranteed-terminal raster job")
+	}
+}
+
+// TestLayeredImageRouting pins #1835's routing. Krita and OpenRaster, in
+// every spelling Normalize folds, go to the raster job (which reads only
+// their saved composite) and are previewable; PSD/PSB keep their own job;
+// an ordinary ZIP is still an archive; and the layered set stays OUT of
+// ImageExts, so nothing that reads ImageExts (isImageExt's synchronous
+// original decode, the image-only surfaces) starts treating a work file
+// as a plain image.
+func TestLayeredImageRouting(t *testing.T) {
+	for _, ext := range []string{"kra", "ora", "KRA", ".kra", ".ORA", "Ora"} {
+		ext := ext
+		if jt := dispatch.JobTypeForExt(&ext); jt != jobs.TypePreviewRaster {
+			t.Errorf("%q routes to %q, want %q", ext, jt, jobs.TypePreviewRaster)
+		}
+		if !dispatch.CanPreview(&ext) {
+			t.Errorf("%q: CanPreview=false; upload/replace would queue no preview", ext)
+		}
+		if !isRasterExt(ext) {
+			t.Errorf("%q: the raster handler would reject the job it was routed", ext)
+		}
+		if dispatch.Has(dispatch.ImageExts, ext) {
+			t.Errorf("%q is in ImageExts; isImageExt would decode the whole work file as an image", ext)
+		}
+	}
+	for ext, want := range map[string]jobs.JobType{
+		"psd": jobs.TypePreviewPSD, "psb": jobs.TypePreviewPSD, "PSD": jobs.TypePreviewPSD,
+		"zip": jobs.TypePreviewArchive, "png": jobs.TypePreviewRaster,
+	} {
+		ext := ext
+		if jt := dispatch.JobTypeForExt(&ext); jt != want {
+			t.Errorf("%q now routes to %q, want %q (unchanged)", ext, jt, want)
+		}
+	}
+	for _, near := range []string{"kra2", "krita", "or", "oraa", "kra.zip"} {
+		near := near
+		if dispatch.CanPreview(&near) {
+			t.Errorf("%q is previewable; only the exact layered extensions are", near)
+		}
+	}
+	got := map[string]bool{}
+	for _, e := range dispatch.PreviewableExts() {
+		got[e] = true
+	}
+	if !got["kra"] || !got["ora"] {
+		t.Errorf("PreviewableExts lacks kra/ora: %v", dispatch.PreviewableExts())
 	}
 }
 
