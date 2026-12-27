@@ -20,6 +20,7 @@
   //   6. Annotations · coming soon — Phase B teaser
 
   import type { ToolContext } from '../contract';
+  import { t } from '$stores/lang.svelte';
   import type { DocTheme, DocFontFamily, DocAnnotation } from '$lib/doc/session.svelte';
 
   let { ctx }: { ctx: ToolContext } = $props();
@@ -101,38 +102,85 @@
     return String(n);
   }
 
-  // ── Find shortcut (#885) ──────────────────────────────────────
+  // ── Find shortcuts (#885, #976) ───────────────────────────────
   //
-  // Tips.svelte advertised Ctrl/⌘ F, Ctrl/⌘ G and ⇧ Ctrl/⌘ G; nothing
-  // bound any of them. Ctrl/⌘ F is now real — it puts the caret in the
-  // Find box below, which is the whole of what the tip promised.
+  //   Ctrl/⌘ F          put the caret in the Find box below, text selected
+  //   Ctrl/⌘ G          next match (wraps)
+  //   ⇧ Ctrl/⌘ G        previous match (wraps)
   //
-  // Ctrl/⌘ G and ⇧ Ctrl/⌘ G are NOT bound, and their rows are gone from
-  // the tips instead. Not an oversight: next / previous match does not
-  // currently work through ANY route. Changing the query trips
-  // `effect_update_depth_exceeded` in DocView's find effects, Svelte
-  // then stops running that component's effects, and both the ‹ › panel
-  // buttons and any key wired to session.findNext()/findPrev() go dead
-  // with them. Binding a key to a dead action would recreate exactly
-  // the defect this issue is about — a key the user presses, nothing
-  // happens, and they conclude the app is broken. The rows come back
-  // with the fix for the effect loop, not before.
+  // Next / previous were withheld until #976: the query effects in
+  // DocView looped (effect_update_depth_exceeded), so no route could step
+  // a match. With that fixed, both keys and the ‹ › buttons step one
+  // match each.
   //
-  // Scoped to this component's lifetime on purpose: the panel Body and
-  // the Tips footer mount and unmount together, so the key works in
-  // exactly the situation where the tip claiming it is on screen. With
-  // no Document panel open, Ctrl+F falls through to the browser's own
-  // find, which is the right fallback.
+  // OWNERSHIP. Only a visible Document Find surface takes these keys: this
+  // component lives only while the Document panel is the active tool for
+  // a document asset, and the box must actually be on screen (a collapsed
+  // pane keeps nothing). Another editable field keeps its own keys (the
+  // document editor itself is not one: it is read-only and owns no Find),
+  // and another modal on top keeps the page's. Anything else falls through
+  // to the browser, which is the right fallback for Ctrl/⌘ F and G.
   let searchInputEl = $state<HTMLInputElement | null>(null);
+
+  function findSurfaceActive(): boolean {
+    const el = searchInputEl;
+    return !!el && el.isConnected && el.getClientRects().length > 0;
+  }
+  function otherModalOpen(): boolean {
+    const el = searchInputEl;
+    return Array.from(document.querySelectorAll('[aria-modal="true"], dialog[open]'))
+      .some((d) => !el || !d.contains(el));
+  }
+  // The viewer's menu boundary (AssetPlaylist, #1828): focus inside an open
+  // menu panel, or on a trigger whose menu is open, belongs to that menu.
+  const MENU_OWNED = '[role="menu"], [aria-haspopup="menu"][aria-expanded="true"]';
+  function ownedByMenu(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    const active = document.activeElement as HTMLElement | null;
+    return !!(el?.closest?.(MENU_OWNED) || active?.closest?.(MENU_OWNED));
+  }
+  function ownedByAnotherField(target: EventTarget | null): boolean {
+    const el = target as HTMLElement | null;
+    if (!el || el === searchInputEl || el.closest?.('.cm-editor')) return false;
+    return el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
+  }
+  /** Matches are only on screen while the source is (#976): a rendered
+   *  Markdown preview hides it, so stepping there would move a selection
+   *  nobody can see. */
+  const sourceHidden = $derived(!!session && session.renderMarkdown && session.languageId === 'markdown');
+  const canStep = $derived(!!session && !!session.searchQuery && !session.searchInvalid && session.searchMatchCount > 0 && !sourceHidden);
 
   function handleFindKeys(e: KeyboardEvent) {
     if (!session) return;
-    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
-    if (e.key.toLowerCase() !== 'f') return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k !== 'f' && k !== 'g') return;
+    if (e.defaultPrevented) return; // someone already handled it
+    if (!findSurfaceActive() || otherModalOpen() || ownedByMenu(e.target) || ownedByAnotherField(e.target)) return;
+    if (k === 'f') {
+      if (e.shiftKey) return;
+      e.preventDefault();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+      return;
+    }
+    if (!canStep) return;
     e.preventDefault();
-    searchInputEl?.focus();
-    searchInputEl?.select();
+    if (e.shiftKey) session.findPrev();
+    else session.findNext();
   }
+
+  const findStatus = $derived.by(() => {
+    if (!session || !session.searchQuery) return '';
+    if (session.searchInvalid) return t('doc_find.invalid');
+    const n = session.searchMatchCount;
+    if (n === 0) return t('doc_find.none');
+    // A capped count is shown as "N+", never as an exact total.
+    const total = session.searchCountCapped ? `${n}+` : String(n);
+    if (session.searchMatchIndex > 0) return t('doc_find.position', { index: session.searchMatchIndex, count: total });
+    if (session.searchCountCapped) return t('doc_find.count_capped', { count: n });
+    return n === 1 ? t('doc_find.count_one') : t('doc_find.count', { count: n });
+  });
 </script>
 
 <svelte:window onkeydown={handleFindKeys} />
@@ -271,8 +319,14 @@
         value={session.searchQuery}
         oninput={(e) => session.setSearchQuery((e.currentTarget as HTMLInputElement).value)}
         placeholder="Find in document…"
+        aria-label="Find in document"
+        aria-describedby="doc-find-status"
+        data-testid="doc-find-input"
         class="w-full rounded border border-border-strong bg-surface px-2 py-1 text-[11px] text-fg focus-visible:ring-2 focus-visible:ring-ring focus:outline-none"
       />
+      <p id="doc-find-status" class="mt-1 min-h-[1rem] text-[10px] text-fg-muted" aria-live="polite" data-testid="doc-find-status">
+        {findStatus}{#if findStatus && sourceHidden} · {t('doc_find.source_only')}{/if}
+      </p>
       <div class="mt-1 flex items-center gap-1">
         <button
           type="button"
@@ -296,7 +350,8 @@
           <button
             type="button"
             onclick={() => session.findPrev()}
-            disabled={!session.searchQuery}
+            disabled={!canStep}
+            data-testid="doc-find-prev"
             class="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-fg hover:border-accent disabled:opacity-40"
             title="Previous match"
             aria-label="Previous match"
@@ -304,7 +359,8 @@
           <button
             type="button"
             onclick={() => session.findNext()}
-            disabled={!session.searchQuery}
+            disabled={!canStep}
+            data-testid="doc-find-next"
             class="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-fg hover:border-accent disabled:opacity-40"
             title="Next match"
             aria-label="Next match"

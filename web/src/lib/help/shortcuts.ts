@@ -107,9 +107,13 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     id: 'document',
     titleKey: 'shortcuts.group.document',
     noteKey: 'shortcuts.note.document',
-    // One row on purpose. Next / previous match has no key because it
-    // has no working action to bind to — see DocTool/Body.svelte.
-    rows: [{ keys: [`${MOD}+F`], descKey: 'shortcuts.doc.find' }],
+    // Handled by DocTool/Body.svelte handleFindKeys while the Document
+    // panel's Find is on screen (#976 brought next / previous back).
+    rows: [
+      { keys: [`${MOD}+F`], descKey: 'shortcuts.doc.find' },
+      { keys: [`${MOD}+G`], descKey: 'shortcuts.doc.find_next' },
+      { keys: ['⇧', `${MOD}+G`], descKey: 'shortcuts.doc.find_prev' },
+    ],
   },
   {
     id: 'sprite',

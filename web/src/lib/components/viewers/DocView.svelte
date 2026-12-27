@@ -15,7 +15,7 @@
   // Read-only for Phase A. Edit-and-save lands in Phase D once we
   // wire a versioned asset-text endpoint.
 
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import type { ViewController } from './controller';
   import type { DocSessionInstance, DocOutlineEntry } from '$lib/doc/session.svelte';
   import { persistDocScroll } from '$lib/doc/session.svelte';
@@ -53,6 +53,8 @@
   // in $lib/codemirror/lang so ArchiveView's in-archive preview shares
   // the same pack inventory.
   const languageId = $derived(EXT_LANG[ext] ?? 'plain');
+  // CodeMirror search-panel keys left out of the editor keymap (#976).
+  const FIND_PANEL_KEYS = new Set(['Mod-f', 'Mod-g', 'F3', 'Escape']);
 
   // ── Outline builders ──────────────────────────────────────────
   function buildMarkdownOutline(text: string): DocOutlineEntry[] {
@@ -193,12 +195,174 @@
     }
   }
 
+  // ── Find index (#976) ─────────────────────────────────────────
+  // ONE matching contract for highlights, the count and both step
+  // directions: the search package's own cursor read forward from the
+  // document start, which yields the conventional non-overlapping
+  // sequence ("banana" / "ana" is one match, at 1). The document is
+  // read-only, so one index per query stays valid.
+  //
+  // The forward scan runs once, incrementally (only as far as a request
+  // needs). Every ordinal it returns is counted, not guessed.
+  //
+  // Literal queries keep a checkpoint (match start + its ordinal) every
+  // FIND_CHECKPOINT_EVERY matches. A step, a highlight pass or a "before"
+  // lookup restarts a cursor at the nearest checkpoint, so it rereads at
+  // most that many matches, never the prefix. That is safe because a
+  // literal cursor started at a match start continues the same sequence
+  // (its whole-word test reads the document around the match itself).
+  //
+  // Regex queries cannot restart: a pattern with \s or \n runs on a text
+  // slice that begins at the cursor's start, so lookbehind, ^, \b and the
+  // whole-word test would lose the context before it, and a restarted
+  // cursor can miss the very match the scan counted. So for a regex the
+  // one forward cursor records every match's offsets as it goes (two
+  // integers each), and lookups binary-search those.
+  const FIND_CHECKPOINT_EVERY = 128;
+  type FindMatch = { from: number; to: number; ord: number };
+  class FindIndex {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    private readonly q: any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    private readonly state: any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    private readonly frontier: any;
+    private frontierEnd = -1;
+    private frontierFrom = -1;
+    private readonly checkpoints: Array<{ from: number; ord: number }> = [];
+    /** Regex only: every found match, as [from0, to0, from1, to1, ...]. */
+    private readonly ranges: number[] | null;
+    /** Matches the forward scan has found so far. */
+    found = 0;
+    /** The forward scan reached the end: `found` is the exact total. */
+    done = false;
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    constructor(q: any, state: any) {
+      this.q = q;
+      this.state = state;
+      this.frontier = q.getCursor(state);
+      this.ranges = q.regexp ? [] : null;
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    private static take(cur: any, end: { v: number }): { from: number; to: number } | null {
+      for (let r = cur.next(); !r.done; r = cur.next()) {
+        const m = r.value as { from: number; to: number };
+        if (m.to <= m.from || m.from < end.v) continue;
+        end.v = m.to;
+        return { from: m.from, to: m.to };
+      }
+      return null;
+    }
+    private advance(): boolean {
+      if (this.done) return false;
+      const end = { v: this.frontierEnd };
+      const m = FindIndex.take(this.frontier, end);
+      this.frontierEnd = end.v;
+      if (!m) {
+        this.done = true;
+        return false;
+      }
+      this.found++;
+      this.frontierFrom = m.from;
+      if (this.ranges) this.ranges.push(m.from, m.to);
+      else if (this.found === 1 || this.found % FIND_CHECKPOINT_EVERY === 0) {
+        this.checkpoints.push({ from: m.from, ord: this.found });
+      }
+      return true;
+    }
+    /** Scan until `n` matches are known, or the end. */
+    extendCount(n: number) {
+      while (!this.done && this.found < n) this.advance();
+    }
+    /** Scan until a match starting at or after `pos` is known, or the end. */
+    private extendPast(pos: number) {
+      while (!this.done && this.frontierFrom < pos) this.advance();
+    }
+    /** Matches from the nearest checkpoint at or before `pos` (strictly
+     *  before when `strict`), each with its ordinal. */
+    private *scanNear(pos: number, strict: boolean): Generator<FindMatch> {
+      const rs = this.ranges;
+      if (rs) {
+        // The recorded sequence, from the last match starting at or before
+        // `pos` (strictly before when `strict`). Callers extend the scan
+        // past what they need first.
+        let lo = 0;
+        let hi = this.found - 1;
+        let at = 0;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          const f = rs[mid * 2];
+          if (strict ? f < pos : f <= pos) {
+            at = mid;
+            lo = mid + 1;
+          } else hi = mid - 1;
+        }
+        for (let i = at; i < this.found; i++) yield { from: rs[i * 2], to: rs[i * 2 + 1], ord: i + 1 };
+        return;
+      }
+      let lo = 0;
+      let hi = this.checkpoints.length - 1;
+      let at = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const f = this.checkpoints[mid].from;
+        if (strict ? f < pos : f <= pos) {
+          at = mid;
+          lo = mid + 1;
+        } else hi = mid - 1;
+      }
+      const start = at >= 0 ? this.checkpoints[at] : { from: 0, ord: 1 };
+      const cur = this.q.getCursor(this.state, start.from);
+      const end = { v: -1 };
+      let ord = start.ord - 1;
+      for (let m = FindIndex.take(cur, end); m; m = FindIndex.take(cur, end)) {
+        ord++;
+        yield { ...m, ord };
+      }
+    }
+    /** The first match starting at or after `pos`. */
+    atOrAfter(pos: number): FindMatch | null {
+      this.extendPast(pos);
+      for (const m of this.scanNear(pos, false)) if (m.from >= pos) return m;
+      return null;
+    }
+    /** The last match starting before `pos`. */
+    before(pos: number): FindMatch | null {
+      this.extendPast(pos);
+      let prev: FindMatch | null = null;
+      for (const m of this.scanNear(pos, true)) {
+        if (m.from >= pos) break;
+        prev = m;
+      }
+      return prev;
+    }
+    first(): FindMatch | null {
+      return this.atOrAfter(0);
+    }
+    last(): FindMatch | null {
+      while (this.advance()) { /* scan to the end, once */ }
+      return this.before(Number.MAX_SAFE_INTEGER);
+    }
+    /** Matches overlapping [from, to), for the highlighter. */
+    matchesIn(from: number, to: number): FindMatch[] {
+      this.extendPast(to);
+      const out: FindMatch[] = [];
+      for (const m of this.scanNear(from, false)) {
+        if (m.from >= to) break;
+        if (m.to > from) out.push(m);
+      }
+      return out;
+    }
+  }
+
   async function mountEditor(text: string) {
     if (!container) return;
     // Dynamic-import the editor surface so the bundle splits per kind.
     const [
-      { EditorState, Compartment, EditorSelection },
-      { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars },
+      { EditorState, Compartment, EditorSelection, StateEffect, StateField, RangeSetBuilder },
+      { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars, Decoration, ViewPlugin },
       { defaultKeymap, history, historyKeymap, indentWithTab },
       { search, openSearchPanel, closeSearchPanel, findNext, findPrevious, replaceNext, replaceAll, setSearchQuery, SearchQuery, searchKeymap },
       { syntaxHighlighting, defaultHighlightStyle, foldGutter, foldKeymap, indentUnit, bracketMatching, indentOnInput },
@@ -262,6 +426,57 @@
       });
     }
 
+    // ── Find (#976) ──────────────────────────────────────────────
+    // The Document panel's Find field is THE find control. Its query
+    // reaches the editor as a SearchQuery held in findField, and
+    // findHighlighter marks every match in the visible ranges with the
+    // search package's own classes (cm-searchMatch / -selected), so the
+    // matches show as the user types. CodeMirror's built-in search panel
+    // is never opened: its highlighter draws only while that panel is
+    // open, and its findNext would pull focus into the panel's input.
+    // The query, its flags and validity (an invalid regex) are the
+    // package's SearchQuery; only rendering and stepping live here.
+    const setFind = StateEffect.define<FindIndex | null>();
+    const findField = StateField.define<FindIndex | null>({
+      create: () => null,
+      update(v, tr) {
+        for (const e of tr.effects) if (e.is(setFind)) v = e.value;
+        return v;
+      },
+    });
+    const matchMark = Decoration.mark({ class: 'cm-searchMatch' });
+    const currentMark = Decoration.mark({ class: 'cm-searchMatch cm-searchMatch-selected' });
+    const findHighlighter = ViewPlugin.fromClass(class {
+      decorations;
+      constructor(view: import('@codemirror/view').EditorView) {
+        this.decorations = this.build(view);
+      }
+      update(u: import('@codemirror/view').ViewUpdate) {
+        if (u.docChanged || u.selectionSet || u.viewportChanged
+          || u.state.field(findField) !== u.startState.field(findField)) {
+          this.decorations = this.build(u.view);
+        }
+      }
+      build(view: import('@codemirror/view').EditorView) {
+        // The SAME matches the count and both step directions use: the
+        // index's non-overlapping sequence from the document start, so the
+        // match a step selects is always one painted here, as current.
+        const idx = view.state.field(findField);
+        if (!idx) return Decoration.none;
+        const b = new RangeSetBuilder<import('@codemirror/view').Decoration>();
+        const sel = view.state.selection.main;
+        let last = -1;
+        for (const { from, to } of view.visibleRanges) {
+          for (const m of idx.matchesIn(from, to)) {
+            if (m.from < last) continue;
+            last = m.to;
+            b.add(m.from, m.to, m.from === sel.from && m.to === sel.to ? currentMark : matchMark);
+          }
+        }
+        return b.finish();
+      }
+    }, { decorations: (v) => v.decorations });
+
     const state = EditorState.create({
       doc: text,
       extensions: [
@@ -275,9 +490,16 @@
         autocompletion(),
         indentOnInput(),
         foldGutter(),
+        // search() stays for its commands and its match theme; its panel
+        // keys (Mod-f, Mod-g / F3, Escape) are left out so the native
+        // panel never opens beside the Document panel's Find (#976).
+        // The Find shortcuts are handled by that panel (DocTool/Body).
         search({ top: true }),
+        findField,
+        findHighlighter,
         keymap.of([
-          ...defaultKeymap, ...historyKeymap, ...searchKeymap,
+          ...defaultKeymap, ...historyKeymap,
+          ...searchKeymap.filter((b) => !FIND_PANEL_KEYS.has(b.key ?? '')),
           ...foldKeymap, ...closeBracketsKeymap, ...completionKeymap,
           ...lintKeymap, indentWithTab,
         ]),
@@ -297,7 +519,11 @@
         lintGutter(),
         linter(() => []),
         EditorState.readOnly.of(true),
-        EditorView.updateListener.of((upd) => {
+        // Runs synchronously inside every dispatch, including ones made
+        // from a Svelte effect: untrack, so reading the session here can
+        // never become a dependency of whichever effect dispatched (#976:
+        // that read-then-write was part of effect_update_depth_exceeded).
+        EditorView.updateListener.of((upd) => untrack(() => {
           if (upd.selectionSet || upd.docChanged || upd.viewportChanged) {
             const head = upd.state.selection.main.head;
             const ln = upd.state.doc.lineAt(head).number;
@@ -307,9 +533,12 @@
             }
           }
           if (upd.selectionSet || upd.docChanged) {
-            reportSelection(upd.view);
+            // A find step selects the match; that is not the user
+            // selecting text to annotate, so no annotation toolbar.
+            if (upd.transactions.some((tr) => tr.isUserEvent('select.search'))) session.setSelection(null);
+            else reportSelection(upd.view);
           }
-        }),
+        })),
         EditorView.domEventHandlers({
           mouseup(_, view) {
             // Re-anchor on mouseup so the floating toolbar sits
@@ -353,8 +582,13 @@
       });
     }
 
+    // Navigation counters as they stand now: a remount (or a session
+    // that already ran a find) must not replay an old Next / Previous.
+    seenFindNext = untrack(() => session.findNextRequests());
+    seenFindPrev = untrack(() => session.findPrevRequests());
     host = {
       view, EditorView, EditorSelection, Compartment,
+      find: { setFind, findField, SearchQuery },
       themeCompartment, wrapCompartment, lineNumCompartment,
       tabCompartment, fontCompartment, langCompartment,
       themeExt, fontExt, lineNumbers, indentUnit,
@@ -461,32 +695,102 @@
     });
     host.view.focus();
   });
-  // Search query changes — feed CM's setSearchQuery so the next-
-  // match counter inside the panel mirrors what's in the editor.
+  // ── Find (#976) ─────────────────────────────────────────────
+  // Two separate jobs, deliberately:
+  //   1. query sync: the query and its flags → findField (highlights,
+  //      match count, invalid-pattern state). Depends on those four
+  //      fields only; never moves the selection.
+  //   2. navigation: one step per Next / Previous request. Depends on
+  //      its own counter only; the query is read untracked.
+  // Every CodeMirror dispatch here is untracked, so nothing the editor
+  // does synchronously (its update listener writes the session) can
+  // feed back into the effect that dispatched.
+  let seenFindNext = 0;
+  let seenFindPrev = 0;
+  // The status line's count stops here (it is recomputed per query); the
+  // search itself does not: stepping walks the whole document.
+  const FIND_COUNT_CAP = 10_000;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function applyFindQuery(h: any, spec: { search: string; caseSensitive: boolean; regexp: boolean; wholeWord: boolean }) {
+    if (!h || host !== h) return;
+    const q = new h.find.SearchQuery(spec);
+    const active = spec.search !== '' && q.valid;
+    session.searchInvalid = spec.search !== '' && !q.valid;
+    session.searchMatchIndex = 0;
+    if (!active) {
+      session.searchMatchCount = 0;
+      session.searchCountCapped = false;
+      h.view.dispatch({ effects: h.find.setFind.of(null) });
+      return;
+    }
+    const idx = new FindIndex(q, h.view.state);
+    // One match past the cap decides the "+": exactly FIND_COUNT_CAP
+    // matches is an exact count, and the plus means a match beyond it
+    // was actually found.
+    idx.extendCount(FIND_COUNT_CAP + 1);
+    const capped = idx.found > FIND_COUNT_CAP;
+    session.searchMatchCount = capped ? FIND_COUNT_CAP : idx.found;
+    session.searchCountCapped = capped;
+    const effects = [h.find.setFind.of(idx)];
+    // Bring the first match at or after the caret into view, without
+    // moving the selection or the focus (the user is still typing).
+    const first = idx.atOrAfter(h.view.state.selection.main.head) ?? idx.first();
+    if (first) effects.push(h.EditorView.scrollIntoView(first.from, { y: 'nearest' }));
+    h.view.dispatch({ effects });
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function stepFind(h: any, dir: 1 | -1) {
+    if (!h || host !== h) return;
+    const idx: FindIndex | null = h.view.state.field(h.find.findField);
+    if (!idx) return;
+    const sel = h.view.state.selection.main;
+    // Next: the first match starting at or after the selection's end;
+    // previous: the last one starting before its start. Each wraps.
+    const m = dir > 0
+      ? (idx.atOrAfter(sel.to) ?? idx.first())
+      : (idx.before(sel.from) ?? idx.last());
+    if (!m) return;
+    h.view.dispatch({
+      selection: h.EditorSelection.single(m.from, m.to),
+      effects: h.EditorView.scrollIntoView(m.from, { y: 'center' }),
+      userEvent: 'select.search',
+    });
+    // The ordinal is the index's own (verified: counted from the start
+    // through checkpoints). Once a scan has reached the end, the total is
+    // exact too.
+    session.searchMatchIndex = m.ord;
+    if (idx.done) {
+      session.searchMatchCount = idx.found;
+      session.searchCountCapped = false;
+    }
+  }
+
   $effect(() => {
-    if (!host) return;
-    const q = session.searchQuery;
-    const sq = new host.search.SearchQuery({
-      search: q,
+    const h = host;
+    const spec = {
+      search: session.searchQuery,
       caseSensitive: session.searchCaseSensitive,
       regexp: session.searchRegex,
       wholeWord: session.searchWholeWord,
-    });
-    host.view.dispatch({ effects: host.search.setSearchQuery.of(sq) });
+    };
+    if (!h) return;
+    untrack(() => applyFindQuery(h, spec));
   });
   $effect(() => {
-    if (!host) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    void (session as any)._findNextTrigger;
-    if (!session.searchQuery) return;
-    host.search.findNext(host.view);
+    const h = host;
+    const n = session.findNextRequests();
+    if (!h || n === seenFindNext) return;
+    seenFindNext = n;
+    untrack(() => stepFind(h, 1));
   });
   $effect(() => {
-    if (!host) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    void (session as any)._findPrevTrigger;
-    if (!session.searchQuery) return;
-    host.search.findPrevious(host.view);
+    const h = host;
+    const n = session.findPrevRequests();
+    if (!h || n === seenFindPrev) return;
+    seenFindPrev = n;
+    untrack(() => stepFind(h, -1));
   });
 
   // Markdown render mode toggle — re-renders source via marked.

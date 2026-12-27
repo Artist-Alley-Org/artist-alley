@@ -162,8 +162,16 @@ export interface DocSession {
   /** Replace-with field — only used when the user opts in via
    *  the Find panel's Replace toggle. */
   replaceWith: string;
-  /** Total matches the editor reports for the current query. */
+  /** Total matches the editor reports for the current query (capped
+   *  by the viewer; written by DocView). */
   searchMatchCount: number;
+  /** 1-based position of the match the last Next / Previous landed on;
+   *  0 when no step has been taken for the current query (#976). */
+  searchMatchIndex: number;
+  /** The query is not a valid pattern (an invalid regex) (#976). */
+  searchInvalid: boolean;
+  /** searchMatchCount stopped at its cap: there are more (#976). */
+  searchCountCapped: boolean;
 
   // ── Annotations (Phase B) ────────────────────────────────────
   /** Live annotation list — fetched on mount + mutated by the
@@ -279,7 +287,15 @@ export interface DocSessionMethods {
 }
 
 export type DocSessionInstance =
-  DocSession & DocSessionMethods & { assetId: string };
+  DocSession & DocSessionMethods & {
+    assetId: string;
+    /** One-shot Next / Previous request counters, read by DocView inside
+     *  its effects (#976). Methods, not getters: Object.assign below reads a
+     *  getter ONCE and copies the value, so a getter here would be a frozen
+     *  number that no effect could ever see change. */
+    findNextRequests(): number;
+    findPrevRequests(): number;
+  };
 
 const BOOKMARKS_KEY = (id: string) => `aa.doc.${id}.bookmarks`;
 const POS_KEY       = (id: string) => `aa.doc.${id}.line`;
@@ -333,6 +349,9 @@ export function createDocSession(opts: DocSessionOpts): DocSessionInstance {
     searchWholeWord: false,
     replaceWith: '',
     searchMatchCount: 0,
+    searchMatchIndex: 0,
+    searchInvalid: false,
+    searchCountCapped: false,
 
     annotations: [],
     annotationsLoading: false,
@@ -619,8 +638,8 @@ export function createDocSession(opts: DocSessionOpts): DocSessionInstance {
     // Trigger getters exposed so view-body $effects can read them
     // as reactive deps without exposing the inner `triggers` map.
     get _jumpLineTrigger() { return triggers.jumpLine; },
-    get _findNextTrigger() { return triggers.findNext; },
-    get _findPrevTrigger() { return triggers.findPrev; },
+    findNextRequests: () => triggers.findNext,
+    findPrevRequests: () => triggers.findPrev,
     get _replaceCurrentTrigger() { return triggers.replaceCurrent; },
     get _replaceAllTrigger() { return triggers.replaceAll; },
     get _pendingJumpLine() { return pendingJumpLine; },

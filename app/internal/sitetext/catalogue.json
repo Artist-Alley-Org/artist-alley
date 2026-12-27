@@ -4353,6 +4353,15 @@
     "comments_enabled_label": "Allow comments on this post",
     "comments_help": "Turning comments off stops new comments and replies. Existing comments stay where they are."
   },
+  "doc_find": {
+    "position": "{index} of {count}",
+    "count": "{count} matches",
+    "count_one": "1 match",
+    "count_capped": "{count}+ matches",
+    "none": "No matches",
+    "invalid": "Not a valid pattern",
+    "source_only": "matches are in the source view"
+  },
   "shortcuts": {
     "title": "Keyboard shortcuts",
     "intro": "Every key the app listens for, grouped by where it works. There is no global shortcut. Each set applies only while that surface is open, and none of them fire while you're typing in a text field.",
@@ -4407,7 +4416,9 @@
       "chapter": "Previous / next chapter"
     },
     "doc": {
-      "find": "Jump to the Find box"
+      "find": "Jump to the Find box",
+      "find_next": "Next match",
+      "find_prev": "Previous match"
     },
     "sprite": {
       "play_pause": "Play / pause the animation",
