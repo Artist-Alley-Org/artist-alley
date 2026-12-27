@@ -31,12 +31,15 @@ import (
 //
 //   GET /assets/{id}/epub/spine                  → ordered chapter list
 //   GET /assets/{id}/epub/chapters/{idx}         → chapter HTML (rewritten)
-//   GET /assets/{id}/epub/resources/{*path}      → resource bytes from the zip
+//   GET /assets/{id}/epub/resources/{path}       → resource bytes from the zip
 //
 // The frontend EpubView mounts an iframe per chapter, fed from
 // /chapters/{idx}, which streams the chapter XHTML with all
 // relative resource references rewritten to /resources/{path} so
-// the iframe loads them through us. Resources include CSS, images,
+// the iframe loads them through us. {path} is ONE route segment: the
+// resolved zip-internal path, escaped once as a whole (its slashes
+// travel as %2F), because the generated route captures a single
+// parameter and a literal slash would never reach the handler. Resources include CSS, images,
 // fonts — everything the chapter renders against.
 //
 // Per-call cost: open the .epub as a bytes.Reader (zip parser
@@ -399,13 +402,13 @@ func rewriteURL(raw, assetID, chapterDir string) string {
 	}
 	// Resolve relative to the chapter's directory in the zip.
 	abs := path.Join(chapterDir, u.Path)
-	// URL-encode each path segment so non-ASCII filenames + spaces
-	// survive the round-trip through the resource handler.
-	parts := strings.Split(abs, "/")
-	for i, p := range parts {
-		parts[i] = url.PathEscape(p)
-	}
-	out := "/api/v1/assets/" + assetID + "/epub/resources/" + strings.Join(parts, "/")
+	// Escape the whole resolved zip path ONCE, as a single route
+	// parameter: the generated route /assets/{id}/epub/resources/{path}
+	// captures one segment, so its internal slashes must travel as %2F
+	// (a literal slash is a router 404 before the handler runs). The
+	// generated wrapper unescapes the parameter, so the handler sees the
+	// zip path as-is; non-ASCII names, spaces, '#' and '?' survive too.
+	out := "/api/v1/assets/" + assetID + "/epub/resources/" + url.PathEscape(abs)
 	if u.RawQuery != "" {
 		out += "?" + u.RawQuery
 	}
