@@ -3583,7 +3583,11 @@ func (s *apiServer) GetAsset(ctx context.Context, req openapi.GetAssetRequestObj
 	// Phase 1.18.B-3: splice subtitle_tracks into the response.
 	// Read-through is cheap (cache-fronted, returns [] for
 	// non-applicable assets), so no asset-kind pre-check here.
-	if r, ok := resp.(openapi.GetAsset200JSONResponse); ok && s.subtitles != nil {
+	//
+	// Never onto a withheld placeholder (#1830): its keys are an
+	// allow-list (id, restricted, owner_display_name), and a track's
+	// language, label and CAS hash are the asset's content.
+	if r, ok := resp.(openapi.GetAsset200JSONResponse); ok && !r.Restricted && s.subtitles != nil {
 		tracks, terr := s.subtitles.GetForAsset(ctx, uuid.UUID(req.Id))
 		if terr == nil && len(tracks) > 0 {
 			apiTracks := make([]openapi.SubtitleTrack, len(tracks))

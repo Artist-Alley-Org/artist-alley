@@ -3336,4 +3336,820 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       await ctx.close();
     }
   });
+
+  // ---- #1830 captions --------------------------------------------------
+  // No local media carries subtitles, so these tests declare legacy
+  // metadata tracks on the REAL post response for a real member and serve
+  // two small original WebVTT files at the exact variant URLs the player
+  // builds. Nothing is written; no request leaves the preview.
+  const VTT_EN = [
+    'WEBVTT', '',
+    '00:00:00.000 --> 00:00:02.000', 'Lantern check one', 'second line', '',
+    '00:00:02.000 --> 10:00:00.000', 'Harbor <b>bell</b> rings & <i>fades</i><img src=x>', '',
+  ].join('\n');
+  const VTT_FR = [
+    'WEBVTT', '',
+    '00:00:00.000 --> 00:00:02.000', 'Lanterne une', 'deuxième ligne', '',
+    '00:00:02.000 --> 10:00:00.000', 'La cloche du port sonne', '',
+  ].join('\n');
+  type CapTrack = { lang: string; title: string; key: string; body: string };
+  const EN: CapTrack = { lang: 'en', title: 'English', key: 'aa-test-cc-en.vtt', body: VTT_EN };
+  const FR: CapTrack = { lang: 'fr', title: 'Français', key: 'aa-test-cc-fr.vtt', body: VTT_FR };
+  const AUDIO_EXT = ['mp3', 'wav', 'flac', 'm4a', 'ogg', 'aac', 'opus'];
+  async function pickAudio(page: Page) {
+    const res = await page.request.get('/api/v1/posts?kind=audio&limit=50');
+    type AMember = DMember & { asset?: { metadata?: { audio?: { duration_s?: number } } | null } };
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: AMember[] }>;
+    for (const p of posts) {
+      // Long enough for the 1 s and 3 s cue positions.
+      const m = (p.members ?? []).find(
+        (x) => !x.restricted && !!x.asset?.file_hash && AUDIO_EXT.includes((x.asset.file_extension ?? '').toLowerCase()) &&
+          (x.asset.metadata?.audio?.duration_s ?? 0) >= 4,
+      );
+      if (m) return { postId: p.id, assetId: m.asset!.id };
+    }
+    throw new Error('no readable seeded audio of 4 s or more among the newest 50 audio posts');
+  }
+  /** Pin the member as cover, declare `tracks` on it (legacy metadata
+   *  shape) and serve each file at its exact variant URL. Returns the
+   *  caption URLs the page requested. */
+  async function declareCaptions(page: Page, pick: { postId: string; assetId: string }, metaKey: 'video' | 'audio', tracks: CapTrack[]) {
+    const requested: string[] = [];
+    await page.route(
+      (url) => url.pathname === `/api/v1/posts/${pick.postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string; members?: Array<{ asset_id: string; asset?: { metadata?: Record<string, Record<string, unknown>> | null } }> };
+        body.cover_asset_id = pick.assetId;
+        for (const m of body.members ?? []) {
+          if (m.asset_id !== pick.assetId || !m.asset) continue;
+          const meta = { ...(m.asset.metadata ?? {}) } as Record<string, Record<string, unknown>>;
+          meta[metaKey] = {
+            ...(meta[metaKey] ?? {}),
+            subtitle_tracks: tracks.map((t, i) => ({ index: i, lang: t.lang, title: t.title, format: 'vtt', variant_key: t.key, source: 'manual' })),
+          };
+          m.asset.metadata = meta;
+        }
+        await route.fulfill({ response: r, json: body });
+      },
+    );
+    for (const t of tracks) {
+      await page.route(
+        (url) => url.pathname === `/api/v1/assets/${pick.assetId}/variants/${t.key}`,
+        async (route) => {
+          requested.push(new URL(route.request().url()).pathname);
+          await route.fulfill({ status: 200, contentType: 'text/vtt; charset=utf-8', body: t.body });
+        },
+      );
+    }
+    return requested;
+  }
+  async function openMedia(page: Page, postId: string, tag: 'video' | 'audio') {
+    await page.goto(`/?post=${postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const media = dialog.locator(tag).first();
+    await expect
+      .poll(() => media.evaluate((m) => ((m as HTMLMediaElement).readyState >= 1 ? (m as HTMLMediaElement).duration : 0)), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+    await page.keyboard.press('k');
+    await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+    return { dialog, media };
+  }
+  const trackModes = (media: import('@playwright/test').Locator) =>
+    media.evaluate((m) => Array.from((m as HTMLMediaElement).textTracks).map((t) => `${t.kind}:${t.language}:${t.mode}`));
+  const capText = (dialog: import('@playwright/test').Locator) =>
+    dialog.getByTestId('viewer-captions-text').evaluate((e) => (e as HTMLElement).innerText);
+  async function seekTo(media: import('@playwright/test').Locator, t: number) {
+    await media.evaluate((m, v) => ((m as HTMLMediaElement).currentTime = v), t);
+    await expect.poll(() => now(media)).toBeCloseTo(t, 2);
+  }
+  /** The visible caption box, the canvas it sits in, and the transport. */
+  const capGeometry = (dialog: import('@playwright/test').Locator) =>
+    dialog.evaluate((d) => {
+      const box = (el: Element | null | undefined) => {
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.left), y: Math.round(r.top), r: Math.round(r.right), b: Math.round(r.bottom), w: Math.round(r.width), h: Math.round(r.height) };
+      };
+      const text = d.querySelector('[data-testid="viewer-captions-text"]');
+      const layer = d.querySelector('[data-testid="viewer-captions"]');
+      return { text: box(text), canvas: box(layer?.parentElement), transport: box(d.querySelector('[data-testid="viewer-transport"]')), vw: innerWidth, vh: innerHeight };
+    });
+  type Box = { x: number; y: number; r: number; b: number } | null;
+  const overlaps = (a: Box, b: Box) => !!a && !!b && a.x < b.r && b.x < a.r && a.y < b.b && b.y < a.b;
+  const inside = (a: Box, b: Box) => !!a && !!b && a.x >= b.x && a.r <= b.r && a.y >= b.y && a.b <= b.b;
+
+  test('captions on video: one click shows the native cue as text, a second language switches it in place, off releases it, zoom and fullscreen keep it', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickVideo(page);
+      const requested = await declareCaptions(page, pick, 'video', [EN, FR]);
+      const { dialog, media } = await openMedia(page, pick.postId, 'video');
+      const bar = dialog.getByTestId('viewer-transport');
+      const cc = bar.getByTestId('viewer-transport-captions');
+      await expect(cc).toBeVisible();
+      await expect(cc).toHaveAccessibleName('Captions');
+      await expect(cc).toHaveAttribute('aria-pressed', 'false');
+      await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+      const before = await trackModes(media);
+      const sprite = before.find((m) => m.startsWith('metadata:'));
+      expect(before.filter((m) => m.startsWith('subtitles:')).every((m) => m.endsWith(':disabled')), JSON.stringify(before)).toBe(true);
+      await seekTo(media, 1);
+      // One click: on, first declared track (English), with its line break.
+      await cc.click();
+      await expect(cc).toHaveAttribute('aria-pressed', 'true');
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+      await expect(dialog.getByTestId('viewer-captions-text')).toHaveAttribute('lang', 'en');
+      expect(await trackModes(media)).toEqual(expect.arrayContaining(['subtitles:en:hidden', 'subtitles:fr:disabled']));
+      // Cue markup is dropped, never rendered.
+      await seekTo(media, 3);
+      await expect.poll(() => capText(dialog)).toBe('Harbor bell rings & fades');
+      expect(await dialog.getByTestId('viewer-captions-text').evaluate((e) => e.children.length), 'cue markup rendered as elements').toBe(0);
+      expect(requested).toEqual([`/api/v1/assets/${pick.assetId}/variants/${EN.key}`]);
+      const g1 = await capGeometry(dialog);
+      console.log('CAPTIONS-GEOMETRY video 1440', JSON.stringify(g1));
+      expect(inside(g1.text, g1.canvas), 'caption outside the canvas').toBe(true);
+      expect(overlaps(g1.text, g1.transport), 'caption over the transport').toBe(false);
+      // Switch language from Playback settings: in place, no seek, no play.
+      const state0 = await media.evaluate((m) => {
+        const w = window as unknown as { __aaEv: string[] };
+        w.__aaEv = [];
+        for (const ev of ['seeking', 'play', 'playing', 'volumechange']) m.addEventListener(ev, () => w.__aaEv.push(ev));
+        const e = m as HTMLMediaElement;
+        return { t: e.currentTime, paused: e.paused, volume: e.volume, muted: e.muted };
+      });
+      await bar.getByRole('button', { name: 'Playback settings' }).click();
+      const menu = page.getByTestId('viewer-transport-menu');
+      const group = menu.getByTestId('viewer-captions-menu');
+      await expect(group).toBeVisible();
+      await expect(group.getByRole('menuitemradio')).toHaveText([/^Off/, /^English/, /^Français/]);
+      await expect(group.getByRole('menuitemradio', { name: 'English' })).toHaveAttribute('aria-checked', 'true');
+      await group.getByRole('menuitemradio', { name: 'Français' }).click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('La cloche du port sonne');
+      await expect(dialog.getByTestId('viewer-captions-text')).toHaveAttribute('lang', 'fr');
+      await expect(group.getByRole('menuitemradio', { name: 'Français' })).toHaveAttribute('aria-checked', 'true');
+      await expect(group.getByRole('menuitemradio', { name: 'English' })).toHaveAttribute('aria-checked', 'false');
+      const state1 = await media.evaluate((m) => {
+        const e = m as HTMLMediaElement;
+        return { t: e.currentTime, paused: e.paused, volume: e.volume, muted: e.muted, ev: (window as unknown as { __aaEv: string[] }).__aaEv };
+      });
+      console.log('CAPTIONS-SWITCH', JSON.stringify({ state0, state1 }));
+      expect(state1.ev, 'switching captions sought, played or changed volume').toEqual([]);
+      expect(state1.t).toBe(state0.t);
+      expect(state1.paused).toBe(true);
+      expect([state1.volume, state1.muted]).toEqual([state0.volume, state0.muted]);
+      expect(await trackModes(media)).toEqual(expect.arrayContaining(['subtitles:en:disabled', 'subtitles:fr:hidden']));
+      await page.keyboard.press('Escape');
+      await expect(menu).toHaveCount(0);
+      // Zoom: the caption is not scaled or clipped by the pan/zoom layer.
+      await dialog.getByTestId('viewer-more-trigger').click();
+      await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-zoom-2').click();
+      await expect(dialog.getByTestId('viewer-hud')).toHaveText(/^\s*200%\s*$/);
+      const g2 = await capGeometry(dialog);
+      console.log('CAPTIONS-GEOMETRY video 1440 zoom 200%', JSON.stringify(g2));
+      expect(inside(g2.text, g2.canvas)).toBe(true);
+      expect(Math.abs((g2.text?.h ?? 0) - (g1.text?.h ?? 0)), 'zoom scaled the caption').toBeLessThanOrEqual(2);
+      await page.keyboard.press('0');
+      // Off releases the cue and every selectable track; the sprite track is untouched.
+      await cc.click();
+      await expect(cc).toHaveAttribute('aria-pressed', 'false');
+      await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+      const off = await trackModes(media);
+      expect(off.filter((m) => m.startsWith('subtitles:')).every((m) => m.endsWith(':disabled')), JSON.stringify(off)).toBe(true);
+      expect(off.find((m) => m.startsWith('metadata:'))).toBe(sprite);
+      // On again: the last chosen language comes back.
+      await cc.click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('La cloche du port sonne');
+      // Fullscreen keeps the caption on the canvas.
+      await bar.getByTestId('viewer-transport-fullscreen').click();
+      await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(true);
+      await expect.poll(() => capText(dialog)).toBe('La cloche du port sonne');
+      const fs = await page.evaluate(() => {
+        const t = document.querySelector('[data-testid="viewer-captions-text"]');
+        const r = t?.getBoundingClientRect();
+        return { inFullscreen: !!t && !!document.fullscreenElement?.contains(t), visible: !!r && r.width > 0 && r.bottom <= innerHeight };
+      });
+      console.log('CAPTIONS-FULLSCREEN', JSON.stringify(fs));
+      expect(fs).toEqual({ inFullscreen: true, visible: true });
+      await bar.getByTestId('viewer-transport-fullscreen').click();
+      await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions keyboard: Playback settings opens from the keyboard and a language is chosen with arrows and Enter', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickVideo(page);
+      await declareCaptions(page, pick, 'video', [EN, FR]);
+      const { dialog, media } = await openMedia(page, pick.postId, 'video');
+      await seekTo(media, 1);
+      const settings = dialog.getByTestId('viewer-transport').getByRole('button', { name: 'Playback settings' });
+      await settings.focus();
+      await page.keyboard.press('Enter');
+      const menu = page.getByTestId('viewer-transport-menu');
+      await expect(menu).toBeVisible();
+      let reached = false;
+      for (let i = 0; i < 24 && !reached; i++) {
+        reached = await page.evaluate(() => document.activeElement?.textContent?.trim() === 'Français');
+        if (!reached) await page.keyboard.press('ArrowDown');
+      }
+      expect(reached, 'Français is not reachable by arrows').toBe(true);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lanterne une\ndeuxième ligne');
+      await expect(dialog.getByTestId('viewer-transport-captions')).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Escape');
+      await expect(menu).toHaveCount(0);
+      expect(await media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions on audio: one track, no language group, cue shown above the waveform, off releases it', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickAudio(page);
+      const requested = await declareCaptions(page, pick, 'audio', [EN]);
+      const { dialog, media } = await openMedia(page, pick.postId, 'audio');
+      const bar = dialog.getByTestId('viewer-transport');
+      const cc = bar.getByTestId('viewer-transport-captions');
+      await expect(cc).toBeVisible();
+      await bar.getByRole('button', { name: 'Playback settings' }).click();
+      await expect(page.getByTestId('viewer-transport-menu')).toBeVisible();
+      await expect(page.getByTestId('viewer-captions-menu')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await seekTo(media, 1);
+      await cc.click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+      expect(requested).toEqual([`/api/v1/assets/${pick.assetId}/variants/${EN.key}`]);
+      const g = await capGeometry(dialog);
+      const wave = await dialog.locator('[aria-label^="Audio scrubber"]').boundingBox();
+      console.log('CAPTIONS-GEOMETRY audio 1440', JSON.stringify({ ...g, waveTop: wave ? Math.round(wave.y) : null }));
+      expect(inside(g.text, g.canvas)).toBe(true);
+      expect(overlaps(g.text, g.transport)).toBe(false);
+      expect(g.text!.b, 'caption over the waveform').toBeLessThanOrEqual(Math.round(wave!.y));
+      await cc.click();
+      await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+      const off = await trackModes(media);
+      expect(off).toEqual(['subtitles:en:disabled']);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions: no CC without a usable track (no tracks; video with only its sprite metadata track)', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { dialog, media } = await openVideo(page);
+      const modes = await trackModes(media);
+      console.log('CAPTIONS-NONE video tracks', JSON.stringify(modes));
+      expect(modes.length, 'no sprite metadata track to prove against').toBeGreaterThan(0);
+      expect(modes.every((m) => m.startsWith('metadata:'))).toBe(true);
+      await expect(dialog.getByTestId('viewer-transport-captions')).toHaveCount(0);
+      await dialog.getByTestId('viewer-transport').getByRole('button', { name: 'Playback settings' }).click();
+      await expect(page.getByTestId('viewer-transport-menu')).toBeVisible();
+      await expect(page.getByTestId('viewer-captions-menu')).toHaveCount(0);
+      expect(await trackModes(media), 'opening the controls changed the sprite track').toEqual(modes);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions: changing member clears the cue and the control; coming back starts off with no leak', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickMultiVideo(page);
+      await declareCaptions(page, pick, 'video', [EN, FR]);
+      const { dialog, media } = await openMedia(page, pick.postId, 'video');
+      await seekTo(media, 1);
+      await dialog.getByTestId('viewer-transport-captions').click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+      await page.keyboard.press('ArrowDown');
+      await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+      await expect(dialog.getByTestId('viewer-transport-captions')).toHaveCount(0);
+      await page.keyboard.press('ArrowUp');
+      const media2 = dialog.locator('video').first();
+      await expect.poll(() => media2.evaluate((m) => (m as HTMLMediaElement).readyState), { timeout: 30_000 }).toBeGreaterThanOrEqual(1);
+      const cc = dialog.getByTestId('viewer-transport-captions');
+      await expect(cc).toBeVisible();
+      await expect(cc).toHaveAttribute('aria-pressed', 'false');
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
+      await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+      expect((await trackModes(media2)).filter((m) => m.startsWith('subtitles:')).every((m) => m.endsWith(':disabled'))).toBe(true);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  for (const vp of [
+    { w: 320, h: 740, label: '320 narrow' },
+    { w: 390, h: 844, label: '390 iOS-style' },
+    { w: 412, h: 915, label: '412 Android-style' },
+  ]) {
+    test(`captions ${vp.label} ${vp.w}x${vp.h}: CC is one tap beside every direct control, nothing overflows, the cue clears the bar`, async ({ browser }) => {
+      test.setTimeout(90_000);
+      const ctx = await ctxFor(browser, vp.w, vp.h, true);
+      try {
+        const page = await ctx.newPage();
+        const pick = await pickVideo(page);
+        await declareCaptions(page, pick, 'video', [EN, FR]);
+        const { dialog, media } = await openMedia(page, pick.postId, 'video');
+        const bar = dialog.getByTestId('viewer-transport');
+        for (const name of [/^(Play|Pause)$/, /^Back 1 s$/, /^Forward 1 s$/, /^Captions$/, /^(Mute|Unmute)$/, /^Playback settings$/, /^(Fullscreen|Exit fullscreen) \(F\)$/]) {
+          const b = bar.getByRole('button', { name });
+          await expect(b, `missing direct control ${name}`).toBeVisible();
+          const bb = (await b.boundingBox())!;
+          expect(bb.x).toBeGreaterThanOrEqual(0);
+          expect(bb.x + bb.width).toBeLessThanOrEqual(vp.w);
+          expect(Math.min(bb.width, bb.height)).toBeGreaterThanOrEqual(36);
+        }
+        const fit = await bar.evaluate((b) => ({ sw: b.scrollWidth, cw: b.clientWidth, layout: b.getAttribute('data-layout') }));
+        console.log('CAPTIONS-TRANSPORT', `${vp.w}x${vp.h}`, JSON.stringify(fit));
+        expect(fit.sw).toBeLessThanOrEqual(fit.cw);
+        await seekTo(media, 1);
+        await bar.getByTestId('viewer-transport-captions').tap();
+        await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+        const g = await capGeometry(dialog);
+        console.log('CAPTIONS-GEOMETRY', `${vp.w}x${vp.h}`, JSON.stringify(g));
+        expect(inside(g.text, g.canvas)).toBe(true);
+        expect(overlaps(g.text, g.transport)).toBe(false);
+        expect(g.text!.r).toBeLessThanOrEqual(vp.w);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  for (const vp of [
+    { w: 844, h: 390 },
+    { w: 568, h: 320 },
+  ]) {
+    test(`captions short landscape ${vp.w}x${vp.h}: Playback settings with the language group stays on screen and a choice applies`, async ({ browser }) => {
+      test.setTimeout(90_000);
+      const ctx = await ctxFor(browser, vp.w, vp.h, true);
+      try {
+        const page = await ctx.newPage();
+        const pick = await pickVideo(page);
+        await declareCaptions(page, pick, 'video', [EN, FR]);
+        const { dialog, media } = await openMedia(page, pick.postId, 'video');
+        await seekTo(media, 1);
+        const bar = dialog.getByTestId('viewer-transport');
+        await expect(bar.getByTestId('viewer-transport-captions')).toBeVisible();
+        await bar.getByRole('button', { name: 'Playback settings' }).tap();
+        const menu = page.getByTestId('viewer-transport-menu');
+        await expect(menu).toBeVisible();
+        const mb = (await menu.boundingBox())!;
+        console.log('CAPTIONS-MENU', `${vp.w}x${vp.h}`, JSON.stringify({ x: Math.round(mb.x), y: Math.round(mb.y), w: Math.round(mb.width), h: Math.round(mb.height) }));
+        expect(mb.y).toBeGreaterThanOrEqual(0);
+        expect(mb.x).toBeGreaterThanOrEqual(0);
+        expect(mb.y + mb.height).toBeLessThanOrEqual(vp.h);
+        expect(mb.x + mb.width).toBeLessThanOrEqual(vp.w);
+        const fr = menu.getByRole('menuitemradio', { name: 'Français' });
+        await fr.scrollIntoViewIfNeeded();
+        await fr.tap();
+        await expect(fr).toHaveAttribute('aria-checked', 'true');
+        await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lanterne une\ndeuxième ligne');
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  // ---- #1830 captions C1: real routes, uploaded tracks ------------------
+  // Uploaded tracks reach the viewer only through the authorized
+  // GET /assets/{id}. These tests add `subtitle_tracks` to that real
+  // response (exact path, GET only) and serve the WebVTT at the exact CAS
+  // path the player builds, /api/v1/storage/objects/{hash}. Nothing is
+  // uploaded or written.
+  const H_EN = 'aa'.repeat(32);
+  const H_FR = 'bb'.repeat(32);
+  const VTT_LEGACY = ['WEBVTT', '', '00:00:00.000 --> 10:00:00.000', 'Legacy line only', ''].join('\n');
+  const uploaded = (langs: Array<'en' | 'fr'>) =>
+    langs.map((l) => ({
+      lang: l, label: l === 'en' ? 'English' : 'Français', file_hash: l === 'en' ? H_EN : H_FR,
+      source_format: 'vtt', confidence: 1,
+    }));
+  const ASSET_PATH = /^\/api\/v1\/assets\/([0-9a-f-]{36})$/;
+  /** Watch every GET /api/v1/assets/{id} and every CAS caption read. */
+  function watchReads(page: Page) {
+    const assetReads: string[] = [];
+    const captionReads: string[] = [];
+    page.on('request', (r) => {
+      if (r.method() !== 'GET') return;
+      const path = new URL(r.url()).pathname;
+      const m = path.match(ASSET_PATH);
+      if (m) assetReads.push(m[1]);
+      if (path === `/api/v1/storage/objects/${H_EN}` || path === `/api/v1/storage/objects/${H_FR}`) captionReads.push(path);
+    });
+    return { assetReads, captionReads };
+  }
+  async function serveUploadedVtt(page: Page) {
+    for (const [h, body] of [[H_EN, VTT_EN], [H_FR, VTT_FR]] as const) {
+      await page.route(
+        (url) => url.pathname === `/api/v1/storage/objects/${h}`,
+        (route) => route.fulfill({ status: 200, contentType: 'text/vtt; charset=utf-8', body }),
+      );
+    }
+  }
+  type Gate = { release: () => void; wait: Promise<void> };
+  const gate = (): Gate => {
+    let release = () => {};
+    const wait = new Promise<void>((r) => (release = r));
+    return { release, wait };
+  };
+  /** Add uploaded tracks to the real GET /assets/{id} for `assetId`,
+   *  optionally holding each response until a gate opens. Counts how many
+   *  are in flight at once. */
+  async function attachUploads(
+    page: Page, assetId: string, tracks: ReturnType<typeof uploaded>,
+    opts: { hold?: () => Gate | null; status?: number; patch?: (b: Record<string, unknown>) => void } = {},
+  ) {
+    const stats = { started: 0, inFlight: 0, maxInFlight: 0, fulfilled: 0, aborted: 0 };
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${assetId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        stats.started++;
+        stats.inFlight++;
+        stats.maxInFlight = Math.max(stats.maxInFlight, stats.inFlight);
+        try {
+          const g = opts.hold?.();
+          if (g) await g.wait;
+          if (opts.status) {
+            await route.fulfill({ status: opts.status, json: { error: 'test failure' } });
+          } else {
+            const r = await route.fetch();
+            const body = (await r.json()) as Record<string, unknown>;
+            body.subtitle_tracks = tracks;
+            opts.patch?.(body);
+            await route.fulfill({ response: r, json: body });
+          }
+          stats.fulfilled++;
+        } catch {
+          stats.aborted++; // the page cancelled the lookup
+        } finally {
+          stats.inFlight--;
+        }
+      },
+    );
+    return stats;
+  }
+  async function waitPlayable(media: import('@playwright/test').Locator) {
+    await expect
+      .poll(() => media.evaluate((m) => ((m as HTMLMediaElement).readyState >= 1 ? (m as HTMLMediaElement).duration : 0)), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+  }
+
+  test('captions C1 standalone /assets/{id}: uploaded tracks from the route read show CC, with no second metadata read and no VTT before selection', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickVideo(page);
+      const reads = watchReads(page);
+      await serveUploadedVtt(page);
+      const stats = await attachUploads(page, pick.assetId, uploaded(['en', 'fr']));
+      await page.goto(`/assets/${pick.assetId}`);
+      const media = page.locator('video').first();
+      await waitPlayable(media);
+      await page.keyboard.press('k');
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+      const cc = page.getByTestId('viewer-transport-captions');
+      await expect(cc).toBeVisible();
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 500)));
+      console.log('C1-STANDALONE reads', JSON.stringify({ assetReads: reads.assetReads, captionReads: reads.captionReads, stats }));
+      expect(reads.assetReads.filter((id) => id === pick.assetId), 'the asset was read more than once').toHaveLength(1);
+      expect(reads.captionReads, 'a caption file was fetched before selection').toEqual([]);
+      await seekTo(media, 1);
+      await cc.click();
+      await expect.poll(() => page.getByTestId('viewer-captions-text').evaluate((e) => (e as HTMLElement).innerText), { timeout: 10_000 })
+        .toBe('Lantern check one\nsecond line');
+      expect(reads.captionReads).toEqual([`/api/v1/storage/objects/${H_EN}`]);
+      await page.getByTestId('viewer-transport').getByRole('button', { name: 'Playback settings' }).click();
+      await page.getByTestId('viewer-captions-menu').getByRole('menuitemradio', { name: 'Français' }).click();
+      await expect.poll(() => page.getByTestId('viewer-captions-text').evaluate((e) => (e as HTMLElement).innerText)).toBe('Lanterne une\ndeuxième ligne');
+      expect(reads.assetReads.filter((id) => id === pick.assetId)).toHaveLength(1);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions C1 post: one lookup for the selected member; uploaded beats legacy; metadata arriving late does not reset the media', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickVideo(page);
+      const reads = watchReads(page);
+      await serveUploadedVtt(page);
+      // The member also declares a legacy track, which must lose.
+      const legacy = await declareCaptions(page, pick, 'video', [{ lang: 'en', title: 'Legacy', key: 'aa-test-cc-legacy.vtt', body: VTT_LEGACY }]);
+      const g = gate();
+      const stats = await attachUploads(page, pick.assetId, uploaded(['en', 'fr']), { hold: () => g });
+      await page.goto(`/?post=${pick.postId}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      const media = dialog.locator('video').first();
+      await waitPlayable(media);
+      await page.keyboard.press('k');
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+      await seekTo(media, 1);
+      // Before the lookup answers: legacy only (the fallback), nothing fetched.
+      await expect(dialog.getByTestId('viewer-transport-captions')).toBeVisible();
+      await media.evaluate((m) => {
+        const w = window as unknown as { __aaReset: string[] };
+        w.__aaReset = [];
+        for (const ev of ['emptied', 'loadstart', 'abort', 'seeking', 'play']) m.addEventListener(ev, () => w.__aaReset.push(ev));
+      });
+      g.release();
+      await expect.poll(() => stats.fulfilled).toBe(1);
+      await dialog.getByTestId('viewer-transport').getByRole('button', { name: 'Playback settings' }).click();
+      const group = page.getByTestId('viewer-captions-menu');
+      await expect(group.getByRole('menuitemradio')).toHaveText([/^Off/, /^English/, /^Français/]);
+      await page.keyboard.press('Escape');
+      const after = await media.evaluate((m) => ({
+        t: (m as HTMLMediaElement).currentTime, paused: (m as HTMLMediaElement).paused,
+        ev: (window as unknown as { __aaReset: string[] }).__aaReset,
+      }));
+      console.log('C1-POST lookup', JSON.stringify({ assetReads: reads.assetReads, stats, after, legacy, captionReads: reads.captionReads }));
+      expect(after.ev, 'the metadata arrival reset or moved the media').toEqual([]);
+      expect(after.t).toBeCloseTo(1, 2);
+      expect(after.paused).toBe(true);
+      expect(stats.started, 'more than one lookup for the mounted member').toBe(1);
+      expect(stats.maxInFlight).toBe(1);
+      expect(reads.assetReads, 'another asset was read').toEqual([pick.assetId]);
+      expect(reads.captionReads, 'a caption file was fetched before selection').toEqual([]);
+      await dialog.getByTestId('viewer-transport-captions').click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+      expect(reads.captionReads).toEqual([`/api/v1/storage/objects/${H_EN}`]);
+      expect(legacy, 'the legacy track was used over the upload').toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions C1 post: only the mounted member is looked up; a delayed lookup for a member left behind is dropped; withheld and other members are never read', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickMultiVideo(page);
+      const reads = watchReads(page);
+      await serveUploadedVtt(page);
+      // Pin the video as cover and withhold one other member, as the API
+      // sends a member the viewer may not open.
+      let withheldId = '';
+      await page.route(
+        (url) => url.pathname === `/api/v1/posts/${pick.postId}`,
+        async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const r = await route.fetch();
+          const body = (await r.json()) as { cover_asset_id?: string; members?: Array<{ asset_id: string; restricted?: boolean; asset?: unknown; owner_display_name?: string }> };
+          body.cover_asset_id = pick.assetId;
+          const ms = body.members ?? [];
+          const i = ms.findIndex((m) => m.asset_id === pick.assetId);
+          const w = ms[(i + 1) % ms.length];
+          withheldId = w.asset_id;
+          w.restricted = true;
+          w.owner_display_name = w.owner_display_name ?? 'Someone';
+          delete w.asset;
+          await route.fulfill({ response: r, json: body });
+        },
+      );
+      let first = true;
+      const g = gate();
+      const stats = await attachUploads(page, pick.assetId, uploaded(['en']), {
+        hold: () => {
+          if (!first) return null;
+          first = false;
+          return g;
+        },
+      });
+      await page.goto(`/?post=${pick.postId}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await waitPlayable(dialog.locator('video').first());
+      await expect.poll(() => stats.started).toBe(1);
+      // Leave while the first lookup is still held: to the withheld member.
+      await page.keyboard.press('ArrowDown');
+      await expect(dialog.getByTestId('viewer-transport-captions')).toHaveCount(0);
+      g.release();
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 500)));
+      await expect(dialog.getByTestId('viewer-transport-captions'), 'a late lookup set CC on another member').toHaveCount(0);
+      await expect(dialog.getByTestId('viewer-captions')).toHaveCount(0);
+      // Back: a fresh mount makes its own single lookup and gets CC.
+      await page.keyboard.press('ArrowUp');
+      await waitPlayable(dialog.locator('video').first());
+      await expect(dialog.getByTestId('viewer-transport-captions')).toBeVisible({ timeout: 10_000 });
+      await expect(dialog.getByTestId('viewer-transport-captions')).toHaveAttribute('aria-pressed', 'false');
+      console.log('C1-POST navigation', JSON.stringify({ assetReads: reads.assetReads, withheldId, stats, captionReads: reads.captionReads }));
+      expect(stats.started, 'one lookup per mount of the video').toBe(2);
+      expect(stats.maxInFlight, 'two lookups in flight for one mounted member').toBe(1);
+      expect(stats.aborted + stats.fulfilled).toBe(2);
+      expect(new Set(reads.assetReads), 'a member other than the mounted video was read').toEqual(new Set([pick.assetId]));
+      expect(reads.assetReads).not.toContain(withheldId);
+      expect(reads.captionReads).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions C1 post: legacy fallback when the lookup fails, and an answer for a different file is ignored', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      // A failing lookup keeps the declared legacy track.
+      let page = await ctx.newPage();
+      let pick = await pickVideo(page);
+      const legacy = await declareCaptions(page, pick, 'video', [{ lang: 'en', title: 'Legacy', key: 'aa-test-cc-legacy.vtt', body: VTT_LEGACY }]);
+      const failed = await attachUploads(page, pick.assetId, uploaded(['en']), { status: 500 });
+      let open = await openMedia(page, pick.postId, 'video');
+      await expect.poll(() => failed.fulfilled).toBe(1);
+      await open.dialog.getByTestId('viewer-transport-captions').click();
+      await expect.poll(() => capText(open.dialog), { timeout: 10_000 }).toBe('Legacy line only');
+      expect(legacy).toEqual([`/api/v1/assets/${pick.assetId}/variants/aa-test-cc-legacy.vtt`]);
+      await page.close();
+      // An answer whose file differs from the mounted member's is not its answer.
+      page = await ctx.newPage();
+      pick = await pickVideo(page);
+      const reads = watchReads(page);
+      await serveUploadedVtt(page);
+      const other = await attachUploads(page, pick.assetId, uploaded(['en']), { patch: (b) => (b.file_hash = 'cc'.repeat(32)) });
+      open = await openMedia(page, pick.postId, 'video');
+      await expect.poll(() => other.fulfilled).toBe(1);
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
+      await expect(open.dialog.getByTestId('viewer-transport-captions'), 'tracks for another file were accepted').toHaveCount(0);
+      expect(reads.captionReads).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('captions C2: the same mounted asset id with a replacement file drops the old tracks and cue, ignores a late old reply, and looks the new file up once', async ({ browser }) => {
+    test.setTimeout(120_000);
+    const ctx = await ctxFor(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickVideo(page);
+      const list = (((await (await page.request.get('/api/v1/posts?limit=30')).json()).items ?? []) as Array<{ id: string }>)
+        .map((p) => p.id).filter((id) => id !== pick.postId);
+      expect(list.length, 'need two other posts to navigate to').toBeGreaterThanOrEqual(2);
+      const [postB, postC] = list;
+      const HASH_B = 'dd'.repeat(32);
+      const HASH_C = 'ee'.repeat(32);
+      const reads = watchReads(page);
+      await serveUploadedVtt(page);
+      // Post A is the real post (pinned to the video). Posts B and C are
+      // real post responses whose members are replaced by that same video
+      // member, carrying a controlled replacement file hash.
+      let memberA: Record<string, unknown> | null = null;
+      await page.route(
+        (url) => url.pathname === `/api/v1/posts/${pick.postId}`,
+        async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const r = await route.fetch();
+          const body = (await r.json()) as { cover_asset_id?: string; members?: Array<Record<string, unknown> & { asset_id: string }> };
+          body.cover_asset_id = pick.assetId;
+          memberA = (body.members ?? []).find((m) => m.asset_id === pick.assetId) ?? null;
+          await route.fulfill({ response: r, json: body });
+        },
+      );
+      for (const [postId, hash] of [[postB, HASH_B], [postC, HASH_C]] as const) {
+        await page.route(
+          (url) => url.pathname === `/api/v1/posts/${postId}`,
+          async (route) => {
+            if (route.request().method() !== 'GET') return route.continue();
+            const r = await route.fetch();
+            const body = (await r.json()) as Record<string, unknown>;
+            const m = JSON.parse(JSON.stringify(memberA)) as { asset: Record<string, unknown> };
+            m.asset.file_hash = hash;
+            body.members = [{ ...m, sort_order: 0 }];
+            body.cover_asset_id = pick.assetId;
+            await route.fulfill({ response: r, json: body });
+          },
+        );
+      }
+      // The asset lookups, in order: A (held), B, C (held). Each answers
+      // for its own file, as the server would for that file.
+      const plan = [
+        { hash: null as string | null, tracks: uploaded(['en']), g: gate() },
+        { hash: HASH_B, tracks: uploaded(['fr']), g: null as Gate | null },
+        { hash: HASH_C, tracks: uploaded(['en']), g: gate() },
+      ];
+      const lookups: Array<{ n: number; done: boolean }> = [];
+      await page.route(
+        (url) => url.pathname === `/api/v1/assets/${pick.assetId}`,
+        async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const n = lookups.length;
+          const rec = { n, done: false };
+          lookups.push(rec);
+          const step = plan[n];
+          try {
+            if (step?.g) await step.g.wait;
+            const r = await route.fetch();
+            const body = (await r.json()) as Record<string, unknown>;
+            if (step) {
+              body.subtitle_tracks = step.tracks;
+              if (step.hash) body.file_hash = step.hash;
+            }
+            await route.fulfill({ response: r, json: body });
+          } catch {
+            /* the page cancelled it */
+          } finally {
+            rec.done = true;
+          }
+        },
+      );
+      const { dialog, media } = await openMedia(page, pick.postId, 'video');
+      await seekTo(media, 1);
+      await expect.poll(() => lookups.length).toBe(1);
+      // Tag the one media element, and watch it for any reset.
+      await media.evaluate((m) => {
+        const w = window as unknown as { __aaReset: string[] };
+        w.__aaReset = [];
+        (m as unknown as { __aaTag: string }).__aaTag = 'original';
+        for (const ev of ['emptied', 'loadstart', 'abort', 'seeking', 'play']) m.addEventListener(ev, () => w.__aaReset.push(ev));
+      });
+      const sameElement = () => dialog.locator('video').first().evaluate((m) => (m as unknown as { __aaTag?: string }).__aaTag === 'original');
+      const navigate = async (postId: string) => {
+        await page.evaluate((href) => {
+          const a = document.createElement('a');
+          a.href = href;
+          a.id = 'aa-test-nav';
+          a.textContent = 'nav';
+          a.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647';
+          document.body.appendChild(a);
+        }, `/?post=${postId}`);
+        await page.locator('#aa-test-nav').click();
+        await page.evaluate(() => document.getElementById('aa-test-nav')?.remove());
+        await expect.poll(() => new URL(page.url()).searchParams.get('post')).toBe(postId);
+      };
+      // A -> B while A's lookup is still held.
+      await navigate(postB);
+      await expect.poll(() => lookups.length, 'the replacement file was not looked up').toBe(2);
+      const cc = dialog.getByTestId('viewer-transport-captions');
+      await expect(cc).toBeVisible({ timeout: 10_000 });
+      // Now release A's old reply: it must not bring English back.
+      plan[0].g!.release();
+      await expect.poll(() => lookups[0].done).toBe(true);
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 400)));
+      await page.getByTestId('viewer-transport').getByRole('button', { name: 'Playback settings' }).click();
+      await expect(page.getByTestId('viewer-captions-menu'), 'a second track (the old file\'s) is advertised').toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await cc.click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lanterne une\ndeuxième ligne');
+      await expect(dialog.getByTestId('viewer-captions-text')).toHaveAttribute('lang', 'fr');
+      const atB = {
+        same: await sameElement(), t: await now(media), paused: await media.evaluate((m) => (m as HTMLMediaElement).paused),
+        reset: await page.evaluate(() => (window as unknown as { __aaReset: string[] }).__aaReset),
+        lookups: lookups.length, captionReads: [...reads.captionReads],
+      };
+      console.log('C2-REPLACE B', JSON.stringify(atB));
+      expect(atB.same, 'the media element was remounted').toBe(true);
+      expect(atB.reset, 'the media was reset or moved').toEqual([]);
+      expect(atB.t).toBeCloseTo(1, 2);
+      expect(atB.paused).toBe(true);
+      expect(atB.captionReads, 'the old file\'s caption was fetched').toEqual([`/api/v1/storage/objects/${H_FR}`]);
+      // B -> C with B's track resolved and showing: it clears at once,
+      // before C's (held) lookup answers.
+      await navigate(postC);
+      await expect.poll(() => lookups.length).toBe(3);
+      await expect(dialog.getByTestId('viewer-captions'), 'the old cue survived the file change').toHaveCount(0);
+      await expect(cc, 'the old file\'s CC survived the file change').toHaveCount(0);
+      plan[2].g!.release();
+      await expect(cc).toBeVisible({ timeout: 10_000 });
+      await expect(cc).toHaveAttribute('aria-pressed', 'false');
+      await cc.click();
+      await expect.poll(() => capText(dialog), { timeout: 10_000 }).toBe('Lantern check one\nsecond line');
+      const atC = {
+        same: await sameElement(), t: await now(media),
+        reset: await page.evaluate(() => (window as unknown as { __aaReset: string[] }).__aaReset),
+        lookups: lookups.length, assetReads: reads.assetReads, captionReads: reads.captionReads,
+      };
+      console.log('C2-REPLACE C', JSON.stringify(atC));
+      expect(atC.same).toBe(true);
+      expect(atC.reset).toEqual([]);
+      expect(atC.t).toBeCloseTo(1, 2);
+      expect(atC.lookups, 'one lookup per file identity').toBe(3);
+      expect(new Set(atC.assetReads)).toEqual(new Set([pick.assetId]));
+      expect(atC.captionReads).toEqual([`/api/v1/storage/objects/${H_FR}`, `/api/v1/storage/objects/${H_EN}`]);
+    } finally {
+      await ctx.close();
+    }
+  });
 });

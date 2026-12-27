@@ -825,6 +825,8 @@
     "transport_pause": "Pause",
     "transport_mute": "Couper le son",
     "transport_unmute": "Réactiver le son",
+    "transport_captions": "Sous-titres",
+    "transport_captions_off": "Désactivés",
     "transport_settings": "Paramètres de lecture",
     "transport_speed": "Vitesse",
     "transport_seek": "Se déplacer",

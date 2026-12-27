@@ -4192,6 +4192,8 @@
     "transport_pause": "Pause",
     "transport_mute": "Mute",
     "transport_unmute": "Unmute",
+    "transport_captions": "Captions",
+    "transport_captions_off": "Off",
     "transport_settings": "Playback settings",
     "transport_speed": "Speed",
     "transport_seek": "Seek",

@@ -842,6 +842,8 @@
     "transport_pause": "Pausar",
     "transport_mute": "Silenciar",
     "transport_unmute": "Activar sonido",
+    "transport_captions": "Subtítulos",
+    "transport_captions_off": "Desactivados",
     "transport_settings": "Ajustes de reproducción",
     "transport_speed": "Velocidad",
     "transport_seek": "Desplazarse",

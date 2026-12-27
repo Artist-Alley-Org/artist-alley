@@ -22,6 +22,8 @@
 // stepFrames / …) so the shell can call them without knowing what
 // kind of asset is mounted.
 
+import type { components } from '$api/schema';
+
 export type ViewKind =
   | 'image'
   | 'video'
@@ -50,6 +52,9 @@ export type ViewKind =
 // metadata read it out of `metadata` (a JSONB blob the backend
 // stamps via preview workers) under their own namespace, e.g.
 // AudioView reads asset.metadata?.audio.
+/** One uploaded subtitle track, as the Asset schema carries it (#1830). */
+export type ViewSubtitleTrack = components['schemas']['SubtitleTrack'];
+
 export interface ViewAsset {
   id: string;
   title?: string | null;
@@ -128,6 +133,12 @@ export interface ViewAsset {
    *  who receives the row, so unlike `restricted` it is present on every
    *  readable payload and needs no withholding discipline. */
   ai_provenance?: string | null;
+  /** #1830 — the asset's uploaded WebVTT tracks, from the authorized
+   *  `GET /assets/{id}` (the only response that attaches them; it never
+   *  does on a withheld placeholder). `undefined` means NOT KNOWN for this
+   *  payload, which is every post member, and lets the media body make
+   *  one lookup for the member it mounts; `[]` means known: none. */
+  subtitle_tracks?: ViewSubtitleTrack[];
 }
 
 // Per-kind review tools the shell renders in its right pane. Each
@@ -264,6 +275,31 @@ export function parseElapsedTime(input: string): number | null {
   return h * 3600 + m * 60 + sec;
 }
 
+/** One selectable subtitle or captions track (#1830), in the order the
+ *  body declared its native `<track>` elements. `id` is that position. */
+export interface CaptionTrackOption {
+  id: number;
+  label: string;
+  lang: string;
+}
+
+/** Captions (#1830), installed only by a body that owns a media element
+ *  with at least one usable subtitles / captions `<track>`. The native
+ *  tracks stay the source of truth: the body sets the chosen one to
+ *  `hidden` (the rest `disabled`) and mirrors its active cues into `cue`
+ *  as plain text, which the shell renders as the one caption overlay. */
+export interface CaptionsCapability {
+  tracks: CaptionTrackOption[];
+  /** The chosen track's id; kept while captions are off. */
+  selected: number;
+  enabled: boolean;
+  /** The chosen track's active cue text, '' when off or between cues. */
+  cue: string;
+  setEnabled: (on: boolean) => void;
+  /** Choose a track and turn captions on. */
+  select: (id: number) => void;
+}
+
 export interface ViewController {
   // Identity
   kind: ViewKind;
@@ -324,6 +360,10 @@ export interface ViewController {
   // Null for every other body, which is how the shell knows not to
   // offer a mute control.
   mute: { muted: boolean; toggle: () => void } | null;
+
+  // Captions (#1830). Null when the mounted body has no usable subtitle
+  // or captions track, which is how the shell knows not to offer them.
+  captions: CaptionsCapability | null;
 }
 
 export function defaultController(): ViewController {
@@ -351,6 +391,7 @@ export function defaultController(): ViewController {
     hudExtra: '',
     tools: null,
     mute: null,
+    captions: null,
   };
 }
 

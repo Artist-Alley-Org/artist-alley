@@ -29,8 +29,9 @@
   // /assets/{id}/variants/{variant_key} which the worker writes
   // alongside the cover/wave variants.
 
-  import { onMount, onDestroy } from 'svelte';
-  import type { TimelineAddressing, ViewAsset, ViewController } from './controller';
+  import { onMount, onDestroy, tick as svelteTick } from 'svelte';
+  import { api } from '$api/client';
+  import type { CaptionsCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
   import { formatElapsed, kindForExtension, TIME_UNITS_PER_SECOND } from './controller';
 
   interface SubtitleTrack {
@@ -105,17 +106,29 @@
   // both, the new uploads take priority (they're explicitly user-
   // managed); the legacy metadata array remains as fallback so
   // existing whisper-transcribed tracks keep playing.
-  interface TopLevelTrack {
-    lang: string;
-    label?: string;
-    file_hash: string;
-    source_format: string;
-    confidence: number;
-    created_at?: string;
-  }
-  const topLevelTracks = $derived<TopLevelTrack[]>(
-    ((asset as unknown as Record<string, unknown>).subtitle_tracks as TopLevelTrack[] | undefined) ?? [],
+  //
+  // #1830: only GET /assets/{id} attaches uploads, so the asset route
+  // hands them in (or a known []), while a post member arrives with them
+  // NOT KNOWN (undefined). For that case this body, which is mounted only
+  // for the one selected playable member, makes a single non-blocking
+  // lookup of the same authorized endpoint (see the lookup effect below).
+  //
+  // Everything about that lookup belongs to ONE identity, the asset id
+  // AND its file hash. The body is keyed by id only, so the same mounted
+  // element can be handed the same id with a replacement file (a reload,
+  // or another post carrying the member); a new identity cancels the old
+  // lookup, starts its own, and the old result, bound to the old
+  // identity, can no longer reach the track list even if it lands late.
+  // The answer is accepted only if it is for the active asset and file
+  // and readable; a failure leaves the legacy tracks in place. Playback
+  // never waits for it.
+  const fileIdentity = $derived(`${asset.id}|${asset.file_hash ?? ''}`);
+  const lookupKey = $derived(asset.subtitle_tracks === undefined && !asset.restricted ? fileIdentity : null);
+  let lookedUp = $state<{ key: string; tracks: ViewSubtitleTrack[] } | null>(null);
+  const topLevelTracks = $derived<ViewSubtitleTrack[]>(
+    asset.subtitle_tracks ?? (lookedUp && lookedUp.key === lookupKey ? lookedUp.tracks : []),
   );
+  // Uploaded tracks first; legacy tracks only with a served variant.
   const subtitleTracks = $derived<SubtitleTrack[]>(
     topLevelTracks.length > 0
       ? topLevelTracks.map((t, i) => ({
@@ -436,10 +449,195 @@
   // requestVideoFrameCallback chain in onMount).
   let destroyed = false;
 
+  // ── Uploaded subtitle lookup (#1830) ─────────────────────────────
+  // One exact request per unknown identity (lookupKey only changes when
+  // the id, the file or knowledge of the tracks does), cancelled when
+  // that identity ends. The result is checked against the request AND
+  // the identity active when it lands, then stored with its key.
+  $effect(() => {
+    const key = lookupKey;
+    if (!key) return;
+    const sep = key.indexOf('|');
+    const id = key.slice(0, sep);
+    const fileHash = key.slice(sep + 1) || null;
+    const ctrl = new AbortController();
+    void (async () => {
+      try {
+        const { data } = await api.GET('/assets/{id}', { params: { path: { id } }, signal: ctrl.signal });
+        if (destroyed || ctrl.signal.aborted || !data || lookupKey !== key) return;
+        // Same asset, same file, readable: anything else is not this
+        // identity's answer (a replaced file, or a withheld placeholder).
+        if (data.id !== id || data.restricted || (data.file_hash ?? null) !== fileHash) return;
+        lookedUp = { key, tracks: data.subtitle_tracks ?? [] };
+      } catch {
+        // Aborted (identity changed or unmount) or failed: keep legacy.
+      }
+    })();
+    return () => ctrl.abort();
+  });
+
+  // ── Captions (#1830) ─────────────────────────────────────────────
+  // The native <track> elements rendered below are the one source of
+  // truth: their URLs, labels and languages. Only subtitles / captions
+  // tracks are selectable; the video's sprite `metadata` track is never
+  // touched. The chosen track runs in `hidden` mode (the browser loads
+  // and times its cues but draws nothing, which is also all an <audio>
+  // element can do) and every other selectable track is `disabled`. Its
+  // active cues are mirrored as plain text into controller.captions.cue
+  // for the shell's single overlay: the browser's own cue-to-DOM
+  // conversion supplies the text, so cue markup is dropped, never
+  // rendered, and no WebVTT is parsed here. A generation counter retires
+  // late load / cuechange deliveries from a track that is no longer the
+  // chosen one, and unmount disables every track and clears the cue.
+  let captionEls: HTMLTrackElement[] = [];
+  let captionGen = 0;
+  let activeCaption: { el: HTMLTrackElement; track: TextTrack; gen: number } | null = null;
+  const failedCaptions = new WeakSet<HTMLTrackElement>();
+
+  function ownCaptions(): CaptionsCapability | null {
+    const c = controller.captions;
+    return c && c.setEnabled === setCaptionsEnabled ? c : null;
+  }
+  function activeCueText(track: TextTrack): string {
+    const cues = track.activeCues;
+    if (!cues) return '';
+    const lines: string[] = [];
+    for (let i = 0; i < cues.length; i++) {
+      const cue = cues[i] as VTTCue;
+      let text = '';
+      try {
+        text = typeof cue.getCueAsHTML === 'function' ? (cue.getCueAsHTML().textContent ?? '') : (cue.text ?? '');
+      } catch {
+        text = cue.text ?? '';
+      }
+      if (text.trim()) lines.push(text);
+    }
+    return lines.join('\n');
+  }
+  function onCaptionCueChange() {
+    const a = activeCaption;
+    const c = ownCaptions();
+    if (destroyed || !a || !c || a.gen !== captionGen) return;
+    c.cue = activeCueText(a.track);
+  }
+  function onCaptionLoad(e: Event) {
+    const a = activeCaption;
+    if (destroyed || !a || a.el !== e.currentTarget || a.gen !== captionGen) return;
+    onCaptionCueChange();
+  }
+  function onCaptionError(e: Event) {
+    // A track whose file cannot be loaded is not usable: drop it.
+    const el = e.currentTarget as HTMLTrackElement;
+    if (destroyed || failedCaptions.has(el)) return;
+    failedCaptions.add(el);
+    syncCaptionTracks();
+  }
+  function releaseActiveCaption() {
+    const a = activeCaption;
+    activeCaption = null;
+    captionGen++;
+    if (!a) return;
+    a.track.removeEventListener('cuechange', onCaptionCueChange);
+    a.el.removeEventListener('load', onCaptionLoad);
+  }
+  /** Put every selectable track in the mode the capability asks for. */
+  function applyCaptionMode() {
+    const c = ownCaptions();
+    releaseActiveCaption();
+    for (let i = 0; i < captionEls.length; i++) {
+      const on = !!c && c.enabled && i === c.selected;
+      captionEls[i].track.mode = on ? 'hidden' : 'disabled';
+    }
+    if (!c) return;
+    c.cue = '';
+    if (!c.enabled) return;
+    const el = captionEls[c.selected];
+    if (!el) return;
+    activeCaption = { el, track: el.track, gen: captionGen };
+    el.track.addEventListener('cuechange', onCaptionCueChange);
+    el.addEventListener('load', onCaptionLoad);
+    // An already-loaded track has its active cues now; a loading one
+    // reports through load / cuechange.
+    if (el.readyState === 2) onCaptionCueChange();
+  }
+  function setCaptionsEnabled(on: boolean) {
+    const c = ownCaptions();
+    if (!c || c.tracks.length === 0) return;
+    c.enabled = on;
+    applyCaptionMode();
+  }
+  function selectCaptions(id: number) {
+    const c = ownCaptions();
+    if (!c || id < 0 || id >= c.tracks.length) return;
+    c.selected = id;
+    c.enabled = true;
+    applyCaptionMode();
+  }
+  /** (Re)read the selectable tracks from the DOM and (re)install the
+   *  capability, keeping the chosen track by language and label when it
+   *  is still there. */
+  let captionsFor = '';
+  function syncCaptionTracks() {
+    if (destroyed || !mediaEl) return;
+    // A previous choice and on/off state carry over only for the same
+    // asset file; a replacement file starts with captions off.
+    const prev = captionsFor === fileIdentity ? ownCaptions() : null;
+    const prevChoice = prev && prev.tracks[prev.selected];
+    for (const el of captionEls) el.removeEventListener('error', onCaptionError);
+    const els = Array.from(mediaEl.querySelectorAll('track')).filter(
+      (el) => (el.kind === 'subtitles' || el.kind === 'captions') && !failedCaptions.has(el),
+    );
+    captionEls = els;
+    for (const el of els) el.addEventListener('error', onCaptionError);
+    if (els.length === 0) {
+      releaseActiveCaption();
+      if (ownCaptions()) controller.captions = null;
+      return;
+    }
+    const tracks = els.map((el, i) => ({
+      id: i,
+      label: el.label || el.srclang || `Track ${i + 1}`,
+      lang: el.srclang || '',
+    }));
+    let selected = 0;
+    if (prevChoice) {
+      const keep = tracks.findIndex((t) => t.lang === prevChoice.lang && t.label === prevChoice.label);
+      if (keep >= 0) selected = keep;
+    }
+    controller.captions = {
+      tracks,
+      selected,
+      enabled: prev ? prev.enabled : false,
+      cue: '',
+      setEnabled: setCaptionsEnabled,
+      select: selectCaptions,
+    };
+    captionsFor = fileIdentity;
+    applyCaptionMode();
+  }
+  function teardownCaptions() {
+    releaseActiveCaption();
+    for (const el of captionEls) {
+      el.removeEventListener('error', onCaptionError);
+      try { el.track.mode = 'disabled'; } catch { /* ignore */ }
+    }
+    captionEls = [];
+    if (ownCaptions()) controller.captions = null;
+  }
+  // Rebuild after the track list renders (mount, and whenever the
+  // declared tracks change for this asset).
+  $effect(() => {
+    void subtitleTracks;
+    void fileIdentity;
+    if (!mediaEl) return;
+    void svelteTick().then(syncCaptionTracks);
+  });
+
   onDestroy(() => {
     destroyed = true;
     // The mute capability belongs to this body's element.
     if (controller.mute?.toggle === toggleMute) controller.mute = null;
+    teardownCaptions();
     if (hls) {
       try { hls.destroy(); } catch { /* ignore */ }
       hls = null;
@@ -795,7 +993,7 @@
       preload="metadata"
       class="sr-only"
     >
-      {#each subtitleTracks as track (track.index)}
+      {#each subtitleTracks as track (`${track.index}:${track.variant_key ?? ''}`)}
         {#if track.variant_key}
           <track
             kind="subtitles"
@@ -823,7 +1021,7 @@
     playsinline
   >
     <track kind="metadata" src={spriteVtt} default />
-    {#each subtitleTracks as track (track.index)}
+    {#each subtitleTracks as track (`${track.index}:${track.variant_key ?? ''}`)}
       {#if track.variant_key}
         <track
           kind="subtitles"

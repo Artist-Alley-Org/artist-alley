@@ -50,6 +50,9 @@ export interface AssetForPlaylist {
   /** #1243 / ADR 0094 — the maker's AI declaration. Absent means
    *  UNDECLARED, never `none`. See ViewAsset.ai_provenance. */
   ai_provenance?: string | null;
+  /** #1830 — uploaded subtitle tracks. GET /assets/{id} attaches them
+   *  when there are any and omits the key when there are none. */
+  subtitle_tracks?: ViewAsset['subtitle_tracks'];
 }
 
 function toItem(a: AssetForPlaylist): PlaylistItem {
@@ -84,6 +87,12 @@ function toItem(a: AssetForPlaylist): PlaylistItem {
     // rather than a default: UNDECLARED is the absence, and there is no
     // value that could stand in for it.
     ai_provenance: a.ai_provenance ?? null,
+    // #1830 — this adapter is only ever handed GET /assets/{id} (the
+    // route's seed or load() below), the one response that attaches
+    // uploaded tracks, so an absent key is a KNOWN empty list rather than
+    // "not looked up": the media body must not read the asset again. A
+    // withheld payload has none by construction.
+    subtitle_tracks: a.restricted ? [] : (a.subtitle_tracks ?? []),
   };
   // #899 — the standalone route reaches the SAME restricted plate the
   // post route has shown since #883. Threading these two through here is

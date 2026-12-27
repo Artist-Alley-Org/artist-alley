@@ -72,6 +72,10 @@ export interface PostForPlaylist {
        *  does, and the member beside it says nothing at all. Absent
        *  means UNDECLARED, never `none`. */
       ai_provenance?: string | null;
+      /** #1830 — uploaded subtitle tracks, if a payload ever carries
+       *  them. Post members do not today (only GET /assets/{id} attaches
+       *  them), so this is normally absent, which means NOT KNOWN. */
+      subtitle_tracks?: ViewAsset['subtitle_tracks'];
     };
   }>;
   team_id?: string | null;
@@ -214,6 +218,11 @@ export function createPostPlaylistSource(postId: string) {
             // decision 2 exists to prevent, arriving through the UI
             // instead of through the column.
             ai_provenance: m.asset?.ai_provenance ?? null,
+            // #1830 — kept when the member carries it; otherwise left
+            // undefined (NOT KNOWN), never defaulted to [], so the media
+            // body looks up the one member it mounts. A withheld member
+            // has no `asset` and is never mounted as media.
+            subtitle_tracks: m.asset?.subtitle_tracks,
           },
         }),
       );

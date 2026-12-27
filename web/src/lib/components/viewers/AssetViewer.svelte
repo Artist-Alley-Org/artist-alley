@@ -1229,8 +1229,13 @@
   });
   const TRANSPORT_ONE_ROW_MIN = 420;
   const TRANSPORT_WIDE_MIN = 640;
-  const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN);
-  const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN);
+  // Captions (#1830): offered only when the body installed a usable
+  // track; the extra direct control raises both width tiers by its room.
+  const captions = $derived(mediaTransport && controller.captions && controller.captions.tracks.length > 0 ? controller.captions : null);
+  const CAPTIONS_ROOM = 40;
+  const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0));
+  const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0));
+  const captionLang = $derived(captions ? captions.tracks[captions.selected]?.lang || undefined : undefined);
   /** The speeds shown directly when wide; the rest stay in settings. */
   const DIRECT_RATES = [0.5, 1, 2];
   const menuRates = $derived(transportWide ? playRateChips.filter((r) => !DIRECT_RATES.includes(r)) : playRateChips);
@@ -1423,6 +1428,28 @@
         {/if}
       {/key}
     </div>
+    {/if}
+
+    <!-- Captions (#1830): the one caption surface, for video and audio.
+         A sibling of the pan/zoom layer so zoom never scales or clips it,
+         inside the canvas so it follows fullscreen, and above the audio
+         waveform and its hint. Plain text from the native active cues,
+         escaped by Svelte; pre-line keeps the cue's line breaks. -->
+    {#if captions?.enabled}
+      <div
+        class="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-3"
+        style:bottom={kind === 'audio' ? 'calc(19vh + 1.75rem)' : '0.75rem'}
+        aria-live="polite"
+        data-testid="viewer-captions"
+      >
+        {#if captions.cue}
+          <div
+            class="max-w-[min(92%,48rem)] whitespace-pre-line rounded bg-black/80 px-3 py-1 text-center text-base leading-snug text-white sm:text-lg"
+            lang={captionLang}
+            data-testid="viewer-captions-text"
+          >{captions.cue}</div>
+        {/if}
+      </div>
     {/if}
 
     <!-- Phase 1.14.E-1 — Generate variation (AI). #1828: no longer a
@@ -1813,6 +1840,19 @@
             {#if loopOut !== null}<span class="sr-only">({controller.formatAnchor(loopOut)})</span>{/if}
           </button>
         {/if}
+        {#if captions}
+          <button
+            type="button"
+            onclick={() => captions.setEnabled(!captions.enabled)}
+            class={`${TRANSPORT_CONTROL} ${captions.enabled ? 'bg-state-selected text-accent' : ''}`}
+            title={t('viewer_menu.transport_captions')}
+            aria-label={t('viewer_menu.transport_captions')}
+            aria-pressed={captions.enabled}
+            data-testid="viewer-transport-captions"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M10 10.2a2 2 0 1 0 0 3.6" /><path d="M17 10.2a2 2 0 1 0 0 3.6" /></svg>
+          </button>
+        {/if}
         {#if controller.mute}
           {@const muteLabel = controller.mute.muted ? t('viewer_menu.transport_unmute') : t('viewer_menu.transport_mute')}
           <button
@@ -1874,6 +1914,26 @@
               </button>
             {/each}
           </div>
+          {#if captions && captions.tracks.length > 1}
+            <!-- Captions (#1830): which declared track, or off. A choice
+                 applies at once and leaves play state, volume and time
+                 alone; the menu stays open on the checked item. -->
+            <div class="my-1 h-px bg-border"></div>
+            <div role="group" aria-labelledby="viewer-transport-captions-group" data-testid="viewer-captions-menu">
+              <div class={TRANSPORT_SECTION} id="viewer-transport-captions-group">{t('viewer_menu.transport_captions')}</div>
+              <button type="button" role="menuitemradio" aria-checked={!captions.enabled} onclick={() => captions.setEnabled(false)} class={TRANSPORT_ITEM}>
+                <span>{t('viewer_menu.transport_captions_off')}</span>
+                {#if !captions.enabled}<span aria-hidden="true">✓</span>{/if}
+              </button>
+              {#each captions.tracks as tr (tr.id)}
+                {@const on = captions.enabled && captions.selected === tr.id}
+                <button type="button" role="menuitemradio" aria-checked={on} onclick={() => captions.select(tr.id)} class={TRANSPORT_ITEM} lang={tr.lang || undefined}>
+                  <span>{tr.label}</span>
+                  {#if on}<span aria-hidden="true">✓</span>{/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
           <div class="my-1 h-px bg-border"></div>
           <div role="group" aria-labelledby="viewer-transport-seek">
             <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
