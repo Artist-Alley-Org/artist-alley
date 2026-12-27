@@ -86,6 +86,11 @@
      *  panel toggle becomes a labelled Details action that opens the
      *  tools in a sheet. `detailsOpen` reflects that sheet. */
     phoneLayout?: boolean;
+    /** #1830: the media transport carries Fullscreen for an active
+        audio/video timeline, so the header leaves its own out (it
+        appears once). Inactive or unavailable timelines and other kinds
+        keep the header control. */
+    fullscreenInTransport?: boolean;
     detailsOpen?: boolean;
     onOpenDetails?: () => void;
     /** #1831 — canvas Fit and zoom levels, offered in More as one Zoom
@@ -150,6 +155,7 @@
     onDeleteAsset,
     onGenerateVariation,
     phoneLayout = false,
+    fullscreenInTransport = false,
     detailsOpen = false,
     onOpenDetails,
     zoomPresets,
@@ -357,6 +363,7 @@
         <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
       </svg>
     </button>
+    {#if !fullscreenInTransport}
     <button
       type="button"
       onclick={onToggleFullscreen}
@@ -381,6 +388,7 @@
         </svg>
       {/if}
     </button>
+    {/if}
     {/if}
     {#if paneEnabled && phoneLayout && onOpenDetails}
       <!-- #1829: text, not an icon — on a phone this is THE way to the
@@ -448,15 +456,17 @@
              command. -->
         <div role="group" aria-labelledby="viewer-view-heading" data-testid="viewer-view-group">
           <div class={SECTION} id="viewer-view-heading">{t('shortcuts.group.view')}</div>
-          <button
-            type="button"
-            role="menuitem"
-            onclick={() => onToggleFullscreen?.()}
-            class={ITEM}
-            data-testid="viewer-menu-fullscreen"
-          >
-            {isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
-          </button>
+          {#if !fullscreenInTransport}
+            <button
+              type="button"
+              role="menuitem"
+              onclick={() => onToggleFullscreen?.()}
+              class={ITEM}
+              data-testid="viewer-menu-fullscreen"
+            >
+              {isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+            </button>
+          {/if}
           {#if !(zoomPresets && zoomPresets.length > 0 && onZoomPreset)}
             <button type="button" role="menuitem" onclick={() => onResetView?.()} class={ITEM}>
               {t('viewer_menu.reset_view')}

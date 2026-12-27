@@ -317,6 +317,13 @@ export interface ViewController {
   // shell's right pane reads from it when reviewMode is on. Null
   // means "no tools for this kind yet" (e.g. placeholder body).
   tools: ViewTools | null;
+
+  // Mute (#1830), only where the mounted body owns a media element it
+  // can silence. `muted` mirrors that element (its volumechange is the
+  // source of truth) and `toggle` flips it without touching the volume.
+  // Null for every other body, which is how the shell knows not to
+  // offer a mute control.
+  mute: { muted: boolean; toggle: () => void } | null;
 }
 
 export function defaultController(): ViewController {
@@ -343,6 +350,7 @@ export function defaultController(): ViewController {
     formatAnchor: (n) => String(n),
     hudExtra: '',
     tools: null,
+    mute: null,
   };
 }
 

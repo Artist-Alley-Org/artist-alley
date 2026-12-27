@@ -2024,11 +2024,22 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await page.keyboard.press('Escape');
     await expect(panel).toHaveCount(0);
 
-    // Time-labelled controls.
-    for (const name of ['Back 10 s', 'Back 1 s', 'Forward 1 s', 'Forward 10 s']) {
-      await expect(dialog.getByRole('button', { name, exact: true })).toBeVisible();
+    // Time-labelled controls, in Playback settings since #1830.
+    const settings = dialog.getByTestId('viewer-transport-settings');
+    const tmenu = page.getByTestId('viewer-transport-menu');
+    await settings.click();
+    await expect(tmenu).toBeVisible();
+    for (const [id, name] of [
+      ['viewer-seek-back-long', 'Back 10 s'],
+      ['viewer-seek-back', 'Back 1 s'],
+      ['viewer-seek-forward', 'Forward 1 s'],
+      ['viewer-seek-forward-long', 'Forward 10 s'],
+    ] as const) {
+      await expect(tmenu.getByTestId(id)).toHaveText(new RegExp(`^${name}`));
     }
-    await expect(dialog.getByTestId('viewer-jump-open')).toHaveAttribute('aria-label', 'Jump to time (G)');
+    await expect(tmenu.getByTestId('viewer-transport-jump')).toHaveText('Jump to time (G)');
+    await page.keyboard.press('Escape');
+    await expect(tmenu).toHaveCount(0);
     await expect(dialog.getByTestId('viewer-scrubber')).toHaveAttribute(
       'aria-valuetext',
       /^\d+:\d{2}\.\d{3} of \d+:\d{2}\.\d{3}$/,
@@ -2058,10 +2069,12 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await expect(selected).toHaveAttribute('aria-label', selectedLabel ?? '');
     await expect(media(page)).toHaveCount(1);
 
-    // The buttons use the same rule.
-    await dialog.getByRole('button', { name: 'Forward 1 s', exact: true }).click();
+    // The settings seek items use the same rule.
+    await settings.click();
+    await tmenu.getByTestId('viewer-seek-forward').click();
     await expect.poll(() => now(page)).toBeCloseTo(1, 1);
-    await dialog.getByRole('button', { name: 'Back 1 s', exact: true }).click();
+    await settings.click();
+    await tmenu.getByTestId('viewer-seek-back').click();
     await expect.poll(() => now(page)).toBeCloseTo(0, 1);
 
     // A bounded loop, labelled by time, holds playback inside it.
@@ -2069,8 +2082,11 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     await page.keyboard.press('i');
     await jumpTo(page, '2');
     await page.keyboard.press('o');
-    await expect(dialog.getByTestId('viewer-loop-in')).toHaveText(/Loop in \(0:01\.\d{3}\)/);
-    await expect(dialog.getByTestId('viewer-loop-out')).toHaveText(/Loop out \(0:02\.\d{3}\)/);
+    await settings.click();
+    await expect(tmenu.getByTestId('viewer-loop-in')).toHaveText(/Mark loop in \(I\)\s*\(0:01\.\d{3}\)/);
+    await expect(tmenu.getByTestId('viewer-loop-out')).toHaveText(/Mark loop out \(O\)\s*\(0:02\.\d{3}\)/);
+    await page.keyboard.press('Escape');
+    await expect(tmenu).toHaveCount(0);
     await jumpTo(page, '1');
     await page.keyboard.press('l');
     await expect.poll(() => media(page).evaluate((m) => (m as HTMLMediaElement).paused)).toBe(false);
@@ -2096,7 +2112,9 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
       const hud = dialog.getByTestId('viewer-hud');
       await expect(hud).toHaveText(ELAPSED);
       await expect(hud).not.toHaveText(/\bf\d|fps/i);
-      const jump = dialog.getByTestId('viewer-jump-open');
+      // Jump lives in Playback settings since #1830; both stay on screen.
+      await dialog.getByTestId('viewer-transport-settings').tap();
+      const jump = page.getByTestId('viewer-transport-menu').getByTestId('viewer-transport-jump');
       await expect(jump).toBeVisible();
       const box = await jump.boundingBox();
       expect(box, 'jump control has no box').toBeTruthy();
@@ -2104,6 +2122,10 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
       expect(box!.x + box!.width, 'jump control is off the right edge').toBeLessThanOrEqual(390);
       await jump.tap();
       const input = dialog.getByTestId('viewer-jump-input');
+      await expect(input).toBeVisible();
+      const ib = (await input.boundingBox())!;
+      expect(ib.x).toBeGreaterThanOrEqual(0);
+      expect(ib.x + ib.width).toBeLessThanOrEqual(390);
       await input.fill('2');
       await input.press('Enter');
       await expect.poll(() => now(page)).toBeCloseTo(2, 1);
@@ -2452,5 +2474,380 @@ test.describe('UI-15 #1836 video pointer scrub', () => {
     } finally {
       await ctx.close();
     }
+  });
+});
+
+// #1830: the artist-facing media transport. Play/pause, elapsed/total
+// time, the seek rail, mute and fullscreen are primary and always on
+// screen; speed, loop, fine seek, Jump and the shortcut hints live in the
+// labelled Playback settings menu. Real seeded audio and video.
+test.describe('UI-15 #1830 media transport', () => {
+  type TMember = {
+    restricted?: boolean;
+    asset?: { id: string; file_extension?: string; file_hash?: string; preview_available?: boolean };
+  };
+  const VIDEO = ['mp4', 'webm', 'mov', 'mkv', 'm4v'];
+  const AUDIO = ['mp3', 'ogg', 'oga', 'wav', 'flac', 'm4a', 'aac', 'opus'];
+
+  async function pick(page: Page, kind: 'video' | 'audio', minMembers = 1) {
+    const res = await page.request.get(`/api/v1/posts?kind=${kind}&limit=50`);
+    expect(res.status()).toBe(200);
+    const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: TMember[] }>;
+    for (const p of posts) {
+      if ((p.members ?? []).length < minMembers) continue;
+      const m = (p.members ?? []).find(
+        (x) =>
+          !x.restricted &&
+          !!x.asset?.file_hash &&
+          (kind === 'audio' || !!x.asset.preview_available) &&
+          (kind === 'video' ? VIDEO : AUDIO).includes((x.asset.file_extension ?? '').toLowerCase()),
+      );
+      if (m) return { postId: p.id, assetId: m.asset!.id };
+    }
+    throw new Error(`no readable seeded ${kind} among the newest 50 ${kind} posts`);
+  }
+  async function openOn(page: Page, postId: string, assetId: string) {
+    await page.route(
+      (url) => url.pathname === `/api/v1/posts/${postId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as { cover_asset_id?: string };
+        body.cover_asset_id = assetId;
+        await route.fulfill({ response: r, json: body });
+      },
+    );
+    await page.goto(`/?post=${postId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    const media = dialog.locator('video, audio').first();
+    await expect
+      .poll(() => media.evaluate((m) => ((m as HTMLMediaElement).readyState >= 1 ? (m as HTMLMediaElement).duration : 0)), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+    return { dialog, media };
+  }
+  async function context(browser: import('@playwright/test').Browser, w: number, h: number, touch: boolean, mobile = touch) {
+    return browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: w, height: h }, hasTouch: touch, isMobile: mobile });
+  }
+  /** The transport bar: the new one by test id, the old one by its play button. */
+  const bar = (dialog: import('@playwright/test').Locator) =>
+    dialog.locator('[data-testid="viewer-transport"], div:has(> button[title="Play/Pause (K)"])').first();
+  async function transportGeometry(page: Page, dialog: import('@playwright/test').Locator) {
+    const g = await bar(dialog).evaluate((b) => {
+      const r = b.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const buttons = Array.from(b.querySelectorAll('button')).map((x) => {
+        const bb = x.getBoundingClientRect();
+        return { name: x.getAttribute('aria-label') || x.getAttribute('title') || x.textContent?.trim() || '', left: bb.left, right: bb.right, w: bb.width, h: bb.height };
+      });
+      const rail = document.querySelector('[data-testid="viewer-scrubber"]')?.parentElement?.getBoundingClientRect();
+      return {
+        width: Math.round(r.width),
+        clientWidth: b.clientWidth,
+        scrollWidth: b.scrollWidth,
+        right: Math.round(r.right),
+        buttons: buttons.length,
+        offscreen: buttons.filter((x) => x.left < 0 || x.right > vw + 0.5).map((x) => x.name),
+        smallest: Math.round(Math.min(...buttons.map((x) => Math.min(x.w, x.h)))),
+        railHeight: rail ? Math.round(rail.height) : 0,
+        text: (b.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80),
+      };
+    });
+    const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    return { ...g, pageOverflow };
+  }
+  async function expectPrimary(page: Page, dialog: import('@playwright/test').Locator, where: string) {
+    const g = await transportGeometry(page, dialog);
+    console.log('TRANSPORT-GEOMETRY', where, JSON.stringify(g));
+    const t = bar(dialog);
+    expect(g.scrollWidth, `${where}: the transport overflows sideways`).toBeLessThanOrEqual(g.clientWidth);
+    expect(g.pageOverflow, `${where}: the page scrolls sideways`).toBeLessThanOrEqual(0);
+    expect(g.offscreen, `${where}: transport controls lie off screen`).toEqual([]);
+    expect(g.railHeight, `${where}: the seek rail is not a comfortable target`).toBeGreaterThanOrEqual(24);
+    await expect(t.getByRole('button', { name: /^(Play|Pause)$/ }), `${where}: no play/pause`).toBeVisible();
+    await expect(t.getByRole('button', { name: /^(Mute|Unmute)$/ }), `${where}: no mute control`).toBeVisible();
+    await expect(t.getByRole('button', { name: /^(Fullscreen|Exit fullscreen) \(F\)$/ }), `${where}: no fullscreen`).toBeVisible();
+    await expect(t.getByRole('button', { name: 'Playback settings' }), `${where}: no settings`).toBeVisible();
+    await expect(t.getByTestId('viewer-transport-time')).toHaveText(/^\d+:\d{2}\.\d{3} \/ \d+:\d{2}\.\d{3}$/);
+    expect(g.smallest, `${where}: a transport control is smaller than 36px`).toBeGreaterThanOrEqual(36);
+  }
+
+  test('390x844 video: primary controls on screen, no overflow; Jump from settings stays on screen and seeks', async ({ browser }) => {
+    const ctx = await context(browser, 390, 844, true);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog, media } = await openOn(page, postId, assetId);
+      await expectPrimary(page, dialog, 'video 390x844');
+      const t = bar(dialog);
+      await t.getByRole('button', { name: 'Playback settings' }).click();
+      const menu = page.getByTestId('viewer-transport-menu');
+      await expect(menu).toBeVisible();
+      const mb = (await menu.boundingBox())!;
+      expect(mb.x).toBeGreaterThanOrEqual(0);
+      expect(mb.x + mb.width).toBeLessThanOrEqual(390);
+      expect(mb.y).toBeGreaterThanOrEqual(0);
+      await menu.getByRole('menuitem', { name: 'Jump to time (G)' }).click();
+      const input = dialog.getByTestId('viewer-jump-input');
+      await expect(input).toBeVisible();
+      const ib = (await input.boundingBox())!;
+      expect(ib.x).toBeGreaterThanOrEqual(0);
+      expect(ib.x + ib.width).toBeLessThanOrEqual(390);
+      await input.fill('2');
+      await input.press('Enter');
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).currentTime)).toBeCloseTo(2, 1);
+      // The Details sheet opens and closes; the transport is whole after.
+      await dialog.getByTestId('viewer-details-open').click();
+      await page.keyboard.press('Escape');
+      await expectPrimary(page, dialog, 'video 390x844 after Details');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('844x390 touch video (short landscape): primary controls on screen, no overflow', async ({ browser }) => {
+    const ctx = await context(browser, 844, 390, true);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog } = await openOn(page, postId, assetId);
+      await expectPrimary(page, dialog, 'video 844x390');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('desktop video: pane open and closed, keyboard reaches settings, speed and loop apply, header has no second Fullscreen', async ({ browser }) => {
+    const ctx = await context(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog, media } = await openOn(page, postId, assetId);
+      await page.keyboard.press('k');
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).paused)).toBe(true);
+      await expectPrimary(page, dialog, 'video 1440x900 pane default');
+      const paneToggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Hide|Show) panel/ });
+      await paneToggle.click();
+      await expectPrimary(page, dialog, 'video 1440x900 pane toggled');
+      await paneToggle.click();
+      // Fullscreen appears once, on the transport.
+      await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toHaveCount(0);
+
+      // Keyboard: Tab-reachable settings, then speed 2x.
+      const settings = bar(dialog).getByRole('button', { name: 'Playback settings' });
+      await settings.focus();
+      await page.keyboard.press('Enter');
+      const menu = page.getByTestId('viewer-transport-menu');
+      await expect(menu).toBeVisible();
+      const urlBefore = page.url();
+      const two = menu.getByRole('menuitem', { name: /^2×/ });
+      for (let i = 0; i < 20; i += 1) {
+        if (await two.evaluate((el) => el === document.activeElement)) break;
+        await page.keyboard.press('ArrowDown');
+      }
+      await expect(two).toBeFocused();
+      expect(page.url(), 'arrows inside the menu navigated').toBe(urlBefore);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).playbackRate)).toBe(2);
+      await expect(menu).toHaveCount(0);
+
+      // Loop through the menu: in at 1 s, out at 2 s, labelled by time.
+      const openMenu = async () => {
+        await settings.click();
+        await expect(menu).toBeVisible();
+      };
+      const jump = async (v: string) => {
+        await page.keyboard.press('g');
+        const input = dialog.getByTestId('viewer-jump-input');
+        await input.fill(v);
+        await input.press('Enter');
+        await expect(input).toHaveCount(0);
+      };
+      await jump('1');
+      await openMenu();
+      await menu.getByTestId('viewer-loop-in').click();
+      await jump('2');
+      await openMenu();
+      await menu.getByTestId('viewer-loop-out').click();
+      await openMenu();
+      await expect(menu.getByTestId('viewer-loop-in')).toHaveText(/\(0:01\.\d{3}\)/);
+      await expect(menu.getByTestId('viewer-loop-out')).toHaveText(/\(0:02\.\d{3}\)/);
+      await expect(menu.getByTestId('viewer-transport-shortcuts')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(menu).toHaveCount(0);
+      await expect(dialog).toHaveAttribute('open', '');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('mute toggles the real element, keeps the volume, and survives a new mount; fullscreen round-trips', async ({ browser }) => {
+    const ctx = await context(browser, 1440, 900, false);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'video');
+      const { dialog, media } = await openOn(page, postId, assetId);
+      const before = await media.evaluate((m) => ({ muted: (m as HTMLMediaElement).muted, volume: (m as HTMLMediaElement).volume }));
+      const btn = bar(dialog).getByRole('button', { name: before.muted ? 'Unmute' : 'Mute' });
+      await btn.click();
+      await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).muted)).toBe(!before.muted);
+      expect(await media.evaluate((m) => (m as HTMLMediaElement).volume), 'muting changed the volume').toBe(before.volume);
+      await expect(bar(dialog).getByRole('button', { name: before.muted ? 'Mute' : 'Unmute' })).toBeVisible();
+      // A new mount reads the persisted state.
+      await page.reload();
+      const again = await openOn(page, postId, assetId);
+      await expect.poll(() => again.media.evaluate((m) => (m as HTMLMediaElement).muted)).toBe(!before.muted);
+      await expect(bar(again.dialog).getByRole('button', { name: before.muted ? 'Mute' : 'Unmute' })).toBeVisible();
+      // Fullscreen from the transport, and back.
+      await bar(again.dialog).getByRole('button', { name: 'Fullscreen (F)' }).click();
+      await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(true);
+      await bar(again.dialog).getByRole('button', { name: 'Exit fullscreen (F)' }).click();
+      await expect.poll(() => page.evaluate(() => !!document.fullscreenElement)).toBe(false);
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  // 320 portrait as a narrowed desktop browser with touch (classic
+  // scrollbars take width, which is what shifts the anchor left); 568x320
+  // as a phone in landscape (mobile emulation).
+  for (const vp of [
+    { name: '320x740 portrait', w: 320, h: 740, mobile: false },
+    { name: '568x320 landscape', w: 568, h: 320, mobile: true },
+  ]) {
+    test(`Playback settings stays inside the viewport at ${vp.name}, windowed and maximized, and every item is reachable`, async ({ browser }) => {
+      // Many real steps on a loading video: more than the default 30 s.
+      test.setTimeout(120_000);
+      const ctx = await context(browser, vp.w, vp.h, true, vp.mobile);
+      try {
+        const page = await ctx.newPage();
+        await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+        // A multi-member post: its thumbnail strip sits under the transport
+        // and its dialog can scroll, which is what moves the settings anchor.
+        const { postId, assetId } = await pick(page, 'video', 3);
+        const { dialog, media } = await openOn(page, postId, assetId);
+        await expect.poll(() => dialog.evaluate((d) => d.matches(':modal'))).toBe(false);
+        await page.keyboard.press('k');
+        const settings = bar(dialog).getByRole('button', { name: 'Playback settings' });
+        const menu = page.getByTestId('viewer-transport-menu');
+        const urlBefore = page.url();
+        // The strip (and its selected member) exists only for multi-member posts.
+        const strip = dialog.locator('[aria-current="true"]');
+        const selected = (await strip.count()) > 0 ? await strip.getAttribute('aria-label') : null;
+
+        const bounds = async (when: string) => {
+          const b = await menu.evaluate((m) => {
+            const r = m.getBoundingClientRect();
+            return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height), scrollable: m.scrollHeight > m.clientHeight };
+          });
+          console.log('SETTINGS-GEOMETRY', `${vp.name} ${when}`, JSON.stringify(b));
+          expect(b.left, `${when}: the settings menu starts off the left edge`).toBeGreaterThanOrEqual(0);
+          expect(b.right, `${when}: the settings menu ends off the right edge`).toBeLessThanOrEqual(vp.w);
+          expect(b.top, `${when}: the settings menu starts above the viewport`).toBeGreaterThanOrEqual(0);
+          expect(b.bottom, `${when}: the settings menu ends below the viewport`).toBeLessThanOrEqual(vp.h);
+        };
+        /** A menu item, scrolled into view inside the menu, lies on screen. */
+        const onScreen = async (item: import('@playwright/test').Locator) => {
+          await item.scrollIntoViewIfNeeded();
+          const ib = (await item.boundingBox())!;
+          expect(ib.x).toBeGreaterThanOrEqual(0);
+          expect(ib.x + ib.width).toBeLessThanOrEqual(vp.w);
+          expect(ib.y).toBeGreaterThanOrEqual(0);
+          expect(ib.y + ib.height).toBeLessThanOrEqual(vp.h);
+        };
+
+        // Windowed, touch: an EARLY item (speed 0.25x) works.
+        await settings.tap();
+        await expect(menu).toBeVisible();
+        await bounds('windowed');
+        const quarter = menu.getByRole('menuitem', { name: /^0\.25×/ });
+        await onScreen(quarter);
+        await quarter.tap();
+        await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).playbackRate)).toBe(0.25);
+
+        // Windowed, keyboard: a LATER item (Mark loop out) is reached by
+        // arrows inside the scrolling menu and lies on screen when focused.
+        await settings.focus();
+        await page.keyboard.press('Enter');
+        await expect(menu).toBeVisible();
+        await bounds('windowed, keyboard');
+        const loopOut = menu.getByTestId('viewer-loop-out');
+        for (let i = 0; i < 30; i += 1) {
+          if (await loopOut.evaluate((el) => el === document.activeElement)) break;
+          await page.keyboard.press('ArrowDown');
+        }
+        await expect(loopOut).toBeFocused();
+        await onScreen(loopOut);
+        await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+
+        // Jump (a later item, by touch): the input is on screen and seeks,
+        // with no navigation to another asset or post.
+        await settings.tap();
+        const jumpItem = menu.getByTestId('viewer-transport-jump');
+        await onScreen(jumpItem);
+        await jumpItem.tap();
+        const input = dialog.getByTestId('viewer-jump-input');
+        await expect(input).toBeVisible();
+        const ib = (await input.boundingBox())!;
+        expect(ib.x).toBeGreaterThanOrEqual(0);
+        expect(ib.x + ib.width).toBeLessThanOrEqual(vp.w);
+        expect(ib.y).toBeGreaterThanOrEqual(0);
+        expect(ib.y + ib.height).toBeLessThanOrEqual(vp.h);
+        await input.fill('1');
+        await input.press('Enter');
+        await expect.poll(() => media.evaluate((m) => (m as HTMLMediaElement).currentTime)).toBeCloseTo(1, 1);
+        expect(page.url()).toBe(urlBefore);
+        if (selected !== null) await expect(strip).toHaveAttribute('aria-label', selected);
+
+        // Maximized: the same menu still fits.
+        await dialog.getByTestId('viewer-more-trigger').tap();
+        await dialog.getByTestId('viewer-more-panel').getByTestId('viewer-menu-maximize').tap();
+        await expect.poll(() => dialog.evaluate((d) => d.matches(':modal'))).toBe(true);
+        await settings.tap();
+        await expect(menu).toBeVisible();
+        await bounds('maximized');
+        await onScreen(menu.getByTestId('viewer-loop-in'));
+        await page.keyboard.press('Escape');
+        await expect(menu).toHaveCount(0);
+      } finally {
+        await ctx.close();
+      }
+    });
+  }
+
+  test('audio: primary controls with mute at 390px', async ({ browser }) => {
+    const ctx = await context(browser, 390, 844, true);
+    try {
+      const page = await ctx.newPage();
+      const { postId, assetId } = await pick(page, 'audio');
+      const { dialog } = await openOn(page, postId, assetId);
+      await expectPrimary(page, dialog, 'audio 390x844');
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('a non-media timeline (audiobook) shows no mute control and keeps the header Fullscreen', async ({ page }) => {
+    const { assetId } = await pick(page, 'audio');
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${assetId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        const body = (await r.json()) as Record<string, unknown>;
+        await route.fulfill({ response: r, json: { ...body, file_extension: 'm4b' } });
+      },
+    );
+    await page.goto(`/assets/${assetId}`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(dialog.getByTestId('viewer-scrubber')).toBeVisible({ timeout: 20_000 });
+    await expect(dialog.getByRole('button', { name: /^(Mute|Unmute)$/ })).toHaveCount(0);
+    await expect(dialog.getByTestId('viewer-transport')).toHaveCount(0);
+    await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toBeVisible();
+    // The intercepted read can still be in flight (the audiobook view keeps
+    // fetching); never let it end up in the next test on this worker.
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
   });
 });

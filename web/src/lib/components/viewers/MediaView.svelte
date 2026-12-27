@@ -279,6 +279,13 @@
     const base = mediaEl ? Math.round(mediaEl.currentTime * detectedFps) : controller.currentFrame;
     seekToFrame(base + n);
   }
+  // Mute (#1830): flips the element's own `muted`. The volume is left as
+  // it is, so unmuting returns to the remembered level; volumechange
+  // persists both (VOL_KEY / MUTE_KEY) and mirrors them to the controller.
+  function toggleMute() {
+    if (!mediaEl) return;
+    mediaEl.muted = !mediaEl.muted;
+  }
   function setRate(r: number) {
     if (!mediaEl) return;
     mediaEl.playbackRate = r;
@@ -316,6 +323,7 @@
     const { vol, muted } = readSavedVolume();
     mediaEl.volume = vol;
     mediaEl.muted = muted;
+    controller.mute = { muted: mediaEl.muted, toggle: toggleMute };
     mediaEl.autoplay = true;
     (mediaEl as HTMLVideoElement).playsInline = true;
     if (!isAudio) {
@@ -326,6 +334,7 @@
     mediaEl.addEventListener('pause', () => (controller.playing = false));
     mediaEl.addEventListener('volumechange', () => {
       if (!mediaEl) return;
+      if (controller.mute) controller.mute.muted = mediaEl.muted;
       try {
         localStorage.setItem(VOL_KEY, String(mediaEl.volume));
         localStorage.setItem(MUTE_KEY, mediaEl.muted ? '1' : '0');
@@ -429,6 +438,8 @@
 
   onDestroy(() => {
     destroyed = true;
+    // The mute capability belongs to this body's element.
+    if (controller.mute?.toggle === toggleMute) controller.mute = null;
     if (hls) {
       try { hls.destroy(); } catch { /* ignore */ }
       hls = null;

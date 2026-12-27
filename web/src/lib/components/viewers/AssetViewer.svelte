@@ -68,6 +68,7 @@
   import type { WhiteboardSession } from '$lib/whiteboard/session.svelte';
   import PlaceholderView from './PlaceholderView.svelte';
   import ViewerMenuBar from './ViewerMenuBar.svelte';
+  import Menu from '$components/Menu.svelte';
   import ToolPanelShell from './ToolPanelShell.svelte';
   import Modal from '$components/Modal.svelte';
   import { t } from '$stores/lang.svelte';
@@ -1177,6 +1178,47 @@
   const loopInPct = $derived(controller.totalFrames > 0 && loopIn !== null ? (loopIn / controller.totalFrames) * 100 : 0);
   const loopOutPct = $derived(controller.totalFrames > 0 && loopOut !== null ? (loopOut / controller.totalFrames) * 100 : 0);
   const playRateChips = [0.25, 0.5, 1, 2, 4];
+
+  // #1830: an ACTIVE audio/video timeline gets the artist-facing media
+  // transport (primary controls on one compact row, the rest in Playback
+  // settings) and a taller seek rail. Every other timeline (audiobook,
+  // animation, documents) keeps the existing transport, unchanged.
+  const mediaTransport = $derived(
+    controller.hasTimeline && (controller.kind === 'video' || controller.kind === 'audio'),
+  );
+  /** Open Jump after the settings menu has closed and handed focus back. */
+  function openJumpFromMenu() {
+    setTimeout(() => (goToOpen = true), 0);
+  }
+
+  // Playback settings placement (#1830). The panel opens UPWARD from its
+  // anchor, so its usable height is the room between the anchor and the
+  // top of the viewer's dialog (or the viewport), not a share of the
+  // viewport: a short landscape screen, or a windowed viewer with the
+  // thumbnail strip under the transport, left a 60vh panel starting above
+  // the screen. Measured when the anchor is pressed or focused (before the
+  // menu opens) and on resize, into --transport-menu-room, which the
+  // panel's max-height reads alongside its 60vh / 28rem caps.
+  let transportMenuAnchor: HTMLElement | undefined = $state();
+  let transportMenuRoom = $state<number | null>(null);
+  function measureTransportMenuRoom() {
+    const anchor = transportMenuAnchor;
+    if (!anchor) return;
+    const host = anchor.closest('dialog') ?? document.documentElement;
+    const top = Math.max(0, host.getBoundingClientRect().top);
+    transportMenuRoom = Math.max(0, Math.floor(anchor.getBoundingClientRect().top - top - 8));
+  }
+  $effect(() => {
+    if (!mediaTransport) return;
+    window.addEventListener('resize', measureTransportMenuRoom);
+    return () => window.removeEventListener('resize', measureTransportMenuRoom);
+  });
+  const TRANSPORT_CONTROL =
+    'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+  const TRANSPORT_ITEM =
+    'flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-sm text-fg hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none';
+  const TRANSPORT_SECTION =
+    'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-fg-muted';
 </script>
 
 <div bind:this={containerEl} class="flex h-full w-full flex-col bg-black text-white">
@@ -1193,6 +1235,7 @@
     detailsOpen={detailsSheetOpen}
     onOpenDetails={openDetailsSheet}
     {isFullscreen}
+    fullscreenInTransport={mediaTransport}
     {titleSlot}
     {maximized}
     {onToggleMaximize}
@@ -1380,7 +1423,7 @@
          Floated top-right of the canvas (under the toolbar). Reset
          and fullscreen used to live here too; they moved into the
          toolbar's quick-action group. -->
-    {#if controller.hasTimeline}
+    {#if controller.hasTimeline && !mediaTransport}
       <button
         type="button"
         onclick={() => (goToOpen = !goToOpen)}
@@ -1533,7 +1576,7 @@
     {/if}
     <div
       bind:this={scrubberScrollEl}
-      class="relative h-3 overflow-x-auto overflow-y-hidden bg-zinc-900"
+      class={`relative overflow-x-auto overflow-y-hidden bg-zinc-900 ${mediaTransport ? 'h-6' : 'h-3'}`}
     >
       <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
       <div
@@ -1608,12 +1651,168 @@
            aspect ratio (#761), so a portrait clip's preview is a
            portrait box, and the cell's pixel size is free to move (it
            went 160 -> 240 in #811 with no change here). -->
-      <div class="pointer-events-none absolute bottom-4 z-30 -translate-x-1/2 rounded border border-zinc-700 bg-black p-1 shadow-xl" style="left: {hoverLeftPx}px">
+      <div class={`pointer-events-none absolute z-30 -translate-x-1/2 rounded border border-zinc-700 bg-black p-1 shadow-xl ${mediaTransport ? 'bottom-7' : 'bottom-4'}`} style="left: {hoverLeftPx}px">
         <div class="bg-zinc-950" style="width: {hoverSprite.w}px; height: {hoverSprite.h}px; background-image: url({hoverSprite.src}); background-position: -{hoverSprite.x}px -{hoverSprite.y}px;"></div>
         <div class="mt-1 text-center font-mono text-[10px]">{controller.formatAnchor(Math.round(hoverTime * controller.fps))}</div>
       </div>
     {/if}
     </div>
+    {#if mediaTransport}
+    <!-- #1830 media transport. One compact row that never overflows:
+         play/pause, elapsed / total, then mute, Playback settings and
+         fullscreen at the end. The rail above is the seek (24px, with the
+         #1836 drag, hover thumbnail and zoom). Speed, fine seek, Jump,
+         loop and the shortcut hints live in Playback settings, one
+         labelled menu with the shared Menu focus and key handling. -->
+    <div
+      class="flex min-w-0 items-center gap-1 border-t border-border bg-surface-elevated px-2 py-1 text-fg"
+      style:--transport-menu-room={transportMenuRoom !== null ? `${transportMenuRoom}px` : null}
+      data-testid="viewer-transport"
+    >
+      <button
+        type="button"
+        onclick={() => controller.togglePlay()}
+        class={TRANSPORT_CONTROL}
+        title="{controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')} (K)"
+        aria-label={controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')}
+        data-testid="viewer-transport-play"
+      >
+        {#if controller.playing}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
+        {:else}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z" /></svg>
+        {/if}
+      </button>
+      <span
+        class="min-w-0 truncate px-1 font-mono text-xs tabular-nums text-fg-muted"
+        data-testid="viewer-transport-time"
+        >{controller.formatAnchor(controller.currentFrame)} / {controller.formatAnchor(controller.totalFrames)}</span
+      >
+      <span class="flex-1"></span>
+      {#if controller.mute}
+        {@const muteLabel = controller.mute.muted ? t('viewer_menu.transport_unmute') : t('viewer_menu.transport_mute')}
+        <button
+          type="button"
+          onclick={() => controller.mute?.toggle()}
+          class={TRANSPORT_CONTROL}
+          title={muteLabel}
+          aria-label={muteLabel}
+          data-testid="viewer-transport-mute"
+        >
+          {#if controller.mute.muted}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><line x1="23" y1="9" x2="17" y2="15" /><line x1="17" y1="9" x2="23" y2="15" /></svg>
+          {:else}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg>
+          {/if}
+        </button>
+      {/if}
+      <!-- Width: right-aligned to this anchor, which sits left of the
+           Fullscreen control. The same reserve as the compact header's
+           More (everything to the anchor's right plus a margin) keeps the
+           LEFT edge on screen at 320px too, classic scrollbar included;
+           17rem wherever there is room. Height: see transportMenuRoom. -->
+      <!-- A measuring hook, not a control: the Menu's own button inside is
+           the interactive element; pointerdown/focusin only record the room
+           above before the menu opens. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <span
+        bind:this={transportMenuAnchor}
+        class="inline-flex shrink-0"
+        onpointerdown={measureTransportMenuRoom}
+        onfocusin={measureTransportMenuRoom}
+      >
+      <Menu
+        align="right"
+        triggerTestId="viewer-transport-settings"
+        panelTestId="viewer-transport-menu"
+        panelClass="bottom-full mb-1 w-[min(17rem,calc(100vw-4.5rem))] max-h-[min(var(--transport-menu-room,60vh),60vh,28rem)] overflow-y-auto"
+        triggerClass="inline-flex shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {#snippet trigger({ open })}
+          <span
+            class={`${TRANSPORT_CONTROL} ${open ? 'bg-state-selected text-fg' : ''}`}
+            title={t('viewer_menu.transport_settings')}
+            aria-label={t('viewer_menu.transport_settings')}
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+          </span>
+        {/snippet}
+
+        <div role="group" aria-labelledby="viewer-transport-speed">
+          <div class={TRANSPORT_SECTION} id="viewer-transport-speed">{t('viewer_menu.transport_speed')}</div>
+          {#each playRateChips as r (r)}
+            <button type="button" role="menuitem" onclick={() => controller.setRate(r)} class={TRANSPORT_ITEM}>
+              <span>{r}×</span>
+              {#if controller.rate === r}
+                <span aria-hidden="true">✓</span>
+                <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+        <div class="my-1 h-px bg-border"></div>
+        <div role="group" aria-labelledby="viewer-transport-seek">
+          <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
+          {#if timeAddressed}
+            <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} data-testid="viewer-seek-back-long">{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+            <button type="button" role="menuitem" onclick={() => step(-1, false)} class={TRANSPORT_ITEM} data-testid="viewer-seek-back">{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })}<span class="font-mono text-xs text-fg-muted">←</span></button>
+            <button type="button" role="menuitem" onclick={() => step(1, false)} class={TRANSPORT_ITEM} data-testid="viewer-seek-forward">{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })}<span class="font-mono text-xs text-fg-muted">→</span></button>
+            <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} data-testid="viewer-seek-forward-long">{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+          {:else}
+            <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_back_long')}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+            <button type="button" role="menuitem" onclick={() => step(-1, false)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_back')}<span class="font-mono text-xs text-fg-muted">,</span></button>
+            <button type="button" role="menuitem" onclick={() => step(1, false)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_forward')}<span class="font-mono text-xs text-fg-muted">.</span></button>
+            <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM}>{t('viewer_menu.transport_step_forward_long')}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+          {/if}
+          <button type="button" role="menuitem" onclick={openJumpFromMenu} class={TRANSPORT_ITEM} data-testid="viewer-transport-jump">
+            {timeAddressed ? t('viewer_menu.jump_to_time') : t('viewer_menu.transport_jump')}
+          </button>
+        </div>
+        <div class="my-1 h-px bg-border"></div>
+        <div role="group" aria-labelledby="viewer-transport-loop">
+          <div class={TRANSPORT_SECTION} id="viewer-transport-loop">{t('viewer_menu.transport_loop')}</div>
+          <button type="button" role="menuitem" onclick={() => (controller.loopIn = controller.currentFrame)} class={TRANSPORT_ITEM} data-testid="viewer-loop-in">
+            <span>{t('viewer_menu.transport_loop_in')}</span>
+            {#if loopIn !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopIn)})</span>{/if}
+          </button>
+          <button type="button" role="menuitem" onclick={() => (controller.loopOut = controller.currentFrame)} class={TRANSPORT_ITEM} data-testid="viewer-loop-out">
+            <span>{t('viewer_menu.transport_loop_out')}</span>
+            {#if loopOut !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopOut)})</span>{/if}
+          </button>
+          {#if loopIn !== null || loopOut !== null}
+            <button type="button" role="menuitem" onclick={() => { controller.loopIn = null; controller.loopOut = null; }} class={TRANSPORT_ITEM}>
+              {t('viewer_menu.transport_loop_clear')}
+            </button>
+          {/if}
+        </div>
+        <div class="my-1 h-px bg-border"></div>
+        <div class={TRANSPORT_SECTION}>{t('viewer_menu.transport_shortcuts')}</div>
+        <p class="px-3 pb-2 text-xs leading-relaxed text-fg-muted" data-testid="viewer-transport-shortcuts">
+          {t('viewer_menu.transport_shortcuts_hint', {
+            arrows: timeAddressed
+              ? t('viewer_menu.transport_arrows_time', { short: TIME_STEP_SHORT_S, long: TIME_STEP_LONG_S })
+              : t('viewer_menu.transport_arrows_frames'),
+          })}
+        </p>
+      </Menu>
+      </span>
+      <button
+        type="button"
+        onclick={toggleFullscreen}
+        class={TRANSPORT_CONTROL}
+        title={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+        aria-label={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+        aria-pressed={isFullscreen}
+        data-testid="viewer-transport-fullscreen"
+      >
+        {#if isFullscreen}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3" /><path d="M21 8h-3a2 2 0 0 1-2-2V3" /><path d="M3 16h3a2 2 0 0 1 2 2v3" /><path d="M16 21v-3a2 2 0 0 1 2-2h3" /></svg>
+        {:else}
+          <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V3h4" /><path d="M21 7V3h-4" /><path d="M3 17v4h4" /><path d="M21 17v4h-4" /></svg>
+        {/if}
+      </button>
+    </div>
+    {:else}
     <div class="flex items-center gap-3 border-t border-zinc-800 bg-zinc-950 px-3 py-2 text-sm">
       {#if timeAddressed}
         <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} (Shift+←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-back-long">⏮</button>
@@ -1650,5 +1849,6 @@
         JKL · ⇧← → · I/O loop · 1-5 speed · G goto · F fullscreen · ⌘wheel zoom
       </span>
     </div>
+    {/if}
   {/if}
 </div>
