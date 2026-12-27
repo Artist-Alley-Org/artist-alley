@@ -2159,23 +2159,28 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
   const AUDIO_EXTS = ['mp3', 'ogg', 'oga', 'wav', 'flac', 'm4a', 'aac', 'opus'];
 
   /** A post holding a readable member of the kind, chosen by predicate.
-   *  For video: two or more members, so ← / → could move somewhere. */
-  async function pickPostWith(page: Page, kind: 'video' | 'audio') {
+   *  For video: two or more members, so ← / → could move somewhere.
+   *  `prefer` (optional) is tried first across every post, then any
+   *  extension of the kind. */
+  async function pickPostWith(page: Page, kind: 'video' | 'audio', prefer: string[] = []) {
     const exts = kind === 'video' ? VIDEO_EXTS : AUDIO_EXTS;
     const res = await page.request.get(`/api/v1/posts?kind=${kind}&limit=50`);
     expect(res.status()).toBe(200);
     const posts = ((await res.json()).items ?? []) as Array<{ id: string; members?: TMember[] }>;
-    for (const p of posts) {
-      const ms = p.members ?? [];
-      if (kind === 'video' && ms.length < 2) continue;
-      const m = ms.find(
-        (x) =>
-          !x.restricted &&
-          !!x.asset?.file_hash &&
-          (kind === 'audio' || !!x.asset.preview_available) &&
-          exts.includes((x.asset.file_extension ?? '').toLowerCase()),
-      );
-      if (m) return { postId: p.id, assetId: m.asset!.id };
+    for (const want of [prefer, exts]) {
+      if (want.length === 0) continue;
+      for (const p of posts) {
+        const ms = p.members ?? [];
+        if (kind === 'video' && ms.length < 2) continue;
+        const m = ms.find(
+          (x) =>
+            !x.restricted &&
+            !!x.asset?.file_hash &&
+            (kind === 'audio' || !!x.asset.preview_available) &&
+            want.includes((x.asset.file_extension ?? '').toLowerCase()),
+        );
+        if (m) return { postId: p.id, assetId: m.asset!.id, ext: (m.asset!.file_extension ?? '').toLowerCase() };
+      }
     }
     throw new Error(`no post among the newest 50 ${kind} posts fits the ${kind} fixture predicate`);
   }
@@ -2220,9 +2225,22 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
   const ELAPSED = /^\d+:\d{2}\.\d{3}/;
 
   test('desktop: time display, labelled seeks, jump to a second, loop; arrows never leave the video', async ({ page }) => {
-    const { postId, assetId } = await pickPostWith(page, 'video');
-    // Precondition: no timing evidence exists for this source.
-    expect((await page.request.get(`/api/v1/assets/${assetId}/variants/review-timing-v1.json`)).status()).toBe(404);
+    // A real exact-frame-eligible original (MP4/M4V) when the corpus has
+    // one, so the offered Go to frame control is exercised against the
+    // absent timing; any readable video otherwise.
+    const { postId, assetId, ext } = await pickPostWith(page, 'video', ['mp4', 'm4v']);
+    // The absent-timing condition is controlled, not assumed from how the
+    // corpus was rendered: this page's GET for this asset's timing
+    // document answers 404. Nothing else is routed.
+    let timingReads = 0;
+    await page.route(
+      (url) => url.pathname === `/api/v1/assets/${assetId}/variants/review-timing-v1.json`,
+      (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        timingReads++;
+        return route.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' });
+      },
+    );
     const dialog = await openOn(page, postId, assetId);
     const duration = await loaded(page);
     expect(duration, 'fixture: the video must be at least 4 s long').toBeGreaterThanOrEqual(4);
@@ -2233,6 +2251,25 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     const hud = dialog.getByTestId('viewer-transport-time');
     await expect(hud).toHaveText(ELAPSED);
     await expect(hud).not.toHaveText(/\bf\d|fps/i);
+    // Where the UI offers exact frames (an MP4/M4V original), a typed frame
+    // reads the timing document, meets the 404 and falls back: elapsed time
+    // only, a short unavailable status, never a frame index.
+    const goto = dialog.getByTestId('viewer-frame-goto');
+    if (['mp4', 'm4v'].includes(ext)) {
+      await expect(goto, `Go to frame is offered for a ${ext} original`).toHaveText('Go to frame');
+      await goto.click();
+      await dialog.getByTestId('viewer-frame-input').fill('10');
+      await dialog.getByTestId('viewer-frame-input').press('Enter');
+      await expect(dialog.getByTestId('viewer-frame-status')).toHaveText("Frame review isn't available for this video", { timeout: 15_000 });
+      expect(timingReads, 'the typed frame read the (absent) timing document once').toBe(1);
+      await expect(dialog.getByTestId('viewer-frame-readout')).toHaveCount(0);
+      await expect(goto).toHaveText('Go to frame');
+      await expect(hud).toHaveText(ELAPSED);
+      await expect(hud).not.toHaveText(/\bf\d|fps|Frame \d/i);
+    } else {
+      await expect(goto, `no exact-frame control for a ${ext} original`).toHaveCount(0);
+      expect(timingReads).toBe(0);
+    }
     await dialog.getByTestId('viewer-more-trigger').click();
     const panel = dialog.getByTestId('viewer-more-panel');
     await expect(panel.getByTestId('viewer-about-time-mode')).toBeVisible();
@@ -3024,7 +3061,10 @@ test.describe('UI-15 #1830 media transport', () => {
   const compact = [
     { w: 320, h: 740, touch: true, mobile: false, kind: 'video' as const, theme: 'dark' as const },
     { w: 390, h: 844, touch: true, mobile: true, kind: 'audio' as const, theme: 'light' as const },
-    { w: 844, h: 390, touch: true, mobile: true, kind: 'video' as const, theme: 'light' as const },
+    // Short landscape below the inline-slider tier even when the picked file
+    // offers no exact-frame control (640 + 104 = 744 px of transport, before
+    // captions or the frame counter): 700 px is compact for any video.
+    { w: 700, h: 390, touch: true, mobile: true, kind: 'video' as const, theme: 'light' as const },
   ];
   for (const vp of compact) {
     test(`volume, compact ${vp.w}x${vp.h} ${vp.kind} (${vp.theme}): Playback settings, Volume opens a panel on screen; touch and keys set the real level; Escape returns to Playback settings and keeps the viewer`, async ({ browser }) => {
@@ -4575,11 +4615,29 @@ test.describe('UI-15 #1830 direct playback controls', () => {
       // An answer whose file differs from the mounted member's is not its answer.
       page = await ctx.newPage();
       pick = await pickVideo(page);
+      // Open the post ON the chosen video, as declareCaptions did for the
+      // first branch: the post's own cover may be another kind.
+      const pinned = pick;
+      await page.route(
+        (url) => url.pathname === `/api/v1/posts/${pinned.postId}`,
+        async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const r = await route.fetch();
+          const body = (await r.json()) as { cover_asset_id?: string };
+          body.cover_asset_id = pinned.assetId;
+          await route.fulfill({ response: r, json: body });
+        },
+      );
       const reads = watchReads(page);
       await serveUploadedVtt(page);
       const other = await attachUploads(page, pick.assetId, uploaded(['en']), { patch: (b) => (b.file_hash = 'cc'.repeat(32)) });
       open = await openMedia(page, pick.postId, 'video');
       await expect.poll(() => other.fulfilled).toBe(1);
+      // The pinned video is the mounted member: the only asset-detail read
+      // on this page is its own (made by the mounted media body for its
+      // caption lookup). Source-agnostic on purpose: with hls.js attached
+      // through MSE the element's currentSrc is an opaque blob: URL.
+      expect(new Set(reads.assetReads), 'the pinned video is the mounted member').toEqual(new Set([pick.assetId]));
       await page.evaluate(() => new Promise((r) => setTimeout(r, 300)));
       await expect(open.dialog.getByTestId('viewer-transport-captions'), 'tracks for another file were accepted').toHaveCount(0);
       expect(reads.captionReads).toEqual([]);
