@@ -29,10 +29,11 @@
   // /assets/{id}/variants/{variant_key} which the worker writes
   // alongside the cover/wave variants.
 
-  import { onMount, onDestroy, tick as svelteTick } from 'svelte';
+  import { onMount, onDestroy, tick as svelteTick, untrack } from 'svelte';
   import { api } from '$api/client';
   import { t } from '$stores/lang.svelte';
-  import type { CaptionsCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
+  import type { CaptionsCapability, FrameReviewCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
+  import type { SourceFrameDecoder } from './sourceFrameDecoder';
   import { formatElapsed, kindForExtension, TIME_UNITS_PER_SECOND } from './controller';
 
   interface SubtitleTrack {
@@ -282,6 +283,9 @@
   // ── Transport implementations (installed onto controller) ────────
 
   function play() {
+    // Normal Play leaves Frame review and resumes from the same element,
+    // at the last confirmed frame's elapsed time.
+    if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
     mediaEl?.play().catch(() => { /* autoplay policy gate; user can recover via play btn */ });
   }
   function pause() { mediaEl?.pause(); }
@@ -291,6 +295,9 @@
   }
   function seekToFrame(frame: number) {
     if (!mediaEl) return;
+    // A time seek (scrubber, jump, time step) leaves Frame review and goes
+    // through the ordinary time path.
+    if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
     const f = Math.max(0, Math.min(controller.totalFrames, frame));
     mediaEl.currentTime = f / detectedFps;
     controller.currentFrame = f;
@@ -317,6 +324,225 @@
     mediaEl.playbackRate = r;
     controller.rate = r;
   }
+
+  // ── Frame review (#729, #1836) ───────────────────────────────────
+  //
+  // Exact ORIGINAL frames while paused, through the standalone decoder
+  // (sourceFrameDecoder.ts). Offered only for a plausible original MP4/M4V
+  // with a valid file hash, readable, with a known duration and WebCodecs.
+  // Nothing is fetched until the user chooses Frame review: then the
+  // review-timing sidecar is read and the decoder is imported and opened.
+  // The <video> stays mounted with its source, tracks, rate and volume; a
+  // passive canvas over it shows a frame only once it has been decoded and
+  // proven, and the readout (controller.frameReview.ordinal) is set only
+  // together with that paint. Absence of the sidecar, an unsupported or
+  // unproven source, or any refusal leaves the ordinary time controls with
+  // a short "unavailable" status, never a frame number.
+  //
+  // Every session is keyed by asset id AND file hash, and by a generation:
+  // Play, a time seek, another file, losing access or leaving the view
+  // ends it, disposes the decoder and drops any pending result.
+  const REVIEW_EXTS = new Set(['mp4', 'm4v']);
+  const REVIEW_HASH_RE = /^[0-9a-f]{64}$/;
+  let reviewCanvas: HTMLCanvasElement | undefined = $state();
+  let reviewShown = $state(false);
+  let reviewGen = 0;
+  let reviewDecoder: SourceFrameDecoder | null = null;
+  let reviewAbort: AbortController | null = null;
+  /** The latest requested ordinal while a frame is being decoded. */
+  let reviewPending: number | null = null;
+  let reviewRate: { num: number; den: number } | null = null;
+
+  /** This view's capability, when it is the one installed. */
+  function reviewMine(): FrameReviewCapability | null {
+    const rv = controller.frameReview;
+    return rv && rv.enter === enterReview ? rv : null;
+  }
+
+  function reviewOffered(): boolean {
+    const ext = (asset.file_extension ?? '').toLowerCase().replace(/^\./, '');
+    return (
+      !isAudio &&
+      REVIEW_EXTS.has(ext) &&
+      typeof asset.file_hash === 'string' &&
+      REVIEW_HASH_RE.test(asset.file_hash) &&
+      !asset.restricted &&
+      controller.duration > 0 &&
+      typeof window !== 'undefined' &&
+      window.isSecureContext &&
+      typeof VideoDecoder === 'function'
+    );
+  }
+
+  /** Install or withdraw the capability to match the current asset. */
+  function syncReviewOffer() {
+    const mine = reviewMine();
+    if (reviewOffered()) {
+      if (!mine) {
+        controller.frameReview = {
+          state: 'off', ordinal: null, frameCount: null,
+          enter: enterReview, exit: exitReview, step: stepReview,
+        };
+      }
+    } else if (mine) {
+      exitReview();
+      controller.frameReview = null;
+    }
+  }
+
+  function clearReviewCanvas() {
+    reviewShown = false;
+    const c = reviewCanvas;
+    if (c) c.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+  }
+
+  /** End the session: nothing pending can publish after this. */
+  function endReviewSession() {
+    reviewGen++;
+    reviewAbort?.abort();
+    reviewAbort = null;
+    try { reviewDecoder?.dispose(); } catch { /* already gone */ }
+    reviewDecoder = null;
+    reviewPending = null;
+    reviewRate = null;
+    clearReviewCanvas();
+  }
+
+  function exitReview() {
+    endReviewSession();
+    const rv = reviewMine();
+    if (rv) {
+      rv.state = 'off';
+      rv.ordinal = null;
+      rv.frameCount = null;
+    }
+  }
+
+  function failReview() {
+    endReviewSession();
+    const rv = reviewMine();
+    if (rv) {
+      rv.state = 'unavailable';
+      rv.ordinal = null;
+      rv.frameCount = null;
+    }
+  }
+
+  /** The source frame whose interval holds an elapsed time (a hint only:
+   *  the decoder proves the frame itself). Frame 0 starts at elapsed 0. */
+  function ordinalForSeconds(t: number, count: number, rate: { num: number; den: number }): number {
+    const k = Math.floor((Number.isFinite(t) ? Math.max(0, t) : 0) * (rate.num / rate.den) + 1e-6);
+    return Math.max(0, Math.min(count - 1, k));
+  }
+
+  async function enterReview() {
+    const rv = reviewMine();
+    if (!rv || rv.state === 'opening' || rv.state === 'active' || !mediaEl) return;
+    endReviewSession();
+    const gen = reviewGen;
+    const identity = fileIdentity;
+    const assetId = asset.id;
+    const hash = asset.file_hash as string;
+    const abort = new AbortController();
+    reviewAbort = abort;
+    rv.state = 'opening';
+    rv.ordinal = null;
+    rv.frameCount = null;
+    mediaEl.pause();
+    const startSeconds = mediaEl.currentTime;
+    const live = () => gen === reviewGen && !destroyed && fileIdentity === identity && reviewMine() !== null;
+    try {
+      const res = await fetch(`/api/v1/assets/${assetId}/variants/review-timing-v1.json`, {
+        credentials: 'include', cache: 'no-store', signal: abort.signal,
+      });
+      if (!live()) return;
+      if (!res.ok) throw new Error(`review timing ${res.status}`);
+      const timing: unknown = await res.json();
+      if (!live()) return;
+      const mod = await import('./sourceFrameDecoder');
+      if (!live()) return;
+      const dec = await mod.openSourceFrameDecoder({ assetId, expectedFileHash: hash, timing, signal: abort.signal });
+      if (!live()) {
+        dec.dispose();
+        return;
+      }
+      reviewDecoder = dec;
+      reviewRate = dec.frameRate;
+      reviewMine()!.frameCount = dec.frameCount;
+      await showReviewFrame(ordinalForSeconds(startSeconds, dec.frameCount, dec.frameRate), gen);
+    } catch {
+      if (live()) failReview();
+    }
+  }
+
+  /** Decode and paint ordinal k; only the newest request may publish. */
+  async function showReviewFrame(k: number, gen: number) {
+    const dec = reviewDecoder;
+    if (!dec || gen !== reviewGen) return;
+    reviewPending = k;
+    let frame;
+    try {
+      frame = await dec.frameAt(k);
+    } catch (e) {
+      if (gen !== reviewGen) return;
+      const reason = (e as { reason?: string } | null)?.reason;
+      if (reason === 'superseded') return; // a newer step owns the canvas
+      failReview();
+      return;
+    }
+    const c = reviewCanvas;
+    if (gen !== reviewGen || reviewPending !== k || !c) {
+      frame.close();
+      return;
+    }
+    try {
+      c.width = frame.width;
+      c.height = frame.height;
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('no 2d context');
+      frame.sample.draw(ctx, 0, 0, frame.width, frame.height);
+    } catch {
+      frame.close();
+      failReview();
+      return;
+    } finally {
+      frame.close();
+    }
+    reviewPending = null;
+    const rv = reviewMine();
+    if (!rv) return;
+    // Readout and pixels change together.
+    rv.ordinal = k;
+    rv.state = 'active';
+    reviewShown = true;
+    // Keep elapsed time on the confirmed frame (ordinary media bounds).
+    if (mediaEl && reviewRate) {
+      const d = Number.isFinite(mediaEl.duration) ? mediaEl.duration : Infinity;
+      const t = Math.min((k * reviewRate.den) / reviewRate.num, d);
+      mediaEl.currentTime = t;
+      controller.currentFrame = toUnits(t);
+    }
+  }
+
+  function stepReview(n: number) {
+    const rv = reviewMine();
+    if (!rv || rv.state !== 'active' || !reviewDecoder || rv.frameCount === null || !Number.isSafeInteger(n)) return;
+    const base = reviewPending ?? rv.ordinal ?? 0;
+    const k = Math.max(0, Math.min(rv.frameCount - 1, base + n));
+    if (k === base && reviewPending === null && k === rv.ordinal) return;
+    void showReviewFrame(k, reviewGen);
+  }
+
+  // Another file (same id, replaced bytes), or losing access, ends the
+  // session and re-evaluates the offer.
+  $effect(() => {
+    void fileIdentity;
+    void asset.restricted;
+    untrack(() => {
+      if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
+      syncReviewOffer();
+    });
+  });
 
   // ── Lifecycle ────────────────────────────────────────────────────
 
@@ -356,7 +582,11 @@
       (mediaEl as HTMLVideoElement).poster = posterUrl;
     }
 
-    mediaEl.addEventListener('play', () => (controller.playing = true));
+    mediaEl.addEventListener('play', () => {
+      controller.playing = true;
+      // Playback from anywhere leaves Frame review.
+      if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
+    });
     mediaEl.addEventListener('pause', () => (controller.playing = false));
     mediaEl.addEventListener('volumechange', () => {
       if (!mediaEl) return;
@@ -650,6 +880,9 @@
     destroyed = true;
     // The mute capability belongs to this body's element.
     if (controller.mute?.toggle === toggleMute) controller.mute = null;
+    // Frame review: dispose the decoder and withdraw the capability.
+    endReviewSession();
+    if (reviewMine()) controller.frameReview = null;
     teardownCaptions();
     if (hls) {
       try { hls.destroy(); } catch { /* ignore */ }
@@ -677,6 +910,7 @@
     controller.duration = d;
     controller.totalFrames = Math.round(d * detectedFps);
     controller.currentFrame = toUnits(mediaEl.currentTime);
+    syncReviewOffer();
   }
 
   function onLoadedMetadata() {
@@ -1131,6 +1365,7 @@
   <!-- Video surface — the shell wraps us with its pan/zoom transform
        and HUD, so the markup stays minimal: a sized <video> element
        that fills the canvas. -->
+  <div class="relative h-full w-full">
   <video
     bind:this={mediaEl}
     class="max-h-full max-w-full"
@@ -1154,4 +1389,15 @@
       {/if}
     {/each}
   </video>
+  <!-- Frame review (#729): a passive layer over the video, shown only
+       while it holds a confirmed original frame of THIS file. -->
+  <canvas
+    bind:this={reviewCanvas}
+    aria-hidden="true"
+    class="pointer-events-none absolute inset-0 h-full w-full"
+    class:hidden={!reviewShown}
+    style="object-fit: contain;"
+    data-testid="viewer-frame-canvas"
+  ></canvas>
+  </div>
 {/if}

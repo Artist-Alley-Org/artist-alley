@@ -55,6 +55,10 @@
 // proxy that stripped it), malformed or different digest, or any content
 // coding, is refused as "source_identity" before the body is read.
 //
+// Tracks. Exactly one video track is required: a v1 timing document does
+// not say which stream it measured, so a file with several video tracks is
+// refused ("unsupported") rather than decoded from a guessed one.
+//
 // Containers. MP4 only for now: it is the container whose frame identity
 // (timing and pixels) is proven. Others can be added with that evidence.
 //
@@ -461,9 +465,15 @@ export async function openSourceFrameDecoder(opts: SourceFrameDecoderOptions): P
         handleUnhandledError: () => undefined,
       }),
     });
-    const track = await input.getPrimaryVideoTrack();
+    // The v1 timing document describes the source's video stream without
+    // naming it (the server probes the first video stream). Only an
+    // unambiguous file, exactly one video track, can be matched to it, and
+    // that track is decoded directly; no ranking picks among several.
+    const tracks = await input.getVideoTracks();
     live();
-    if (!track) throw new ExactFrameUnavailable('unsupported', 'no video track');
+    if (!Array.isArray(tracks) || tracks.length === 0) throw new ExactFrameUnavailable('unsupported', 'no video track');
+    if (tracks.length > 1) throw new ExactFrameUnavailable('unsupported', `${tracks.length} video tracks; the timing names none`);
+    const track = tracks[0];
     const decodable = await track.canDecode();
     live();
     if (!decodable) throw new ExactFrameUnavailable('unsupported', `cannot decode ${track.codec ?? 'unknown codec'}`);

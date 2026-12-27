@@ -419,7 +419,24 @@
    *  transport buttons and the canvas wheel all go through this. */
   function step(dir: 1 | -1, long: boolean) {
     if (!seekAvailable) return;
+    // Frame review (#729): the same controls step exact SOURCE frames.
+    if (reviewing && controller.frameReview) {
+      controller.frameReview.step(dir * (long ? 10 : 1));
+      return;
+    }
     controller.stepFrames(dir * stepUnits(controller, long));
+  }
+  // Frame review (#729, #1836): offered by the body (MediaView) only for a
+  // plausible original MP4. While it is opening or active, step controls,
+  // arrow keys and the wheel step source frames; Play and time seeks leave
+  // it (MediaView ends the session).
+  const frameReview = $derived(controller.frameReview);
+  const reviewing = $derived(frameReview?.state === 'active' || frameReview?.state === 'opening');
+  function toggleFrameReview() {
+    const rv = controller.frameReview;
+    if (!rv) return;
+    if (rv.state === 'active' || rv.state === 'opening') rv.exit();
+    else rv.enter();
   }
 
   // ---- pan + zoom (shell-owned) -----------------------------------------
@@ -1245,8 +1262,14 @@
   // track; the extra direct control raises both width tiers by its room.
   const captions = $derived(mediaTransport && controller.captions && controller.captions.tracks.length > 0 ? controller.captions : null);
   const CAPTIONS_ROOM = 40;
-  const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0));
-  const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0));
+  // Frame review (#729): while its readout or status is on screen, one
+  // row also has to fit it ("Frame 144 of 144" is ~121px), so both tiers
+  // rise by its room. Below the one-row tier it sits in the stacked time
+  // row instead, and the control row keeps all of its width.
+  const REVIEW_ROOM = 130;
+  const reviewRoom = $derived(frameReview && frameReview.state !== 'off' ? REVIEW_ROOM : 0);
+  const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
+  const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
   const captionLang = $derived(captions ? captions.tracks[captions.selected]?.lang || undefined : undefined);
   // #1834: audio captions sit just above MediaView's seek strip, whatever
   // height it has (full, or compact on a short canvas): measured, not
@@ -1792,6 +1815,18 @@
          seeks or steps, Jump, clear loop and the shortcut hints, and a
          group with nothing in it is not drawn. Below the one-row width the
          clock takes a compact row of its own above the buttons. -->
+    {#snippet frameReviewBadge()}
+      {#if frameReview?.state === 'active' && frameReview.ordinal !== null && frameReview.frameCount !== null}
+        <!-- The source frame on screen, shown only after it was painted. -->
+        <span class="shrink-0 rounded bg-state-selected px-1.5 font-mono text-xs tabular-nums text-fg" data-testid="viewer-frame-readout"
+          >{t('viewer_menu.frame_readout', { n: frameReview.ordinal + 1, total: frameReview.frameCount })}</span
+        >
+      {:else if frameReview?.state === 'opening'}
+        <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_opening')}</span>
+      {:else if frameReview?.state === 'unavailable'}
+        <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_unavailable')}</span>
+      {/if}
+    {/snippet}
     <div
       bind:this={transportEl}
       class="min-w-0 border-t border-border bg-surface-elevated px-2 py-1 text-fg"
@@ -1800,9 +1835,12 @@
       data-layout={transportWide ? 'wide' : transportOneRow ? 'row' : 'stacked'}
     >
       {#if !transportOneRow}
-        <div class="truncate px-1 font-mono text-xs leading-5 tabular-nums text-fg-muted" data-testid="viewer-transport-time"
-          >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</div
-        >
+        <div class="flex min-w-0 items-center gap-2">
+          <div class="min-w-0 truncate px-1 font-mono text-xs leading-5 tabular-nums text-fg-muted" data-testid="viewer-transport-time"
+            >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</div
+          >
+          {@render frameReviewBadge()}
+        </div>
       {/if}
       <div class="flex min-w-0 items-center gap-1">
         <button
@@ -1820,10 +1858,10 @@
           {/if}
         </button>
         {#if timeAddressed}
-          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">
+          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
           </button>
-          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">
+          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">
             <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
           </button>
         {:else}
@@ -1840,6 +1878,9 @@
             data-testid="viewer-transport-time"
             >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</span
           >
+        {/if}
+        {#if transportOneRow}
+          {@render frameReviewBadge()}
         {/if}
         <span class="flex-1"></span>
         {#if transportWide}
@@ -1942,6 +1983,19 @@
             </span>
           {/snippet}
 
+          {#if frameReview}
+            <div role="group" aria-labelledby="viewer-transport-review">
+              <div class={TRANSPORT_SECTION} id="viewer-transport-review">{t('viewer_menu.frame_review_section')}</div>
+              <button type="button" role="menuitem" onclick={toggleFrameReview} class={TRANSPORT_ITEM} data-testid="viewer-frame-review">
+                <span>{t('viewer_menu.frame_review')}</span>
+                {#if reviewing}
+                  <span aria-hidden="true">✓</span>
+                  <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+                {/if}
+              </button>
+            </div>
+            <div class="my-1 h-px bg-border"></div>
+          {/if}
           <div role="group" aria-labelledby="viewer-transport-speed">
             <div class={TRANSPORT_SECTION} id="viewer-transport-speed">{t('viewer_menu.transport_speed')}</div>
             {#each menuRates as r (r)}
@@ -1978,8 +2032,8 @@
           <div role="group" aria-labelledby="viewer-transport-seek">
             <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
             {#if timeAddressed}
-              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-back-long">{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
-              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-forward-long">{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-back-long">{reviewing ? t('viewer_menu.frame_back_10') : t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-forward-long">{reviewing ? t('viewer_menu.frame_forward_10') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
             {:else}
               <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_back_long')}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
               <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_forward_long')}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>

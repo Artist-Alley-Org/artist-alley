@@ -129,14 +129,15 @@ async function serve(page: Page, fx: Fixture, mode: { value: Mode }) {
   await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/file`, async (route: Route) => {
     const req = route.request();
     const range = req.headers()['range'] ?? '';
-    const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+    // Explicit ranges (the decoder) and open-ended ones (the <video> element).
+    const m = /^bytes=(\d+)-(\d*)$/.exec(range);
     const total = fx.bytes.length;
     if (mode.value === 'status200' || !m) {
       log.push({ range, status: 200, bytes: total });
       return route.fulfill({ status: 200, headers: { 'Content-Type': 'video/mp4', ETag: etag, 'Accept-Ranges': 'bytes' }, body: fx.bytes });
     }
     const start = Number(m[1]);
-    const end = Math.min(Number(m[2]), total - 1);
+    const end = m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
     const body = fx.bytes.subarray(start, end + 1);
     const tag = mode.value === 'etagAfterOpen' && log.length > 0 ? `"replaced-${fx.hash.slice(0, 8)}"` : etag;
     const cr = mode.value === 'badRange' ? `bytes ${start + 1}-${end}/${total}` : `bytes ${start}-${end}/${total}`;
@@ -432,9 +433,9 @@ export class VideoSampleSink { constructor() {} }
 export class Input {
   constructor(o) { g.inputs++; this.o = o; }
   dispose() { g.disposed++; }
-  async getPrimaryVideoTrack() {
+  async getVideoTracks() {
     if (g.reads.length) await Promise.all(g.reads.map(([s, e]) => this.o.source.o.read(s, e)));
-    return null;
+    return [];
   }
 }`;
 
@@ -567,3 +568,351 @@ test.describe('#729 the real original endpoint (read-only)', () => {
     console.log('EXACT-729 real-endpoint', JSON.stringify({ asset: asset!.id, file_hash: asset!.file_hash, etag: h0['etag'], range0: h0['content-range'], range16: h1['content-range'], acceptRanges: h0['accept-ranges'], reprDigest0: h0['repr-digest'] ?? null, reprDigest16: h1['repr-digest'] ?? null, expected: want }));
   });
 });
+
+// ---------------------------------------------------------------------------
+// Frame review in the real viewer (#729, #1836).
+// ---------------------------------------------------------------------------
+
+type TimingMode = 'ok' | 'missing' | 'invalid' | 'vfr';
+
+/** Serve the fixture as a viewer asset: its API record (shaped from a real
+ *  seeded video's), no HLS (so the <video> plays the original), its
+ *  review-timing sidecar, and the original's ranges. Records when the
+ *  decoder's code, the library, the sidecar and the decoder's probe are
+ *  first requested. */
+async function routeViewer(page: Page, timing: { value: TimingMode }, hold?: { sidecar?: Promise<void> }) {
+  const res = await page.request.get('/api/v1/posts?kind=video&limit=20');
+  type M = { restricted?: boolean; asset?: { id: string; file_extension?: string } };
+  const posts = ((await res.json()).items ?? []) as Array<{ members?: M[] }>;
+  const template = posts.flatMap((p) => p.members ?? []).find((m) => !m.restricted && m.asset?.id)?.asset;
+  expect(template, 'a seeded video to shape the fixture record').toBeTruthy();
+  const real = await (await page.request.get(`/api/v1/assets/${template!.id}`)).json();
+  const record = {
+    ...real, id: FAKE_ASSET, title: 'frame review fixture 729', file_hash: fx.hash, file_extension: 'mp4',
+    original_basename: 'frame-review-729.mp4', restricted: false, subtitle_tracks: [], processing_status: 'ready',
+  };
+  const log = await serve(page, fx, { value: 'ok' });
+  const seen = { decoderModule: 0, library: 0, sidecar: 0 };
+  page.on('request', (r) => {
+    const path = new URL(r.url()).pathname;
+    if (path.endsWith('/viewers/sourceFrameDecoder.ts')) seen.decoderModule++;
+    if (/\/\.vite\/deps\/mediabunny\.js$/.test(path)) seen.library++;
+  });
+  await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}`, (r) =>
+    r.request().method() === 'GET' ? r.fulfill({ json: record }) : r.continue());
+  await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/variants/hls/master.m3u8`, (r) =>
+    r.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"no hls"}' }));
+  await page.route((u) => u.pathname === `/api/v1/assets/${FAKE_ASSET}/variants/review-timing-v1.json`, async (r) => {
+    seen.sidecar++;
+    if (hold?.sidecar) await hold.sidecar;
+    const t = fx.timing as Record<string, unknown>;
+    if (timing.value === 'missing') return r.fulfill({ status: 404, contentType: 'application/json', body: '{"error":"not found"}' }).catch(() => undefined);
+    const body = timing.value === 'invalid' ? { ...t, version: 2 }
+      : timing.value === 'vfr' ? { ...t, frame_rate: { num: 25, den: 1 } } // a rate the source does not have
+      : t;
+    return r.fulfill({ json: body }).catch(() => undefined);
+  });
+  return { log, seen, probes: () => log.filter((l) => l.range === 'bytes=0-0').length };
+}
+
+/** The viewer's frame-review canvas: its visibility and the ordinal its pixels carry. */
+function reviewCanvasState(page: Page) {
+  return page.getByTestId('viewer-frame-canvas').evaluate((el) => {
+    const c = el as HTMLCanvasElement;
+    const visible = !c.classList.contains('hidden') && c.getBoundingClientRect().width > 0;
+    if (!visible || c.width < 160) return { visible, ordinal: null as number | null };
+    const px = c.getContext('2d', { willReadFrequently: true })!.getImageData(0, 0, 160, 96).data;
+    let v = 0;
+    for (let b = 0; b < 8; b++) v = (v << 1) | (px[(24 * 160 + 8 + b * 18 + 7) * 4] > 128 ? 1 : 0);
+    return { visible, ordinal: v };
+  });
+}
+
+const readout = (page: Page) => page.getByTestId('viewer-frame-readout');
+
+/** Readout and pixels must agree: "Frame k+1 of 144" over pixels carrying k. */
+async function expectFrame(page: Page, k: number) {
+  await expect(readout(page)).toHaveText(`Frame ${k + 1} of ${N}`);
+  await expect.poll(() => reviewCanvasState(page)).toEqual({ visible: true, ordinal: k });
+}
+
+async function openFixtureViewer(page: Page) {
+  await page.goto(`/assets/${FAKE_ASSET}`);
+  const video = page.locator('video').first();
+  await expect.poll(() => video.evaluate((v) => (v as HTMLVideoElement).duration), { timeout: 30_000 }).toBeGreaterThan(5);
+  return video;
+}
+
+/** Pause and park the element at an elapsed time, through the element. */
+async function parkAt(video: import('@playwright/test').Locator, seconds: number) {
+  await video.evaluate((v, t) => new Promise<void>((res) => {
+    const el = v as HTMLVideoElement;
+    el.pause();
+    el.addEventListener('seeked', () => res(), { once: true });
+    el.currentTime = t;
+  }), seconds);
+}
+
+async function chooseFrameReview(page: Page) {
+  await page.getByTestId('viewer-transport-settings').click();
+  await page.getByTestId('viewer-frame-review').click();
+}
+
+for (const browserName of ['playwright-chromium', 'chrome'] as const) {
+  test.describe(`#729 Frame review in the viewer, ${browserName}`, () => {
+    inBrowser(browserName, 'desktop: nothing loads until chosen; two clicks enter; buttons, arrows and ±10 step exact frames to both ends; Play and a time seek leave it with rate and volume intact', 120_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const timing = { value: 'ok' as TimingMode };
+      const v = await routeViewer(page, timing);
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.02); // inside source frame 24
+      await video.evaluate((el) => { (el as HTMLVideoElement).volume = 0.3; (el as HTMLVideoElement).playbackRate = 0.5; (el as HTMLVideoElement & { __mark?: string }).__mark = 'same'; });
+      expect(v.seen, 'no decoder code, library or sidecar before Frame review').toEqual({ decoderModule: 0, library: 0, sidecar: 0 });
+      expect(v.probes(), 'no decoder probe before Frame review').toBe(0);
+      await expect(readout(page)).toHaveCount(0);
+
+      await chooseFrameReview(page);
+      await expectFrame(page, 24);
+      expect(v.seen.sidecar).toBe(1);
+      expect(v.probes()).toBe(1);
+      await expect(page.getByTestId('viewer-seek-forward')).toHaveAttribute('aria-label', 'Next frame');
+
+      await page.getByTestId('viewer-seek-forward').click();
+      await expectFrame(page, 25);
+      await page.getByTestId('viewer-seek-back').click();
+      await expectFrame(page, 24);
+      await page.keyboard.press('ArrowRight');
+      await expectFrame(page, 25);
+      await page.keyboard.press('Shift+ArrowLeft');
+      await expectFrame(page, 15);
+      // To the start, and past it (clamped).
+      await page.keyboard.press('Shift+ArrowLeft');
+      await page.keyboard.press('Shift+ArrowLeft');
+      await expectFrame(page, 0);
+      await page.keyboard.press('ArrowLeft');
+      await expectFrame(page, 0);
+      // Rapid steps: only the newest frame publishes, readout and pixels agree.
+      for (let i = 0; i < 7; i++) await page.keyboard.press('ArrowRight');
+      await expectFrame(page, 7);
+      // To the end, and past it (clamped).
+      for (let i = 0; i < 15; i++) await page.keyboard.press('Shift+ArrowRight');
+      await expectFrame(page, N - 1);
+      await page.keyboard.press('ArrowRight');
+      await expectFrame(page, N - 1);
+      // The elapsed position follows the confirmed frame.
+      const parked = await video.evaluate((el) => (el as HTMLVideoElement).currentTime);
+      expect(Math.abs(parked - (N - 1) / FPS)).toBeLessThan(0.01);
+
+      // Play leaves review and resumes the same element near that point.
+      await page.getByTestId('viewer-seek-back').click();
+      await expectFrame(page, N - 2);
+      await page.getByTestId('viewer-transport-play').click();
+      await expect(readout(page)).toHaveCount(0);
+      await expect.poll(() => reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      const after = await video.evaluate((el) => ({ paused: (el as HTMLVideoElement).paused, t: (el as HTMLVideoElement).currentTime, vol: (el as HTMLVideoElement).volume, rate: (el as HTMLVideoElement).playbackRate, mark: (el as HTMLVideoElement & { __mark?: string }).__mark }));
+      expect(after.mark, 'the same media element').toBe('same');
+      expect(after.paused).toBe(false);
+      expect(after.t).toBeGreaterThanOrEqual((N - 2) / FPS - 0.05);
+      expect(after.vol).toBeCloseTo(0.3, 5);
+      expect(after.rate).toBe(0.5);
+
+      // Re-enter, then a time seek on the scrubber leaves review through the time path.
+      await parkAt(video, 2.5);
+      await chooseFrameReview(page);
+      await expectFrame(page, 60);
+      const rail = page.getByTestId('viewer-scrubber');
+      const box = (await rail.boundingBox())!;
+      await page.mouse.click(box.x + box.width * 0.25, box.y + box.height / 2);
+      await expect(readout(page)).toHaveCount(0);
+      await expect.poll(() => reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      const seekT = await video.evaluate((el) => (el as HTMLVideoElement).currentTime);
+      expect(Math.abs(seekT - 1.5)).toBeLessThan(0.5);
+      await expect(page.getByTestId('viewer-seek-forward')).not.toHaveAttribute('aria-label', 'Next frame');
+      console.log(`EXACT-729 ${browserName} viewer-desktop`, JSON.stringify({ seen: v.seen, probes: v.probes(), parked, after, seekT }));
+    });
+
+    inBrowser(browserName, 'phone 390: two taps enter, the readout shows, a step paints the next exact frame', 90_000, async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await routeViewer(page, { value: 'ok' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 0.5);
+      await chooseFrameReview(page);
+      await expectFrame(page, 12);
+      await page.getByTestId('viewer-seek-forward').click();
+      await expectFrame(page, 13);
+      const box = (await readout(page).boundingBox())!;
+      expect(box.x >= 0 && box.x + box.width <= 390, 'readout inside the phone screen').toBe(true);
+      console.log(`EXACT-729 ${browserName} viewer-phone`, JSON.stringify({ readout: await readout(page).innerText(), box }));
+    });
+
+    inBrowser(browserName, 'Play while Frame review is still opening wins: no frame or number appears later', 90_000, async (page) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      const v = await routeViewer(page, { value: 'ok' }, { sidecar: held });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      await chooseFrameReview(page);
+      await expect(page.getByTestId('viewer-frame-status')).toHaveText('Opening frame review…');
+      await expect.poll(() => v.seen.sidecar).toBe(1);
+      await page.getByTestId('viewer-transport-play').click();
+      release();
+      await expect.poll(() => video.evaluate((el) => !(el as HTMLVideoElement).paused)).toBe(true);
+      await page.waitForTimeout(1000); // long enough for a stale open to have painted
+      await expect(readout(page)).toHaveCount(0);
+      await expect(page.getByTestId('viewer-frame-status')).toHaveCount(0);
+      expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+      console.log(`EXACT-729 ${browserName} viewer-play-while-opening`, JSON.stringify({ seen: v.seen, probes: v.probes() }));
+    });
+
+    for (const mode of ['missing', 'invalid', 'vfr'] as const) {
+      inBrowser(browserName, `a ${mode} timing sidecar leaves the time controls with a short unavailable status and no frame number`, 90_000, async (page) => {
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await routeViewer(page, { value: mode });
+        const video = await openFixtureViewer(page);
+        // 1.3 s: a wrong 25/1 grid cannot coincide with a real 24 fps frame here.
+        await parkAt(video, 1.3);
+        await chooseFrameReview(page);
+        await expect(page.getByTestId('viewer-frame-status')).toHaveText("Frame review isn't available for this video", { timeout: 15_000 });
+        await expect(readout(page)).toHaveCount(0);
+        expect(await reviewCanvasState(page)).toEqual({ visible: false, ordinal: null });
+        // The ordinary time step still works.
+        const before = await video.evaluate((el) => (el as HTMLVideoElement).currentTime);
+        await page.keyboard.press('ArrowRight');
+        await expect.poll(() => video.evaluate((el) => (el as HTMLVideoElement).currentTime)).toBeGreaterThan(before + 0.5);
+        console.log(`EXACT-729 ${browserName} viewer-${mode}`, 'unavailable');
+      });
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// C1: the track the timing describes, and reachable controls while reviewing.
+// ---------------------------------------------------------------------------
+
+/** Two 24 fps H.264 video streams on identical grids: stream 0 solid red
+ *  (disposition 0), stream 1 solid green marked default. The timing is
+ *  FFprobe's for V:0, the stream the server probes. */
+function buildTwoTrack(dir: string): Fixture {
+  const out = join(dir, 'two-track.mp4');
+  const enc = spawnSync('ffmpeg', [
+    '-v', 'error', '-y',
+    '-f', 'lavfi', '-i', `color=c=red:s=${W}x${H}:r=${FPS}:d=3`,
+    '-f', 'lavfi', '-i', `color=c=green:s=${W}x${H}:r=${FPS}:d=3`,
+    '-map', '0:v', '-map', '1:v', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-bf', '3', '-g', '48',
+    '-disposition:v:0', '0', '-disposition:v:1', 'default', '-movflags', '+faststart', out,
+  ]);
+  if (enc.status !== 0) throw new Error(`ffmpeg two-track: ${enc.stderr}`);
+  const probe = spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'V:0', '-show_entries', 'stream=time_base,r_frame_rate:frame=pts', '-of', 'json', out]);
+  const j = JSON.parse(probe.stdout.toString());
+  const [tbNum, tbDen] = String(j.streams[0].time_base).split('/').map(Number);
+  const [rNum, rDen] = String(j.streams[0].r_frame_rate).split('/').map(Number);
+  const pts: number[] = j.frames.map((f: { pts: number }) => f.pts);
+  const bytes = readFileSync(out);
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  return {
+    bytes, hash, keyframes: [], ptsSeconds: pts.map((p) => (p * tbNum) / tbDen),
+    timing: { version: 1, source_file_hash: hash, basis: 'original', provenance: 'source_frame_pts', frame_rate: { num: rNum, den: rDen }, frame_count: pts.length, time_base: { num: tbNum, den: tbDen }, first_pts: pts[0] },
+  };
+}
+
+for (const browserName of ['playwright-chromium', 'chrome'] as const) {
+  test.describe(`#729 C1 track identity, ${browserName}`, () => {
+    inBrowser(browserName, 'a file with two video tracks is refused (the v1 timing names none), never decoded from the default one; a single-track file still decodes', 60_000, async (page) => {
+      const two = buildTwoTrack(dir);
+      expect(spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=index:stream_disposition=default', '-of', 'csv=p=0', join(dir, 'two-track.mp4')]).stdout.toString().trim().split('\n'), 'second stream is the default').toEqual(['0,0', '1,1']);
+      await serve(page, two, { value: 'ok' });
+      await loadModule(page);
+      const r = await page.evaluate(async ({ mod, asset, timing, hash }) => {
+        const m = await import(/* @vite-ignore */ mod);
+        try {
+          const d = await m.openSourceFrameDecoder({ assetId: asset, expectedFileHash: hash, timing });
+          const c = new OffscreenCanvas(160, 96);
+          const ctx = c.getContext('2d', { willReadFrequently: true })!;
+          await d.drawFrame(24, ctx);
+          const px = Array.from(ctx.getImageData(80, 48, 1, 1).data);
+          d.dispose();
+          return { open: 'ok', center: px };
+        } catch (e) {
+          return { open: (e as { reason?: string }).reason ?? String(e), center: null };
+        }
+      }, { mod: MOD, asset: FAKE_ASSET, timing: two.timing, hash: two.hash });
+      console.log(`EXACT-729 ${browserName} two-track`, JSON.stringify(r));
+      expect(r, 'refused, not decoded from a guessed track').toEqual({ open: 'unsupported', center: null });
+      // The single-track fixture still decodes exactly.
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+      await serve(page, fx, { value: 'ok' });
+      const one = await runInPage(page, { timing: fx.timing, hash: fx.hash, ops: [{ ordinal: 24 }] });
+      expect(one.results[0]).toMatchObject({ asked: 24, painted: 24 });
+    });
+  });
+
+  test.describe(`#729 C1 transport while reviewing, ${browserName}`, () => {
+    /** Geometry and hit tests for the readout and the rightmost controls. */
+    async function transportGeometry(page: Page) {
+      const box = async (testId: string) => page.getByTestId(testId).first().evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return { left: Math.round(r.left), right: Math.round(r.right), width: Math.round(r.width), hit: !!hit && (el === hit || el.contains(hit) || hit.contains(el)) };
+      });
+      const transport = await page.getByTestId('viewer-transport').evaluate((el) => ({ layout: el.getAttribute('data-layout'), client: el.clientWidth, scroll: el.scrollWidth, right: Math.round(el.getBoundingClientRect().right) }));
+      return { transport, settings: await box('viewer-transport-settings'), fullscreen: await box('viewer-transport-fullscreen'), vw: page.viewportSize()!.width };
+    }
+    const assertReachable = (g: Awaited<ReturnType<typeof transportGeometry>>, label: string) => {
+      expect(g.transport.scroll, `${label}: the transport does not overflow`).toBeLessThanOrEqual(g.transport.client);
+      for (const k of ['settings', 'fullscreen'] as const) {
+        expect(g[k].right, `${label}: ${k} inside the transport`).toBeLessThanOrEqual(g.transport.right);
+        expect(g[k].right, `${label}: ${k} inside the viewport`).toBeLessThanOrEqual(g.vw);
+        expect(g[k].hit, `${label}: ${k} is the element under its own centre`).toBe(true);
+      }
+    };
+
+    for (const width of [320, 390]) {
+      inBrowser(browserName, `${width}px: the readout sits with the time and Playback settings / Fullscreen stay fully usable, during and after review`, 90_000, async (page) => {
+        await page.setViewportSize({ width, height: 844 });
+        await routeViewer(page, { value: 'ok' });
+        const video = await openFixtureViewer(page);
+        await parkAt(video, 1.0);
+        const before = await transportGeometry(page);
+        assertReachable(before, `${width} before`);
+        await chooseFrameReview(page);
+        await expectFrame(page, 24);
+        const during = await transportGeometry(page);
+        const ro = await readout(page).evaluate((el) => { const r = el.getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top) }; });
+        const time = await page.getByTestId('viewer-transport-time').first().evaluate((el) => Math.round(el.getBoundingClientRect().top));
+        assertReachable(during, `${width} during`);
+        expect(ro.right, 'readout inside the viewport').toBeLessThanOrEqual(width);
+        expect(Math.abs(ro.top - time), 'readout on the time row').toBeLessThanOrEqual(4);
+        // The settings control still opens its menu while reviewing.
+        await page.getByTestId('viewer-transport-settings').click();
+        await expect(page.getByTestId('viewer-frame-review')).toBeVisible();
+        await page.keyboard.press('Escape');
+        await page.getByTestId('viewer-transport-play').click();
+        await expect(readout(page)).toHaveCount(0);
+        const after = await transportGeometry(page);
+        assertReachable(after, `${width} after`);
+        console.log(`EXACT-729 ${browserName} layout-${width}`, JSON.stringify({ before: before.transport, during: during.transport, settings: during.settings, fullscreen: during.fullscreen, readout: ro, after: after.transport }));
+      });
+    }
+
+    inBrowser(browserName, 'just above the one-row tier: review moves to the stacked layout with everything reachable, and leaving restores one row', 90_000, async (page) => {
+      await page.setViewportSize({ width: 470, height: 844 });
+      await routeViewer(page, { value: 'ok' });
+      const video = await openFixtureViewer(page);
+      await parkAt(video, 1.0);
+      const before = await transportGeometry(page);
+      expect(before.transport.layout, 'one row before review').toBe('row');
+      await chooseFrameReview(page);
+      await expectFrame(page, 24);
+      const during = await transportGeometry(page);
+      expect(during.transport.layout, 'stacked while the readout is shown').toBe('stacked');
+      assertReachable(during, '470 during');
+      await page.getByTestId('viewer-transport-play').click();
+      await expect(readout(page)).toHaveCount(0);
+      const after = await transportGeometry(page);
+      expect(after.transport.layout).toBe('row');
+      assertReachable(after, '470 after');
+      console.log(`EXACT-729 ${browserName} layout-threshold`, JSON.stringify({ before: before.transport, during: during.transport, after: after.transport }));
+    });
+  });
+}

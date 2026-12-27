@@ -306,6 +306,24 @@ export interface CaptionsCapability {
   select: (id: number) => void;
 }
 
+/** Exact original-frame review (#729, #1836). Offered only by a body that
+ *  owns a plausible original MP4 video; null everywhere else, which is how
+ *  the shell knows not to offer it. While `state` is 'active' the shell's
+ *  step controls step SOURCE frames through `step`, and the readout shows
+ *  `ordinal` (0-based) of `frameCount`, both set only after a frame has
+ *  actually been decoded and painted. Time state (currentFrame, loop
+ *  markers) stays in elapsed units. */
+export interface FrameReviewCapability {
+  state: 'off' | 'opening' | 'active' | 'unavailable';
+  /** The last painted source frame (0-based); null until one is painted. */
+  ordinal: number | null;
+  frameCount: number | null;
+  enter: () => void;
+  exit: () => void;
+  /** Step by n source frames from the latest requested frame. */
+  step: (n: number) => void;
+}
+
 export interface ViewController {
   // Identity
   kind: ViewKind;
@@ -370,6 +388,9 @@ export interface ViewController {
   // Captions (#1830). Null when the mounted body has no usable subtitle
   // or captions track, which is how the shell knows not to offer them.
   captions: CaptionsCapability | null;
+
+  // Frame review (#729). Null unless the mounted body can offer it.
+  frameReview: FrameReviewCapability | null;
 }
 
 export function defaultController(): ViewController {
@@ -398,6 +419,7 @@ export function defaultController(): ViewController {
     tools: null,
     mute: null,
     captions: null,
+    frameReview: null,
   };
 }
 
