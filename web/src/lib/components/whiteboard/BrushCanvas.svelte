@@ -41,7 +41,7 @@
     itemInPolygon,
     anchorsForItem, resolveConnectorEndpoint,
     layoutMindmap, walkMindmap, addMindmapChild,
-    renameMindmapNode,
+    renameMindmapNode, newId,
   } from '$lib/whiteboard/types';
   import { getStamp, getTintedStamp } from '$lib/whiteboard/brushes';
   import type { WhiteboardSession } from '$lib/whiteboard/session.svelte';
@@ -1906,12 +1906,12 @@
       // double-click a node to rename, or click-add-child via the
       // selection panel (Phase 1.24 follow-up).
       const root: MindmapNode = {
-        id: crypto.randomUUID(),
+        id: newId(),
         label: 'Central idea',
         children: [
-          { id: crypto.randomUUID(), label: 'Idea 1', children: [] },
-          { id: crypto.randomUUID(), label: 'Idea 2', children: [] },
-          { id: crypto.randomUUID(), label: 'Idea 3', children: [] },
+          { id: newId(), label: 'Idea 1', children: [] },
+          { id: newId(), label: 'Idea 2', children: [] },
+          { id: newId(), label: 'Idea 3', children: [] },
         ],
       };
       const item: MindmapItem = { kind: 'mindmap', x: p.x, y: p.y, root };

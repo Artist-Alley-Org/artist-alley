@@ -1314,6 +1314,198 @@ test.describe('UI-15 #1828 viewer preview states (standalone)', () => {
   });
 });
 
+// #1828: the whiteboard on a plain http address. Browsers offer
+// crypto.randomUUID only on https and localhost, so on http://host the
+// first Whiteboard click threw, the page became "500 Internal Error", and
+// the saved choice broke every post opened after it. A run against
+// 127.0.0.1 has the function and cannot see that, so these contexts drop
+// that one function before the app loads and keep getRandomValues.
+//
+// Each case draws on its own throwaway post, through the real controls and
+// the real save. Seeded posts are only opened.
+test.describe('UI-15 #1828 whiteboard ids', () => {
+  const V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  type MapNode = { id: string; label: string; children: MapNode[] };
+  type Doc = { layers: Array<{ id: string; items: Array<{ kind: string; root?: MapNode }> }> };
+  const mapNodes = (n: MapNode): MapNode[] => [n, ...n.children.flatMap(mapNodes)];
+  const drawn = (doc: Doc) => doc.layers.flatMap((l) => l.items);
+
+  for (const c of [
+    { name: '1440x900, no randomUUID', width: 1440, height: 900, touch: false, native: false },
+    { name: '390x844 touch, no randomUUID', width: 390, height: 844, touch: true, native: false },
+    { name: "1440x900, the browser's own randomUUID", width: 1440, height: 900, touch: false, native: true },
+  ]) {
+    test(`${c.name}: opens, comes back with later posts, and draws, comments, maps and saves`, async ({ browser, request }) => {
+      let postId = '';
+      let assetId = '';
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: c.width, height: c.height },
+        hasTouch: c.touch,
+        isMobile: c.touch,
+      });
+      try {
+        // ---- Fixtures: this case's own post, and two seeded ones ----
+        const title = `ui15-1828 ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        const up = await request.post('/api/v1/storage/objects', {
+          data: Buffer.from(`ui15-1828 bytes for "${title}"`),
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Content-Type': 'text/plain' },
+        });
+        expect(up.status()).toBe(201);
+        const a = await request.post('/api/v1/assets', {
+          data: { title: `${title} file`, asset_type: 2, file_extension: 'txt', file_hash: (await up.json()).hash, original_filename: 'ui15-1828.txt' },
+        });
+        expect(a.status()).toBe(201);
+        assetId = String((await a.json()).id);
+        const p = await request.post('/api/v1/posts', {
+          data: { title, description: 'ui15-1828', visibility: 'org-only', members: [{ asset_id: assetId }] },
+        });
+        expect(p.status()).toBe(201);
+        postId = String((await p.json()).id);
+        const seeded = (((await (await request.get('/api/v1/posts?limit=50')).json()).items ?? []) as Array<{ id: string; title?: string; members?: Array<{ restricted?: boolean; asset?: unknown }> }>)
+          .filter((x) => (x.title ?? '').trim() !== '' && !(x.title ?? '').startsWith('ui15-') && (x.members ?? []).length > 0 && x.members!.every((m) => !m.restricted && !!m.asset))
+          .slice(0, 2);
+        expect(seeded.length, 'two titled, readable posts are needed; seed the instance').toBe(2);
+
+        // ---- The browser under test ----
+        const page = await ctx.newPage();
+        const failures: string[] = [];
+        page.on('pageerror', (e) => failures.push(String(e)));
+        page.on('console', (m) => {
+          if (m.type() === 'error' && /TypeError|randomUUID/.test(m.text())) failures.push(m.text());
+        });
+        await page.addInitScript((native) => {
+          let n = 0;
+          if (native) {
+            // Stands in for the browser's function, on http and https alike,
+            // with ids the save can be checked against.
+            Object.defineProperty(Crypto.prototype, 'randomUUID', {
+              configurable: true,
+              value: () => `00000000-0000-4000-8000-${(n += 1).toString(16).padStart(12, '0')}`,
+            });
+          } else {
+            delete (Crypto.prototype as { randomUUID?: unknown }).randomUUID;
+          }
+        }, c.native);
+        const dialog = page.getByTestId('asset-playlist');
+        const surface = page.locator('#aa-whiteboard-surface');
+        const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+        // The tool panel: a sheet on a phone, the side pane on a desktop.
+        const panel = c.touch ? sheet : dialog;
+        const showPanel = async () => {
+          if (!c.touch) return;
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+          await expect(sheet).toBeVisible();
+        };
+        const hidePanel = async () => {
+          if (!c.touch) return;
+          await sheet.getByRole('button', { name: 'Close' }).click();
+          await expect(sheet).toHaveCount(0);
+        };
+        const pickCanvasTool = async (name: string | RegExp) => {
+          await showPanel();
+          const tool = panel.getByRole('button', { name, exact: true });
+          await tool.click();
+          await expect(tool).toHaveAttribute('aria-pressed', 'true');
+          await hidePanel();
+        };
+
+        // ---- One pick opens it, and it comes back with the next posts ----
+        await page.goto(`/?post=${postId}`);
+        await expect(dialog.getByTestId('viewer-title-primary')).toBeVisible();
+        expect(await page.evaluate(() => [typeof crypto.randomUUID, typeof crypto.getRandomValues])).toEqual([
+          c.native ? 'function' : 'undefined',
+          'function',
+        ]);
+        await dialog.getByTestId('viewer-more-trigger').click();
+        await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+        await expect(surface).toBeVisible();
+        for (const next of [...seeded.map((x) => ({ id: x.id, title: x.title!.trim() })), { id: postId, title }]) {
+          await page.goto(`/?post=${next.id}`);
+          await expect(surface, `the whiteboard did not come back with "${next.title}"`).toBeVisible();
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveText(next.title);
+        }
+        expect(await page.evaluate(() => localStorage.getItem('aa.viewer.activeTool'))).toBe('whiteboard');
+        if (await sheet.count()) await hidePanel();
+
+        // ---- Draw a stroke, then pick it up again ----
+        const box = (await surface.boundingBox())!;
+        const at = (fx: number, fy: number) => ({ x: Math.round(box.x + box.width * fx), y: Math.round(box.y + box.height * fy) });
+        const from = at(0.2, 0.45);
+        const to = at(0.45, 0.45);
+        if (c.touch) {
+          const cdp = await ctx.newCDPSession(page);
+          const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', pt?: { x: number; y: number }) =>
+            cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pt ? [{ ...pt, id: 1 }] : [] });
+          await touch('touchStart', from);
+          for (let i = 1; i <= 8; i += 1) await touch('touchMove', { x: Math.round(from.x + ((to.x - from.x) * i) / 8), y: from.y });
+          await touch('touchEnd');
+        } else {
+          await page.mouse.move(from.x, from.y);
+          await page.mouse.down();
+          await page.mouse.move(to.x, to.y, { steps: 8 });
+          await page.mouse.up();
+        }
+        const press = (pt: { x: number; y: number }) => (c.touch ? page.touchscreen.tap(pt.x, pt.y) : page.mouse.click(pt.x, pt.y));
+        await pickCanvasTool('Select (V)');
+        await press({ x: Math.round((from.x + to.x) / 2), y: from.y });
+
+        // ---- Comments on it: separate messages, deleted one at a time ----
+        await showPanel();
+        const draft = panel.getByPlaceholder(/^Add a comment/);
+        for (const text of ['Warmer light here', 'Softer edge']) {
+          await draft.fill(text);
+          await panel.getByRole('button', { name: 'Post', exact: true }).click();
+          await expect(panel.getByText(text, { exact: true })).toBeVisible();
+        }
+        await panel.getByRole('button', { name: 'Delete message' }).first().click();
+        await expect(panel.getByText('Warmer light here', { exact: true })).toHaveCount(0);
+        await expect(panel.getByText('Softer edge', { exact: true })).toBeVisible();
+        await hidePanel();
+
+        // ---- A mindmap: one more branch, and one branch renamed ----
+        await pickCanvasTool('Mindmap');
+        await press(at(0.2, 0.65));
+        await showPanel();
+        const branches = panel.locator('li').filter({ has: page.getByRole('button', { name: 'Add child node' }) });
+        await expect(branches).toHaveCount(4);
+        await branches.first().getByRole('button', { name: 'Add child node' }).click();
+        await expect(branches).toHaveCount(5);
+        await branches.nth(2).getByRole('textbox').fill('Colour');
+        await branches.nth(2).getByRole('textbox').press('Tab');
+        const labels = () => branches.getByRole('textbox').evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value));
+        await expect.poll(labels).toEqual(['Central idea', 'Idea 1', 'Colour', 'Idea 3', 'Idea']);
+        await panel.getByRole('button', { name: 'Add layer' }).click();
+
+        // ---- Save: the ids sent, and the layers and items kept ----
+        const saved = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/posts/${postId}/whiteboards`);
+        await panel.getByRole('button', { name: 'Save', exact: true }).click();
+        const reply = await saved;
+        expect(reply.ok(), `saving the whiteboard answered ${reply.status()}`).toBe(true);
+        const sent = (reply.request().postDataJSON() as { content: Doc }).content;
+        expect(sent.layers.length).toBe(2);
+        expect(drawn(sent).map((i) => i.kind)).toEqual(['stroke', 'mindmap']);
+        const ids = [...sent.layers.map((l) => l.id), ...drawn(sent).flatMap((i) => (i.root ? mapNodes(i.root).map((n) => n.id) : []))];
+        expect(ids.length).toBe(7);
+        for (const id of ids) expect(id).toMatch(V4);
+        expect(new Set(ids).size, 'every id is distinct').toBe(7);
+        expect(ids.every((id) => id.startsWith('00000000-0000-4000-8000-')), "the browser's own function is used when there is one").toBe(c.native);
+        const kept = (await (await request.get(`/api/v1/posts/${postId}/whiteboards`)).json()) as Array<{ annotation_data: Doc }>;
+        expect(kept.length).toBe(1);
+        expect(kept[0].annotation_data.layers.map((l) => l.id)).toEqual(sent.layers.map((l) => l.id));
+        expect(drawn(kept[0].annotation_data).map((i) => i.kind)).toEqual(['stroke', 'mindmap']);
+
+        expect(failures).toEqual([]);
+      } finally {
+        await closeOwnedContext(ctx);
+        if (postId) await request.delete(`/api/v1/posts/${postId}`).catch(() => undefined);
+        if (assetId) await request.delete(`/api/v1/assets/${assetId}`).catch(() => undefined);
+      }
+    });
+  }
+});
+
 // #1828 — Generate variation (AI) moved off the image canvas into More.
 //
 // One case, three shells. The member the viewer opens on is decided by
