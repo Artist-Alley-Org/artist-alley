@@ -27,6 +27,7 @@
   // Close policy shared with assets/[id] (#581): back to wherever the
   // user came from in-app, else the browse feed for a cold entry
   // (ADR 0067). One implementation so the two routes can't drift.
+  // The same origin decides where a successful delete exits to (#994).
   const close = createCloseToOrigin();
 </script>
 
@@ -34,4 +35,4 @@
   <title>{t('post.detail.title')} — {site.name}</title>
 </svelte:head>
 
-<PostHost {postId} onClose={close.handleClose} standalone />
+<PostHost {postId} onClose={close.handleClose} onDeleted={close.exitAfterDelete} standalone />

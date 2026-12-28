@@ -5,9 +5,20 @@
   //
   // Holds: profile, account settings, theme submenu, language
   // submenu, API tokens, sign out. The theme + language submenus
-  // are inline (not real nested submenus) — clicking a row sets the
-  // pref and the parent dropdown stays open so the user can see the
-  // effect take hold.
+  // are inline (not real nested submenus).
+  //
+  // The two EXPANDER rows stop propagation, so opening an inline list
+  // does not dismiss the parent: Menu closes on any menuitem click
+  // that reaches its panel.
+  //
+  // A THEME choice does not stop propagation (#1419). Picking System,
+  // Light or Dark is a finished action, so it closes the whole menu
+  // through Menu's own item handling and focus returns to the avatar
+  // trigger. The repaint is the feedback; the menu does not need to
+  // stay open for it.
+  //
+  // A LANGUAGE choice still stops propagation and leaves the menu open.
+  // #1419 decided only the theme behaviour.
 
   import { auth } from '$stores/auth.svelte';
   import { theme } from '$stores/theme.svelte';
@@ -24,6 +35,9 @@
     await goto('/login');
   }
 
+  // #1837: the selected Theme and Language rows (label and check) use
+  // on-accent-container, the readable member of the accent pair; the
+  // brand accent measured about 4.3:1 as small text on the light panel.
   function pickTheme(p: 'light' | 'dark' | 'system') {
     theme.set(p);
     themeOpen = false;
@@ -110,11 +124,8 @@
           <button
             type="button"
             role="menuitem"
-            onclick={(e) => {
-              e.stopPropagation();
-              pickTheme(code as 'light' | 'dark' | 'system');
-            }}
-            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${theme.pref === code ? 'text-accent' : 'text-fg-muted'}`}
+            onclick={() => pickTheme(code as 'light' | 'dark' | 'system')}
+            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${theme.pref === code ? 'text-on-accent-container' : 'text-fg-muted'}`}
           >
             <span>{label}</span>
             {#if theme.pref === code}<span>✓</span>{/if}
@@ -145,7 +156,7 @@
           type="button"
           role="menuitem"
           onclick={(e) => { e.stopPropagation(); pickLocale(''); }}
-          class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === '' ? 'text-accent' : 'text-fg-muted'}`}
+          class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === '' ? 'text-on-accent-container' : 'text-fg-muted'}`}
         >
           <span>{t('user_menu.theme_system')}</span>
           {#if lang.pref === ''}<span>✓</span>{/if}
@@ -155,7 +166,7 @@
             type="button"
             role="menuitem"
             onclick={(e) => { e.stopPropagation(); pickLocale(l.code); }}
-            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === l.code ? 'text-accent' : 'text-fg-muted'}`}
+            class={`flex w-full items-center justify-between rounded px-3 py-1 text-xs hover:bg-surface ${lang.pref === l.code ? 'text-on-accent-container' : 'text-fg-muted'}`}
           >
             <span>{l.nativeName}{l.completionPct < 100 ? ` (${l.completionPct}%)` : ''}</span>
             {#if lang.pref === l.code}<span>✓</span>{/if}

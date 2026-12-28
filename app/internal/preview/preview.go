@@ -153,6 +153,12 @@ func (h *RasterHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMe
 		OriginalH: srcBounds.Dy(),
 	}
 
+	// Layered work files (#1835) decide alpha EXACTLY on each rung: their
+	// saved composite is the artwork, and a transparent detail the sampled
+	// hasAlpha heuristic misses (off its 16-pixel grid, or in an indexed
+	// PNG's palette) must not be flattened into an opaque JPEG or lossy
+	// WebP. Every other source keeps the existing heuristic.
+	exactAlpha := dispatch.Has(dispatch.LayeredImageExts, p.FileExtension)
 	for _, v := range cfg.Variants {
 		if v.Key == storage.VariantOriginal {
 			continue
@@ -161,7 +167,7 @@ func (h *RasterHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMe
 			result.Skipped = append(result.Skipped, v.Key)
 			continue
 		}
-		if err := h.writeVariant(ctx, p.FileHash, src, v); err != nil {
+		if err := h.writeVariant(ctx, p.FileHash, src, v, exactAlpha); err != nil {
 			h.markFailed(ctx, job, p, fmt.Sprintf("variant %s: %v", v.Key, err))
 			return nil, fmt.Errorf("preview.raster: variant %s: %w", v.Key, err)
 		}
@@ -246,6 +252,13 @@ func (h *RasterHandler) loadSourceWithMeta(ctx context.Context, hash, ext string
 	if info != nil && info.Size > h.MaxSourceBytes {
 		return nil, nil, fmt.Errorf("source too large: %d bytes > cap %d", info.Size, h.MaxSourceBytes)
 	}
+	// Layered work files (#1835): only the saved composite is read. No
+	// source bytes are returned, so no EXIF orientation is applied; the
+	// composite is already the picture as saved.
+	if dispatch.Has(dispatch.LayeredImageExts, e) {
+		img, err := decodeLayeredComposite(rc, h.MaxSourceBytes)
+		return img, nil, err
+	}
 	switch e {
 	case "svg":
 		img, err := decodeSVG(io.LimitReader(rc, h.MaxSourceBytes+1))
@@ -296,10 +309,19 @@ func mimeForExt(ext string) string {
 	return "application/octet-stream"
 }
 
-func (h *RasterHandler) writeVariant(ctx context.Context, hash string, src image.Image, v sysconfig.PreviewVariant) error {
+// writeVariant renders and stores one rung. exactAlpha asks for an exact
+// transparency decision on the rung actually being encoded (see
+// hasAnyAlpha) instead of encodeImage's sampled default.
+func (h *RasterHandler) writeVariant(ctx context.Context, hash string, src image.Image, v sysconfig.PreviewVariant, exactAlpha bool) error {
 	dst := resizeFor(ctx, src, v)
 	var buf bytes.Buffer
-	contentType, err := encodeImage(&buf, dst, v)
+	var contentType string
+	var err error
+	if exactAlpha {
+		contentType, err = encodeImage(&buf, dst, v, hasAnyAlpha(dst))
+	} else {
+		contentType, err = encodeImage(&buf, dst, v)
+	}
 	if err != nil {
 		return fmt.Errorf("encode: %w", err)
 	}
@@ -390,7 +412,18 @@ func resizeCover(ctx context.Context, src image.Image, side int) image.Image {
 	return cropped
 }
 
-func encodeImage(w io.Writer, img image.Image, v sysconfig.PreviewVariant) (string, error) {
+// encodeImage encodes img as variant v. Whether img carries transparency
+// decides PNG-for-JPEG promotion and lossless WebP; by default that is the
+// sampled hasAlpha heuristic. A caller that has already determined it
+// exactly (#1835: layered composites, hasAnyAlpha) passes that answer as
+// the optional alpha argument, and it replaces the heuristic.
+func encodeImage(w io.Writer, img image.Image, v sysconfig.PreviewVariant, alpha ...bool) (string, error) {
+	transparent := false
+	if len(alpha) > 0 {
+		transparent = alpha[0]
+	} else {
+		transparent = hasAlpha(img)
+	}
 	switch v.Format {
 	case sysconfig.PreviewFormatPNG:
 		if err := png.Encode(w, img); err != nil {
@@ -403,7 +436,7 @@ func encodeImage(w io.Writer, img image.Image, v sysconfig.PreviewVariant) (stri
 		// edges (SVG strokes, transparent PNG icons). Lossy is the
 		// size win for opaque photos / waveforms.
 		opts := &webp.Options{
-			Lossless: hasAlpha(img),
+			Lossless: transparent,
 			Quality:  float32(v.Quality),
 		}
 		if err := webp.Encode(w, img, opts); err != nil {
@@ -416,7 +449,7 @@ func encodeImage(w io.Writer, img image.Image, v sysconfig.PreviewVariant) (stri
 		// correctly against any backdrop instead of getting silently
 		// flattened over white. Opaque sources stay on JPEG for the
 		// size win.
-		if hasAlpha(img) {
+		if transparent {
 			if err := png.Encode(w, img); err != nil {
 				return "", err
 			}
@@ -427,6 +460,26 @@ func encodeImage(w io.Writer, img image.Image, v sysconfig.PreviewVariant) (stri
 		}
 		return "image/jpeg", nil
 	}
+}
+
+// hasAnyAlpha reports EXACTLY whether any pixel of img is not fully
+// opaque (#1835). The stdlib image types answer through their own Opaque
+// methods: the RGBA/NRGBA families scan every pixel, and *image.Paletted
+// checks the palette entries its pixels actually use, so a transparent
+// indexed PNG counts. Any other image.Image is scanned pixel by pixel.
+func hasAnyAlpha(img image.Image) bool {
+	if o, ok := img.(interface{ Opaque() bool }); ok {
+		return !o.Opaque()
+	}
+	b := img.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if _, _, _, a := img.At(x, y).RGBA(); a < 0xffff {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasAlpha(img image.Image) bool {
@@ -481,10 +534,10 @@ func (h *RasterHandler) markFailed(ctx context.Context, job *jobs.Claim, p Raste
 //
 // Sub-paths inside the raster handler still branch by extension
 // (rawExts → embedded preview, svg → rsvg, hdr/exr → ffmpeg,
-// avif/heic/heif → libheif); those are decode strategies, not
-// membership.
+// avif/heic/heif → libheif, kra/ora → their saved composite PNG);
+// those are decode strategies, not membership.
 func isRasterExt(ext string) bool {
-	return dispatch.Has(dispatch.ImageExts, ext)
+	return dispatch.Has(dispatch.ImageExts, ext) || dispatch.Has(dispatch.LayeredImageExts, ext)
 }
 
 // rawExts is the raw-camera subset of rasterExts. Used by the

@@ -100,6 +100,21 @@ var (
 
 	PSDExts = map[string]struct{}{"psd": {}, "psb": {}}
 
+	// LayeredImageExts are layered work files that store their own saved,
+	// flattened composite (#1835): Krita .kra and OpenRaster .ora, both
+	// ZIP containers with that composite at the exact root entry
+	// `mergedimage.png`. preview.raster renders the ordinary variant
+	// ladder from that one PNG, never from the layers, `preview.png` or
+	// `Thumbnails/thumbnail.png`.
+	//
+	// Deliberately NOT a part of ImageExts: `isImageExt` licenses a
+	// synchronous decode of the original as an ordinary image on upload
+	// and replace (and the image-only surfaces), and a layered work file
+	// is not one. The router routes these to the raster job explicitly,
+	// and CanPreview, PreviewableExts/SQL, the raster handler's accept
+	// check and `needsProcessing` each read this set.
+	LayeredImageExts = map[string]struct{}{"kra": {}, "ora": {}}
+
 	ComicExts = map[string]struct{}{"cbz": {}, "cbr": {}, "cb7": {}}
 
 	TextExts = map[string]struct{}{"txt": {}}
@@ -156,6 +171,10 @@ func JobTypeForExt(ext *string) jobs.JobType {
 		return jobs.TypePreviewEPS
 	case Has(PSDExts, e):
 		return jobs.TypePreviewPSD
+	// Layered work files with a saved composite (#1835): the raster job,
+	// which reads only their mergedimage.png.
+	case Has(LayeredImageExts, e):
+		return jobs.TypePreviewRaster
 	case Has(ComicExts, e):
 		return jobs.TypePreviewComic
 	case Has(TextExts, e):
@@ -219,8 +238,10 @@ func PlanForExt(ext *string, base int) []Step {
 // Derived from JobTypeForExt rather than re-listing the sets, so it
 // cannot drift from the router: every non-fallback route is a set-
 // membership match whose handler accepts the ext, and the sole route
-// that can still reject is the raster fallback, which accepts exactly
-// ImageExts. A nil/empty ext lands on that fallback and is rejected, so
+// that can still reject is the raster job, which accepts exactly
+// ImageExts plus LayeredImageExts (#1835: the explicit layered route
+// lands on the same job). A nil/empty ext lands on that fallback and is
+// rejected, so
 // it is not previewable either — which matches today's outcome (a job
 // that terminal-fails), minus the dead job.
 func CanPreview(ext *string) bool {
@@ -230,7 +251,8 @@ func CanPreview(ext *string) bool {
 	if JobTypeForExt(ext) != jobs.TypePreviewRaster {
 		return true
 	}
-	return Has(ImageExts, Normalize(*ext))
+	e := Normalize(*ext)
+	return Has(ImageExts, e) || Has(LayeredImageExts, e)
 }
 
 // PreviewableExts returns every extension some handler can render, as
@@ -244,7 +266,7 @@ func PreviewableExts() []string {
 	seen := map[string]struct{}{}
 	for _, set := range []map[string]struct{}{
 		ImageExts, VideoExts, ModelExts, AudioExts, PDFExts, FontExts,
-		EbookExts, EPSExts, PSDExts, ComicExts, TextExts, ArchiveExts,
+		EbookExts, EPSExts, PSDExts, LayeredImageExts, ComicExts, TextExts, ArchiveExts,
 	} {
 		for e := range set {
 			ext := e

@@ -4,17 +4,22 @@
 package assets_test
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -265,6 +270,155 @@ func TestAssetLifecycle_HappyPath(t *testing.T) {
 	}
 
 	_ = ctx
+}
+
+// TestEpubChapterCoverResourceRoundTrip is #856 end to end through the
+// generated router: a real EPUB (OPF in OEBPS/, chapters in OEBPS/text/,
+// the cover image in OEBPS/images/ under a name that needs escaping) is
+// stored as an asset, its cover chapter is fetched the normal way, and
+// the image URL the chapter carries is requested exactly as emitted. It
+// must answer 200 with the image's own bytes, and the plain text chapter
+// still renders. Before #856 the cover URL kept literal slashes and the
+// router answered 404 before the handler ran.
+func TestEpubChapterCoverResourceRoundTrip(t *testing.T) {
+	pwd := os.Getenv("AA_DB_PASSWORD")
+	if pwd == "" {
+		t.Skip("AA_DB_PASSWORD not set; integration test skipped")
+	}
+	pool := openPool(t, pwd)
+	t.Cleanup(pool.Close)
+
+	backend, err := storagefs.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("fs.New: %v", err)
+	}
+	svc := storage.NewService(backend, pool)
+	svc.TempDir = t.TempDir()
+	const userRef int64 = 424856
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	storageH := storage.NewHandler(svc, logger, nil)
+	assetsH := assets.NewHandler(pool, svc, logger, nil, nil, nil)
+	router := chi.NewRouter()
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id := &auth.Identity{UserRef: userRef, AuthMethod: "session"}
+			next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), id)))
+		})
+	})
+	openapi.HandlerFromMuxWithBaseURL(openapi.NewStrictHandler(shimImpl{PanicShim: &strictservershim.PanicShim{}, storage: storageH, assets: assetsH}, nil), router, "/api/v1")
+
+	// A real 12x18 PNG, encoded here (no binary in the repo).
+	img := image.NewRGBA(image.Rect(0, 0, 12, 18))
+	for y := 0; y < 18; y++ {
+		for x := 0; x < 12; x++ {
+			img.Set(x, y, color.RGBA{uint8(x * 20), uint8(y * 14), 90, 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	coverPNG := pngBuf.Bytes()
+
+	nonce := make([]byte, 8)
+	_, _ = rand.Read(nonce)
+	const coverName = "cover-\u00e9 1.png" // the zip member name, unescaped
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	add := func(name string, data []byte, method uint16) {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: method})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("mimetype", []byte("application/epub+zip"), zip.Store)
+	add("META-INF/container.xml", []byte(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`), zip.Deflate)
+	add("OEBPS/content.opf", []byte(`<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="uid">urn:aa-856-`+hex.EncodeToString(nonce)+`</dc:identifier><dc:title>Cover round trip</dc:title><dc:language>en</dc:language></metadata><manifest>`+
+		`<item id="cover" href="text/cover.xhtml" media-type="application/xhtml+xml"/>`+
+		`<item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>`+
+		`<item id="img" href="images/`+coverName+`" media-type="image/png" properties="cover-image"/>`+
+		`</manifest><spine><itemref idref="cover"/><itemref idref="ch1"/></spine></package>`), zip.Deflate)
+	// The chapter references the image the way real books do: relative,
+	// with its name percent-encoded.
+	add("OEBPS/text/cover.xhtml", []byte(`<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>Cover</title></head><body><img src="../images/cover-%C3%A9%201.png" alt="Cover"/></body></html>`), zip.Deflate)
+	add("OEBPS/text/ch1.xhtml", []byte(`<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>One</title></head><body><p>Sing, goddess.</p></body></html>`), zip.Deflate)
+	add("OEBPS/images/"+coverName, coverPNG, zip.Store)
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	epubBytes := zbuf.Bytes()
+	sum := sha256.Sum256(epubBytes)
+	hashHex := hex.EncodeToString(sum[:])
+
+	t.Cleanup(func() {
+		c := context.Background()
+		_, _ = pool.Exec(c, `DELETE FROM storage_pins WHERE pin_subject_type='asset' AND pin_subject_id IN (SELECT id::text FROM assets WHERE owner_user_ref=$1)`, userRef)
+		_, _ = pool.Exec(c, `DELETE FROM assets WHERE owner_user_ref=$1`, userRef)
+		_, _ = pool.Exec(c, `DELETE FROM storage_pins WHERE pin_subject_type='user' AND pin_subject_id=$1`, "424856")
+		_, _ = pool.Exec(c, `DELETE FROM storage_variants WHERE object_hash=$1`, hashHex)
+		_, _ = pool.Exec(c, `DELETE FROM storage_objects WHERE hash=$1`, hashHex)
+	})
+
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/storage/objects", bytes.NewReader(epubBytes))
+	upReq.Header.Set("X-Content-Type", "application/epub+zip")
+	upRR := httptest.NewRecorder()
+	router.ServeHTTP(upRR, upReq)
+	if upRR.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", upRR.Code, upRR.Body.String())
+	}
+	createRR := postJSON(t, router, "/api/v1/assets", map[string]any{
+		"title": "Cover round trip", "asset_type": int64(1), "file_hash": hashHex, "file_extension": "epub",
+	})
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", createRR.Code, createRR.Body.String())
+	}
+	var created openapi.Asset
+	mustDecode(t, createRR.Body.Bytes(), &created)
+	base := "/api/v1/assets/" + created.Id.String() + "/epub"
+
+	get := func(u string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, u, nil))
+		return rr
+	}
+
+	// The cover chapter, fetched the normal way.
+	ch := get(base + "/chapters/0")
+	if ch.Code != http.StatusOK {
+		t.Fatalf("chapter 0: %d %s", ch.Code, ch.Body.String())
+	}
+	m := regexp.MustCompile(`<img[^>]*src="([^"]+)"`).FindStringSubmatch(ch.Body.String())
+	if m == nil {
+		t.Fatalf("chapter 0 has no img: %s", ch.Body.String())
+	}
+	emitted := m[1]
+	if want := base + "/resources/OEBPS%2Fimages%2Fcover-%C3%A9%201.png"; emitted != want {
+		t.Errorf("emitted cover URL %q, want %q", emitted, want)
+	}
+
+	// The cover, requested exactly as the chapter carries it.
+	res := get(emitted)
+	if res.Code != http.StatusOK {
+		t.Fatalf("cover resource %s: %d %q", emitted, res.Code, res.Body.String())
+	}
+	if ct := res.Header().Get("Content-Type"); ct != "image/png" {
+		t.Errorf("cover content-type %q, want image/png", ct)
+	}
+	if !bytes.Equal(res.Body.Bytes(), coverPNG) {
+		t.Errorf("cover bytes differ (%d vs %d)", res.Body.Len(), len(coverPNG))
+	}
+	if cfg, err := png.DecodeConfig(bytes.NewReader(res.Body.Bytes())); err != nil || cfg.Width != 12 || cfg.Height != 18 {
+		t.Errorf("cover decodes as %+v, %v; want 12x18", cfg, err)
+	}
+
+	// The ordinary text chapter still renders.
+	ch1 := get(base + "/chapters/1")
+	if ch1.Code != http.StatusOK || !strings.Contains(ch1.Body.String(), "Sing, goddess.") {
+		t.Errorf("chapter 1: %d %q", ch1.Code, ch1.Body.String())
+	}
 }
 
 // TestCreateAssetWithoutFile creates a draft-shaped asset (no

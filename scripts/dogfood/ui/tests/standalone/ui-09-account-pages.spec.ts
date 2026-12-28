@@ -114,3 +114,119 @@ test.describe('UI-09 account pages', () => {
     await expect(page.locator('main')).not.toContainText(/coming/i);
   });
 });
+
+// A post notification outlives its post (fixture teardown deletes posts,
+// their notices stay). Selecting one must check the post first: a missing
+// post keeps the reader where they are with a short message, a transient
+// failure says it could not open, a readable post opens. Every
+// notification, count and mark-read here is a browser intercept, so the
+// test never writes a notification into the shared instance.
+test.describe('UI-09 notification post targets', () => {
+  test.beforeEach(async ({ page }) => {
+    await loginAsAdminViaUI(page);
+  });
+
+  const MISSING = '00000000-0000-4000-8000-0000000a0901';
+  const FLAKY = '00000000-0000-4000-8000-0000000a0902';
+  const N_MISSING = '00000000-0000-4000-8000-0000000b0901';
+  const N_FLAKY = '00000000-0000-4000-8000-0000000b0902';
+  const N_READABLE = '00000000-0000-4000-8000-0000000b0903';
+
+  test('bell and inbox: a missing post stays put with a message, a failed read says so, a readable post opens', async ({
+    page,
+  }) => {
+    // A real post this account can read, chosen by predicate.
+    const list = await page.request.get('/api/v1/posts?limit=5');
+    expect(list.status()).toBe(200);
+    const readable = ((await list.json()).items ?? [])[0] as { id: string } | undefined;
+    expect(readable, 'no readable post to open').toBeTruthy();
+
+    const now = new Date().toISOString();
+    const item = (id: string, target: string, title: string) => ({
+      id, verb: 'post_shared_with_me', target_kind: 'post', target_id: target,
+      payload: { post_title: title }, read_at: null, delivered_at: now, created_at: now,
+    });
+    const items = [
+      item(N_MISSING, MISSING, 'UI09 missing post'),
+      item(N_FLAKY, FLAKY, 'UI09 flaky post'),
+      item(N_READABLE, readable!.id, 'UI09 readable post'),
+    ];
+    await page.route(
+      (u) => u.pathname === '/api/v1/account/notifications',
+      (route) =>
+        route.request().method() === 'GET'
+          ? route.fulfill({ json: { items, next_cursor: null } })
+          : route.fallback(),
+    );
+    await page.route(
+      (u) => u.pathname === '/api/v1/account/notifications/unread-count',
+      (route) => route.fulfill({ json: { count: items.length } }),
+    );
+    const marked: string[] = [];
+    await page.route(
+      (u) => /^\/api\/v1\/account\/notifications\/[^/]+\/read$/.test(u.pathname),
+      (route) => {
+        marked.push(new URL(route.request().url()).pathname.split('/')[5]);
+        return route.fulfill({ status: 204, body: '' });
+      },
+    );
+    let missingReads = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${MISSING}`,
+      async (route) => {
+        missingReads += 1;
+        // Slow enough that a rapid second click lands while this is in flight.
+        await new Promise((r) => setTimeout(r, 400));
+        await route.fulfill({ status: 404, json: { error: 'post not found' } });
+      },
+    );
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${FLAKY}`,
+      (route) => route.fulfill({ status: 503, json: { error: 'unavailable' } }),
+    );
+
+    const gone = page.getByTestId('toast').filter({ hasText: 'This post is no longer available.' });
+    const failed = page.getByTestId('toast').filter({ hasText: "Couldn't open this notification. Try again." });
+
+    // Full inbox, missing post: two rapid clicks, one read, one message,
+    // still on the inbox, and the notice is still marked read.
+    await page.goto('/account/notifications');
+    const inboxMissing = page.locator('main').getByRole('button', { name: /UI09 missing post/ });
+    await expect(inboxMissing).toBeVisible();
+    await inboxMissing.click();
+    await inboxMissing.click();
+    await expect(gone).toHaveCount(1);
+    await expect(page).toHaveURL(/\/account\/notifications$/);
+    expect(missingReads, 'a repeated click looked the post up again').toBe(1);
+    expect(marked).toContain(N_MISSING);
+    await gone.getByTestId('toast-dismiss').click();
+    await expect(gone).toHaveCount(0);
+
+    // Full inbox, a transient read failure: a generic message, still here.
+    await page.locator('main').getByRole('button', { name: /UI09 flaky post/ }).click();
+    await expect(failed).toHaveCount(1);
+    await expect(page).toHaveURL(/\/account\/notifications$/);
+    expect(marked).toContain(N_FLAKY);
+    await failed.getByTestId('toast-dismiss').click();
+
+    // The bell, from another page: same missing post, same outcome.
+    await page.goto('/account');
+    await page.getByRole('button', { name: 'Notifications' }).click();
+    const bellMissing = page.getByRole('menu').getByRole('button', { name: /UI09 missing post/ });
+    await expect(bellMissing).toBeVisible();
+    const marksBefore = marked.length;
+    await bellMissing.click();
+    await expect(gone).toHaveCount(1);
+    await expect(page).toHaveURL(/\/account$/);
+    expect(marked.length).toBeGreaterThan(marksBefore);
+    expect(marked.at(-1)).toBe(N_MISSING);
+    await gone.getByTestId('toast-dismiss').click();
+
+    // The bell, a readable post: it opens.
+    await page.getByRole('button', { name: 'Notifications' }).click();
+    await page.getByRole('menu').getByRole('button', { name: /UI09 readable post/ }).click();
+    await expect(page).toHaveURL(new RegExp(`/posts/${readable!.id}$`));
+    expect(marked.at(-1)).toBe(N_READABLE);
+    await expect(gone).toHaveCount(0);
+  });
+});

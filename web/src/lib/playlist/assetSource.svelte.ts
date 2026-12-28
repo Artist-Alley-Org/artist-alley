@@ -29,6 +29,16 @@ export interface AssetForPlaylist {
   asset_type?: number | null;
   metadata?: Record<string, unknown> | null;
   preview_available?: boolean;
+  /** #1828 — the Asset schema's pipeline state. The viewer's ONLY
+   *  "preparing" signal; absent or null means no job is known. A
+   *  withheld payload never carries it. */
+  processing_status?: ViewAsset['processing_status'];
+  /** #1831 — detail fields for the standalone Details body. */
+  description?: string | null;
+  current_version?: number | null;
+  original_basename?: string | null;
+  pixel_width?: number | null;
+  pixel_height?: number | null;
   /** #899 — set when the caller may not see this asset's columns.
    *  Every field above is then absent from the payload. */
   restricted?: boolean;
@@ -40,6 +50,11 @@ export interface AssetForPlaylist {
   /** #1243 / ADR 0094 — the maker's AI declaration. Absent means
    *  UNDECLARED, never `none`. See ViewAsset.ai_provenance. */
   ai_provenance?: string | null;
+  /** #1830 — uploaded subtitle tracks. GET /assets/{id} attaches them
+   *  when there are any and omits the key when there are none. */
+  subtitle_tracks?: ViewAsset['subtitle_tracks'];
+  /** #1835 — every configured rung exists and is readable for the caller. */
+  ladder_available?: boolean;
 }
 
 function toItem(a: AssetForPlaylist): PlaylistItem {
@@ -51,6 +66,17 @@ function toItem(a: AssetForPlaylist): PlaylistItem {
     asset_type: a.asset_type ?? null,
     metadata: a.metadata ?? null,
     preview_available: a.preview_available ?? false,
+    // #1828 — passed through as sent. `?? null`, never a default: an
+    // absent status is "no job known", and inventing `pending` would
+    // put a "preparing" message on an asset nothing is processing.
+    processing_status: a.processing_status ?? null,
+    // #1831 — passed through as sent; absent stays null and is omitted
+    // by the Details body. A withheld payload carries none of these.
+    description: a.description ?? null,
+    current_version: a.current_version ?? null,
+    original_basename: a.original_basename ?? null,
+    pixel_width: a.pixel_width ?? null,
+    pixel_height: a.pixel_height ?? null,
     restricted: !!a.restricted,
     owner_display_name: a.owner_display_name ?? null,
     // #981 — carried so a viewer host can decide whether to offer the
@@ -63,6 +89,15 @@ function toItem(a: AssetForPlaylist): PlaylistItem {
     // rather than a default: UNDECLARED is the absence, and there is no
     // value that could stand in for it.
     ai_provenance: a.ai_provenance ?? null,
+    // #1830 — this adapter is only ever handed GET /assets/{id} (the
+    // route's seed or load() below), the one response that attaches
+    // uploaded tracks, so an absent key is a KNOWN empty list rather than
+    // "not looked up": the media body must not read the asset again. A
+    // withheld payload has none by construction.
+    subtitle_tracks: a.restricted ? [] : (a.subtitle_tracks ?? []),
+    // #1835 — passed through as sent; absent stays null (no rung beyond
+    // `col` may be assumed). A withheld payload reports false.
+    ladder_available: a.ladder_available ?? null,
   };
   // #899 — the standalone route reaches the SAME restricted plate the
   // post route has shown since #883. Threading these two through here is

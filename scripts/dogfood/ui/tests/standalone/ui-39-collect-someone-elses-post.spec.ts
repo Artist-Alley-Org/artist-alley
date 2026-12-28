@@ -83,9 +83,16 @@ async function saveForeignPostToNewCollection(
    *  scripts/dogfood/ui — six of these were landing on TRACKED PNGs and
    *  dirtying the tree on every local run. */
   shotPrefix?: string,
+  opts: { phone?: boolean } = {},
 ): Promise<string> {
   await page.goto(`/posts/${post.id}`);
   await expect(page.locator('main')).toBeVisible();
+  // #1829/#1831: at phone width the post pane is in the Details sheet,
+  // opened from the viewer's labelled Details action.
+  if (opts.phone) {
+    await page.getByTestId('viewer-details-open').click();
+    await expect(page.locator('[role="dialog"][data-variant="sheet"]')).toBeVisible();
+  }
 
   // The post's own ⋮ menu — the sidebar header's playlist/post actions.
   await page.getByRole('button', { name: 'Post actions' }).first().click();
@@ -181,7 +188,7 @@ test.describe('UI-39 collect someone else’s post (#882)', () => {
 
     try {
       const collectionId = await saveForeignPostToNewCollection(
-        page, post, name, testInfo.outputPath('collect-post-mobile-390'),
+        page, post, name, testInfo.outputPath('collect-post-mobile-390'), { phone: true },
       );
 
       await page.goto(`/collections/${collectionId}`);

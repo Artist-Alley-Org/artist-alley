@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/auth"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/assetingest"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/federation/casfetch"
@@ -541,5 +542,60 @@ func TestStorageObjectsNoStore_Scope(t *testing.T) {
 		if got := rr.Header().Get("Cache-Control"); got != c.want {
 			t.Errorf("%s %s: Cache-Control %q, want %q", c.method, c.path, got, c.want)
 		}
+	}
+}
+
+// GetAsset attaches an asset's uploaded subtitle tracks to a readable
+// response only (#1830). A caller who may list the asset but not open it
+// gets the withheld placeholder, and a track's language, label and CAS
+// hash are content the placeholder's allow-list does not carry.
+func TestGetAsset_SubtitleTracksOnlyOnReadableResponse(t *testing.T) {
+	f := newGateFx(t)
+	vtt, hash := bytesOf(t, "WEBVTT\n\n")
+	f.upload(f.owner, vtt)
+	id := f.asset(uuid.New(), "restricted", false)
+	f.track(id, "en", hash)
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s := &apiServer{
+		assets:    assets.NewHandler(f.pool, f.svc, logger, nil, nil, nil),
+		subtitles: subtitles.NewHandler(f.pool, nil, logger),
+	}
+	get := func(ref int64) openapi.Asset {
+		t.Helper()
+		ctx := auth.WithIdentity(context.Background(), &auth.Identity{UserRef: ref, AuthMethod: "session"})
+		ctx = visibility.WithMatureViewer(ctx, visibility.MatureViewer{SignedIn: true, InstanceAllows: true})
+		resp, err := s.GetAsset(ctx, openapi.GetAssetRequestObject{Id: id})
+		if err != nil {
+			t.Fatalf("GetAsset as %d: %v", ref, err)
+		}
+		r, ok := resp.(openapi.GetAsset200JSONResponse)
+		if !ok {
+			t.Fatalf("GetAsset as %d: %T, want 200", ref, resp)
+		}
+		return openapi.Asset(r)
+	}
+
+	// The owner reads the asset: its track rides along.
+	own := get(f.owner)
+	if own.Restricted {
+		t.Fatal("owner: got a withheld placeholder")
+	}
+	if own.SubtitleTracks == nil || len(*own.SubtitleTracks) != 1 ||
+		(*own.SubtitleTracks)[0].Lang != "en" || (*own.SubtitleTracks)[0].FileHash != hash {
+		t.Fatalf("owner: subtitle_tracks = %+v, want the one en track", own.SubtitleTracks)
+	}
+
+	// Another user may list it but not open it: the placeholder, unchanged.
+	other := get(f.other)
+	if !other.Restricted {
+		t.Fatal("other user: want the withheld placeholder")
+	}
+	if other.SubtitleTracks != nil {
+		t.Fatalf("other user: placeholder carries subtitle_tracks %+v", *other.SubtitleTracks)
+	}
+	if other.Title != nil || other.FileHash != nil || other.Metadata != nil {
+		t.Fatalf("other user: placeholder carries content fields (title %v, file_hash %v, metadata %v)",
+			other.Title != nil, other.FileHash != nil, other.Metadata != nil)
 	}
 }

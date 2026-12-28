@@ -31,7 +31,7 @@
 
   import { onDestroy, onMount, tick, type Snippet } from 'svelte';
   import AssetViewer from './viewers/AssetViewer.svelte';
-  import { kindForAsset } from './viewers/controller';
+  import { kindForAsset, TIME_STEP_LONG_S, TIME_STEP_SHORT_S, type TimelineAddressing } from './viewers/controller';
   import { snippetToolHookKey, type ToolDef } from './viewers/tools/contract';
   import type { WhiteboardSession } from '$lib/whiteboard/session.svelte';
   import type { PlaylistSource } from '$lib/playlist/types';
@@ -40,6 +40,10 @@
   import { chromeScroll } from '$stores/chromeScroll.svelte';
   import RequestAccessDialog from './RequestAccessDialog.svelte';
   import ConfirmDeleteDialog from './ConfirmDeleteDialog.svelte';
+  import PreviewState from './viewers/PreviewState.svelte';
+  import Modal from './Modal.svelte';
+  // #1829 — the ONE phone-layout predicate, shared with the viewer.
+  import { phoneViewer, shortViewer } from './viewers/AssetViewer.svelte';
   import { toasts } from '$stores/toasts.svelte';
   import { canDelete, deleteEntity, restoreEntity, shouldAskReason } from '$lib/deletable';
   // #1255 — every pane/strip preference below goes through the shared
@@ -58,6 +62,11 @@
         pass a snippet rendering "<post title> — by <author>"; other
         hosts can omit and fall back to the filename. */
     titleSlot?: Snippet;
+    /** The dialog's accessible name while no viewer header is mounted
+        (#1828: withheld member, loading, error, no file): the host's
+        already-visible title (a post title), never a member's. Empty or
+        absent falls back to the generic localized "Asset viewer". */
+    fallbackTitle?: string;
     /** Pass-through to AssetViewer's canvasOverlay slot — host
         renders a brush/annotation surface over the asset canvas
         without losing the sidebar or top toolbar. */
@@ -123,6 +132,7 @@
   let {
     source,
     titleSlot,
+    fallbackTitle,
     canvasOverlay,
     onClose,
     standalone = false,
@@ -165,6 +175,13 @@
   const STRIP_MIN = 96;
   const STRIP_DEFAULT = 96;
   let stripHeight = $state(STRIP_DEFAULT);
+  // #1834: on a short viewport an audio member's canvas is a few dozen
+  // pixels between the header, this strip and the transport, too little
+  // for a caption above the seek strip. There the expanded strip SHOWS at
+  // a smaller height (display only: the saved height and collapse state
+  // are untouched, and the resize handle stands down so nothing writes
+  // them). The toggle, the thumbnails and the member arrows all remain.
+  const STRIP_SHORT_AUDIO = 52;
   function stripMax(): number {
     // Re-evaluated on every drag start + window resize — 25vh tracks
     // the live viewport, so resizing the browser doesn't trap the
@@ -190,6 +207,18 @@
   // ---- Derived -------------------------------------------------------------
 
   const currentItem = $derived(source.items[source.cursor] ?? null);
+  // The viewer header (and its #asset-playlist-title) exists only where the
+  // body mounts AssetViewer: the same predicate as the branches below. Any
+  // other state names the dialog from the host's title instead, so the
+  // dialog never points at a label that is not there (#1828).
+  const viewerHeaderMounted = $derived(
+    !(source.loading && source.items.length === 0) &&
+      !source.error &&
+      !!currentItem &&
+      !currentItem.restricted &&
+      !!currentItem.asset.file_hash,
+  );
+  const dialogFallbackName = $derived((fallbackTitle ?? '').trim() || t('shortcuts.group.viewer_nav'));
   const hasMultipleItems = $derived(source.items.length > 1);
 
   // #918 — the host's Details body, reached directly rather than through
@@ -200,6 +229,26 @@
   const emptyHostPane = $derived(
     (hostHooks?.[snippetToolHookKey('details')] as { body?: Snippet } | undefined)?.body,
   );
+
+  // #1831 — the same host Details beside a WITHHELD member. The plate is
+  // all the viewer may show of the member, but the POST around it is
+  // separately authorized: a reader who can read the post must still
+  // reach its author, actions and comments. Same snippet as the
+  // memberless fallback above, one instance per surface: docked beside
+  // the plate on desktop (honouring the saved collapse preference), or
+  // in the shared Modal sheet behind a Details action on a phone (the
+  // shared phone predicate). Hosts that contribute no Details get the
+  // bare plate, as before. Nothing about the member is mounted: no
+  // AssetViewer, no bytes, no fields.
+  const withheldHostPane = $derived(
+    currentItem?.restricted && emptyHostPane ? emptyHostPane : undefined,
+  );
+  let withheldSheetOpen = $state(false);
+  $effect(() => {
+    // Close the phone sheet the moment its context goes: the member
+    // becomes readable, the layout widens, or the host has no Details.
+    if (!withheldHostPane || !phoneViewer.matches) withheldSheetOpen = false;
+  });
   // When every member of the playlist is an audiobook (.m4b /
   // asset_type=11), the AudiobookTool's Tracks section in the side
   // panel becomes the canonical navigator and the strip below
@@ -215,6 +264,11 @@
       return ext === 'm4b' || ext === 'aax';
     }),
   );
+  // The thumbnail strip, when there is one, carries the single position
+  // count (#1830): on its toggle, expanded and collapsed. The canvas pill
+  // is only for a multi-member viewer with no strip, because inside the
+  // canvas wrapper it shares space with the playback bar.
+  const hasStrip = $derived(hasMultipleItems && !allAudiobook);
   // Current asset's kind drives the contextual hotkey legend below —
   // we surface different shortcut sections for video/audio (timeline
   // playback + loop) vs static kinds. Falls back to 'placeholder'
@@ -223,6 +277,13 @@
     currentItem ? kindForAsset(currentItem.asset) : 'placeholder',
   );
   const isTimelineKind = $derived(currentKind === 'video' || currentKind === 'audio');
+  const stripCapped = $derived(shortViewer.matches && currentKind === 'audio');
+  // The mounted viewer's timeline addressing (#729), bound from
+  // AssetViewer so the legend below names the steps the viewer actually
+  // takes: relative time seeks for a time-addressed video, frame steps
+  // otherwise.
+  let viewerAddressing = $state<TimelineAddressing>('frames');
+  const timeSteps = $derived(isTimelineKind && viewerAddressing === 'time');
 
   // Windowed mode's top edge is pure CSS: --aa-chrome-bottom, published
   // by the root layout from the measured chrome layer (banners +
@@ -422,6 +483,27 @@
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) {
       return;
     }
+    // A MENU owns the keyboard while focus is in it (#1828). Its own
+    // listener is on `window` too, but it is added when the menu OPENS,
+    // after this one, so this runs first: ↑ / ↓ moved to another member
+    // while also moving through the menu, and Escape closed the whole
+    // viewer instead of the menu. `defaultPrevented` cannot tell us, so
+    // ask where focus is: inside an open menu panel, or on a trigger
+    // whose menu is open. Viewer menus (Edit, More) and navbar menus
+    // alike; outside a menu nothing changes.
+    // The same for a shared modal dialog raised over the viewer (the
+    // Generate variation form, a delete confirm): its own document-level
+    // handler answers Escape, and this one must not close the viewer
+    // behind it. The playlist's own <dialog> carries no aria-modal, so
+    // it never matches.
+    if (
+      t instanceof Element &&
+      t.closest(
+        '[role="menu"], [aria-haspopup="menu"][aria-expanded="true"], [role="dialog"][aria-modal="true"]',
+      )
+    ) {
+      return;
+    }
     // A modal opened FROM the shell owns the keyboard while it is up
     // (#881). Without this, Escape closes the whole playlist out from
     // under the request dialog instead of dismissing it, and the user
@@ -465,6 +547,10 @@
         break;
       case 'i':
       case 'I':
+        // #1829 — the desktop pane preference. On a phone there is no
+        // docked pane to toggle (Details is the header action), and the
+        // preference must not change from a phone.
+        if (phoneViewer.matches) break;
         e.preventDefault();
         paneCollapsed = !paneCollapsed;
         break;
@@ -687,7 +773,8 @@
   class="asset-playlist m-0 bg-transparent p-0 outline-none"
   class:max={maximized}
   class:windowed={!maximized}
-  aria-labelledby="asset-playlist-title"
+  aria-labelledby={viewerHeaderMounted ? 'asset-playlist-title' : undefined}
+  aria-label={viewerHeaderMounted ? undefined : dialogFallbackName}
 >
   <div
     class="relative flex h-full w-full flex-col overflow-hidden bg-surface text-fg shadow-2xl"
@@ -718,41 +805,108 @@
                send, and would render an untitled, preview-less asset
                that looks like a failed render rather than a refusal.
                No AssetViewer is mounted, so no byte request is made. -->
+          <div class="flex h-full w-full">
+          <div class="relative min-w-0 flex-1">
           <div class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center text-white/70">
-            <svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="11" width="18" height="11" rx="2" />
-              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-            </svg>
-            <p class="text-sm font-medium uppercase tracking-widest text-white">
-              {t('card.restricted.label')}
-            </p>
-            <p class="text-sm">
-              {currentItem.ownerDisplayName
-                ? t('card.restricted.owner', { owner: currentItem.ownerDisplayName })
-                : t('card.restricted.owner_unknown')}
-            </p>
-            <!-- #881 — the same ask as the grid tile, at the one other
-                 place a restricted member is rendered. Nothing here
-                 names the asset: the id is posted, never printed, and
-                 the label is a fixed string. -->
-            {#if auth.user}
+              <svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="11" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <p class="text-sm font-medium uppercase tracking-widest text-white">
+                {t('card.restricted.label')}
+              </p>
+              <p class="text-sm">
+                {currentItem.ownerDisplayName
+                  ? t('card.restricted.owner', { owner: currentItem.ownerDisplayName })
+                  : t('card.restricted.owner_unknown')}
+              </p>
+              <!-- #881 — the same ask as the grid tile, at the one other
+                   place a restricted member is rendered. Nothing here
+                   names the asset: the id is posted, never printed, and
+                   the label is a fixed string. -->
+              {#if auth.user}
+                <button
+                  type="button"
+                  data-testid="request-access-open"
+                  disabled={askedFor.includes(currentItem.asset.id)}
+                  aria-label={askedFor.includes(currentItem.asset.id)
+                    ? t('card.restricted.asked')
+                    : t('card.restricted.ask')}
+                  class="mt-1 rounded-md border border-white/35 px-3 py-1.5 text-sm text-white
+                         hover:bg-white/10 disabled:cursor-default disabled:opacity-60"
+                  onclick={() => (askOpenFor = currentItem.asset.id)}
+                >
+                  {askedFor.includes(currentItem.asset.id)
+                    ? t('card.restricted.asked')
+                    : t('card.restricted.ask')}
+                </button>
+              {/if}
+            </div>
+            {#if withheldHostPane && phoneViewer.matches}
+              <!-- Phone: the post's Details, from the same labelled action
+                   the viewer header offers (there is no header here). -->
               <button
                 type="button"
-                data-testid="request-access-open"
-                disabled={askedFor.includes(currentItem.asset.id)}
-                aria-label={askedFor.includes(currentItem.asset.id)
-                  ? t('card.restricted.asked')
-                  : t('card.restricted.ask')}
-                class="mt-1 rounded-md border border-white/35 px-3 py-1.5 text-sm text-white
-                       hover:bg-white/10 disabled:cursor-default disabled:opacity-60"
-                onclick={() => (askOpenFor = currentItem.asset.id)}
+                onclick={() => (withheldSheetOpen = true)}
+                class="absolute right-3 top-3 z-30 inline-flex h-9 items-center rounded-md border border-white/35 bg-black/50 px-3 text-sm text-white backdrop-blur-sm hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-haspopup="dialog"
+                aria-expanded={withheldSheetOpen}
+                data-testid="viewer-details-open"
               >
-                {askedFor.includes(currentItem.asset.id)
-                  ? t('card.restricted.asked')
-                  : t('card.restricted.ask')}
+                {t('viewer_menu.details')}
+              </button>
+            {:else if withheldHostPane && paneCollapsed}
+              <!-- Desktop, pane collapsed by the saved preference: a way
+                   back, top-right so it never sits on the member arrows. -->
+              <button
+                type="button"
+                onclick={() => (paneCollapsed = false)}
+                class="absolute right-3 top-3 z-30 inline-flex h-9 items-center rounded-md border border-white/35 bg-black/50 px-3 text-sm text-white backdrop-blur-sm hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid="withheld-pane-show"
+              >
+                {t('viewer_menu.pane_show')}
               </button>
             {/if}
           </div>
+          {#if withheldHostPane && !phoneViewer.matches && !paneCollapsed}
+            <!-- Desktop: the post pane docked beside the plate, the same
+                 width as the viewer's own inspector so the member arrows
+                 (offset for it below) clear it. -->
+            <aside
+              class="flex h-full w-96 max-w-[40vw] shrink-0 flex-col border-l border-border bg-surface text-fg"
+              aria-label={t('viewer_menu.details')}
+              data-testid="withheld-host-pane"
+            >
+              <header class="flex shrink-0 items-center justify-between border-b border-border bg-surface-elevated px-3 py-1.5">
+                <span class="text-sm font-medium">{t('viewer_menu.details')}</span>
+                <button
+                  type="button"
+                  onclick={() => (paneCollapsed = true)}
+                  class="inline-flex h-7 w-7 items-center justify-center rounded text-fg-muted hover:bg-surface hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  title={t('viewer_menu.pane_hide')}
+                  aria-label={t('viewer_menu.pane_hide')}
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6" />
+                  </svg>
+                </button>
+              </header>
+              <div class="min-h-0 flex-1 overflow-y-auto">
+                {@render withheldHostPane()}
+              </div>
+            </aside>
+          {/if}
+          </div>
+          {#if withheldHostPane && phoneViewer.matches}
+            <Modal
+              title={t('viewer_menu.details')}
+              open={withheldSheetOpen}
+              onclose={() => (withheldSheetOpen = false)}
+              variant="sheet"
+            >
+              {@render withheldHostPane()}
+            </Modal>
+          {/if}
         {:else if currentItem.asset.file_hash}
           <!-- AssetViewer owns the canvas double-click gesture
                (toggles reviewMode). Wrapping it in another dblclick
@@ -768,6 +922,7 @@
               {titleSlot}
               {canvasOverlay}
               extraTips={playlistHotkeys}
+              bind:addressing={viewerAddressing}
               {maximized}
               onToggleMaximize={toggleMaximize}
               onClose={handleClose}
@@ -790,13 +945,10 @@
             />
           </div>
         {:else}
-          <div class="flex h-full w-full items-center justify-center text-fg-muted">
-            <svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="3" y="3" width="18" height="18" rx="2" />
-              <circle cx="9" cy="9" r="2" />
-              <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
-            </svg>
-          </div>
+          <!-- #1828 — a READABLE member with no file behind it (no
+               file_hash). No AssetViewer and no byte request; nothing
+               to download either, so no link. -->
+          <PreviewState state="no_file" />
         {/if}
 
         <!-- Member nav arrows: visible only when there's >1 item.
@@ -819,18 +971,21 @@
             onclick={() => goTo(source.cursor + 1)}
             disabled={source.cursor === source.items.length - 1}
             class="absolute top-1/2 z-20 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-sm transition-[right] duration-200 hover:bg-black/75 disabled:opacity-30 disabled:hover:bg-black/50"
-            class:right-3={paneCollapsed}
-            class:right-[25rem]={!paneCollapsed}
+            class:right-3={paneCollapsed || phoneViewer.matches}
+            class:right-[25rem]={!paneCollapsed && !phoneViewer.matches}
             aria-label={t('viewer_playlist.next_asset')}
           >
             <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
               <path d="m9 18 6-6-6-6" />
             </svg>
           </button>
-          <!-- Position indicator (n / total) — bottom-center. -->
-          <div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur-sm">
-            {source.cursor + 1} / {source.items.length}
-          </div>
+          {#if !hasStrip}
+            <!-- Position indicator (n / total) — bottom-center, only when no
+                 strip carries it (#1830). -->
+            <div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur-sm" data-testid="playlist-position">
+              {source.cursor + 1} / {source.items.length}
+            </div>
+          {/if}
         {/if}
       </div>
 
@@ -842,12 +997,14 @@
              - The chevron row toggles collapsed (no thumbs at all);
              - The handle above it resizes the expanded strip.
            Both persist independently in localStorage. -->
-      {#if hasMultipleItems && !allAudiobook}
+      {#if hasStrip}
         <div
           class="flex shrink-0 flex-col border-t border-border bg-surface-elevated"
-          style={stripCollapsed ? '' : `height: ${stripHeight}px`}
+          style={stripCollapsed ? '' : `height: ${stripCapped ? Math.min(stripHeight, STRIP_SHORT_AUDIO) : stripHeight}px`}
+          data-testid="playlist-strip"
+          data-capped={stripCapped && !stripCollapsed ? 'true' : undefined}
         >
-          {#if !stripCollapsed}
+          {#if !stripCollapsed && !stripCapped}
             <!-- Resize handle — thin draggable bar at the very top of
                  the strip. cursor: ns-resize signals the gesture; the
                  visible grip widens + tints on hover so the affordance
@@ -872,12 +1029,15 @@
             aria-expanded={!stripCollapsed}
             aria-label={stripCollapsed ? t('viewer_playlist.show_strip') : t('viewer_playlist.hide_strip')}
           >
+            <!-- The one position count while a strip exists (#1830), in both
+                 states. The canvas pill stands down so it never paints over
+                 the playback bar. -->
             {#if stripCollapsed}
-              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6" /></svg>
-              <span>{source.cursor + 1} / {source.items.length}</span>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6" /></svg>
             {:else}
-              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg>
+              <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
             {/if}
+            <span class="tabular-nums" data-testid="playlist-position">{source.cursor + 1} / {source.items.length}</span>
           </button>
           {#if !stripCollapsed}
             <!-- Thumbnails fill the remaining vertical space inside
@@ -973,6 +1133,11 @@
        was swallowed by the playlist behind it. A descendant of the
        <dialog> shares its top-layer stacking context and behaves.
 
+       That is the MAXIMIZED case (showModal()). Windowed, the dialog is
+       show()n and NOT in the top layer, and Modal's portal sends the
+       request dialog to the body instead (#1418, $lib/portal): inside a
+       z-40 dialog it would paint under the navbar's z-[45] chrome layer.
+
        Keyed on the asset id it was opened for, so walking to another
        restricted member cannot leave a dialog pointed at the previous
        one. -->
@@ -1045,11 +1210,17 @@
     <dt class="font-mono text-fg">Space · K</dt><dd class="text-fg-muted">{t('viewer_hotkeys.play_pause')}</dd>
     <dt class="font-mono text-fg">J · L</dt><dd class="text-fg-muted">{t('viewer_hotkeys.rewind_forward')}</dd>
     <!-- ← / → are listed here, not under navigation: on a timeline
-         asset the player claims them for frame stepping (#885). -->
-    <dt class="font-mono text-fg">← · → · , · .</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward')}</dd>
-    <dt class="font-mono text-fg">⇧ + ← · →</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward_10')}</dd>
+         asset the player claims them for frame stepping (#885), or for
+         relative time seeks on a time-addressed video (#729). -->
+    {#if timeSteps}
+      <dt class="font-mono text-fg">← · → · , · .</dt><dd class="text-fg-muted">{t('viewer_hotkeys.seek_back_forward', { seconds: TIME_STEP_SHORT_S })}</dd>
+      <dt class="font-mono text-fg">⇧ + ← · →</dt><dd class="text-fg-muted">{t('viewer_hotkeys.seek_back_forward', { seconds: TIME_STEP_LONG_S })}</dd>
+    {:else}
+      <dt class="font-mono text-fg">← · → · , · .</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward')}</dd>
+      <dt class="font-mono text-fg">⇧ + ← · →</dt><dd class="text-fg-muted">{t('viewer_hotkeys.step_back_forward_10')}</dd>
+    {/if}
     <dt class="font-mono text-fg">1 – 5</dt><dd class="text-fg-muted">{t('viewer_hotkeys.speed_range')}</dd>
-    <dt class="font-mono text-fg">G</dt><dd class="text-fg-muted">{t('viewer_hotkeys.goto_frame')}</dd>
+    <dt class="font-mono text-fg">G</dt><dd class="text-fg-muted">{timeSteps ? t('viewer_hotkeys.goto_time') : t('viewer_hotkeys.goto_frame')}</dd>
     <dt class="font-mono text-fg">I · O</dt><dd class="text-fg-muted">{t('viewer_hotkeys.loop_in_out')}</dd>
     <dt class="font-mono text-fg">⌫</dt><dd class="text-fg-muted">{t('viewer_hotkeys.loop_clear')}</dd>
     <dt class="font-mono text-fg">Ctrl/⌘ + wheel</dt><dd class="text-fg-muted">{t('viewer_hotkeys.zoom_scrubber')}</dd>

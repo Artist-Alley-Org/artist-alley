@@ -71,6 +71,14 @@ export default defineConfig({
       },
     }),
   ],
+  // Dev only (#729): pre-bundle Mediabunny at dev-server start so the
+  // first Frame review does not trigger Vite's runtime dependency
+  // discovery and a full page reload. It changes only how the dev server
+  // bundles the package; the app still imports the decoder lazily, on
+  // demand, and production builds are unaffected.
+  optimizeDeps: {
+    include: ['mediabunny'],
+  },
   server: {
     port: 5173,
     strictPort: true,

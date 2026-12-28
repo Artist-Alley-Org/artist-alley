@@ -603,8 +603,20 @@ test.describe('#1119 21d: a post decides whether it takes comments', () => {
         expect(box!.x + box!.width, `${id} must not run off a 390px screen`).toBeLessThanOrEqual(390);
       };
 
+      // #1829/#1831: at phone width the post pane lives in the Details
+      // sheet, opened from the viewer's labelled Details action. Open it
+      // before reaching the post's actions, and again after every reload.
+      const openPhoneDetails = async () => {
+        await page.getByTestId('viewer-details-open').tap();
+        await expect(page.locator('[role="dialog"][data-variant="sheet"]')).toBeVisible();
+      };
+
       // The editor: toggle beside the 21c and 21e controls.
-      await openEditor(page, post);
+      await page.goto(`/posts/${post}`);
+      await openPhoneDetails();
+      await page.locator('[aria-label="Post actions"]').first().click();
+      await page.getByTestId('post-edit').click();
+      await expect(page.getByTestId('post-edit-body')).toBeVisible({ timeout: 15_000 });
       for (const id of ['post-edit-comments', 'post-edit-comments-enabled', 'post-edit-title', 'post-edit-publication', 'post-edit-publish-toggle', 'post-edit-save']) {
         await onScreen(id);
       }
@@ -619,6 +631,7 @@ test.describe('#1119 21d: a post decides whether it takes comments', () => {
       // The thread, disabled: the kept comment is readable, no composer,
       // no Reply, the note is there.
       await page.reload();
+      await openPhoneDetails();
       await expect(page.getByTestId('comments-disabled-note')).toBeVisible({ timeout: 15_000 });
       // The note is prop-driven and renders before the thread has
       // loaded; the rows are a fetch. Wait for the row, then measure.

@@ -51,9 +51,14 @@
         the standalone /posts/{id} route omits it since there's no
         sibling context. AssetPlaylist binds ← / → to this. */
     onNavigateSibling?: (dir: 'prev' | 'next') => void;
+    /** Standalone only: where the page goes once this post is deleted
+        (#994). Resolves when the destination is showing; the delete
+        toast is raised after it. Without it the standalone page goes to
+        the browse feed. The overlay never needs it: it closes in place. */
+    onDeleted?: (postId: string) => Promise<void>;
   }
 
-  let { postId, onClose, standalone = false, onNavigateSibling }: Props = $props();
+  let { postId, onClose, standalone = false, onNavigateSibling, onDeleted }: Props = $props();
 
   // ── Source ────────────────────────────────────────────────────────
   // The PostPlaylistSource owns the post fetch + member list. The
@@ -293,9 +298,63 @@
   const showAssetSubtitle = $derived(
     currentAssetTitle !== '' && currentAssetTitle !== (post?.title ?? '').trim(),
   );
+  // #1831 — a withheld member shows no fields, even ones cached from a
+  // time it was readable: the plate renders instead, and nothing about
+  // the asset may sit beside it.
+  const memberWithheld = $derived(!!currentItem?.restricted);
+  // #1828 header identity: the artwork under the cursor leads ("{asset}"
+  // then a lighter "in {post}"), when the selected member is readable and
+  // has its own name. A withheld member contributes nothing, so no title
+  // cached from a readable moment leaks into the header.
+  const headerAssetTitle = $derived(memberWithheld ? '' : currentAssetTitle);
+  const headerPostTitle = $derived((post?.title ?? '').trim());
+  const headerAssetFirst = $derived(headerAssetTitle !== '' && headerAssetTitle !== headerPostTitle);
   const currentFields = $derived<AssetFieldValue[]>(
-    currentAssetId ? (fieldsByAsset.get(currentAssetId) ?? []) : [],
+    currentAssetId && !memberWithheld ? (fieldsByAsset.get(currentAssetId) ?? []) : [],
   );
+  // #1831 — the current member's attribution claims, promoted out of the
+  // generic list. Plain text only (`text`, never `html`): a credit or a
+  // copyright notice is a claim someone typed, not markup. They describe
+  // the MEMBER asset, which is not the post author. Empty when unset or
+  // not readable by this caller (the server drops unreadable rows), and
+  // then simply not shown.
+  const PROMOTED_FIELDS = new Set(['credit', 'copyright']);
+  const promotedText = (code: string) => {
+    const f = currentFields.find((x) => x.field_code === code);
+    return f ? formatFieldValue(f, t).text : '';
+  };
+  const memberCredit = $derived(promotedText('credit'));
+  const memberCopyright = $derived(promotedText('copyright'));
+  // The rest, for Technical details: everything except a PROMOTED claim
+  // that is actually shown above, so nothing appears twice.
+  const technicalFields = $derived(
+    currentFields.filter(
+      (f) => !(PROMOTED_FIELDS.has(f.field_code) && formatFieldValue(f, t).text !== ''),
+    ),
+  );
+
+  // #1831 — "Comments" jump. Scrolls the Details panel (the docked aside
+  // or the phone sheet: whichever scroll container holds the thread) to
+  // the thread heading and focuses it. Never the page, the canvas or the
+  // URL, and no new overlay: it finds the nearest scrollable ancestor and
+  // scrolls only that, then focuses without letting the browser scroll
+  // anything else.
+  let commentsHeading: HTMLElement | undefined = $state();
+  function jumpToComments() {
+    const h = commentsHeading;
+    if (!h) return;
+    let el: HTMLElement | null = h.parentElement;
+    while (el) {
+      const oy = getComputedStyle(el).overflowY;
+      if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight) break;
+      el = el.parentElement;
+    }
+    if (el) {
+      const top = h.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 8;
+      el.scrollTo({ top: Math.max(0, top) });
+    }
+    h.focus({ preventScroll: true });
+  }
   const isOwner = $derived(
     !!auth.user && !!post && auth.user.ref === post.author_user_ref,
   );
@@ -346,6 +405,9 @@
   $effect(() => {
     const aid = currentAssetId;
     if (!aid) return;
+    // #1831 — a withheld member is never asked about: its fields are not
+    // this caller's to read, and the plate is all that renders.
+    if (currentItem?.restricted) return;
     if (fieldsByAsset.has(aid)) return;
     void loadFields(aid);
   });
@@ -683,8 +745,11 @@
     deleteTarget = null;
 
     // The post is gone; the surface showing it cannot stay. The
-    // standalone route has nowhere to fall back to, so it navigates;
-    // the feed overlay closes back onto the feed underneath.
+    // standalone route navigates away through `onDeleted` (back to where
+    // the user came from, else the feed, replacing the viewer's history
+    // entry, #994); the feed overlay closes back onto the feed underneath.
+    // A failed exit still reaches the toast: the delete happened, and it
+    // is acknowledged exactly once.
     //
     // Before the toast, so the acknowledgement arrives on the surface
     // the user lands on rather than over the one they just left. It is
@@ -694,8 +759,13 @@
     // the dialog is gone, because `onClose` below may be the
     // close-to-origin policy and that `history.back()`s. Surviving a
     // host that ends is $lib/portal's job (#991).
-    if (standalone) await goto('/');
-    else onClose();
+    if (standalone) {
+      try {
+        await (onDeleted ? onDeleted(target.id) : goto('/', { replaceState: true }));
+      } catch {
+        // Wherever routing ended, the deletion is still reported below.
+      }
+    } else onClose();
     await tick();
 
     toasts.push({
@@ -756,6 +826,7 @@
   }}
   canvasOverlay={whiteboardOpen && whiteboardSession ? whiteboardCanvasSlot : undefined}
   titleSlot={postTitleSlot}
+  fallbackTitle={headerPostTitle}
   onRecreatePreviews={isOwner ? recreatePreviews : undefined}
   onEditTags={isOwner ? editTags : undefined}
   onEditMetadata={isOwner ? editMetadata : undefined}
@@ -830,41 +901,52 @@
   />
 {/if}
 
-<!-- Centered title for the viewer's title bar — "<post title> — by
-     <author>". Both pieces truncate independently so a long title on
-     a narrow viewport still leaves room for the author. The author
-     link target follows the same /users/by-username/ route the
-     sidebar header uses. -->
+<!-- The viewer header's title block (#1828, compact): ONE line inside the
+     viewer's title area. The artwork under the cursor leads: its own title
+     is primary and keeps its room, and the post follows as lighter context
+     ("in {post}") that gives way first, changing with ↑ / ↓. Without a
+     distinct readable member title (none, the same as the post, withheld)
+     the post title stands alone; an unnamed post leaves the asset alone.
+     While the whiteboard is open the post title leads with "Whiteboard".
+     Each piece keeps its full text in the DOM and in `title`. The author
+     is not repeated here: it leads the post Details identity block. -->
 {#snippet postTitleSlot()}
   {#if post}
-    <span class="truncate text-sm font-medium text-white/90" title={post.title || t('viewer_menu.untitled')}>
-      {post.title || t('viewer_menu.untitled')}
-    </span>
-    {#if whiteboardOpen}
-      <!-- Whiteboard mode replaces the asset subtitle with a static
-           "Whiteboard" so the title bar reads "<post> / Whiteboard"
-           and the user knows the right pane is the canvas tool, not
-           an asset viewer. -->
-      <span class="mx-1.5 text-white/30">/</span>
-      <span class="truncate text-xs text-white/70">{t('whiteboard.title_slot_label')}</span>
-    {:else if showAssetSubtitle}
-      <!-- Current asset's title — changes as the cursor moves between
-           assets within the post (↑ / ↓). Slash separator instead of
-           middle-dot to read as "post / asset" hierarchy. -->
-      <span class="mx-1.5 text-white/30">/</span>
-      <span class="truncate text-xs text-white/70" title={currentAssetTitle}>
-        {currentAssetTitle}
-      </span>
-    {/if}
-    {#if author}
-      <span class="mx-1.5 text-white/40">·</span>
-      <a
-        href="/users/by-username/{author.username}"
-        class="truncate text-xs text-white/60 hover:text-white/90"
-        title={author.display_name}
+    {#if whiteboardOpen || !headerAssetFirst}
+      <span
+        class="truncate text-sm font-medium text-fg sm:text-base"
+        style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+        title={headerPostTitle || t('viewer_menu.untitled')}
+        data-testid="viewer-title-primary"
       >
-        {author.display_name}
-      </a>
+        {headerPostTitle || t('viewer_menu.untitled')}
+      </span>
+      {#if whiteboardOpen}
+        <span
+          class="truncate text-xs text-fg-muted sm:text-sm"
+          style="flex: 0 1000 auto; min-width: 0"
+          data-testid="viewer-title-secondary"
+          ><span aria-hidden="true">· </span>{t('whiteboard.title_slot_label')}</span
+        >
+      {/if}
+    {:else}
+      <span
+        class="truncate text-sm font-medium text-fg sm:text-base"
+        style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+        title={headerAssetTitle}
+        data-testid="viewer-title-primary"
+      >
+        {headerAssetTitle}
+      </span>
+      {#if headerPostTitle}
+        <span
+          class="truncate text-xs text-fg-muted sm:text-sm"
+          style="flex: 0 1000 auto; min-width: 0"
+          title={headerPostTitle}
+          data-testid="viewer-title-secondary"
+          >{' '}{t('viewer_menu.title_in_post', { post: headerPostTitle })}</span
+        >
+      {/if}
     {/if}
   {/if}
 {/snippet}
@@ -1052,21 +1134,57 @@
         <p class="mb-4 whitespace-pre-wrap text-fg-muted">{post.description}</p>
       {/if}
 
-      {#if showAssetSubtitle}
+      <!-- #1831 — the conversation, findable from the top: one labelled
+           action that takes the reader to the thread below (same panel,
+           same thread instance) rather than making them scroll past the
+           metadata to discover it exists. -->
+      <div class="mb-4">
+        <button
+          type="button"
+          onclick={jumpToComments}
+          class="inline-flex items-center gap-1.5 rounded-md border border-border px-3 py-1.5 text-sm text-fg hover:border-fg-muted/60 hover:bg-surface-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="post-comments-jump"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" />
+          </svg>
+          {t('post_host.comments_heading')}
+          <span class="text-fg-muted">{post.comment_count}</span>
+        </button>
+      </div>
+
+      {#if !memberWithheld && (showAssetSubtitle || memberCredit || memberCopyright)}
         <!-- Per-asset subhead — updates as ↑/↓ moves between assets
              within the post. Grouped under an "Asset Details"
              section header so the user sees this block is about the
              specific asset they're focused on (versus the post as a
-             whole, which the header + chips above represent). -->
-        <section class="mb-4 border-t border-border pt-3">
+             whole, which the header + chips above represent).
+             #1831: the member's own credit and copyright lead here, as
+             claims about THIS asset, kept apart from the post's author
+             above. Never for a withheld member. -->
+        <section class="mb-4 border-t border-border pt-3" data-testid="post-member-details">
           <h3 class="mb-1 text-xs font-medium uppercase tracking-wide text-fg-muted">{t('post_host.asset_details_heading')}</h3>
-          <p class="text-sm text-fg" title={currentAssetTitle}>
-            {#if pl.source.items.length > 1}
-              <span class="font-mono text-xs text-fg-muted/70">{pl.source.cursor + 1}/{pl.source.items.length}</span>
-              <span class="mx-1.5 text-fg-muted/40">·</span>
-            {/if}
-            <span class="break-words">{currentAssetTitle}</span>
-          </p>
+          {#if showAssetSubtitle}
+            <p class="text-sm text-fg" title={currentAssetTitle}>
+              {#if pl.source.items.length > 1}
+                <span class="font-mono text-xs text-fg-muted/70">{pl.source.cursor + 1}/{pl.source.items.length}</span>
+                <span class="mx-1.5 text-fg-muted/40">·</span>
+              {/if}
+              <span class="break-words">{currentAssetTitle}</span>
+            </p>
+          {/if}
+          {#if memberCredit || memberCopyright}
+            <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+              {#if memberCredit}
+                <dt class="text-fg-muted">{t('asset_details.credit')}</dt>
+                <dd class="min-w-0 whitespace-pre-line text-fg [overflow-wrap:anywhere]" data-testid="post-member-credit">{memberCredit}</dd>
+              {/if}
+              {#if memberCopyright}
+                <dt class="text-fg-muted">{t('asset_details.copyright')}</dt>
+                <dd class="min-w-0 whitespace-pre-line text-fg [overflow-wrap:anywhere]" data-testid="post-member-copyright">{memberCopyright}</dd>
+              {/if}
+            </dl>
+          {/if}
         </section>
       {/if}
 
@@ -1136,7 +1254,7 @@
         </details>
       {/if}
 
-      {#if currentFields.length > 0}
+      {#if technicalFields.length > 0}
         <!-- Per-asset metadata — collapsed by default so the sidebar
              leads with the social context. Users who want the full
              field dump click to expand; their open/closed choice
@@ -1149,8 +1267,11 @@
               <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="aa-chevron transition-transform">
                 <polyline points="9 18 15 12 9 6" />
               </svg>
-              {t('post_host.metadata_heading')}
-              <span class="text-fg-muted/60">({currentFields.filter((f) => formatFieldValue(f, t).text !== '').length})</span>
+              <!-- #1831: labelled Technical details; the existing word
+                   "Metadata" stays in the count so the field list is
+                   still named for what it is. -->
+              {t('asset_details.technical')}
+              <span class="text-fg-muted/60 normal-case">({t('post_host.metadata_heading')} · {technicalFields.filter((f) => formatFieldValue(f, t).text !== '').length})</span>
             </span>
           </summary>
           <!-- Two columns only where there is room for them. The
@@ -1162,7 +1283,7 @@
             class="mt-3 grid grid-cols-1 gap-x-3 gap-y-1 sm:grid-cols-[max-content_1fr]"
             data-testid="post-metadata"
           >
-            {#each currentFields as f (f.field_id)}
+            {#each technicalFields as f (f.field_id)}
               {@const val = formatFieldValue(f, t)}
               {#if val.text}
                 <dt
@@ -1275,6 +1396,16 @@
            comments off in the editor and the composer goes; turn them
            back on and it returns, with no navigation (#1119 21d). -->
       <div class="mt-6">
+        <!-- #1831 — the jump target: a real heading, focusable by script
+             only (tabindex -1), so a screen reader lands on "Comments". -->
+        <h3
+          bind:this={commentsHeading}
+          tabindex="-1"
+          class="mb-3 rounded text-xs font-medium uppercase tracking-wide text-fg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="post-comments-heading"
+        >
+          {t('post_host.comments_heading')} <span class="text-fg-muted/60">({post.comment_count})</span>
+        </h3>
         <CommentsThread
           postId={post.id}
           commentsEnabled={post.comments_enabled ?? true}

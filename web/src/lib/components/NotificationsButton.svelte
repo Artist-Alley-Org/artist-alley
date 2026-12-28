@@ -27,6 +27,7 @@
   import { t } from '$stores/lang.svelte';
   import Pill from '$components/Pill.svelte';
   import Menu from '$components/Menu.svelte';
+  import { openNotificationPost, supersedeNotificationPost } from '$lib/util/notificationPostTarget';
 
   interface NotificationItem {
     id: string;
@@ -68,6 +69,7 @@
 
   onDestroy(() => {
     if (pollHandle) clearInterval(pollHandle);
+    supersedeNotificationPost();
   });
 
   async function fetchUnread(): Promise<void> {
@@ -127,8 +129,13 @@
     // Route to whatever the notification points at. Same target_kind
     // → route map the inbox page uses.
     if (n.target_kind === 'post' && n.target_id) {
-      void goto(`/posts/${n.target_id}`);
-    } else if (n.target_kind === 'user' && n.target_id) {
+      // The post may be gone or no longer readable: check first, and stay
+      // here with a short message if so (notificationPostTarget).
+      void openNotificationPost(n.target_id);
+      return;
+    }
+    supersedeNotificationPost();
+    if (n.target_kind === 'user' && n.target_id) {
       void goto(`/users/by-ref/${n.target_id}`);
     } else if (n.target_kind === 'request') {
       // #881 — both request surfaces live here: the owner's decision
@@ -175,6 +182,7 @@
 <Menu
   align="right"
   panelClass="w-[24rem]"
+  fitNarrow
   triggerClass="inline-flex rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 >
   {#snippet trigger({ open })}
@@ -203,7 +211,7 @@
       {#if unread > 0}
         <button
           type="button"
-          class="text-xs text-accent hover:underline"
+          class="text-xs text-on-accent-container hover:underline"
           onclick={markAll}
         >
           {t('notifications.mark_all_read')}
@@ -242,7 +250,7 @@
     {/if}
 
     <footer class="border-t border-border px-3 py-2">
-      <a href="/account/notifications" class="block text-center text-xs text-accent hover:underline">
+      <a href="/account/notifications" class="block text-center text-xs text-on-accent-container hover:underline">
         {t('notifications.see_all')}
       </a>
     </footer>

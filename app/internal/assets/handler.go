@@ -3082,6 +3082,10 @@ func needsProcessing(ext *string) bool {
 	if _, ok := dispatch.PSDExts[e]; ok {
 		return true
 	}
+	// #1835: Krita / OpenRaster, rendered from their saved composite.
+	if _, ok := dispatch.LayeredImageExts[e]; ok {
+		return true
+	}
 	if _, ok := dispatch.ComicExts[e]; ok {
 		return true
 	}

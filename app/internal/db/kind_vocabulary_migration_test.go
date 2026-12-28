@@ -230,3 +230,150 @@ func TestMigration00071_KindVocabulary_UpDownUp(t *testing.T) {
 	}
 	assertSprint24("after second Up")
 }
+
+// #1835 follow-through: migration 00150 on REAL ROWS, both directions.
+//
+// 00150 re-splices public.asset_view_kind with "kra" and "ora" as images
+// and refreshes only the documents that derive from those rows. So this
+// plants, at v149: two public, ready layered images (one ".ORA" written
+// with a dot and in upper case, to exercise the normalisation) in one
+// public post; a restricted ".kra" alone in another public post (the
+// gated member); a ".kra" whose asset_type pins 'sprite' (its kind does
+// not change, so it must never gain `imag`); and an unrelated png in no
+// post, whose document must not be touched at all.
+const (
+	lisBeforeVersion = 149 // 00149_federation_sharing_policy_rules
+	lisAtVersion     = 150 // 00150_layered_image_search_kind
+)
+
+func TestMigration00150_LayeredImageSearchKind_UpDownUp(t *testing.T) {
+	cfg := freshDatabase(t)
+	sqlDB := openCfg(t, cfg)
+	ctx := t.Context()
+	p := kvmProvider(t, sqlDB)
+
+	if _, err := p.UpTo(ctx, lisBeforeVersion); err != nil {
+		t.Fatalf("migrate up to %d: %v", lisBeforeVersion, err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := sqlDB.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	kra, ora, gated, sprite, png := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	post, gatedPost := uuid.New(), uuid.New()
+	const ins = `INSERT INTO assets (id, title, description, owner_user_ref, asset_type, status, sensitivity, processing_status, file_extension)
+	             VALUES ($1, $2, '', 18350099, $3, 'active', $4, 'ready', $5)`
+	exec(ins, kra, "quillmarsh", 1, "public", "kra")
+	exec(ins, ora, "tamberlode", 2, "public", ".ORA")
+	exec(ins, gated, "vellichor", 1, "restricted", "kra")
+	exec(ins, sprite, "pennywhistle", 13, "public", "kra")
+	exec(ins, png, "oxbowline", 1, "public", "png")
+	exec(`INSERT INTO posts (id, author_user_ref, title, description, visibility, cover_asset_id)
+	      VALUES ($1, 18350099, 'lanternfall', '', 'public', $2), ($3, 18350099, 'mirewood', '', 'public', $4)`,
+		post, kra, gatedPost, gated)
+	exec(`INSERT INTO post_assets (post_id, asset_id, sort_order) VALUES ($1, $2, 0), ($1, $3, 1), ($4, $5, 0)`,
+		post, kra, ora, gatedPost, gated)
+
+	doc := func(table string, id uuid.UUID) string {
+		t.Helper()
+		var s string
+		if err := sqlDB.QueryRowContext(ctx, `SELECT search_text::text FROM `+table+` WHERE id = $1`, id).Scan(&s); err != nil {
+			t.Fatalf("doc %s: %v", table, err)
+		}
+		return s
+	}
+	pngDoc := doc("assets", png)
+	if w := kvmWeights(t, sqlDB, "assets", png, "imag"); w != "D" {
+		t.Fatalf("at v%d the png witness lacks `imag` at D (%q); the fixture is not what this test assumes", lisBeforeVersion, w)
+	}
+
+	// The v149 state, asserted: the layered images resolve to nothing
+	// searchable, so neither they nor their post match `image`.
+	assertOld := func(stage string) {
+		t.Helper()
+		for _, row := range []struct {
+			table string
+			id    uuid.UUID
+		}{{"assets", kra}, {"assets", ora}, {"assets", gated}, {"posts", post}, {"posts", gatedPost}} {
+			if w := kvmWeights(t, sqlDB, row.table, row.id, "imag"); w != "" {
+				t.Errorf("%s: %s %s carries `imag` (%s)", stage, row.table, row.id, w)
+			}
+		}
+		if kvmMatches(t, sqlDB, "posts", post, "image") {
+			t.Errorf("%s: the post matches `image`", stage)
+		}
+		if body, _ := kvmFunctionBody(t, sqlDB, "asset_view_kind"); strings.Contains(body, "'kra'") || strings.Contains(body, "'ora'") {
+			t.Errorf("%s: asset_view_kind still names kra/ora", stage)
+		}
+	}
+	// Invariant at every step: the sprite-typed .kra stays a sprite and
+	// never gains `imag`; the png witness's document is untouched; the
+	// gated post never folds its restricted member.
+	assertWitnesses := func(stage string) {
+		t.Helper()
+		if w := kvmWeights(t, sqlDB, "assets", sprite, "sprite"); w != "D" {
+			t.Errorf("%s: the sprite-typed .kra carries `sprite` at %q, want D", stage, w)
+		}
+		if w := kvmWeights(t, sqlDB, "assets", sprite, "imag"); w != "" {
+			t.Errorf("%s: the sprite-typed .kra gained `imag` (%s)", stage, w)
+		}
+		if got := doc("assets", png); got != pngDoc {
+			t.Errorf("%s: the unrelated png document changed:\n was %s\n now %s", stage, pngDoc, got)
+		}
+		if kvmMatches(t, sqlDB, "posts", gatedPost, "image") || kvmMatches(t, sqlDB, "posts", gatedPost, "vellichor") {
+			t.Errorf("%s: the gated post folded its restricted member", stage)
+		}
+		for _, word := range []string{"quillmarsh", "tamberlode", "lanternfall"} {
+			if !kvmMatches(t, sqlDB, "posts", post, word) {
+				t.Errorf("%s: the post does not match `%s`", stage, word)
+			}
+		}
+	}
+	assertOld("at v149")
+	assertWitnesses("at v149")
+
+	assertNew := func(stage string) {
+		t.Helper()
+		for _, row := range []struct {
+			table string
+			id    uuid.UUID
+		}{{"assets", kra}, {"assets", ora}, {"assets", gated}, {"posts", post}} {
+			// One position per contributing document: the post folds two
+			// layered members, so it carries `imag` twice, both at D.
+			if w := kvmWeights(t, sqlDB, row.table, row.id, "imag"); w == "" || strings.Trim(w, "D") != "" {
+				t.Errorf("%s: %s %s carries `imag` at %q, want D only", stage, row.table, row.id, w)
+			}
+		}
+		if !kvmMatches(t, sqlDB, "posts", post, "image") {
+			t.Errorf("%s: the post does not match `image`", stage)
+		}
+		var resolved [3]string
+		if err := sqlDB.QueryRowContext(ctx, `SELECT public.asset_view_kind(1, 'kra'), public.asset_view_kind(NULL, ' .ORA '), public.asset_view_kind(13, 'kra')`).
+			Scan(&resolved[0], &resolved[1], &resolved[2]); err != nil {
+			t.Fatalf("%s: resolve: %v", stage, err)
+		}
+		if resolved != [3]string{"image", "image", "sprite"} {
+			t.Errorf("%s: asset_view_kind resolves %v, want [image image sprite]", stage, resolved)
+		}
+	}
+
+	if _, err := p.UpTo(ctx, lisAtVersion); err != nil {
+		t.Fatalf("migrate up to %d: %v", lisAtVersion, err)
+	}
+	assertNew("after Up")
+	assertWitnesses("after Up")
+
+	if _, err := p.DownTo(ctx, lisBeforeVersion); err != nil {
+		t.Fatalf("migrate down to %d: %v", lisBeforeVersion, err)
+	}
+	assertOld("after Down")
+	assertWitnesses("after Down")
+
+	if _, err := p.UpTo(ctx, lisAtVersion); err != nil {
+		t.Fatalf("migrate up to %d again: %v", lisAtVersion, err)
+	}
+	assertNew("after second Up")
+	assertWitnesses("after second Up")
+}

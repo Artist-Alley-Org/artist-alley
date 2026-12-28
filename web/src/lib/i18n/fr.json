@@ -600,7 +600,9 @@
     "banner": "Démo en lecture seule. Vos modifications ne seront pas enregistrées."
   },
   "notifications": {
-    "verb_received_post_comment": "Nouveau commentaire sur une publication partagée avec vous"
+    "verb_received_post_comment": "Nouveau commentaire sur une publication partagée avec vous",
+    "post_unavailable": "Cette publication n’est plus disponible.",
+    "open_failed": "Impossible d’ouvrir cette notification. Réessayez."
   },
   "account": {
     "preferences": {
@@ -800,5 +802,90 @@
     "page_body": "Il ne part que vers une personne nommée, sur un pair qui a mis en place le chiffrement de bout en bout avec cette instance, et seulement quand cette instance a la clé de cette personne. Sinon, le partage est quand même enregistré ici mais n'est pas envoyé, et rien ne le renvoie plus tard de lui-même. La livraison de chaque partage, plus bas, montre ce qui s'est réellement passé.",
     "grant_headline": "Cet objet est {sensitivity}, il n'est donc envoyé que chiffré.",
     "grant_body": "Il ne part que vers la personne nommée ci-dessous, si son pair a mis en place le chiffrement de bout en bout avec cette instance et que cette instance a sa clé. Sinon, le partage est enregistré mais n'est pas envoyé."
+  },
+  "viewer_menu": {
+    "more": "Plus d’actions",
+    "find_similar": "Trouver des ressources similaires",
+    "tool_active": "(actif)",
+    "tile_on": "Aperçu en mosaïque activé (appuyez sur T pour le désactiver)",
+    "tile_off": "Aperçu en mosaïque désactivé (appuyez sur T pour l’activer)",
+    "details": "Détails",
+    "zoom": "Zoom",
+    "zoom_fit": "Ajuster",
+    "about_duration": "Durée",
+    "about_time_mode": "Les positions sont affichées en temps : la cadence d’images de cette vidéo n’est pas vérifiée.",
+    "jump_to_time": "Aller à un instant (G)",
+    "jump_time_placeholder": "secondes, m:ss ou h:mm:ss.mmm",
+    "go_to": "Aller à",
+    "go": "Aller",
+    "title_in_post": "dans {post}",
+    "seek_back": "Reculer de {seconds} s",
+    "seek_forward": "Avancer de {seconds} s",
+    "scrub_position": "{position} sur {duration}",
+    "transport_play": "Lecture",
+    "transport_pause": "Pause",
+    "transport_mute": "Couper le son",
+    "transport_unmute": "Réactiver le son",
+    "transport_captions": "Sous-titres",
+    "transport_captions_off": "Désactivés",
+    "audio_position": "Position audio",
+    "audio_seek_hint": "Maj+glisser définit une boucle · Ctrl+molette zoome",
+    "audio_zoom_in": "Agrandir la forme d’onde",
+    "audio_zoom_out": "Réduire la forme d’onde",
+    "audio_zoom_reset": "Réinitialiser le zoom",
+    "transport_settings": "Paramètres de lecture",
+    "transport_speed": "Vitesse",
+    "transport_seek": "Se déplacer",
+    "transport_loop": "Boucle",
+    "transport_loop_in": "Marquer le début de la boucle (I)",
+    "transport_loop_out": "Marquer la fin de la boucle (O)",
+    "transport_loop_clear": "Effacer la boucle (⌫)",
+    "transport_jump": "Aller à une position (G)",
+    "transport_step_back": "Reculer d’un pas",
+    "transport_step_forward": "Avancer d’un pas",
+    "transport_step_back_long": "Reculer ×10",
+    "transport_step_forward_long": "Avancer ×10",
+    "transport_shortcuts": "Raccourcis",
+    "transport_shortcuts_hint": "Espace ou K lecture ou pause · J et L reculer et avancer · {arrows} · I et O boucle · ⌫ effacer la boucle · 1–5 vitesse · G aller à · F plein écran",
+    "transport_arrows_time": "← → se déplacer de {short} s (Maj : {long} s)",
+    "transport_arrows_frames": "← → pas à pas (Maj : ×10)"
+  },
+  "viewer_hotkeys": {
+    "seek_back_forward": "Reculer / avancer de {seconds} s",
+    "goto_time": "Aller à un instant"
+  },
+  "viewer_preview": {
+    "preparing_title": "Préparation de l’aperçu",
+    "preparing_body": "Ce fichier est encore en cours de traitement, il n’y a donc pas d’aperçu à afficher.",
+    "unavailable_title": "Aperçu indisponible",
+    "unavailable_body": "Impossible d’afficher un aperçu de ce fichier.",
+    "unsupported_title": "Pas d’aperçu pour ce format",
+    "unsupported_body": "Les fichiers {format} ne peuvent pas être prévisualisés ici.",
+    "unsupported_body_unknown": "Ce type de fichier ne peut pas être prévisualisé ici.",
+    "no_file_title": "Aucun fichier joint",
+    "no_file_body": "Cet élément n’a pas de fichier : il n’y a rien à prévisualiser ni à télécharger.",
+    "download_original": "Télécharger l’original"
+  },
+  "asset_details": {
+    "version": "Version",
+    "credit": "Crédit",
+    "copyright": "Droits d’auteur",
+    "technical": "Détails techniques",
+    "asset_id": "ID de la ressource",
+    "file_hash": "Empreinte du fichier (SHA-256)",
+    "original_name": "Nom de fichier d’origine"
+  },
+  "post_host": {
+    "comments_heading": "Commentaires"
+  },
+  "asset": {
+    "similar": {
+      "title": "Ressources similaires",
+      "count": "{n} trouvées",
+      "load_error": "Impossible de charger les ressources similaires.",
+      "embedding_pending": "Pas encore de ressources similaires pour ce fichier.",
+      "empty": "Aucune ressource similaire trouvée.",
+      "distance_label": "distance cosinus : {d}"
+    }
   }
 }

@@ -14,7 +14,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   kindForExtension, kindForAsset,
-  isImageExt, isVideoExt, is3DExt, isDocExt, isAudiobookExt, isArchiveExt,
+  isImageExt, isVideoExt, is3DExt, isDocExt, isAudiobookExt, isArchiveExt, isLayeredWorkExt,
   type ViewKind,
 } from './controller';
 
@@ -146,5 +146,24 @@ describe('is{Image,Video,3D,Doc,Audiobook,Archive}Ext predicates', () => {
     expect(isArchiveExt('rar')).toBe(true);
     expect(isArchiveExt('txz')).toBe(true);
     expect(isArchiveExt('mp4')).toBe(false);
+  });
+});
+
+// #1835: Krita / OpenRaster are image kind, shown through their derived
+// canvas; the predicate is normalised; PSD/PSB stay plain image routes.
+describe('layered work files (#1835)', () => {
+  it('routes .kra and .ora to the image viewer in every spelling', () => {
+    for (const e of ['kra', 'ora', 'KRA', '.kra', '.ORA', 'Ora']) {
+      expect(kindForExtension(e)).toBe('image');
+      expect(isLayeredWorkExt(e)).toBe(true);
+    }
+  });
+  it('keeps PSD/PSB and ordinary images out of the layered predicate', () => {
+    for (const e of ['psd', 'psb', 'png', 'jpg', 'zip', 'kra2', 'krita', '', null, undefined]) {
+      expect(isLayeredWorkExt(e)).toBe(false);
+    }
+    expect(kindForExtension('psd')).toBe('image');
+    expect(kindForExtension('psb')).toBe('image');
+    expect(kindForExtension('zip')).toBe('archive');
   });
 });

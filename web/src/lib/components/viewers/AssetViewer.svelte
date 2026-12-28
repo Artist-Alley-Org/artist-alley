@@ -1,5 +1,40 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
+<script lang="ts" module>
+  /** THE phone-viewer predicate (#1829), shared by the viewer and the
+   *  playlist layout around it, so the two can never disagree about
+   *  which layout is on screen.
+   *
+   *  Phone means the layout cannot spare the docked inspector's width:
+   *    - a narrow viewport (below Tailwind's `md`, 768px), any pointer; or
+   *    - a short viewport with a coarse pointer: a phone turned to
+   *      landscape (844x390) is wide but has no height for both.
+   *  Pointer capability and viewport size only; no user-agent sniffing.
+   *  A tablet in portrait (768+ wide) keeps the docked panel. */
+  export const PHONE_VIEWER_QUERY = '(max-width: 767px), (pointer: coarse) and (max-height: 500px)';
+
+  /** A short viewport (#1834): a phone in landscape, a short window. The
+   *  playlist gives an audio member's canvas back some of the thumbnail
+   *  strip's height there (display only), so a caption and the seek strip
+   *  both fit. */
+  export const SHORT_VIEWER_QUERY = '(max-height: 420px)';
+
+  class ViewerMatch {
+    matches = $state(false);
+    constructor(query: string) {
+      if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+      const mql = window.matchMedia(query);
+      this.matches = mql.matches;
+      // App-lifetime singleton: one listener for every viewer mount.
+      mql.addEventListener('change', (e) => (this.matches = e.matches));
+    }
+  }
+  /** Reactive: read `phoneViewer.matches` inside markup or an effect. */
+  export const phoneViewer = new ViewerMatch(PHONE_VIEWER_QUERY);
+  /** Reactive: read `shortViewer.matches` inside markup or an effect. */
+  export const shortViewer = new ViewerMatch(SHORT_VIEWER_QUERY);
+</script>
+
 <script lang="ts">
   // Universal asset viewer — one shell for image / video / PDF /
   // audio / 3D / sequence. The shell owns chrome (HUD, scrubber,
@@ -11,9 +46,18 @@
   // rooms (1.18.B-5) land, they wire to the shell ONCE; every kind
   // of asset gets them for free.
 
-  import { onMount, onDestroy, type Snippet } from 'svelte';
-  import type { ViewController } from './controller';
-  import { defaultController, kindForAsset } from './controller';
+  import { onMount, onDestroy, tick, untrack, type Snippet } from 'svelte';
+  import type { TimelineAddressing, ViewController } from './controller';
+  import {
+    defaultController,
+    formatElapsed,
+    isLayeredWorkExt,
+    kindForAsset,
+    parseElapsedTime,
+    stepUnits,
+    TIME_STEP_LONG_S,
+    TIME_STEP_SHORT_S,
+  } from './controller';
   import ImageView from './ImageView.svelte';
   import MediaView from './MediaView.svelte';
   import ModelView from './ModelView.svelte';
@@ -33,7 +77,10 @@
   import type { WhiteboardSession } from '$lib/whiteboard/session.svelte';
   import PlaceholderView from './PlaceholderView.svelte';
   import ViewerMenuBar from './ViewerMenuBar.svelte';
+  import Menu from '$components/Menu.svelte';
   import ToolPanelShell from './ToolPanelShell.svelte';
+  import Modal from '$components/Modal.svelte';
+  import { t } from '$stores/lang.svelte';
   import Img2ImgPopover from './Img2ImgPopover.svelte';
   import { TOOLS } from './tools/registry';
   import type { ToolContext, ToolDef } from './tools/contract';
@@ -126,6 +173,11 @@
     onDownloadVariant?: () => void;
     onShareAsset?: () => void;
     onDeleteAsset?: () => void;
+    /** Read-only mirror of the mounted body's timeline addressing
+        (#729): `'time'` for a video without proven frame timing. Hosts
+        bind it to label their own shortcut rows (the playlist legend)
+        with the same rule the viewer acts on. */
+    addressing?: TimelineAddressing;
   }
 
   let {
@@ -148,6 +200,7 @@
     onDownloadVariant,
     onShareAsset,
     onDeleteAsset,
+    addressing = $bindable('frames'),
   }: Props = $props();
 
   // Derived: is whiteboard mode currently active? Source-of-truth
@@ -171,6 +224,20 @@
   const detectedKind = $derived(kindForAsset(asset));
   const kind = $derived(spriteOverride && detectedKind === 'image' ? 'sprite' : detectedKind);
 
+  // #1828 — Generate variation (AI) is an image-only action, offered from
+  // More. Never for a withheld asset (the playlist does not mount this
+  // viewer for one; the check keeps the rule local). Closed whenever the
+  // asset changes, so the next member never opens with the form up.
+  // #1835: not for a layered work file (Krita / OpenRaster) either. It is
+  // `image` kind only so its saved canvas shows; variation expects an
+  // original it can read as an image, which a .kra / .ora is not.
+  const canGenerateVariation = $derived(kind === 'image' && !asset.restricted && !isLayeredWorkExt(asset.file_extension));
+  let img2imgOpen = $state(false);
+  $effect(() => {
+    void asset.id;
+    img2imgOpen = false;
+  });
+
   // The pane shows whenever the registry + host-injected tools
   // have at least one available entry for this asset. Built-in
   // tools (Details) are always available, so the pane shows for
@@ -188,12 +255,44 @@
   const kindHasRichTools = $derived(kind === 'sprite' || kind === '3d' || kind === 'doc' || kind === 'ebook' || kind === 'audiobook' || kind === 'archive');
   let hadRichToolsKind = false;
   $effect(() => {
-    if (kindHasRichTools && !hadRichToolsKind && paneCollapsed) {
+    // Not on a phone (#1829): there is no docked pane to open there, and
+    // flipping the DESKTOP preference just because a tools kind came into
+    // view on a phone would rewrite it behind the user's back.
+    if (kindHasRichTools && !hadRichToolsKind && paneCollapsed && !phoneViewer.matches) {
       paneCollapsed = false;
     }
     hadRichToolsKind = kindHasRichTools;
   });
   const paneOpen = $derived(paneEnabled && !paneCollapsed);
+
+  // ── #1829: phone layout ─────────────────────────────────────────────
+  // On a phone the preview is full width and the inspector is a sheet
+  // over it, opened from the header's Details action. The sheet's open
+  // state is its own and is never persisted: it starts closed whatever
+  // the desktop preference says, and opening, closing or rotating never
+  // writes paneCollapsed, paneCompact or the active tool. Leaving the
+  // phone layout closes it; the docked pane then shows exactly as the
+  // desktop preference left it.
+  const phone = $derived(phoneViewer.matches);
+  let detailsSheetOpen = $state(false);
+  $effect(() => {
+    if (!phone) detailsSheetOpen = false;
+  });
+  // WHICH body the sheet shows, kept apart from `activeToolId` (C1). The
+  // header's Details action always shows Details (the host's replacement
+  // on a post, which registers under the same id), whatever specialist
+  // is selected or saved; More shows the tool it picked. Neither touches
+  // the selected canvas tool or any desktop preference by itself.
+  let sheetToolId = $state('details');
+  function openDetailsSheet() {
+    sheetToolId = 'details';
+    detailsSheetOpen = true;
+  }
+  const sheetToolLabel = $derived.by(() => {
+    const tool = availableTools.find((x) => x.id === sheetToolId);
+    if (!tool) return '';
+    return tool.labelFn ? tool.labelFn(toolCtx) : tool.label;
+  });
 
   function togglePane() {
     paneCollapsed = !paneCollapsed;
@@ -306,6 +405,156 @@
   );
   let controller = $state(defaultController());
 
+  // ---- timeline addressing (#729, ADR 0076) ------------------------------
+  // A time-addressed timeline (video until frame timing is proven) shows
+  // elapsed media time and steps by relative time seeks. Its `fps` is an
+  // internal 1000 units/second base, never a frame rate, so nothing below
+  // may present a frame index, frame count or FPS for it.
+  const timeAddressed = $derived(controller.hasTimeline && controller.addressing === 'time');
+  $effect(() => {
+    addressing = controller.addressing;
+  });
+  /** One step back (-1) or forward (+1): a frame (or the kind's unit), or
+   *  on a time-addressed timeline a short or long time seek. Keys,
+   *  transport buttons and the canvas wheel all go through this. */
+  function step(dir: 1 | -1, long: boolean) {
+    if (!seekAvailable) return;
+    // Frame review (#729): the same controls step exact SOURCE frames.
+    if (reviewing && controller.frameReview) {
+      controller.frameReview.step(dir * (long ? 10 : 1));
+      return;
+    }
+    controller.stepFrames(dir * stepUnits(controller, long));
+  }
+  // Frame review (#729, #1836): offered by the body (MediaView) only for a
+  // plausible original MP4. While it is opening or active, step controls,
+  // arrow keys and the wheel step source frames; Play and time seeks leave
+  // it (MediaView ends the session).
+  const frameReview = $derived(controller.frameReview);
+  const reviewing = $derived(frameReview?.state === 'active' || frameReview?.state === 'opening');
+  function toggleFrameReview() {
+    const rv = controller.frameReview;
+    if (!rv) return;
+    if (rv.state === 'active' || rv.state === 'opening') rv.exit();
+    else rv.enter();
+  }
+
+  // ---- direct frame counter (#729) --------------------------------------
+  // For a plausible exact source the transport shows a Go to frame control
+  // beside the clock, even with review off. Activated, it becomes a labelled
+  // field: a whole frame number (0-based, as the source counts) and Enter
+  // goes there through the review capability, which opens exact review
+  // lazily with that frame first. Nothing is fetched until a valid submit.
+  let frameEditing = $state(false);
+  let frameDraft = $state('');
+  let frameError = $state<string | null>(null);
+  let frameInputEl: HTMLInputElement | undefined = $state();
+  let frameOpenerEl: HTMLButtonElement | undefined = $state();
+  let frameEditorEl: HTMLElement | undefined = $state();
+  let frameErrorEl: HTMLElement | undefined = $state();
+  /** Advanced by every submit, a fresh edit and another asset, so only the
+   *  newest submit may report back. */
+  let frameSubmitSeq = 0;
+
+  /** Strict: base-10 digits only (surrounding spaces ignored), a safe
+   *  integer. No sign, fraction or exponent. */
+  function parseFrameNumber(s: string): number | null {
+    const v = s.trim();
+    if (!/^[0-9]+$/.test(v)) return null;
+    const n = Number(v);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
+  async function openFrameEdit(draft = '', error: string | null = null) {
+    frameDraft = draft;
+    frameError = error;
+    frameEditing = true;
+    await tick();
+    frameInputEl?.focus();
+    frameInputEl?.select();
+  }
+
+  async function closeFrameEdit(focusOpener: boolean) {
+    frameEditing = false;
+    frameError = null;
+    frameDraft = '';
+    if (!focusOpener) return;
+    await tick();
+    frameOpenerEl?.focus();
+  }
+
+  async function submitFrame() {
+    const fr = controller.frameReview;
+    if (!fr) return;
+    const k = parseFrameNumber(frameDraft);
+    // Rejected input keeps the typed value and the focus.
+    if (k === null) {
+      frameError = t('viewer_menu.frame_error_format');
+      return;
+    }
+    if (fr.frameCount !== null && k >= fr.frameCount) {
+      frameError = t('viewer_menu.frame_error_range', { max: fr.frameCount - 1 });
+      return;
+    }
+    const seq = ++frameSubmitSeq;
+    const id = asset.id;
+    const hash = asset.file_hash;
+    const draft = frameDraft; // exactly what was submitted
+    await closeFrameEdit(true);
+    const res = await fr.goTo(k);
+    if (seq !== frameSubmitSeq || asset.id !== id || asset.file_hash !== hash || controller.frameReview !== fr) return;
+    // Bounds verified only now (the first open): show them with the value,
+    // verbatim, as the synchronous checks do.
+    if (res.kind === 'out_of_range') void openFrameEdit(draft, t('viewer_menu.frame_error_range', { max: res.max }));
+  }
+
+  function onFrameKey(e: KeyboardEvent) {
+    // The field owns these keys: no viewer shortcut, no enclosing form.
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      void submitFrame();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      void closeFrameEdit(true);
+    }
+  }
+
+  function onFrameBlur() {
+    // Leaving the field (Tab, a click elsewhere) is not a trap: an
+    // untouched edit closes; a shown error stays readable.
+    if (frameEditing && frameError === null) void closeFrameEdit(false);
+  }
+
+  // Another asset or file: no edit, error or late answer carries over.
+  $effect(() => {
+    void asset.id;
+    void asset.file_hash;
+    untrack(() => {
+      frameSubmitSeq++;
+      frameEditing = false;
+      frameError = null;
+      frameDraft = '';
+    });
+  });
+
+  // Keep the error bubble inside the viewport (it sits above the field).
+  $effect(() => {
+    const el = frameErrorEl;
+    const host = frameEditorEl;
+    void frameError;
+    if (!el || !host) return;
+    el.style.left = '0px';
+    const vw = document.documentElement.clientWidth;
+    const h = host.getBoundingClientRect();
+    const w = el.getBoundingClientRect().width;
+    let left = 0;
+    if (h.left + w > vw - 8) left = vw - 8 - w - h.left;
+    if (h.left + left < 8) left = 8 - h.left;
+    el.style.left = `${left}px`;
+  });
+
   // ---- pan + zoom (shell-owned) -----------------------------------------
 
   let canvasEl: HTMLDivElement | undefined = $state();
@@ -343,7 +592,7 @@
     // single frame without losing the scrub gesture.
     if (controller.hasTimeline && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
-      controller.stepFrames(e.deltaY > 0 ? 1 : -1);
+      step(e.deltaY > 0 ? 1 : -1, false);
       return;
     }
     // Static kinds (image, font, PDF when we drop scroll-paged in a
@@ -474,22 +723,49 @@
     zoom = clamped;
   }
 
-  // Zoom presets the Tools panel renders for any 2D kind. Fit is just
-  // an alias for resetView (the canvas already centres + scales-to-fit
-  // its contents at zoom=1 via the absolute inset-0 wrapper).
-  const zoomPresets = [
-    { label: 'Fit', factor: null as number | null },
+  // Zoom presets, offered from the header's More menu (#1831; they used
+  // to sit in the Details body). Fit is resetView(), which also recentres
+  // the pan; the percentages go through setZoom() like the wheel, and
+  // stay relative to fit (zoom=1 is the scale-to-fit the inset-0 wrapper
+  // already gives). No preference: like the wheel, it resets per asset.
+  const zoomPresets = $derived<Array<{ label: string; factor: number | null }>>([
+    { label: t('viewer_menu.zoom_fit'), factor: null },
     { label: '50%', factor: 0.5 },
     { label: '100%', factor: 1 },
     { label: '200%', factor: 2 },
     { label: '400%', factor: 4 },
-  ];
+  ]);
+  function applyZoomPreset(factor: number | null) {
+    if (factor === null) resetView();
+    else setZoom(factor);
+  }
+  // Only where the media actually renders inside the pan/zoom wrapper
+  // below: a raster image (not tiled, with a servable preview), video or
+  // audio, or a PDF. Never for a withheld or file-less row, and never
+  // for kinds that own their own zoom or layout (3D orbit, sprite,
+  // tiled image, font, document, ebook, audiobook, archive) or that fall
+  // back to a placeholder.
+  // Whether the WRAPPED image (the non-tiled ImageView below) has a real
+  // image on screen: ImageView owns that answer, including a decode
+  // failure after metadata said a preview exists. Reset per asset so a
+  // previous image's load or failure never speaks for a different one;
+  // also when tile mode flips, which mounts a fresh wrapped instance.
+  let imageSurfaceReady = $state(false);
+  $effect(() => {
+    void asset.id;
+    void tileMode;
+    imageSurfaceReady = false;
+  });
+  const imageRendersAsImage = $derived(kind === 'image' && tileMode === 'off' && imageSurfaceReady);
+  const canZoomCanvas = $derived(
+    !asset.restricted &&
+      !!asset.file_hash &&
+      (kind === 'video' || kind === 'audio' || kind === 'pdf' || imageRendersAsImage),
+  );
 
   // ToolPanelShell consumes this. Built fresh on every reactive
   // change so the shell's $derived(isAvailable) fires when sessions
-  // come / go (sprite spin-up, whiteboard open). zoomPresets is
-  // declared above so this $derived can reference it without
-  // tripping TDZ during initial evaluation.
+  // come / go (sprite spin-up, whiteboard open).
   const toolCtx = $derived<ToolContext>({
     asset,
     controller,
@@ -502,11 +778,8 @@
     whiteboardSession,
     hostHooks,
     shellState: {
-      zoom,
-      setZoom,
-      resetView,
-      zoomPresets,
-      // paneCompact is a placeholder here — the shell overrides
+      // #1831: the zoom fields left with the Details body's View block;
+      // zoom is a header command now. paneCompact is a placeholder here — the shell overrides
       // it with the resolved (and tool-gated) value before
       // mounting the active Body so tools don't have to know
       // about supportsCompact.
@@ -547,6 +820,13 @@
   });
   function selectTool(id: string) {
     activeToolId = id;
+    // On a phone the picked tool has nowhere to show but the sheet, under
+    // its own label. The selection itself (and its side effects) is the
+    // same as on desktop.
+    if (phone) {
+      sheetToolId = id;
+      detailsSheetOpen = true;
+    }
   }
   // Resolved label for the active tool — labelFn overrides label
   // when present so the menubar trigger ("Tools • Details" / "Tools
@@ -674,25 +954,199 @@
 
   function clamp(n: number, lo: number, hi: number) { return Math.max(lo, Math.min(hi, n)); }
 
-  function onScrubberMove(e: MouseEvent) {
-    if (!scrubberEl) return;
+  /** Position on the ACTUAL inner track (wider than the rail and
+   *  scrolled when zoomed), clamped to the playable range. */
+  function scrubPct(clientX: number): number {
+    if (!scrubberEl) return 0;
     const rect = scrubberEl.getBoundingClientRect();
-    const pct = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+    return rect.width > 0 ? clamp((clientX - rect.left) / rect.width, 0, 1) : 0;
+  }
+  function updateScrubHover(clientX: number) {
+    if (!scrubberEl) return;
+    if (!seekAvailable) {
+      hoverSprite = null;
+      return;
+    }
+    const pct = scrubPct(clientX);
     // Pixel offset from the scrubber RAIL's left edge, not a percentage of
     // the zoomed inner track. The tooltip lives outside the scroll
     // container (it has to — see the markup), so a percentage would drift
     // from the pointer as soon as the rail is zoomed and scrolled.
-    hoverLeftPx = e.clientX - (scrubberScrollEl?.getBoundingClientRect().left ?? rect.left);
+    hoverLeftPx = clientX - (scrubberScrollEl?.getBoundingClientRect().left ?? scrubberEl.getBoundingClientRect().left);
     hoverTime = pct * controller.duration;
     hoverSprite = sprites.find((c) => hoverTime >= c.start && hoverTime < c.end) ?? null;
   }
-  function onScrubberLeave() { scrubberHovering = false; hoverSprite = null; }
-  function onScrubberClick(e: MouseEvent) {
-    if (!scrubberEl) return;
-    const rect = scrubberEl.getBoundingClientRect();
-    const pct = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+  function onScrubberMove(e: MouseEvent) {
+    updateScrubHover(e.clientX);
+  }
+  function onScrubberLeave() {
+    // Captured drags keep their preview until release.
+    if (scrubDrag) return;
+    scrubberHovering = false;
+    hoverSprite = null;
+  }
+  function seekToPct(pct: number) {
+    if (!seekAvailable) return;
     controller.seekToFrame(Math.round(pct * controller.totalFrames));
   }
+  function onScrubberClick(e: MouseEvent) {
+    if (!scrubberEl || !seekAvailable) return;
+    // The click that follows a pointer scrub's release: that release
+    // already seeked to this point.
+    if (suppressScrubClick) {
+      suppressScrubClick = false;
+      return;
+    }
+    // In exact Frame review a click targets a source frame and stays in
+    // review (#1836).
+    const exact = exactScrubSession();
+    if (exact !== null) {
+      const fr = controller.frameReview;
+      if (fr?.scrubTo(scrubPct(e.clientX) * controller.duration, exact)) fr.endScrub(true, exact);
+      return;
+    }
+    seekToPct(scrubPct(e.clientX));
+  }
+
+  // ---- pointer scrub (video; #1836) -------------------------------------
+  // Press-and-drag on the timeline follows the pointer. A press seeks at
+  // once; held moves seek at most once per animation frame (the latest
+  // position wins); release cancels any pending frame and seeks exactly
+  // to the release point, wherever the pointer is vertically (the drag
+  // holds pointer capture, and only the horizontal position counts). A
+  // playing clip pauses for the drag and resumes after a release or a
+  // cancel, only if the same asset is still open; a paused clip stays
+  // paused. Audio, flipbooks and audiobooks keep the plain click.
+  //
+  // In active exact Frame review the same gesture is exact (#1836): every
+  // position targets the source frame whose interval holds it, through the
+  // review session's decoder. Nothing unconfirmed is painted or labelled,
+  // the media clock is synced once when the release's frame is confirmed,
+  // and review stays open and paused. The drag is bound to the session it
+  // started in; once that session ends (Play, a refusal, another file) the
+  // rest of the gesture does nothing.
+  interface ScrubDrag {
+    pointerId: number;
+    assetId: string;
+    wasPlaying: boolean;
+    pendingPct: number | null;
+    raf: number | null;
+    /** The exact review session the drag started in, or null (time). */
+    exact: number | null;
+  }
+  let scrubDrag: ScrubDrag | null = null;
+  /** Reactive mirror of `scrubDrag !== null`, for markup and effects. */
+  let scrubbing = $state(false);
+  let suppressScrubClick = false;
+
+  /** The active exact review session, when a rail gesture should be exact. */
+  function exactScrubSession(): number | null {
+    const fr = controller.frameReview;
+    return kind === 'video' && fr?.state === 'active' && typeof fr.session === 'number' ? fr.session : null;
+  }
+
+  /** One rail position: exact while the drag's session lives, else time. */
+  function scrubPoint(d: ScrubDrag, pct: number) {
+    if (d.exact !== null) {
+      controller.frameReview?.scrubTo(pct * controller.duration, d.exact);
+      return;
+    }
+    seekToPct(pct);
+  }
+
+  function onScrubberPointerDown(e: PointerEvent) {
+    if (kind !== 'video' || !controller.hasTimeline || !scrubberEl || !seekAvailable) return;
+    if (!e.isPrimary || e.button !== 0 || scrubDrag) return;
+    try {
+      scrubberEl.setPointerCapture(e.pointerId);
+    } catch {
+      return;
+    }
+    const exact = exactScrubSession();
+    // Exact review is already paused, so there is nothing to resume.
+    const wasPlaying = exact === null && controller.playing;
+    scrubDrag = { pointerId: e.pointerId, assetId: asset.id, wasPlaying, pendingPct: null, raf: null, exact };
+    scrubbing = true;
+    if (wasPlaying) controller.pause();
+    scrubberHovering = true;
+    updateScrubHover(e.clientX);
+    scrubPoint(scrubDrag, scrubPct(e.clientX));
+  }
+
+  function flushScrub() {
+    const d = scrubDrag;
+    if (!d) return;
+    d.raf = null;
+    if (d.assetId !== asset.id || d.pendingPct === null) return;
+    const pct = d.pendingPct;
+    d.pendingPct = null;
+    scrubPoint(d, pct);
+  }
+
+  function onScrubberPointerMove(e: PointerEvent) {
+    const d = scrubDrag;
+    if (!d || e.pointerId !== d.pointerId) {
+      if (e.pointerType !== 'mouse') return;
+      updateScrubHover(e.clientX);
+      return;
+    }
+    scrubberHovering = true;
+    updateScrubHover(e.clientX);
+    d.pendingPct = scrubPct(e.clientX);
+    if (d.raf === null) d.raf = requestAnimationFrame(flushScrub);
+  }
+
+  /** End the active drag. `resume` restores the clip's playback when the
+   *  drag paused it and the same asset is still open; `commit` (a release)
+   *  keeps an exact drag's final frame, anything else cancels it back to
+   *  the last confirmed frame. */
+  function endScrub(resume: boolean, commit = false) {
+    const d = scrubDrag;
+    if (!d) return;
+    scrubDrag = null;
+    scrubbing = false;
+    if (d.raf !== null) cancelAnimationFrame(d.raf);
+    if (d.exact !== null) controller.frameReview?.endScrub(commit && d.assetId === asset.id, d.exact);
+    try {
+      if (scrubberEl?.hasPointerCapture(d.pointerId)) scrubberEl.releasePointerCapture(d.pointerId);
+    } catch { /* already released */ }
+    if (resume && d.wasPlaying && d.assetId === asset.id && kind === 'video') controller.play();
+  }
+
+  function onScrubberPointerUp(e: PointerEvent) {
+    const d = scrubDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    if (d.raf !== null) cancelAnimationFrame(d.raf);
+    d.raf = null;
+    d.pendingPct = null;
+    if (d.assetId === asset.id) scrubPoint(d, scrubPct(e.clientX));
+    // The click event follows this one in the same dispatch; drop it, and
+    // forget the flag afterwards in case no click comes (touch, or a
+    // release off the rail).
+    suppressScrubClick = true;
+    setTimeout(() => (suppressScrubClick = false), 0);
+    if (e.pointerType !== 'mouse') {
+      scrubberHovering = false;
+      hoverSprite = null;
+    }
+    endScrub(true, true);
+  }
+
+  function onScrubberPointerCancel(e: PointerEvent) {
+    if (!scrubDrag || e.pointerId !== scrubDrag.pointerId) return;
+    scrubberHovering = false;
+    hoverSprite = null;
+    endScrub(true);
+  }
+
+  // A different asset (or kind) under an active drag: drop the drag
+  // without touching the new asset's playback.
+  $effect(() => {
+    const id = asset.id;
+    void kind;
+    if (scrubDrag && (scrubDrag.assetId !== id || kind !== 'video')) endScrub(false);
+  });
+  onDestroy(() => endScrub(false));
 
   // ---- loop region ------------------------------------------------------
 
@@ -741,6 +1195,9 @@
 
   $effect(() => {
     if (!scrubberScrollEl || scrubberZoom <= 1) return;
+    // Never scroll the rail out from under an active drag (#1836): the
+    // pointer would then sit over a different time.
+    if (scrubbing) return;
     const viewportW = scrubberScrollEl.clientWidth;
     const innerW = viewportW * scrubberZoom;
     const playheadX = (playheadPct / 100) * innerW;
@@ -760,7 +1217,7 @@
   }
 
   function enforceLoop() {
-    if (!controller.hasTimeline) return;
+    if (!controller.hasTimeline || !seekAvailable) return;
     if (controller.loopIn === null || controller.loopOut === null || controller.loopOut <= controller.loopIn) return;
     if (controller.currentFrame > controller.loopOut) controller.seekToFrame(controller.loopIn);
   }
@@ -772,8 +1229,19 @@
   let goToValue = $state('');
   function commitGoTo() {
     const s = goToValue.trim();
-    if (!s) { goToOpen = false; return; }
+    // No valid total yet: a jump would clamp to zero, so it does nothing.
+    if (!s || !seekAvailable) { goToValue = ''; goToOpen = false; return; }
     let frame = NaN;
+    if (timeAddressed) {
+      // Elapsed time only: a bare number is seconds, never a frame.
+      const sec = parseElapsedTime(s);
+      if (sec !== null) {
+        controller.seekToFrame(clamp(Math.round(sec * controller.fps), 0, controller.totalFrames));
+      }
+      goToValue = '';
+      goToOpen = false;
+      return;
+    }
     const tcM = s.match(/^(?:(\d+):)?(?:(\d+):)?(\d+)[:.,](\d+)$/);
     const secM = s.match(/^(\d+(?:\.\d+)?)\s*s?$/);
     if (/^\d+$/.test(s)) {
@@ -840,6 +1308,20 @@
     // the whiteboard's entire tool keymap.
     if (whiteboardOpen) return;
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    // A menu owns the keyboard while focus is in it (#1828): this
+    // listener is on `document`, ahead of Menu's on `window`, so without
+    // this a letter or an arrow typed in the header's More menu would
+    // also run a viewer shortcut. Focus inside an open menu panel, or on
+    // a trigger whose menu is open. The same goes for a shared modal
+    // dialog (the Generate variation form): its controls own the keys.
+    if (
+      e.target instanceof Element &&
+      e.target.closest(
+        '[role="menu"], [aria-haspopup="menu"][aria-expanded="true"], [role="dialog"][aria-modal="true"]',
+      )
+    ) {
+      return;
+    }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key.toLowerCase();
     let owned = false;
@@ -849,13 +1331,13 @@
       case ' ': if (controller.hasTimeline) { own(); controller.togglePlay(); } break;
       case 'k': if (controller.hasTimeline) { own(); controller.pause(); } break;
       case 'l': if (controller.hasTimeline) { own(); controller.play(); } break;
-      case 'j': if (controller.hasTimeline) { own(); controller.stepFrames(-1); } break;
+      case 'j': if (controller.hasTimeline) { own(); step(-1, false); } break;
       case ',':
-      case 'arrowleft': if (controller.hasTimeline) { own(); controller.stepFrames(e.shiftKey ? -10 : -1); } break;
+      case 'arrowleft': if (controller.hasTimeline) { own(); step(-1, e.shiftKey); } break;
       case '.':
-      case 'arrowright': if (controller.hasTimeline) { own(); controller.stepFrames(e.shiftKey ? 10 : 1); } break;
-      case 'i': if (controller.hasTimeline) { own(); controller.loopIn = controller.currentFrame; } break;
-      case 'o': if (controller.hasTimeline) { own(); controller.loopOut = controller.currentFrame; } break;
+      case 'arrowright': if (controller.hasTimeline) { own(); step(1, e.shiftKey); } break;
+      case 'i': if (controller.hasTimeline) { own(); if (seekAvailable) controller.loopIn = controller.currentFrame; } break;
+      case 'o': if (controller.hasTimeline) { own(); if (seekAvailable) controller.loopOut = controller.currentFrame; } break;
       case 'backspace': own(); controller.loopIn = null; controller.loopOut = null; break;
       // Rate keys deliberately do NOT preventDefault (they never did —
       // a digit has no browser default worth suppressing), but they are
@@ -887,6 +1369,237 @@
   const loopInPct = $derived(controller.totalFrames > 0 && loopIn !== null ? (loopIn / controller.totalFrames) * 100 : 0);
   const loopOutPct = $derived(controller.totalFrames > 0 && loopOut !== null ? (loopOut / controller.totalFrames) * 100 : 0);
   const playRateChips = [0.25, 0.5, 1, 2, 4];
+
+  // #1830: an ACTIVE audio/video timeline gets the artist-facing media
+  // transport (primary controls on one compact row, the rest in Playback
+  // settings) and a taller seek rail. Every other timeline (audiobook,
+  // animation, documents) keeps the existing transport, unchanged.
+  const mediaTransport = $derived(
+    controller.hasTimeline && (controller.kind === 'video' || controller.kind === 'audio'),
+  );
+  // #1830: audio or video whose duration is not known yet (no finite,
+  // positive total since load) has no seek range. The media layer clamps
+  // every seek to the total, so any seek would jump to zero: the rail,
+  // seeks, Jump and loop marks stand down, and the clock shows elapsed
+  // over an unknown total. Play, mute and fullscreen are unaffected. Both
+  // recover as soon as a valid duration arrives (totalFrames is set from
+  // it). Every other timeline keeps its own total and is always seekable.
+  const seekAvailable = $derived(!mediaTransport || controller.totalFrames > 0);
+  const UNKNOWN_TOTAL = '\u2013';
+  // The time-mode rail's value, maximum and text share the clock's basis
+  // (#1830): whole timeline units (milliseconds), not the raw native
+  // duration, so a clip of 1.2346 s reads 1.235 for both the end position
+  // and the maximum, exactly as the clock does. Display only: playback and
+  // seeks keep the native duration.
+  const railNowS = $derived(Math.round(controller.currentFrame) / controller.fps);
+  const railMaxS = $derived(controller.totalFrames > 0 ? controller.totalFrames / controller.fps : 0);
+  const transportTotal = $derived(seekAvailable ? controller.formatAnchor(controller.totalFrames) : UNKNOWN_TOTAL);
+  // Width tiers for the media transport, measured on the transport bar
+  // itself (its width is the viewer's usable width in every dialog,
+  // maximize and Details configuration). One row needs the six 36px
+  // controls plus a readable clock; the wide tier adds three direct
+  // speed choices and loop in / out.
+  let transportEl: HTMLDivElement | undefined = $state();
+  let transportWidth = $state(0);
+  $effect(() => {
+    const el = transportEl;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      transportWidth = entries[0]?.contentRect.width ?? el.clientWidth;
+    });
+    ro.observe(el);
+    transportWidth = el.clientWidth;
+    return () => ro.disconnect();
+  });
+  const TRANSPORT_ONE_ROW_MIN = 420;
+  const TRANSPORT_WIDE_MIN = 640;
+  // Captions (#1830): offered only when the body installed a usable
+  // track; the extra direct control raises both width tiers by its room.
+  const captions = $derived(mediaTransport && controller.captions && controller.captions.tracks.length > 0 ? controller.captions : null);
+  const CAPTIONS_ROOM = 40;
+  // Frame counter (#729): for an eligible source one row also has to fit
+  // the Go to frame control, the readout ("Frame 143 of 144"), the field
+  // while editing ("0–143" beside it), and the opening/unavailable status,
+  // so both tiers rise by that room. Below the one-row tier it sits in the
+  // stacked time row instead, and the control row keeps all of its width.
+  const FRAME_GOTO_ROOM = 100;
+  const FRAME_READOUT_ROOM = 130;
+  const FRAME_EDIT_ROOM = 130;
+  const FRAME_STATUS_ROOM = 130;
+  // Volume (#1830): the slider sits beside Mute only where the wide tier
+  // also fits its room; below that it lives behind Playback settings.
+  const VOLUME_ROOM = 104;
+  const reviewRoom = $derived(
+    !frameReview
+      ? 0
+      : (frameEditing ? FRAME_EDIT_ROOM : frameReview.state === 'active' ? FRAME_READOUT_ROOM : FRAME_GOTO_ROOM) +
+          (frameReview.state === 'opening' || frameReview.state === 'unavailable' ? FRAME_STATUS_ROOM : 0),
+  );
+  const transportOneRow = $derived(transportWidth >= TRANSPORT_ONE_ROW_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
+  const transportWide = $derived(transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom);
+  const volumeInline = $derived(
+    !!controller.mute && transportWidth >= TRANSPORT_WIDE_MIN + (captions ? CAPTIONS_ROOM : 0) + reviewRoom + VOLUME_ROOM,
+  );
+  const captionLang = $derived(captions ? captions.tracks[captions.selected]?.lang || undefined : undefined);
+  // #1834: audio captions sit just above MediaView's seek strip, whatever
+  // height it has (full, or compact on a short canvas): measured, not
+  // assumed, while captions show.
+  let audioStripH = $state(0);
+  // A short audio canvas (short landscape) gets the compact caption band:
+  // smaller type, at most two lines, close above the strip, so a two-line
+  // cue still fits inside the canvas instead of being clipped above it.
+  let canvasH = $state(0);
+  const AUDIO_CAPTION_COMPACT_BELOW = 160;
+  const compactAudioCaption = $derived(kind === 'audio' && canvasH > 0 && canvasH < AUDIO_CAPTION_COMPACT_BELOW);
+  $effect(() => {
+    if (kind !== 'audio' || !captions?.enabled || !canvasEl) return;
+    const el = canvasEl.querySelector<HTMLElement>('[data-audio-strip]');
+    if (!el) return;
+    const read = () => (audioStripH = el.getBoundingClientRect().height);
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    read();
+    return () => ro.disconnect();
+  });
+  /** The speeds shown directly when wide; the rest stay in settings. */
+  const DIRECT_RATES = [0.5, 1, 2];
+  const menuRates = $derived(transportWide ? playRateChips.filter((r) => !DIRECT_RATES.includes(r)) : playRateChips);
+
+  /** Open Jump after the settings menu has closed and handed focus back. */
+  function openJumpFromMenu() {
+    setTimeout(() => (goToOpen = true), 0);
+  }
+
+  // ---- volume (#1830) ---------------------------------------------------
+  // One native range slider over the media element's own level (via the
+  // sound capability). On a comfortably wide transport it sits beside Mute;
+  // otherwise Playback settings has a Volume item that opens a small
+  // viewer-owned panel with the same slider (never a raw slider inside the
+  // role=menu panel, whose key handling would fight it). Escape closes the
+  // panel, not the viewer, and focus returns to Playback settings.
+  let volumeOpen = $state(false);
+  let volumePanelEl: HTMLElement | undefined = $state();
+  const volumePct = $derived(controller.mute ? Math.round(controller.mute.volume * 100) : 0);
+  const volumeText = $derived(
+    controller.mute?.muted
+      ? t('viewer_menu.transport_volume_muted', { percent: volumePct })
+      : t('viewer_menu.transport_volume_value', { percent: volumePct }),
+  );
+  function onVolumeInput(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    controller.mute?.setVolume(Number(input.value) / 100);
+    // The thumb shows the level the element really has: where a write was
+    // ignored the reactive value did not change, so put the DOM back.
+    const real = String(controller.mute ? Math.round(controller.mute.volume * 100) : 0);
+    if (input.value !== real) input.value = real;
+  }
+  /** The slider's own keys move the level and go no further (no seek,
+   *  frame step or post navigation). */
+  function onVolumeKey(e: KeyboardEvent) {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'].includes(e.key)) {
+      e.stopPropagation();
+    }
+  }
+  function openVolumeFromMenu() {
+    // After the menu has closed and restored its own focus; not for another
+    // asset, a lost sound capability, or a layout that went wide meanwhile.
+    const id = asset.id;
+    setTimeout(async () => {
+      if (asset.id !== id || !controller.mute || volumeInline) return;
+      volumeOpen = true;
+      await tick();
+      volumePanelEl?.querySelector<HTMLInputElement>('input[type="range"]')?.focus();
+    }, 0);
+  }
+  /** A non-modal surface: when keyboard focus moves outside it (Tab), it
+   *  closes and leaves the new focus where it is. */
+  function onVolumePanelFocusOut(e: FocusEvent) {
+    const to = e.relatedTarget;
+    if (to instanceof Node && !(e.currentTarget as HTMLElement).contains(to)) volumeOpen = false;
+  }
+  // Layout or capability changes: the compact panel never survives a switch
+  // to the inline slider (or the loss of sound), and focus follows. A PRE
+  // effect: it runs before the DOM update, while the control that is about
+  // to go away still holds focus.
+  $effect.pre(() => {
+    const inline = volumeInline;
+    const hasSound = !!controller.mute;
+    untrack(() => {
+      const a = document.activeElement;
+      if (volumeOpen && (inline || !hasSound)) {
+        const hadFocus = !!volumePanelEl && !!a && volumePanelEl.contains(a);
+        volumeOpen = false;
+        if (hadFocus) {
+          void tick().then(() => {
+            const target = inline
+              ? transportEl?.querySelector<HTMLElement>('[data-testid="viewer-transport-volume"]')
+              : transportMenuAnchor?.querySelector<HTMLElement>('[data-testid="viewer-transport-settings"]');
+            target?.focus();
+          });
+        }
+      } else if (!inline && a instanceof HTMLElement && a.dataset.testid === 'viewer-transport-volume') {
+        // The focused inline slider is going away with the wide layout.
+        void tick().then(() => transportMenuAnchor?.querySelector<HTMLElement>('[data-testid="viewer-transport-settings"]')?.focus());
+      }
+    });
+  });
+  async function closeVolume(focusSettings: boolean) {
+    volumeOpen = false;
+    if (!focusSettings) return;
+    await tick();
+    transportMenuAnchor?.querySelector<HTMLElement>('[data-testid="viewer-transport-settings"]')?.focus();
+  }
+  function onVolumePanelKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      // The panel's Escape: not the viewer's, not the dialog's cancel.
+      e.preventDefault();
+      e.stopPropagation();
+      void closeVolume(true);
+    }
+  }
+  // A press outside the panel closes it (focus stays where it went).
+  $effect(() => {
+    if (!volumeOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (volumePanelEl && !volumePanelEl.contains(e.target as Node)) volumeOpen = false;
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  });
+  // Another asset closes it.
+  $effect(() => {
+    void asset.id;
+    untrack(() => (volumeOpen = false));
+  });
+
+  // Playback settings placement (#1830). The panel opens UPWARD from its
+  // anchor, so its usable height is the room between the anchor and the
+  // top of the viewer's dialog (or the viewport), not a share of the
+  // viewport: a short landscape screen, or a windowed viewer with the
+  // thumbnail strip under the transport, left a 60vh panel starting above
+  // the screen. Measured when the anchor is pressed or focused (before the
+  // menu opens) and on resize, into --transport-menu-room, which the
+  // panel's max-height reads alongside its 60vh / 28rem caps.
+  let transportMenuAnchor: HTMLElement | undefined = $state();
+  let transportMenuRoom = $state<number | null>(null);
+  function measureTransportMenuRoom() {
+    const anchor = transportMenuAnchor;
+    if (!anchor) return;
+    const host = anchor.closest('dialog') ?? document.documentElement;
+    const top = Math.max(0, host.getBoundingClientRect().top);
+    transportMenuRoom = Math.max(0, Math.floor(anchor.getBoundingClientRect().top - top - 8));
+  }
+  $effect(() => {
+    if (!mediaTransport) return;
+    window.addEventListener('resize', measureTransportMenuRoom);
+    return () => window.removeEventListener('resize', measureTransportMenuRoom);
+  });
+  const TRANSPORT_CONTROL =
+    'inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-fg-muted hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-fg-muted';
+  const TRANSPORT_ITEM =
+    'flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-sm text-fg hover:bg-state-hover focus-visible:bg-state-hover focus-visible:outline-none disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent';
+  const TRANSPORT_SECTION =
+    'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-fg-muted';
 </script>
 
 <div bind:this={containerEl} class="flex h-full w-full flex-col bg-black text-white">
@@ -899,7 +1612,11 @@
     {controller}
     {paneCollapsed}
     {paneEnabled}
+    phoneLayout={phone}
+    detailsOpen={detailsSheetOpen}
+    onOpenDetails={openDetailsSheet}
     {isFullscreen}
+    fullscreenInTransport={mediaTransport}
     {titleSlot}
     {maximized}
     {onToggleMaximize}
@@ -913,6 +1630,10 @@
     {onDownloadVariant}
     {onShareAsset}
     {onDeleteAsset}
+    onGenerateVariation={canGenerateVariation ? () => (img2imgOpen = true) : undefined}
+    zoomPresets={canZoomCanvas ? zoomPresets : undefined}
+    {zoom}
+    onZoomPreset={applyZoomPreset}
     sidePanelTools={availableTools}
     sidePanelToolCtx={toolCtx}
     sidePanelActiveTool={activeToolId}
@@ -934,6 +1655,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     bind:this={canvasEl}
+    bind:clientHeight={canvasH}
     class="relative min-w-0 flex-1 overflow-hidden bg-black"
     class:cursor-grabbing={dragging}
     class:cursor-grab={!dragging && zoom > 1}
@@ -1024,7 +1746,7 @@
         {#if kind === 'video' || kind === 'audio'}
           <MediaView {asset} bind:controller />
         {:else if kind === 'image'}
-          <ImageView {asset} bind:controller {tileMode} />
+          <ImageView {asset} bind:controller {tileMode} bind:surfaceReady={imageSurfaceReady} />
         {:else if kind === 'pdf'}
           <PDFView {asset} bind:controller />
         {:else if kind === '3d' && SUPPORTED_3D.has((asset.file_extension || '').toLowerCase().replace(/^\./, '')) && modelSession}
@@ -1036,13 +1758,41 @@
     </div>
     {/if}
 
-    <!-- Phase 1.14.E-1 — Generate variation (AI) trigger. Image
-         assets only; the popover handles its own state, auth +
-         server-not-configured errors surface in-popover. -->
-    {#if kind === 'image'}
-      <div class="pointer-events-auto absolute right-3 top-3 z-10">
-        <Img2ImgPopover assetId={asset.id} />
+    <!-- Captions (#1830): the one caption surface, for video and audio.
+         A sibling of the pan/zoom layer so zoom never scales or clips it,
+         inside the canvas so it follows fullscreen, and above the audio
+         seek strip (measured: audioStripH). Plain text from the native active cues,
+         escaped by Svelte; pre-line keeps the cue's line breaks. -->
+    {#if captions?.enabled}
+      <div
+        class="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-3"
+        style:bottom={kind === 'audio' ? `${audioStripH + (compactAudioCaption ? 3 : 8)}px` : '0.75rem'}
+        aria-live="polite"
+        data-testid="viewer-captions"
+      >
+        {#if captions.cue}
+          <div
+            class={compactAudioCaption
+              ? 'line-clamp-2 max-w-[min(96%,48rem)] whitespace-pre-line rounded bg-black/80 px-2 py-0.5 text-center text-xs leading-tight text-white'
+              : 'max-w-[min(92%,48rem)] whitespace-pre-line rounded bg-black/80 px-3 py-1 text-center text-base leading-snug text-white sm:text-lg'}
+            lang={captionLang}
+            data-testid="viewer-captions-text"
+          >{captions.cue}</div>
+        {/if}
       </div>
+    {/if}
+
+    <!-- Phase 1.14.E-1 — Generate variation (AI). #1828: no longer a
+         floating button over the image; it opens from the header's More
+         menu (onGenerateVariation below). The form is mounted here, per
+         image asset, OUTSIDE the dropdown, so Menu's item auto-close
+         cannot tear it down; keyed on the asset so a job's polling ends
+         with the asset it belongs to. Server-side permission and
+         configuration errors still surface in the form. -->
+    {#if canGenerateVariation}
+      {#key asset.id}
+        <Img2ImgPopover assetId={asset.id} bind:open={img2imgOpen} />
+      {/key}
     {/if}
 
     <!-- HUD: live frame counter / zoom %. The static asset info
@@ -1051,22 +1801,29 @@
          interacts — frame position on timeline kinds, zoom % when
          it's not 100%. Bottom-left so it doesn't fight the toolbar
          or the pane. -->
-    {#if controller.hasTimeline || zoom !== 1}
+    <!-- #1830: an active audio/video transport carries the ONE visible
+         clock, so the HUD drops its position there and appears only for a
+         real zoom readout. Other timelines keep their HUD clock. -->
+    {#if (controller.hasTimeline && !mediaTransport) || zoom !== 1}
       <div
         class="pointer-events-none absolute bottom-3 left-3 rounded bg-black/70 px-2 py-1 font-mono text-xs"
+        data-testid="viewer-hud"
       >
-        {#if controller.hasTimeline}
+        {#if controller.hasTimeline && !mediaTransport}
           {controller.formatAnchor(controller.currentFrame)}
-          {#if controller.kind !== 'audio' && controller.kind !== 'audiobook'}
+          {#if controller.kind !== 'audio' && controller.kind !== 'audiobook' && !timeAddressed}
             <!-- Frame counter — only meaningful for video / pdf / etc.
                  Audio + audiobook run at 1000 fps (1 ms per "frame")
                  so "f95000" reads as noise; the M:SS.mmm timecode
                  already carries the precise position. -->
             · f{controller.currentFrame}{controller.totalFrames > 0 ? `/${controller.totalFrames}` : ''}
           {/if}
+          {#if timeAddressed && controller.duration > 0}
+            <span class="text-white/60"> / {formatElapsed(controller.duration)}</span>
+          {/if}
         {/if}
         {#if zoom !== 1}
-          {controller.hasTimeline ? ' · ' : ''}{Math.round(zoom * 100)}%
+          {controller.hasTimeline && !mediaTransport ? ' · ' : ''}{Math.round(zoom * 100)}%
         {/if}
       </div>
     {/if}
@@ -1075,14 +1832,15 @@
          Floated top-right of the canvas (under the toolbar). Reset
          and fullscreen used to live here too; they moved into the
          toolbar's quick-action group. -->
-    {#if controller.hasTimeline}
+    {#if controller.hasTimeline && !mediaTransport}
       <button
         type="button"
         onclick={() => (goToOpen = !goToOpen)}
         class="absolute top-3 right-3 rounded bg-black/70 p-1.5 text-xs hover:bg-black/90"
-        class:right-[25rem]={paneOpen}
-        title="Jump to frame (G)"
-        aria-label="Jump to frame"
+        class:right-[25rem]={paneOpen && !phone}
+        title={timeAddressed ? t('viewer_menu.jump_to_time') : 'Jump to frame (G)'}
+        aria-label={timeAddressed ? t('viewer_menu.jump_to_time') : 'Jump to frame'}
+        data-testid="viewer-jump-open"
       >
         <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12" /><polyline points="12 5 19 12 12 19" /></svg>
       </button>
@@ -1092,16 +1850,18 @@
     {#if goToOpen}
       <div class="absolute left-1/2 top-12 -translate-x-1/2 rounded bg-black/85 p-2 text-xs shadow-xl">
         <form onsubmit={(e) => { e.preventDefault(); commitGoTo(); }} class="flex items-center gap-2">
-          <span class="text-zinc-400">Go to</span>
+          <span class="text-zinc-400">{t('viewer_menu.go_to')}</span>
           <input
             type="text"
             bind:value={goToValue}
-            placeholder="frame, mm:ss, or 5.2s"
+            placeholder={timeAddressed ? t('viewer_menu.jump_time_placeholder') : 'frame, mm:ss, or 5.2s'}
+            aria-label={timeAddressed ? t('viewer_menu.jump_to_time') : t('viewer_menu.go_to')}
+            data-testid="viewer-jump-input"
             class="w-44 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-xs text-white focus:border-accent focus:outline-none"
             autofocus
             onkeydown={(e) => { if (e.key === 'Escape') { goToOpen = false; goToValue = ''; } }}
           />
-          <button type="submit" class="rounded bg-accent px-2 py-1 text-xs font-medium text-on-accent">Go</button>
+          <button type="submit" class="rounded bg-accent px-2 py-1 text-xs font-medium text-on-accent">{t('viewer_menu.go')}</button>
         </form>
       </div>
     {/if}
@@ -1123,7 +1883,7 @@
       </div>
     {/if}
 
-    {#if paneEnabled && paneCollapsed}
+    {#if paneEnabled && paneCollapsed && !phone}
       <!-- Re-open tab on the right edge so the user can recover the
            pane after collapsing it. Lives inside the canvas (not the
            aside) because the aside collapses to width=0. -->
@@ -1146,7 +1906,7 @@
          than drifting behind an overlay). Width-animates between
          w-96 (open) and w-0 (collapsed) for the same smooth slide the
          old translate-based overlay gave us. -->
-    {#if paneEnabled}
+    {#if paneEnabled && !phone}
       <ToolPanelShell
         ctx={toolCtx}
         tools={mergedTools}
@@ -1159,6 +1919,37 @@
     {/if}
   </div><!-- /canvas+pane row -->
 
+  <!-- #1829 — phone Details: the same tools and bodies, in a sheet over
+       the full-width preview. Fixed overlay, so opening or closing it
+       never resizes the canvas. Shared Modal: labelled dialog, visible
+       Close, Escape (the viewer stays open; both key handlers defer to
+       an aria-modal dialog), focus trap and restore to the Details
+       button, and the fullscreen-aware portal so it shows inside
+       browser fullscreen. Declared inside containerEl for that reason. -->
+  {#if paneEnabled && phone}
+    <Modal
+      title={sheetToolLabel || t('viewer_menu.details')}
+      open={detailsSheetOpen}
+      onclose={() => (detailsSheetOpen = false)}
+      variant="sheet"
+      fullscreenAware
+    >
+      <!-- One-way `activeToolId`: the sheet DISPLAYS `sheetToolId` and
+           never writes a selection back (the sheet variant skips the
+           fallback write too). -->
+      <ToolPanelShell
+        ctx={toolCtx}
+        tools={mergedTools}
+        activeToolId={sheetToolId}
+        {paneCollapsed}
+        {paneCompact}
+        onTogglePane={() => (detailsSheetOpen = false)}
+        {extraTips}
+        variant="sheet"
+      />
+    </Modal>
+  {/if}
+
   <!-- Transport rail (only when the body has a timeline). Wrapped in
        a horizontally-scrollable container so Ctrl/Cmd + wheel can
        zoom the scrubber into a section of the timeline — same idiom
@@ -1170,6 +1961,10 @@
        controls across video / audio / audiobook. The view itself
        just renders cover + meta + chapter-strip context. -->
   {#if controller.hasTimeline}
+    {#if controller.kind !== 'audio'}
+    <!-- #1834: audio has ONE seek control, the strip MediaView draws in
+         the canvas (waveform, or a plain rail), so no second rail here.
+         Video (#1836) and every other timeline keep this one. -->
     <!-- The rail wrapper exists so the hover thumbnail can escape the
          scroll container below it. `overflow-x-auto` (added with scrubber
          zoom) makes that container a clipping context on BOTH axes — CSS
@@ -1177,36 +1972,60 @@
          is `h-3`, so a 90-190px tall preview inside it was clipped to 12px
          and never appeared at all. -->
     <div class="relative">
+    <!-- The zoom reset sits OUTSIDE the scroll container (#1836). Inside
+         it, in normal flow, it pushed the inner track onto a second line
+         that the 12px, overflow-hidden rail clipped away, so a zoomed rail
+         could be neither clicked nor dragged. Positioned on the wrapper it
+         stays pinned to the rail's left edge, as `sticky` kept it. -->
+    {#if scrubberZoom > 1}
+      <button
+        type="button"
+        onclick={resetScrubberZoom}
+        class="absolute left-2 top-0 z-30 inline-flex h-3 items-center gap-1 rounded-b bg-black/80 px-1.5 text-[10px] font-mono leading-none text-white/90 hover:bg-black"
+        title="Reset scrubber zoom (Ctrl/Cmd + Wheel to zoom)"
+      >
+        {scrubberZoom.toFixed(1)}× — reset
+      </button>
+    {/if}
     <div
       bind:this={scrubberScrollEl}
-      class="relative h-3 overflow-x-auto overflow-y-hidden bg-zinc-900"
+      class={`relative overflow-x-auto overflow-y-hidden bg-zinc-900 ${mediaTransport ? 'h-6' : 'h-3'}`}
     >
-      {#if scrubberZoom > 1}
-        <button
-          type="button"
-          onclick={resetScrubberZoom}
-          class="sticky left-2 top-0 z-30 -mt-0.5 inline-flex h-3 items-center gap-1 rounded-b bg-black/80 px-1.5 text-[10px] font-mono leading-none text-white/90 hover:bg-black"
-          title="Reset scrubber zoom (Ctrl/Cmd + Wheel to zoom)"
-        >
-          {scrubberZoom.toFixed(1)}× — reset
-        </button>
-      {/if}
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+      <!-- The rail is a focusable slider while the media has a seek range;
+           with no valid total yet it is an indeterminate, disabled
+           progressbar with tabindex -1 (#1830). The dynamic role hides
+           that pairing from the static tabindex check. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
       <div
         bind:this={scrubberEl}
-        class="relative h-full cursor-crosshair"
+        class={`relative h-full select-none ${seekAvailable ? 'cursor-crosshair' : 'cursor-default'}`}
         style:width={`${100 * scrubberZoom}%`}
+        style:touch-action={kind === 'video' ? 'pan-y' : undefined}
         onmouseenter={() => (scrubberHovering = true)}
         onmousemove={onScrubberMove}
         onmouseleave={onScrubberLeave}
         onwheel={onScrubberWheel}
         onclick={onScrubberClick}
-        role="slider"
-        aria-valuenow={controller.currentFrame}
-        aria-valuemin={0}
-        aria-valuemax={controller.totalFrames || 0}
+        onpointerdown={onScrubberPointerDown}
+        onpointermove={onScrubberPointerMove}
+        onpointerup={onScrubberPointerUp}
+        onpointercancel={onScrubberPointerCancel}
+        onlostpointercapture={onScrubberPointerCancel}
+        data-scrubbing={scrubbing ? 'true' : undefined}
+        role={seekAvailable ? 'slider' : 'progressbar'}
+        aria-disabled={seekAvailable ? undefined : 'true'}
+        aria-valuenow={!seekAvailable ? undefined : timeAddressed ? railNowS : controller.currentFrame}
+        aria-valuemin={seekAvailable ? 0 : undefined}
+        aria-valuemax={!seekAvailable ? undefined : timeAddressed ? railMaxS : controller.totalFrames || 0}
+        aria-valuetext={timeAddressed && seekAvailable
+          ? t('viewer_menu.scrub_position', {
+              position: formatElapsed(railNowS),
+              duration: formatElapsed(railMaxS),
+            })
+          : undefined}
         aria-label="Scrubber"
-        tabindex="0"
+        data-testid="viewer-scrubber"
+        tabindex={seekAvailable ? 0 : -1}
       >
         <div class="absolute inset-y-0 left-0 bg-accent/60" style="width: {playheadPct}%"></div>
         {#if loopIn !== null && loopOut !== null && loopOut > loopIn}
@@ -1244,36 +2063,441 @@
         <div class="absolute inset-y-0 w-px bg-white" style="left: {playheadPct}%"></div>
       </div>
     </div>
-    {#if scrubberHovering && hoverSprite}
+    <!-- In Frame review the full-size canvas is the preview; the sampled
+         sprite (cells at least 0.2 s apart) would disagree with it. -->
+    {#if scrubberHovering && hoverSprite && !reviewing}
       <!-- Sized from the VTT's own `#xywh` rectangle, never from a
            hardcoded cell size — the sheet's cells take the source's
            aspect ratio (#761), so a portrait clip's preview is a
            portrait box, and the cell's pixel size is free to move (it
            went 160 -> 240 in #811 with no change here). -->
-      <div class="pointer-events-none absolute bottom-4 z-30 -translate-x-1/2 rounded border border-zinc-700 bg-black p-1 shadow-xl" style="left: {hoverLeftPx}px">
+      <div class={`pointer-events-none absolute z-30 -translate-x-1/2 rounded border border-zinc-700 bg-black p-1 shadow-xl ${mediaTransport ? 'bottom-7' : 'bottom-4'}`} style="left: {hoverLeftPx}px">
         <div class="bg-zinc-950" style="width: {hoverSprite.w}px; height: {hoverSprite.h}px; background-image: url({hoverSprite.src}); background-position: -{hoverSprite.x}px -{hoverSprite.y}px;"></div>
         <div class="mt-1 text-center font-mono text-[10px]">{controller.formatAnchor(Math.round(hoverTime * controller.fps))}</div>
       </div>
     {/if}
     </div>
+    {/if}
+    {#if mediaTransport}
+    <!-- #1830 media transport, width-aware. Always one click, at every
+         width down to 320px: play/pause, short back and forward seek, the
+         one elapsed / total clock, mute, Playback settings and fullscreen.
+         Where the transport is wide enough (measured on the transport
+         itself, so the dialog, maximize and the Details pane all count) it
+         also shows direct speed choices and loop in / out. Settings holds
+         only what is not shown directly: the remaining rates, the long
+         seeks or steps, Jump, clear loop and the shortcut hints, and a
+         group with nothing in it is not drawn. Below the one-row width the
+         clock takes a compact row of its own above the buttons. -->
+    {#snippet volumeSlider(testId: string, widthClass: string)}
+      <input
+        type="range"
+        min="0"
+        max="100"
+        step="1"
+        value={volumePct}
+        oninput={onVolumeInput}
+        onkeydown={onVolumeKey}
+        aria-label={t('viewer_menu.transport_volume')}
+        aria-valuetext={volumeText}
+        class={`h-9 shrink-0 cursor-pointer rounded-md accent-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${widthClass}`}
+        data-testid={testId}
+      />
+    {/snippet}
+    {#snippet frameCounter()}
+      {#if frameReview}
+        {#if frameEditing}
+          <span bind:this={frameEditorEl} class="relative flex shrink-0 items-center gap-1" data-testid="viewer-frame-editor">
+            <input
+              bind:this={frameInputEl}
+              bind:value={frameDraft}
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+              spellcheck="false"
+              aria-label={t('viewer_menu.frame_input_label')}
+              aria-invalid={frameError ? 'true' : undefined}
+              aria-describedby={frameError ? 'viewer-frame-error' : frameReview.frameCount !== null ? 'viewer-frame-range' : undefined}
+              class={`h-9 w-16 rounded border bg-surface px-1.5 font-mono text-xs tabular-nums text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-ring ${frameError ? 'border-danger' : 'border-border focus:border-accent'}`}
+              data-testid="viewer-frame-input"
+              onkeydown={onFrameKey}
+              onblur={onFrameBlur}
+            />
+            {#if frameReview.frameCount !== null}
+              <span id="viewer-frame-range" class="shrink-0 font-mono text-xs text-fg-muted" aria-label={t('viewer_menu.frame_range_label', { max: frameReview.frameCount - 1 })} data-testid="viewer-frame-range"
+                >{t('viewer_menu.frame_range', { max: frameReview.frameCount - 1 })}</span
+              >
+            {/if}
+            {#if frameError}
+              <span
+                bind:this={frameErrorEl}
+                id="viewer-frame-error"
+                role="alert"
+                class="absolute bottom-full z-30 mb-2 w-max max-w-[calc(100vw-1rem)] rounded border border-danger/40 bg-surface-elevated px-2 py-1 text-xs text-danger shadow-lg"
+                data-testid="viewer-frame-error">{frameError}</span
+              >
+            {/if}
+          </span>
+        {:else}
+          {@const shown = frameReview.state === 'active' && frameReview.ordinal !== null && frameReview.frameCount !== null ? frameReview.ordinal : null}
+          <button
+            bind:this={frameOpenerEl}
+            type="button"
+            onclick={() => { frameSubmitSeq++; void openFrameEdit(); }}
+            class={`inline-flex h-9 min-w-9 shrink-0 items-center rounded-md px-1.5 font-mono text-xs tabular-nums hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${shown !== null ? 'bg-state-selected text-fg' : 'border border-border text-fg-muted'}`}
+            title={t('viewer_menu.frame_goto')}
+            aria-label={shown !== null ? t('viewer_menu.frame_goto_current', { n: shown, total: frameReview.frameCount ?? 0 }) : t('viewer_menu.frame_goto')}
+            data-testid="viewer-frame-goto"
+          >
+            {#if shown !== null}
+              <!-- The source frame on screen (0-based) of the verified count,
+                   shown only after it was painted. -->
+              <span data-testid="viewer-frame-readout">{t('viewer_menu.frame_readout', { n: shown, total: frameReview.frameCount ?? 0 })}</span>
+            {:else}
+              {t('viewer_menu.frame_goto')}
+            {/if}
+          </button>
+        {/if}
+        {#if frameReview.state === 'opening'}
+          <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_opening')}</span>
+        {:else if frameReview.state === 'unavailable'}
+          <span class="min-w-0 truncate text-xs text-fg-muted" role="status" data-testid="viewer-frame-status">{t('viewer_menu.frame_review_unavailable')}</span>
+        {/if}
+      {/if}
+    {/snippet}
+    <div
+      bind:this={transportEl}
+      class="min-w-0 border-t border-border bg-surface-elevated px-2 py-1 text-fg"
+      style:--transport-menu-room={transportMenuRoom !== null ? `${transportMenuRoom}px` : null}
+      data-testid="viewer-transport"
+      data-layout={transportWide ? 'wide' : transportOneRow ? 'row' : 'stacked'}
+    >
+      {#if !transportOneRow}
+        <div class="flex min-w-0 items-center gap-2">
+          <div class="min-w-0 truncate px-1 font-mono text-xs leading-5 tabular-nums text-fg-muted" data-testid="viewer-transport-time"
+            >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</div
+          >
+          {@render frameCounter()}
+        </div>
+      {/if}
+      <div class="flex min-w-0 items-center gap-1">
+        <button
+          type="button"
+          onclick={() => controller.togglePlay()}
+          class={TRANSPORT_CONTROL}
+          title="{controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')} (K)"
+          aria-label={controller.playing ? t('viewer_menu.transport_pause') : t('viewer_menu.transport_play')}
+          data-testid="viewer-transport-play"
+        >
+          {#if controller.playing}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>
+          {:else}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12-7.5a1 1 0 0 0 0-1.72l-12-7.5A1 1 0 0 0 7 4.5z" /></svg>
+          {/if}
+        </button>
+        {#if timeAddressed}
+          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
+          </button>
+          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
+          </button>
+        {:else}
+          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.transport_step_back')} (,)" aria-label={t('viewer_menu.transport_step_back')} data-testid="viewer-seek-back">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
+          </button>
+          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.transport_step_forward')} (.)" aria-label={t('viewer_menu.transport_step_forward')} data-testid="viewer-seek-forward">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
+          </button>
+        {/if}
+        {#if transportOneRow}
+          <span
+            class="min-w-0 truncate px-1 font-mono text-xs tabular-nums text-fg-muted"
+            data-testid="viewer-transport-time"
+            >{controller.formatAnchor(controller.currentFrame)} / {transportTotal}</span
+          >
+        {/if}
+        {#if transportOneRow}
+          {@render frameCounter()}
+        {/if}
+        <span class="flex-1"></span>
+        {#if transportWide}
+          <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label={t('viewer_menu.transport_speed')}>
+            {#each DIRECT_RATES as r (r)}
+              <button
+                type="button"
+                onclick={() => controller.setRate(r)}
+                class={`inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-md px-1.5 font-mono text-xs hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${controller.rate === r ? 'bg-state-selected text-on-accent-container' : 'text-fg-muted'}`}
+                aria-pressed={controller.rate === r}
+                >{r}×</button
+              >
+            {/each}
+          </div>
+          <span class="mx-1 h-5 w-px shrink-0 bg-border" aria-hidden="true"></span>
+          <button
+            type="button"
+            onclick={() => (controller.loopIn = controller.currentFrame)}
+            disabled={!seekAvailable}
+            class={`${TRANSPORT_CONTROL} ${loopIn !== null ? 'bg-state-selected text-accent' : ''}`}
+            title={t('viewer_menu.transport_loop_in')}
+            aria-label={t('viewer_menu.transport_loop_in')}
+            data-testid="viewer-loop-in"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4H6v16h3" /><path d="M13 12h6" /><polyline points="16 9 19 12 16 15" /></svg>
+            {#if loopIn !== null}<span class="sr-only">({controller.formatAnchor(loopIn)})</span>{/if}
+          </button>
+          <button
+            type="button"
+            onclick={() => (controller.loopOut = controller.currentFrame)}
+            disabled={!seekAvailable}
+            class={`${TRANSPORT_CONTROL} ${loopOut !== null ? 'bg-state-selected text-accent' : ''}`}
+            title={t('viewer_menu.transport_loop_out')}
+            aria-label={t('viewer_menu.transport_loop_out')}
+            data-testid="viewer-loop-out"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 4h3v16h-3" /><path d="M5 12h6" /><polyline points="8 9 11 12 8 15" /></svg>
+            {#if loopOut !== null}<span class="sr-only">({controller.formatAnchor(loopOut)})</span>{/if}
+          </button>
+        {/if}
+        {#if captions}
+          <button
+            type="button"
+            onclick={() => captions.setEnabled(!captions.enabled)}
+            class={`${TRANSPORT_CONTROL} ${captions.enabled ? 'bg-state-selected text-accent' : ''}`}
+            title={t('viewer_menu.transport_captions')}
+            aria-label={t('viewer_menu.transport_captions')}
+            aria-pressed={captions.enabled}
+            data-testid="viewer-transport-captions"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M10 10.2a2 2 0 1 0 0 3.6" /><path d="M17 10.2a2 2 0 1 0 0 3.6" /></svg>
+          </button>
+        {/if}
+        {#if controller.mute}
+          {@const muteLabel = controller.mute.muted ? t('viewer_menu.transport_unmute') : t('viewer_menu.transport_mute')}
+          <button
+            type="button"
+            onclick={() => controller.mute?.toggle()}
+            class={TRANSPORT_CONTROL}
+            title={muteLabel}
+            aria-label={muteLabel}
+            data-testid="viewer-transport-mute"
+          >
+            {#if controller.mute.muted}
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><line x1="23" y1="9" x2="17" y2="15" /><line x1="17" y1="9" x2="23" y2="15" /></svg>
+            {:else}
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /><path d="M19.07 4.93a10 10 0 0 1 0 14.14" /></svg>
+            {/if}
+          </button>
+          {#if volumeInline}
+            {@render volumeSlider('viewer-transport-volume', 'w-24')}
+          {/if}
+        {/if}
+        <!-- Width: right-aligned to this anchor, which sits left of the
+             Fullscreen control. The same reserve as the compact header's
+             More (everything to the anchor's right plus a margin) keeps the
+             LEFT edge on screen at 320px too, classic scrollbar included;
+             17rem wherever there is room. Height: see transportMenuRoom. -->
+        <!-- A measuring hook, not a control: the Menu's own button inside is
+             the interactive element; pointerdown/focusin only record the room
+             above before the menu opens. -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <span
+          bind:this={transportMenuAnchor}
+          class="relative inline-flex shrink-0"
+          onpointerdown={measureTransportMenuRoom}
+          onfocusin={measureTransportMenuRoom}
+        >
+        <Menu
+          align="right"
+          triggerTestId="viewer-transport-settings"
+          panelTestId="viewer-transport-menu"
+          panelClass="bottom-full mb-1 w-[min(17rem,calc(100vw-4.5rem))] max-h-[min(var(--transport-menu-room,60vh),60vh,28rem)] overflow-y-auto"
+          triggerClass="inline-flex shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {#snippet trigger({ open })}
+            <span
+              class={`${TRANSPORT_CONTROL} ${open ? 'bg-state-selected text-fg' : ''}`}
+              title={t('viewer_menu.transport_settings')}
+              aria-label={t('viewer_menu.transport_settings')}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+            </span>
+          {/snippet}
+
+          {#if frameReview}
+            <div role="group" aria-labelledby="viewer-transport-review">
+              <div class={TRANSPORT_SECTION} id="viewer-transport-review">{t('viewer_menu.frame_review_section')}</div>
+              <button type="button" role="menuitem" onclick={toggleFrameReview} class={TRANSPORT_ITEM} data-testid="viewer-frame-review">
+                <span>{t('viewer_menu.frame_review')}</span>
+                {#if reviewing}
+                  <span aria-hidden="true">✓</span>
+                  <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+                {/if}
+              </button>
+            </div>
+            <div class="my-1 h-px bg-border"></div>
+          {/if}
+          {#if controller.mute && !volumeInline}
+            <button type="button" role="menuitem" aria-haspopup="dialog" onclick={openVolumeFromMenu} class={TRANSPORT_ITEM} data-testid="viewer-transport-volume-item">
+              <span>{t('viewer_menu.transport_volume')}</span>
+              <span class="font-mono text-xs text-fg-muted">{volumeText}</span>
+            </button>
+            <div class="my-1 h-px bg-border"></div>
+          {/if}
+          <div role="group" aria-labelledby="viewer-transport-speed">
+            <div class={TRANSPORT_SECTION} id="viewer-transport-speed">{t('viewer_menu.transport_speed')}</div>
+            {#each menuRates as r (r)}
+              <button type="button" role="menuitem" onclick={() => controller.setRate(r)} class={TRANSPORT_ITEM}>
+                <span>{r}×</span>
+                {#if controller.rate === r}
+                  <span aria-hidden="true">✓</span>
+                  <span class="sr-only">{t('viewer_menu.tool_active')}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+          {#if captions && captions.tracks.length > 1}
+            <!-- Captions (#1830): which declared track, or off. A choice
+                 applies at once and leaves play state, volume and time
+                 alone; the menu stays open on the checked item. -->
+            <div class="my-1 h-px bg-border"></div>
+            <div role="group" aria-labelledby="viewer-transport-captions-group" data-testid="viewer-captions-menu">
+              <div class={TRANSPORT_SECTION} id="viewer-transport-captions-group">{t('viewer_menu.transport_captions')}</div>
+              <button type="button" role="menuitemradio" aria-checked={!captions.enabled} onclick={() => captions.setEnabled(false)} class={TRANSPORT_ITEM}>
+                <span>{t('viewer_menu.transport_captions_off')}</span>
+                {#if !captions.enabled}<span aria-hidden="true">✓</span>{/if}
+              </button>
+              {#each captions.tracks as tr (tr.id)}
+                {@const on = captions.enabled && captions.selected === tr.id}
+                <button type="button" role="menuitemradio" aria-checked={on} onclick={() => captions.select(tr.id)} class={TRANSPORT_ITEM} lang={tr.lang || undefined}>
+                  <span>{tr.label}</span>
+                  {#if on}<span aria-hidden="true">✓</span>{/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+          <div class="my-1 h-px bg-border"></div>
+          <div role="group" aria-labelledby="viewer-transport-seek">
+            <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
+            {#if timeAddressed}
+              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-back-long">{reviewing ? t('viewer_menu.frame_back_10') : t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-forward-long">{reviewing ? t('viewer_menu.frame_forward_10') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+            {:else}
+              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_back_long')}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_forward_long')}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+            {/if}
+            <button type="button" role="menuitem" onclick={openJumpFromMenu} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-transport-jump">
+              {timeAddressed ? t('viewer_menu.jump_to_time') : t('viewer_menu.transport_jump')}
+            </button>
+          </div>
+          {#if !transportWide || loopIn !== null || loopOut !== null}
+            <div class="my-1 h-px bg-border"></div>
+            <div role="group" aria-labelledby="viewer-transport-loop">
+              <div class={TRANSPORT_SECTION} id="viewer-transport-loop">{t('viewer_menu.transport_loop')}</div>
+              {#if !transportWide}
+                <button type="button" role="menuitem" onclick={() => (controller.loopIn = controller.currentFrame)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-loop-in">
+                  <span>{t('viewer_menu.transport_loop_in')}</span>
+                  {#if loopIn !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopIn)})</span>{/if}
+                </button>
+                <button type="button" role="menuitem" onclick={() => (controller.loopOut = controller.currentFrame)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-loop-out">
+                  <span>{t('viewer_menu.transport_loop_out')}</span>
+                  {#if loopOut !== null}<span class="font-mono text-xs text-fg-muted">({controller.formatAnchor(loopOut)})</span>{/if}
+                </button>
+              {/if}
+              {#if loopIn !== null || loopOut !== null}
+                <button type="button" role="menuitem" onclick={() => { controller.loopIn = null; controller.loopOut = null; }} class={TRANSPORT_ITEM}>
+                  {t('viewer_menu.transport_loop_clear')}
+                </button>
+              {/if}
+            </div>
+          {/if}
+          <div class="my-1 h-px bg-border"></div>
+          <div class={TRANSPORT_SECTION}>{t('viewer_menu.transport_shortcuts')}</div>
+          <p class="px-3 pb-2 text-xs leading-relaxed text-fg-muted" data-testid="viewer-transport-shortcuts">
+            {t('viewer_menu.transport_shortcuts_hint', {
+              arrows: timeAddressed
+                ? t('viewer_menu.transport_arrows_time', { short: TIME_STEP_SHORT_S, long: TIME_STEP_LONG_S })
+                : t('viewer_menu.transport_arrows_frames'),
+            })}
+          </p>
+        </Menu>
+        {#if volumeOpen && controller.mute && !volumeInline}
+          <!-- Volume panel (#1830): viewer-owned, opened from Playback
+               settings; same placement and width rule as that menu. -->
+          <div
+            bind:this={volumePanelEl}
+            role="dialog"
+            aria-label={t('viewer_menu.transport_volume')}
+            tabindex="-1"
+            class="absolute bottom-full right-0 z-40 mb-1 w-[min(17rem,calc(100vw-4.5rem))] rounded-md border border-border bg-surface-elevated p-2 text-fg shadow-lg"
+            onkeydown={onVolumePanelKey}
+            onfocusout={onVolumePanelFocusOut}
+            data-testid="viewer-volume-panel"
+          >
+            <div class="flex items-center gap-2">
+              <span class="pl-1 text-sm font-medium">{t('viewer_menu.transport_volume')}</span>
+              <span class="flex-1 text-right font-mono text-xs text-fg-muted" aria-hidden="true">{volumeText}</span>
+              <button
+                type="button"
+                onclick={() => closeVolume(true)}
+                class={TRANSPORT_CONTROL}
+                aria-label={t('viewer_menu.close')}
+                title={t('viewer_menu.close')}
+                data-testid="viewer-volume-close"
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+              </button>
+            </div>
+            {@render volumeSlider('viewer-volume-slider', 'w-full')}
+          </div>
+        {/if}
+        </span>
+        <button
+          type="button"
+          onclick={toggleFullscreen}
+          class={TRANSPORT_CONTROL}
+          title={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+          aria-label={isFullscreen ? t('viewer_menu.fullscreen_exit') : t('viewer_menu.fullscreen_enter')}
+          aria-pressed={isFullscreen}
+          data-testid="viewer-transport-fullscreen"
+        >
+          {#if isFullscreen}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v3a2 2 0 0 1-2 2H3" /><path d="M21 8h-3a2 2 0 0 1-2-2V3" /><path d="M3 16h3a2 2 0 0 1 2 2v3" /><path d="M16 21v-3a2 2 0 0 1 2-2h3" /></svg>
+          {:else}
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V3h4" /><path d="M21 7V3h-4" /><path d="M3 17v4h4" /><path d="M21 17v4h-4" /></svg>
+          {/if}
+        </button>
+      </div>
+    </div>
+    {:else}
     <div class="flex items-center gap-3 border-t border-zinc-800 bg-zinc-950 px-3 py-2 text-sm">
-      <button type="button" onclick={() => controller.stepFrames(-10)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="−10 (Shift+←)">⏮</button>
-      <button type="button" onclick={() => controller.stepFrames(-1)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step back (,)">◀|</button>
+      {#if timeAddressed}
+        <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} (Shift+←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-back-long">⏮</button>
+        <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">◀|</button>
+      {:else}
+        <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="−10 (Shift+←)">⏮</button>
+        <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step back (,)">◀|</button>
+      {/if}
       <button type="button" onclick={() => controller.togglePlay()} class="rounded bg-zinc-800 px-3 py-1 font-medium hover:bg-zinc-700" title="Play/Pause (K)">
         {controller.playing ? '⏸' : '▶'}
       </button>
-      <button type="button" onclick={() => controller.stepFrames(1)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step fwd (.)">|▶</button>
-      <button type="button" onclick={() => controller.stepFrames(10)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="+10 (Shift+→)">⏭</button>
+      {#if timeAddressed}
+        <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">|▶</button>
+        <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })} (Shift+→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-forward-long">⏭</button>
+      {:else}
+        <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step fwd (.)">|▶</button>
+        <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="+10 (Shift+→)">⏭</button>
+      {/if}
       <span class="mx-2 h-4 w-px bg-zinc-800"></span>
       {#each playRateChips as r}
         <button type="button" onclick={() => controller.setRate(r)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" class:bg-zinc-800={controller.rate === r} title="Speed {r}×">{r}×</button>
       {/each}
       <span class="mx-2 h-4 w-px bg-zinc-800"></span>
-      <button type="button" onclick={() => (controller.loopIn = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop in (I)">
-        Loop in {loopIn !== null ? `(f${loopIn})` : ''}
+      <button type="button" onclick={() => (controller.loopIn = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop in (I)" data-testid="viewer-loop-in">
+        Loop in {loopIn !== null ? (timeAddressed ? `(${controller.formatAnchor(loopIn)})` : `(f${loopIn})`) : ''}
       </button>
-      <button type="button" onclick={() => (controller.loopOut = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop out (O)">
-        Loop out {loopOut !== null ? `(f${loopOut})` : ''}
+      <button type="button" onclick={() => (controller.loopOut = controller.currentFrame)} class="px-1.5 py-0.5 text-xs hover:bg-zinc-800" title="Mark loop out (O)" data-testid="viewer-loop-out">
+        Loop out {loopOut !== null ? (timeAddressed ? `(${controller.formatAnchor(loopOut)})` : `(f${loopOut})`) : ''}
       </button>
       {#if loopIn !== null || loopOut !== null}
         <button type="button" onclick={() => { controller.loopIn = null; controller.loopOut = null; }} class="px-1.5 py-0.5 text-xs text-zinc-400 hover:text-white" title="Clear loop (⌫)">clear</button>
@@ -1282,5 +2506,6 @@
         JKL · ⇧← → · I/O loop · 1-5 speed · G goto · F fullscreen · ⌘wheel zoom
       </span>
     </div>
+    {/if}
   {/if}
 </div>

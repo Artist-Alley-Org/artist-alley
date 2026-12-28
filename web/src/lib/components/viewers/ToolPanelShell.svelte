@@ -52,6 +52,13 @@
      *  ←/→, etc.) appended below the active tool's tips inside
      *  the same TipsSection so the visual rhythm stays one footer. */
     extraTips?: Snippet;
+    /** `docked` (default): the right-hand aside, with its collapse and
+     *  compact controls and their saved preferences. `sheet` (#1829):
+     *  the same active tool's body and tips for the phone Details sheet,
+     *  inside a Modal that supplies the title and Close. A sheet has no
+     *  collapse or compact state and never reads or writes either
+     *  preference. */
+    variant?: 'docked' | 'sheet';
   }
 
   let {
@@ -62,7 +69,9 @@
     paneCompact = $bindable(false),
     onTogglePane,
     extraTips,
+    variant = 'docked',
   }: Props = $props();
+  const sheet = $derived(variant === 'sheet');
 
   // Persist paneCompact per-tab. Caller can still bind through to
   // surface the value elsewhere (e.g. for analytics) but the shell
@@ -71,11 +80,14 @@
   // browsing throws don't crash the shell.
   const COMPACT_KEY = 'aa.viewer.paneCompact';
   onMount(() => {
+    if (variant === 'sheet') return;
     try {
       if (localStorage.getItem(COMPACT_KEY) === '1') paneCompact = true;
     } catch { /* ignore */ }
   });
   $effect(() => {
+    // The sheet displays tools; it never owns the desktop preference.
+    if (sheet) return;
     try {
       localStorage.setItem(COMPACT_KEY, paneCompact ? '1' : '0');
     } catch { /* ignore */ }
@@ -92,6 +104,10 @@
   // binding so the menubar's checkmark + persistence stay in
   // sync with what the shell actually renders.
   $effect(() => {
+    // The sheet only displays: `activeTool` below already falls back to
+    // the first available tool, and writing that back would change the
+    // saved active tool just because the sheet was opened (#1829).
+    if (sheet) return;
     if (availableTools.length === 0) return;
     if (!availableTools.some((t) => t.id === activeToolId)) {
       activeToolId = availableTools[0].id;
@@ -106,11 +122,11 @@
   // toolbox mid-stroke is bad UX) override paneCollapsed. The
   // full-collapse chevron is hidden for those.
   const collapseLocked = $derived(!!activeTool?.noCollapse);
-  const effectiveCollapsed = $derived(paneCollapsed && !collapseLocked);
+  const effectiveCollapsed = $derived(!sheet && paneCollapsed && !collapseLocked);
   // Compact only applies when the active tool advertises support.
   // Other tools ignore the flag — selecting them implicitly
   // restores full width.
-  const compactActive = $derived(paneCompact && !!activeTool?.supportsCompact);
+  const compactActive = $derived(!sheet && paneCompact && !!activeTool?.supportsCompact);
 
   // Decorate ctx with the active tool id (so SnippetBody /
   // SnippetTips can resolve their host snippet) AND with the
@@ -130,7 +146,34 @@
   );
 </script>
 
-{#if effectiveCollapsed}
+<!-- The active tool's body and tips: the same content docked or in the
+     phone sheet (#1829). -->
+{#snippet toolBody()}
+  {#if activeTool}
+    {@const Body = activeTool.Body}
+    <Body ctx={activeCtx} />
+  {/if}
+{/snippet}
+{#snippet toolTips()}
+  {#if !compactActive && (activeTool?.Tips || extraTips)}
+    <TipsSection>
+      {#if activeTool?.Tips}
+        {@const ActiveTips = activeTool.Tips}
+        <ActiveTips ctx={activeCtx} />
+      {/if}
+      {#if extraTips}{@render extraTips()}{/if}
+    </TipsSection>
+  {/if}
+{/snippet}
+
+{#if sheet}
+  {#if availableTools.length > 0}
+    <div class="flex flex-col text-fg" data-testid="viewer-details-sheet-body">
+      {@render toolBody()}
+      {@render toolTips()}
+    </div>
+  {/if}
+{:else if effectiveCollapsed}
   <!-- Collapsed rail — single button to re-open. Kept inside the
        shell so the pane is always recoverable from the panel side
        (the menubar also has a Tools-menu "Show panel" entry the
@@ -216,24 +259,13 @@
     <!-- Body: scrolls. Each tool's Body owns its own padding +
          section dividers so the shell doesn't impose layout. -->
     <div class="min-h-0 flex-1 overflow-y-auto">
-      {#if activeTool}
-        {@const Body = activeTool.Body}
-        <Body ctx={activeCtx} />
-      {/if}
+      {@render toolBody()}
     </div>
 
     <!-- Footer: pinned tips. Renders any combination of the active
          tool's Tips + the host-provided extraTips (nav shortcuts).
          Hidden in compact mode (no room on the rail) AND when
          neither source has content. -->
-    {#if !compactActive && (activeTool?.Tips || extraTips)}
-      <TipsSection>
-        {#if activeTool?.Tips}
-          {@const ActiveTips = activeTool.Tips}
-          <ActiveTips ctx={activeCtx} />
-        {/if}
-        {#if extraTips}{@render extraTips()}{/if}
-      </TipsSection>
-    {/if}
+    {@render toolTips()}
   </aside>
 {/if}

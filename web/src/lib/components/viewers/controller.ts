@@ -22,6 +22,8 @@
 // stepFrames / …) so the shell can call them without knowing what
 // kind of asset is mounted.
 
+import type { components } from '$api/schema';
+
 export type ViewKind =
   | 'image'
   | 'video'
@@ -50,6 +52,9 @@ export type ViewKind =
 // metadata read it out of `metadata` (a JSONB blob the backend
 // stamps via preview workers) under their own namespace, e.g.
 // AudioView reads asset.metadata?.audio.
+/** One uploaded subtitle track, as the Asset schema carries it (#1830). */
+export type ViewSubtitleTrack = components['schemas']['SubtitleTrack'];
+
 export interface ViewAsset {
   id: string;
   title?: string | null;
@@ -59,6 +64,24 @@ export interface ViewAsset {
    *  (ADR 0064). Views gate byte requests on it so a gated / preview-less
    *  asset shows a placeholder rather than 404-ing (#471). */
   preview_available?: boolean;
+  /** The Asset schema's post-upload pipeline state (#1828). `pending`
+   *  means background jobs (variants, extraction) are still running; the
+   *  original may already be served. The ONLY signal for a "preparing"
+   *  message: a missing preview on its own is not evidence that one is
+   *  being made. Optional, because a host that does not map it leaves
+   *  it undefined, which reads as "no job known". */
+  processing_status?: 'pending' | 'ready' | 'failed' | null;
+  /** #1831 — documented Asset detail fields the standalone Details body
+   *  shows when the API sends them. All optional and never defaulted: an
+   *  absent value is omitted, not guessed. `current_version` is present
+   *  only for a local asset with a file; `original_basename` is the
+   *  write-once ingest name (untrusted, never a path); pixel sizes are
+   *  the recorded SOURCE dimensions. */
+  description?: string | null;
+  current_version?: number | null;
+  original_basename?: string | null;
+  pixel_width?: number | null;
+  pixel_height?: number | null;
   /** Numeric ref into the asset_types table. Overrides the
       extension-based kind detection when set — important for
       kinds whose extensions overlap with another bucket (a
@@ -110,6 +133,18 @@ export interface ViewAsset {
    *  who receives the row, so unlike `restricted` it is present on every
    *  readable payload and needs no withholding discipline. */
   ai_provenance?: string | null;
+  /** #1835 — server-computed for THIS caller: every configured preview
+   *  rung exists for the asset and the caller may read it (see the Asset
+   *  schema). Unlike `preview_available`, which promises only the cropped
+   *  `col`, this is what licenses requesting a contain rung. Absent or
+   *  false: no rung beyond `col` may be assumed. */
+  ladder_available?: boolean | null;
+  /** #1830 — the asset's uploaded WebVTT tracks, from the authorized
+   *  `GET /assets/{id}` (the only response that attaches them; it never
+   *  does on a withheld placeholder). `undefined` means NOT KNOWN for this
+   *  payload, which is every post member, and lets the media body make
+   *  one lookup for the member it mounts; `[]` means known: none. */
+  subtitle_tracks?: ViewSubtitleTrack[];
 }
 
 // Per-kind review tools the shell renders in its right pane. Each
@@ -181,6 +216,147 @@ export interface AnimationState {
   select: (idx: number) => void;
 }
 
+/**
+ * How positions on a timeline are addressed (#729, ADR 0076).
+ *
+ *  - `'frames'`: the kind's own step unit. A document page, a sequence or
+ *    3D frame, audio's synthetic 1 ms unit, and (once its timing is
+ *    proven for the source being played) a video frame.
+ *  - `'time'`: positions are media time only. A video plays in this mode
+ *    until a later slice proves frame addressing for its playback path:
+ *    the timeline still runs in `fps` units (TIME_UNITS_PER_SECOND, the
+ *    same path audio uses), but there `fps` is an internal time base,
+ *    never a frame rate. The UI shows elapsed time, never a frame index,
+ *    a frame count or an FPS value, and steps are relative time seeks.
+ */
+export type TimelineAddressing = 'frames' | 'time';
+
+/** The internal time base of a `'time'` timeline: 1 unit = 1 ms. */
+export const TIME_UNITS_PER_SECOND = 1000;
+
+/** Relative time seeks that stand in for frame steps on a `'time'`
+ *  timeline. The same rule drives the keys (, . ← → J, and Shift for the
+ *  long seek), the transport buttons, the canvas wheel and the shortcut
+ *  legend. */
+export const TIME_STEP_SHORT_S = 1;
+export const TIME_STEP_LONG_S = 10;
+
+/** One step, in timeline units: a frame (or the kind's own unit) on a
+ *  `'frames'` timeline, a short or long time seek on a `'time'` one. */
+export function stepUnits(c: Pick<ViewController, 'addressing' | 'fps'>, long: boolean): number {
+  if (c.addressing === 'time') return (long ? TIME_STEP_LONG_S : TIME_STEP_SHORT_S) * c.fps;
+  return long ? 10 : 1;
+}
+
+/** Elapsed media time: M:SS.mmm, or H:MM:SS.mmm from one hour. */
+export function formatElapsed(seconds: number): string {
+  const totalMs = Math.max(0, Math.round((Number.isFinite(seconds) ? seconds : 0) * 1000));
+  const ms = totalMs % 1000;
+  const totalS = Math.floor(totalMs / 1000);
+  const s = totalS % 60;
+  const m = Math.floor(totalS / 60) % 60;
+  const h = Math.floor(totalS / 3600);
+  const pad = (n: number, w = 2) => n.toString().padStart(w, '0');
+  const tail = `${pad(s)}.${pad(ms, 3)}`;
+  return h > 0 ? `${h}:${pad(m)}:${tail}` : `${m}:${tail}`;
+}
+
+/**
+ * Parse a typed elapsed time into seconds, or null when it is not one.
+ * Accepted: plain seconds (`75`, `75.5`, `75.5s`), `m:ss` and `h:mm:ss`,
+ * each with optional fractional seconds (`1:05.250`, `1:02:03.5`). A
+ * comma also works as the decimal mark. Minutes and seconds after a
+ * colon must be below 60, so `1:75` is rejected rather than guessed.
+ */
+export function parseElapsedTime(input: string): number | null {
+  const s = input.trim().replace(',', '.');
+  const plain = s.match(/^(\d+(?:\.\d+)?)\s*s?$/i);
+  if (plain) return parseFloat(plain[1]);
+  const colon = s.match(/^(?:(\d+):)?(\d+):(\d{1,2}(?:\.\d+)?)$/);
+  if (!colon) return null;
+  const h = colon[1] !== undefined ? parseInt(colon[1], 10) : 0;
+  const m = parseInt(colon[2], 10);
+  const sec = parseFloat(colon[3]);
+  if (sec >= 60 || (colon[1] !== undefined && m >= 60)) return null;
+  return h * 3600 + m * 60 + sec;
+}
+
+/** One selectable subtitle or captions track (#1830), in the order the
+ *  body declared its native `<track>` elements. `id` is that position. */
+export interface CaptionTrackOption {
+  id: number;
+  label: string;
+  lang: string;
+}
+
+/** Captions (#1830), installed only by a body that owns a media element
+ *  with at least one usable subtitles / captions `<track>`. The native
+ *  tracks stay the source of truth: the body sets the chosen one to
+ *  `hidden` (the rest `disabled`) and mirrors its active cues into `cue`
+ *  as plain text, which the shell renders as the one caption overlay. */
+export interface CaptionsCapability {
+  tracks: CaptionTrackOption[];
+  /** The chosen track's id; kept while captions are off. */
+  selected: number;
+  enabled: boolean;
+  /** The chosen track's active cue text, '' when off or between cues. */
+  cue: string;
+  setEnabled: (on: boolean) => void;
+  /** Choose a track and turn captions on. */
+  select: (id: number) => void;
+}
+
+/** Exact original-frame review (#729, #1836). Offered only by a body that
+ *  owns a plausible original MP4 video; null everywhere else, which is how
+ *  the shell knows not to offer it. While `state` is 'active' the shell's
+ *  step controls step SOURCE frames through `step`, and the readout shows
+ *  `ordinal` (0-based) of `frameCount`, both set only after a frame has
+ *  actually been decoded and painted. Time state (currentFrame, loop
+ *  markers) stays in elapsed units. */
+export interface FrameReviewCapability {
+  state: 'off' | 'opening' | 'active' | 'unavailable';
+  /** The last painted source frame (0-based); null until one is painted. */
+  ordinal: number | null;
+  /** The verified source frame count of THIS file once a session opened
+   *  it; kept after leaving review (bounds for a typed frame), cleared for
+   *  another file or after a refusal. */
+  frameCount: number | null;
+  enter: () => void;
+  exit: () => void;
+  /** Step by n source frames from the latest requested frame. */
+  step: (n: number) => void;
+  /** The exact session a pointer scrub binds to (#1836): set while a
+   *  session is open, null otherwise. A scrub call naming any other
+   *  session is ignored, so a late gesture never reaches a newer asset,
+   *  file or session. */
+  session: number | null;
+  /** Exact pointer scrub (#1836): show the source frame whose interval
+   *  holds `seconds` on the rail (0 and the rail's end clamp to the first
+   *  and last frame). The latest call wins; nothing is painted or labelled
+   *  until decoded, and the media clock is not seeked per call. Returns
+   *  false when `session` is not the active exact session. */
+  scrubTo: (seconds: number, session: number) => boolean;
+  /** End an exact pointer scrub. `commit` (a release) keeps the final
+   *  target and syncs the media clock once when it is confirmed; a cancel
+   *  drops anything unconfirmed and stays on the last confirmed frame.
+   *  Review stays open and paused either way. */
+  endScrub: (commit: boolean, session: number) => void;
+  /** Go to source frame `ordinal` (0-based), typed by the user (#729).
+   *  Active review: the newest target, through the same producer as the
+   *  pointer and steps. Otherwise opens exact review lazily with `ordinal`
+   *  as its FIRST frame. Resolves with the outcome; `out_of_range` names the
+   *  verified last frame, and nothing was painted or seeked. */
+  goTo: (ordinal: number) => Promise<FrameGoToResult>;
+}
+
+/** The outcome of a typed frame request (#729). `superseded`: a newer
+ *  request, Play, another asset or the end of the session took over. */
+export type FrameGoToResult =
+  | { kind: 'ok' }
+  | { kind: 'out_of_range'; max: number }
+  | { kind: 'unavailable' }
+  | { kind: 'superseded' };
+
 export interface ViewController {
   // Identity
   kind: ViewKind;
@@ -188,6 +364,10 @@ export interface ViewController {
   // animated-3d). False for plain images. Drives whether the
   // transport bar + scrubber render at all.
   hasTimeline: boolean;
+
+  // How the timeline's units are presented and stepped. See
+  // TimelineAddressing: `'time'` means no frame display at all.
+  addressing: TimelineAddressing;
 
   // Timeline state
   totalFrames: number;       // total scrub units (frames, pages, seconds*fps)
@@ -230,12 +410,29 @@ export interface ViewController {
   // shell's right pane reads from it when reviewMode is on. Null
   // means "no tools for this kind yet" (e.g. placeholder body).
   tools: ViewTools | null;
+
+  // Sound (#1830), only where the mounted body owns a media element it
+  // can silence. `muted` and `volume` (0..1) mirror that element (its
+  // volumechange is the source of truth); `toggle` flips mute without
+  // touching the level; `setVolume` sets a bounded level (non-finite input
+  // is ignored), and a level above zero unmutes so it can be heard. Null
+  // for every other body, which is how the shell knows not to offer sound
+  // controls.
+  mute: { muted: boolean; volume: number; toggle: () => void; setVolume: (v: number) => void } | null;
+
+  // Captions (#1830). Null when the mounted body has no usable subtitle
+  // or captions track, which is how the shell knows not to offer them.
+  captions: CaptionsCapability | null;
+
+  // Frame review (#729). Null unless the mounted body can offer it.
+  frameReview: FrameReviewCapability | null;
 }
 
 export function defaultController(): ViewController {
   return {
     kind: 'placeholder',
     hasTimeline: false,
+    addressing: 'frames',
     totalFrames: 0,
     currentFrame: 0,
     fps: 24,
@@ -255,6 +452,9 @@ export function defaultController(): ViewController {
     formatAnchor: (n) => String(n),
     hudExtra: '',
     tools: null,
+    mute: null,
+    captions: null,
+    frameReview: null,
   };
 }
 
@@ -301,6 +501,10 @@ const IMAGE_EXTS = new Set([
   // Vector + Photoshop sources — backend preview workers
   // rasterise these to a WEBP hires variant.
   'eps', 'ps', 'psd', 'psb',
+  // Layered work files (#1835): Krita / OpenRaster. The worker renders
+  // the ladder from their saved composite; ImageView shows a contain
+  // rung of it, never the original (see LAYERED_WORK_EXTS).
+  'kra', 'ora',
   // Comic + MOBI — cover thumbnail only for now. ComicView
   // (page-by-page reader) is its own future view body. MOBI is
   // included optimistically — backend support lands when the
@@ -405,6 +609,21 @@ const MODEL_EXTS = new Set([
   'md2', 'md3', 'mdl', 'ms3d',
   'mb', 'ma', 'max',
 ]);
+
+// Layered work files with a saved composite (#1835): Krita .kra and
+// OpenRaster .ora. They are `image` kind, but the original is a ZIP work
+// file no <img> can open, so ImageView draws the server's contain rung
+// (from the configured ladder) and never requests `/file` for them. The
+// Go mirror is preview/dispatch.LayeredImageExts.
+const LAYERED_WORK_EXTS = new Set(['kra', 'ora']);
+
+/** True for a layered work file the viewer shows through its derived
+ *  canvas rather than its original (#1835). Normalised like
+ *  kindForExtension: case and one leading dot do not matter. */
+export function isLayeredWorkExt(ext: string | null | undefined): boolean {
+  if (!ext) return false;
+  return LAYERED_WORK_EXTS.has(ext.toLowerCase().replace(/^\./, ''));
+}
 
 export function kindForExtension(ext: string | null | undefined): ViewKind {
   if (!ext) return 'placeholder';

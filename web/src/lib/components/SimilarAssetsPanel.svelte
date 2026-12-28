@@ -8,10 +8,13 @@
   // of source-coloured tag badges. Distance shows as a small chip
   // on hover so an operator can audit the ranking.
   //
-  // Empty states:
-  //   - anchor_has_embedding=false → "Embedding pending. Check back in a moment."
-  //   - results.length=0           → "No similar assets in your library yet."
-  //   - fetch error                → terse error, retry button.
+  // Empty states, in plain words (#1831):
+  //   - anchor_has_embedding=false → no result for this file yet. It says
+  //     only that: not that anything is queued or running.
+  //   - results.length=0           → nothing similar found.
+  //   - fetch error                → couldn't load, with Retry. The raw
+  //     server or network message goes to the browser console for an
+  //     operator, not to the reader.
   //
   // Mounted by DetailsTool/Body.svelte when an asset is open, but
   // designed standalone so the standalone /assets/[id] route can
@@ -57,7 +60,8 @@
         params: { path: { id: assetId }, query: { limit } },
       });
       if (apiErr) {
-        error = (apiErr as { error?: string }).error ?? t('asset.similar.load_error');
+        console.warn('similar assets:', (apiErr as { error?: string }).error ?? apiErr);
+        error = t('asset.similar.load_error');
         return;
       }
       if (data) {
@@ -66,7 +70,8 @@
         anchorHasEmbedding = d.anchor_has_embedding ?? false;
       }
     } catch (e) {
-      error = String(e);
+      console.warn('similar assets:', e);
+      error = t('asset.similar.load_error');
     } finally {
       loading = false;
     }
@@ -84,7 +89,7 @@
   {#if loading}
     <p class="text-xs text-fg-muted">{t('common.loading')}</p>
   {:else if error}
-    <p role="alert" class="rounded border border-danger/40 bg-danger-container px-3 py-2 text-xs text-danger">
+    <p role="alert" class="rounded border border-danger/40 bg-danger-container px-3 py-2 text-xs text-danger" data-testid="similar-assets-error">
       {error}
       <button type="button" onclick={() => void load()} class="ml-2 underline hover:no-underline">{t('common.retry')}</button>
     </p>

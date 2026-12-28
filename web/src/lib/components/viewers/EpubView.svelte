@@ -19,7 +19,7 @@
   // Page-down / ← / → / PgUp + PgDn handled inside the iframe
   // by scroll; chapter boundaries flip on ← / → at chapter ends.
 
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import type { ViewController } from './controller';
   import type { EbookSessionInstance } from '$lib/ebook/session.svelte';
 
@@ -35,30 +35,197 @@
   let { asset, controller = $bindable(), session = $bindable<EbookSessionInstance>() }: Props = $props();
 
   let chapterHTML = $state<string | null>(null);
+  /** The served markup behind chapterHTML, kept so a typography or
+   *  theme change re-wraps it without fetching the chapter again. */
+  let rawChapter: string | null = null;
+  /** The opening scan found no page with content anywhere in the
+   *  spine: a stable status instead of a blank reader. */
+  let noReadablePages = $state(false);
+  // Chapter request lifecycle. Every load takes a ticket and aborts the
+  // one before it; a late result (or error) from a superseded load is
+  // ignored. Navigation, an asset change (the {#key} remounts us) and
+  // unmount all supersede.
+  let loadTicket = 0;
+  let loadAbort: AbortController | null = null;
+  /** The opening load has started. It runs once per mounted book. */
+  let opened = false;
+  /** An index the opening scan has already loaded and adopted, so the
+   *  currentIdx effect it triggers must not fetch it a second time. */
+  let adoptedIdx = -1;
+  /** The chapter index whose content chapterHTML holds right now. */
+  let shownIdx = -1;
+  /** The chapter the iframe has actually LOADED, with its window and its
+   *  scroll listener. Scroll restore, the throttled persist and the flush
+   *  all address this chapter, never session.currentIdx, which moves to
+   *  the target as soon as the reader navigates while the frame still
+   *  shows the previous chapter. Null until a document has loaded. */
+  let frame: { idx: number; gen: number; el: HTMLIFrameElement; win: Window; onScroll: () => void } | null = null;
+  /** Display generation: bumped whenever the displayed chapter or its
+   *  markup actually changes. The iframe is keyed on it, so a logical
+   *  chapter change always gets a fresh document, even when two chapters
+   *  serve byte-identical HTML (an unchanged srcdoc never reloads). */
+  let shownGen = $state(0);
+  /** A style re-wrap of the SAME chapter carries the live scroll here,
+   *  for the new document to restore. */
+  let carryScroll = 0;
   let tocOpen = $state(false);
-  let iframeEl: HTMLIFrameElement | undefined = $state();
   /** Throttle handle for scroll persistence — fires at most once
    *  per 250 ms while the user is scrolling, plus one final write
    *  on chapter change so the last position isn't lost. */
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
+  async function fetchChapter(idx: number, signal: AbortSignal): Promise<string> {
+    const r = await fetch(
+      `/api/v1/assets/${asset.id}/epub/chapters/${idx}`,
+      { credentials: 'include', signal },
+    );
+    if (!r.ok) throw new Error(`chapter HTTP ${r.status}`);
+    return r.text();
+  }
+
+  // Load and show chapter `idx`.
+  //
+  // Opening (#856): when the book OPENS on the first spine entry and
+  // that page is clearly empty, the reader moves on, one request at a
+  // time, to the first entry with content, so the first page a reader
+  // sees is a real one (usually the cover). Only the opening does
+  // this: a resumed or directly chosen chapter stays put, and a reader
+  // who navigates back to an empty entry sees it. The landing index is
+  // a display position, not a reading position: it is not persisted,
+  // so a reopen opens the same way and the stored position still only
+  // changes when the reader navigates. A failed fetch stops the scan
+  // and shows the error; an all-empty spine shows a status.
   async function loadChapter(idx: number) {
     if (idx < 0 || idx >= session.spine.length) return;
+    if (idx === adoptedIdx) {
+      adoptedIdx = -1;
+      return;
+    }
+    adoptedIdx = -1;
+    const ticket = ++loadTicket;
+    loadAbort?.abort();
+    const ctl = new AbortController();
+    loadAbort = ctl;
+    const opening = !opened && idx === 0;
+    opened = true;
     session.chapterLoading = true;
     session.chapterError = null;
+    noReadablePages = false;
+    let at = idx;
+    // Show `at` (when the scan moved) without persisting it.
+    const adopt = () => {
+      if (at !== idx) {
+        adoptedIdx = at;
+        session.currentIdx = at;
+      }
+    };
     try {
-      const r = await fetch(
-        `/api/v1/assets/${asset.id}/epub/chapters/${idx}`,
-        { credentials: 'include' },
-      );
-      if (!r.ok) throw new Error(`chapter HTTP ${r.status}`);
-      const html = await r.text();
-      chapterHTML = wrapForIframe(html);
+      let html = await fetchChapter(at, ctl.signal);
+      if (ticket !== loadTicket) return;
+      if (opening) {
+        while (isBlankChapter(html)) {
+          if (at + 1 >= session.spine.length) {
+            // Nothing in the whole spine has content: stay on the
+            // first entry and say so.
+            rawChapter = null;
+            setShown(-1, null);
+            noReadablePages = true;
+            return;
+          }
+          at++;
+          html = await fetchChapter(at, ctl.signal);
+          if (ticket !== loadTicket) return;
+        }
+      }
+      // currentIdx first, so the iframe's scroll restore and persist
+      // address the chapter it is actually showing.
+      adopt();
+      rawChapter = html;
+      setShown(at, wrapForIframe(html));
     } catch (e) {
+      if (ticket !== loadTicket) return;
+      adopt();
+      // The error view replaces the iframe. Settle the frame first, while
+      // it is still connected: a real scroll the reader just made (a
+      // pending throttle) is written under the frame's own chapter, never
+      // the failed one, and nothing can later read the dead document.
+      releaseFrame();
       session.chapterError = e instanceof Error ? e.message : String(e);
     } finally {
-      session.chapterLoading = false;
+      if (ticket === loadTicket) {
+        session.chapterLoading = false;
+        loadAbort = null;
+      }
     }
+  }
+
+  // A page is BLANK only when its served markup clearly renders
+  // nothing. Anything uncertain counts as content, because skipping a
+  // real cover is worse than showing an empty page.
+  //
+  // The markup is parsed into a DETACHED template element: its contents
+  // are inert by specification (nothing runs, no image, frame, script or
+  // stylesheet is fetched), and it is never attached anywhere. The
+  // document-level tags are renamed first so the template keeps them
+  // (and the body's attributes) as ordinary elements. No resource URL is
+  // probed and nothing is rendered to decide.
+  //
+  // Content is any of: text outside metadata, comments, scripts and
+  // styles; a visual element (an image that has not loaded yet still
+  // counts); a LINKED stylesheet or @import (it cannot be read without
+  // fetching, and it may paint an empty element or the body itself); or
+  // in-page CSS (a style element or a style attribute) that could paint.
+  // CSS that only lays out or breaks pages does not count.
+  const VISUAL_CONTENT = 'img, svg, image, picture, video, audio, canvas, object, embed, iframe, math, [background], [bgcolor]';
+  /** CSS properties that cannot paint anything on a page with no text. */
+  const NON_PAINTING_CSS = /^(?:page-break-(?:before|after|inside)|break-(?:before|after|inside)|page|orphans|widows|margin(?:-\w+)*|padding(?:-\w+)*|font(?:-\w+)*|line-height|letter-spacing|word-spacing|white-space|text-(?:align|indent|transform|justify|align-last)|hyphens|-\w+-hyphens|direction|unicode-bidi|vertical-align|color|display|position|top|right|bottom|left|float|clear|width|height|(?:min|max)-(?:width|height)|box-sizing|overflow(?:-\w+)?|-epub-[\w-]+)$/;
+  function cssCouldPaint(css: string): boolean {
+    const text = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    if (/@import|url\(/i.test(text)) return true;
+    // Declarations live inside the innermost braces; a style attribute
+    // has no braces at all.
+    const blocks = text.includes('{') ? Array.from(text.matchAll(/\{([^{}]*)\}/g), (m) => m[1]) : [text];
+    for (const block of blocks) {
+      for (const decl of block.split(';')) {
+        const colon = decl.indexOf(':');
+        if (colon < 0) continue;
+        const prop = decl.slice(0, colon).trim().toLowerCase();
+        if (prop && !NON_PAINTING_CSS.test(prop)) return true;
+      }
+    }
+    return false;
+  }
+  function isBlankChapter(html: string): boolean {
+    let root: DocumentFragment;
+    try {
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html.replace(/<(\/?)(html|head|body)(?=[\s/>])/gi, '<$1aa-epub-$2');
+      root = tpl.content;
+    } catch {
+      return false;
+    }
+    if (root.querySelector('link')) {
+      for (const l of Array.from(root.querySelectorAll('link'))) {
+        if (/(^|\s)stylesheet(\s|$)/i.test(l.getAttribute('rel') ?? '')) return false;
+      }
+    }
+    for (const st of Array.from(root.querySelectorAll('style'))) {
+      if (cssCouldPaint(st.textContent ?? '')) return false;
+    }
+    const body = root.querySelector('aa-epub-body') ?? root;
+    if (body.querySelector(VISUAL_CONTENT)) return false;
+    const styled = [body, ...Array.from(body.querySelectorAll('[style]'))];
+    for (const el of styled) {
+      if (el instanceof Element && (el.hasAttribute('background') || el.hasAttribute('bgcolor'))) return false;
+      const inline = el instanceof Element ? el.getAttribute('style') : null;
+      if (inline && cssCouldPaint(inline)) return false;
+    }
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (n.parentElement?.closest('script, style, template, noscript, title, aa-epub-head')) continue;
+      if (/\S/.test(n.nodeValue ?? '')) return false;
+    }
+    return true;
   }
 
   // Splice our typography + theme overrides into <head>. Tokens
@@ -136,12 +303,9 @@
     else if (e.key === 'ArrowRight') { e.preventDefault(); e.stopPropagation(); flushScroll(); session.goNext(); }
   }
 
-  // Read the iframe's current scroll position. Returns 0 when the
-  // iframe isn't mounted / contentWindow isn't accessible.
-  function currentScroll(): number {
+  // Read a loaded chapter window's scroll position (0 when it is gone).
+  function scrollOf(w: Window): number {
     try {
-      const w = iframeEl?.contentWindow;
-      if (!w) return 0;
       // scrollY for windows that scroll naturally; the EPUB body
       // sets max-width via our wrapper so the document scrolls.
       return Math.round(w.scrollY ?? w.document.documentElement.scrollTop ?? 0);
@@ -150,55 +314,87 @@
     }
   }
 
-  // Throttled persist — fires at most every 250 ms while the
-  // user drags the scrollbar / hits PgDn.
+  // Throttled persist, fires at most every 250 ms while the user drags
+  // the scrollbar / hits PgDn. It persists the frame it was scheduled
+  // for, and only while that frame is still the loaded one.
   function schedulePersistScroll() {
     if (scrollTimer) return;
+    const f = frame;
+    if (!f) return;
     scrollTimer = setTimeout(() => {
       scrollTimer = undefined;
-      session.setScroll(session.currentIdx, currentScroll());
+      // Only the same, still connected frame: a dead document reads 0,
+      // which would erase the chapter's saved position.
+      if (frame === f && f.el.isConnected) session.setScroll(f.idx, scrollOf(f.win));
     }, 250);
   }
 
-  // Synchronous persist — called on chapter change / unmount so
-  // the last position isn't lost to a pending throttle window.
+  // Synchronous persist before the reader navigates: the LOADED
+  // chapter's position, under its own index.
   function flushScroll() {
     if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = undefined; }
-    session.setScroll(session.currentIdx, currentScroll());
+    // Only a frame still on screen has a position (an error view
+    // replaces the iframe; its window then reads 0).
+    if (frame && frame.el.isConnected) session.setScroll(frame.idx, scrollOf(frame.win));
   }
 
-  // Wire up scroll listening + restore-on-load after the iframe
-  // mounts a new chapter. Re-runs whenever chapterHTML changes;
-  // cleanup pulls the listener so the previous chapter doesn't
-  // double-fire into the new one's session entry.
-  $effect(() => {
-    void chapterHTML;
-    if (!iframeEl) return;
-    const fr = iframeEl;
-    function handle() {
-      try {
-        const w = fr.contentWindow;
-        if (!w) return;
-        // Restore the saved scroll for THIS chapter (if any).
-        const restore = session.scrollByChapter[session.currentIdx] ?? 0;
-        if (restore > 0) {
-          // Defer one frame so the iframe's layout is settled —
-          // setting scrollY before paint scrolls a zero-height
-          // doc and the value gets lost.
-          requestAnimationFrame(() => {
-            try { w.scrollTo(0, restore); } catch { /* ignore */ }
-          });
-        }
-        // Listen for scroll inside the iframe.
-        w.addEventListener('scroll', schedulePersistScroll, { passive: true });
-      } catch { /* cross-origin shouldn't happen on srcdoc — ignore */ }
+  // Let go of the loaded frame: a scroll the reader made (a pending
+  // throttle) is written under that frame's own chapter first, then its
+  // listener goes. Nothing of it can reach a new or aborted chapter.
+  function releaseFrame() {
+    const f = frame;
+    if (!f) return;
+    if (scrollTimer) {
+      clearTimeout(scrollTimer);
+      scrollTimer = undefined;
+      if (f.el.isConnected) session.setScroll(f.idx, scrollOf(f.win));
     }
-    fr.addEventListener('load', handle);
-    return () => {
-      fr.removeEventListener('load', handle);
-      try { fr.contentWindow?.removeEventListener('scroll', schedulePersistScroll); } catch { /* ignore */ }
-    };
-  });
+    try { f.win.removeEventListener('scroll', f.onScroll); } catch { /* ignore */ }
+    frame = null;
+  }
+
+  // Put new content (or none) in the iframe. The same chapter with the
+  // same markup is a no-op: the loaded document and its binding stay.
+  // Anything else releases the old frame (still loaded at this point)
+  // and bumps the generation, so the keyed iframe is a new element with
+  // a new document, which binds when it loads.
+  function setShown(idx: number, wrapped: string | null) {
+    if (idx === shownIdx && wrapped === chapterHTML) return;
+    // A re-wrap of the chapter on screen keeps its live scroll.
+    carryScroll = idx === shownIdx && frame && frame.idx === idx && frame.el.isConnected ? scrollOf(frame.win) : 0;
+    releaseFrame();
+    shownIdx = idx;
+    chapterHTML = wrapped;
+    shownGen++;
+  }
+
+  // Bind restore + scroll listening to the document that just loaded,
+  // and only if it is the current generation's: a late load from a
+  // replaced iframe is ignored.
+  function onFrameLoad(el: HTMLIFrameElement) {
+    try {
+      const gen = Number(el.dataset.gen);
+      const w = el.contentWindow;
+      if (gen !== shownGen || shownIdx < 0 || !w) return;
+      releaseFrame();
+      const idx = shownIdx;
+      const onScroll = () => schedulePersistScroll();
+      frame = { idx, gen, el, win: w, onScroll };
+      // A re-wrap restores the position it carried; otherwise this
+      // chapter's saved position (if any).
+      const restore = carryScroll > 0 ? carryScroll : (session.scrollByChapter[idx] ?? 0);
+      carryScroll = 0;
+      if (restore > 0) {
+        // Defer one frame so the iframe's layout is settled —
+        // setting scrollY before paint scrolls a zero-height
+        // doc and the value gets lost.
+        requestAnimationFrame(() => {
+          try { if (frame?.gen === gen && frame.idx === idx && frame.el === el && el.isConnected) w.scrollTo(0, restore); } catch { /* ignore */ }
+        });
+      }
+      w.addEventListener('scroll', onScroll, { passive: true });
+    } catch { /* cross-origin shouldn't happen on srcdoc — ignore */ }
+  }
 
   onMount(() => {
     controller.kind = 'ebook';
@@ -219,13 +415,22 @@
     document.addEventListener('keydown', onKey);
     void session.loadSpine();
   });
-  onDestroy(() => { document.removeEventListener('keydown', onKey); });
+  onDestroy(() => {
+    document.removeEventListener('keydown', onKey);
+    // Supersede any chapter load still in flight, and settle the
+    // loaded frame's scroll under its own chapter.
+    loadTicket++;
+    loadAbort?.abort();
+    loadAbort = null;
+    releaseFrame();
+  });
 
   // Re-fetch chapter on session.currentIdx change (driven by ← /
   // → here OR by goTo() from the EbookTool side panel).
   $effect(() => {
     if (!session.spineLoading && !session.spineError && session.spine.length > 0) {
-      void loadChapter(session.currentIdx);
+      const idx = session.currentIdx;
+      untrack(() => void loadChapter(idx));
     }
   });
 
@@ -236,12 +441,13 @@
     void session.theme;
     void session.fontFamily;
     void session.maxWidth;
-    if (chapterHTML) {
-      // Re-wrap the LAST raw chapter — but we only kept the
-      // wrapped version. Easiest: re-fetch (cached on the server,
-      // so it's a one-roundtrip cheap hit).
-      void loadChapter(session.currentIdx);
-    }
+    // Re-wrap the last served chapter. No refetch: refetching here
+    // fetched every chapter twice (this effect also tracked
+    // chapterHTML) and would rerun the opening.
+    untrack(() => {
+      // Same chapter (shownIdx), restyled: never the pending target.
+      if (rawChapter !== null && chapterHTML) setShown(shownIdx, wrapForIframe(rawChapter));
+    });
   });
 
   $effect(() => {
@@ -324,14 +530,25 @@
       <div class="flex h-full w-full items-center justify-center p-8 text-center text-sm text-danger">
         <p>Couldn't load chapter: {session.chapterError}</p>
       </div>
+    {:else if noReadablePages}
+      <div class="flex h-full w-full items-center justify-center p-8 text-center text-sm text-fg-muted" data-testid="epub-no-readable-pages">
+        <p>This EPUB has no pages with content to show.</p>
+      </div>
+    {:else if !chapterHTML && session.chapterLoading}
+      <div class="flex h-full w-full items-center justify-center text-sm text-fg-muted">
+        <p>Loading chapter…</p>
+      </div>
     {:else if chapterHTML}
-      <iframe
-        bind:this={iframeEl}
-        title={asset.title || 'EPUB chapter'}
-        srcdoc={chapterHTML}
-        sandbox="allow-same-origin"
-        class="h-full w-full border-0 bg-transparent"
-      ></iframe>
+      {#key shownGen}
+        <iframe
+          data-gen={shownGen}
+          onload={(e) => onFrameLoad(e.currentTarget as HTMLIFrameElement)}
+          title={asset.title || 'EPUB chapter'}
+          srcdoc={chapterHTML}
+          sandbox="allow-same-origin"
+          class="h-full w-full border-0 bg-transparent"
+        ></iframe>
+      {/key}
       {#if session.chapterLoading}
         <div class="pointer-events-none absolute right-3 top-3 rounded bg-black/60 px-2 py-1 text-xs text-white">Loading…</div>
       {/if}

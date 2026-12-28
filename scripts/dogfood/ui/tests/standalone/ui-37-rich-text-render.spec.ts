@@ -117,8 +117,19 @@ async function setValue(page: Page, assetId: string, fieldId: string, valueText:
  * this helper passed at 1080p and failed at 390px for exactly that
  * reason, which is a flake, not a finding.
  */
-async function openMetadataPanel(page: Page, postId: string, fieldCode: string) {
+async function openMetadataPanel(
+  page: Page,
+  postId: string,
+  fieldCode: string,
+  opts: { phone?: boolean } = {},
+) {
   await page.goto(`/posts/${postId}`);
+  // #1829/#1831: at phone width the post pane is in the Details sheet,
+  // opened from the viewer's labelled Details action.
+  if (opts.phone) {
+    await page.getByTestId('viewer-details-open').tap();
+    await expect(page.locator('[role="dialog"][data-variant="sheet"]')).toBeVisible();
+  }
   const details = page
     .locator('details.aa-collapse')
     .filter({ has: page.getByTestId('post-metadata') });
@@ -272,7 +283,7 @@ test.describe('UI-37 rich_text at 390px', () => {
     const { postId, assetId } = await firstPostWithAsset(page);
     await setValue(page, assetId, f.id, FORMATTED);
 
-    const dd = await openMetadataPanel(page, postId, f.code);
+    const dd = await openMetadataPanel(page, postId, f.code, { phone: true });
     await expect(dd.locator('strong', { hasText: 'internal' })).toBeVisible();
     await expect(dd.locator('li')).toHaveCount(2);
 

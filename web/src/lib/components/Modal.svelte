@@ -18,6 +18,7 @@
   import { t } from '$stores/lang.svelte';
   import { portal } from '$lib/portal';
   import { modalStack, pushModal, popModal } from './modalStack';
+  import { menuTriggerFor } from './Menu.svelte';
 
   interface Props {
     title: string;
@@ -28,12 +29,50 @@
     footer?: import('svelte').Snippet;
     /** Optional width override (Tailwind class). */
     panelClass?: string;
+    /** Follow browser fullscreen (#1828): when declared inside the
+     *  active fullscreen element, render inside it, or it would be
+     *  hidden behind it. See `fullscreen` in $lib/portal. Off by
+     *  default. */
+    fullscreenAware?: boolean;
+    /** `center` (default): the centred dialog every caller has today.
+     *  `sheet` (#1829): a full-width panel anchored to the bottom edge
+     *  for the phone viewer's Details, capped in height, with its own
+     *  vertical scroll and safe-area padding. Same dialog semantics,
+     *  Close, Escape, focus trap and focus restore either way. */
+    variant?: 'center' | 'sheet';
   }
 
-  let { title, open, onclose, children, footer, panelClass = 'max-w-lg' }: Props = $props();
+  let {
+    title,
+    open,
+    onclose,
+    children,
+    footer,
+    panelClass = 'max-w-lg',
+    fullscreenAware = false,
+    variant = 'center',
+  }: Props = $props();
+  const sheet = $derived(variant === 'sheet');
 
   let panel: HTMLDivElement | undefined = $state();
   let previousFocus: HTMLElement | null = null;
+  /** Where focus goes back to when `previousFocus` cannot take it (#1287).
+   *
+   *  A dialog opened from a Menu item captures that ITEM as its opener,
+   *  and the item is unmounted as soon as the menu closes, which happens
+   *  while the dialog is still opening. Restoring to it focused a node
+   *  that was no longer in the document, so focus fell to the body. The
+   *  fallback is that menu's trigger, resolved AT OPEN while the item and
+   *  its panel still exist; at close there is no panel left to ask. */
+  let restoreFallback: HTMLElement | null = null;
+
+  /** Whether `el` can still receive focus: in the document, rendering a
+   *  box, and not inside an inert subtree. A trigger that was removed,
+   *  or hidden behind a breakpoint since the dialog opened, is skipped
+   *  rather than focused into nowhere. */
+  function canRestoreTo(el: HTMLElement | null): el is HTMLElement {
+    return !!el && el.isConnected && el.getClientRects().length > 0 && !el.closest('[inert]');
+  }
 
   // ── Only the TOP modal answers Escape (#1207) ──────────────────────
   //
@@ -157,6 +196,20 @@
       return;
     }
     if (e.key !== 'Escape') return;
+    // A MENU inside this dialog owns Escape while focus is in it (#1831).
+    // Menu's listener is on `window`; this one is on the document and on
+    // the overlay, so it runs first and used to close the whole dialog
+    // (menu and all) on the Escape meant for the menu. Decided by where
+    // the EVENT came from, never by looking for any open menu on the
+    // page: an unrelated menu elsewhere must not block this dialog's
+    // Escape. The same guard the viewer's key handlers use.
+    const target = e.target;
+    if (
+      target instanceof Element &&
+      target.closest('[role="menu"], [aria-haspopup="menu"][aria-expanded="true"]')
+    ) {
+      return;
+    }
     // ⚠️ TWO GUARDS, AND BOTH ARE NECESSARY. Each covers a case the
     // other cannot, and this was arrived at by instrumenting the real
     // page after the stack alone failed.
@@ -193,14 +246,29 @@
   $effect(() => {
     if (open) {
       pushModal(token);
+      // Captured in the effect, before this dialog's own focus move
+      // (queued below) and while a menu item that opened it is still
+      // mounted: the menu closes on a microtask queued by the same
+      // click. If the menu has already closed, focus is on its trigger
+      // (Menu's close() puts it there), which restores correctly as is.
       previousFocus = document.activeElement as HTMLElement | null;
+      restoreFallback = menuTriggerFor(previousFocus);
       queueMicrotask(() => panel?.querySelector<HTMLElement>('input, textarea, button')?.focus());
     } else {
       popModal(token);
-      if (previousFocus) {
-        previousFocus.focus();
-        previousFocus = null;
-      }
+      // The opener itself when it is still there (a plain button, a
+      // control in a host dialog), restored exactly as before #1287;
+      // otherwise the menu trigger it came from. Neither: leave focus
+      // where it is rather than guess.
+      //
+      // The trigger is focused WITHOUT scrolling. Closing a dialog must
+      // not move the page (#1223, pinned by modal-scroll-lock-1223), and
+      // a menu trigger at the top of a page the reader has since moved
+      // down would otherwise yank it back to the top on Escape.
+      if (canRestoreTo(previousFocus)) previousFocus.focus();
+      else if (canRestoreTo(restoreFallback)) restoreFallback.focus({ preventScroll: true });
+      previousFocus = null;
+      restoreFallback = null;
     }
   });
 
@@ -209,7 +277,8 @@
   // maximized viewer occupies). `rehome: false`: a modal belongs to the
   // surface that raised it, so when a host dialog closes this should go
   // with it rather than be re-parented to the body and left orphaned.
-  const modalPortal = (node: HTMLElement) => portal(node, { rehome: false });
+  const modalPortal = (node: HTMLElement) =>
+    portal(node, { rehome: false, fullscreen: fullscreenAware });
 </script>
 
 {#if open}
@@ -235,7 +304,10 @@
     role="dialog"
     aria-modal="true"
     aria-label={title}
-    class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
+    class={sheet
+      ? 'fixed inset-0 z-50 flex items-end justify-center bg-black/55 pt-[max(1rem,env(safe-area-inset-top))] backdrop-blur-sm'
+      : 'fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm'}
+    data-variant={variant}
     onclick={(e) => {
       if (e.target === e.currentTarget) onclose();
     }}
@@ -244,9 +316,11 @@
   >
     <div
       bind:this={panel}
-      class="w-full {panelClass} rounded-xl border border-border bg-surface-elevated shadow-xl"
+      class={sheet
+        ? 'flex max-h-[85dvh] w-full flex-col rounded-t-2xl border border-b-0 border-border bg-surface-elevated shadow-xl'
+        : `w-full ${panelClass} rounded-xl border border-border bg-surface-elevated shadow-xl`}
     >
-      <header class="flex items-center justify-between border-b border-border px-5 py-3">
+      <header class="flex shrink-0 items-center justify-between border-b border-border px-5 py-3">
         <h2 class="text-base font-semibold">{title}</h2>
         <button
           type="button"
@@ -260,7 +334,11 @@
           </svg>
         </button>
       </header>
-      <div class="px-5 py-4">
+      <div
+        class={sheet
+          ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[env(safe-area-inset-bottom)]'
+          : 'px-5 py-4'}
+      >
         {@render children()}
       </div>
       {#if footer}

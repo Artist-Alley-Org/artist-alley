@@ -269,8 +269,8 @@
       "title": "Similar assets",
       "count": "{n} found",
       "load_error": "Couldn't load similar assets.",
-      "embedding_pending": "Embedding pending. Check back once the indexer catches up.",
-      "empty": "No similar assets in your library yet.",
+      "embedding_pending": "No similar assets to show for this file yet.",
+      "empty": "No similar assets found.",
       "distance_label": "cosine distance: {d}"
     },
     "edit": {
@@ -3823,7 +3823,9 @@
     "verb_resource_request_approved": "Your asset access request was approved",
     "verb_resource_request_denied": "Your asset access request was denied",
     "verb_license_expiring_soon": "License expiring soon",
-    "verb_license_expired": "License expired"
+    "verb_license_expired": "License expired",
+    "post_unavailable": "This post is no longer available.",
+    "open_failed": "Couldn't open this notification. Try again."
   },
   "aiedit": {
     "img2img": {
@@ -4168,7 +4170,92 @@
     "side_panel": "Side panel",
     "whiteboard": "Whiteboard…",
     "annotate": "Annotate… (soon)",
-    "compare": "Compare versions… (soon)"
+    "compare": "Compare versions… (soon)",
+    "more": "More actions",
+    "find_similar": "Find similar assets",
+    "tool_active": "(active)",
+    "tile_on": "Tile preview on (press T to turn off)",
+    "tile_off": "Tile preview off (press T to turn on)",
+    "details": "Details",
+    "zoom": "Zoom",
+    "zoom_fit": "Fit",
+    "about_duration": "Duration",
+    "about_time_mode": "Positions are shown as time: this video's frame timing is not verified.",
+    "jump_to_time": "Jump to time (G)",
+    "jump_time_placeholder": "seconds, m:ss or h:mm:ss.mmm",
+    "go_to": "Go to",
+    "go": "Go",
+    "title_in_post": "in {post}",
+    "seek_back": "Back {seconds} s",
+    "seek_forward": "Forward {seconds} s",
+    "scrub_position": "{position} of {duration}",
+    "transport_play": "Play",
+    "transport_pause": "Pause",
+    "transport_mute": "Mute",
+    "transport_unmute": "Unmute",
+    "transport_volume": "Volume",
+    "transport_volume_value": "{percent}%",
+    "transport_volume_muted": "{percent}%, muted",
+    "transport_captions": "Captions",
+    "transport_captions_off": "Off",
+    "audio_position": "Audio position",
+    "audio_seek_hint": "Shift+drag sets a loop · Ctrl+wheel zooms",
+    "audio_zoom_in": "Zoom in waveform",
+    "audio_zoom_out": "Zoom out waveform",
+    "audio_zoom_reset": "Reset zoom",
+    "transport_settings": "Playback settings",
+    "frame_review_section": "Review",
+    "frame_review": "Frame review",
+    "frame_review_opening": "Opening frame review…",
+    "frame_review_unavailable": "Frame review isn't available for this video",
+    "frame_readout": "Frame {n} of {total}",
+    "frame_prev": "Previous frame",
+    "frame_next": "Next frame",
+    "frame_back_10": "Back 10 frames",
+    "frame_forward_10": "Forward 10 frames",
+    "frame_goto": "Go to frame",
+    "frame_goto_current": "Go to frame, now on frame {n} of {total}",
+    "frame_input_label": "Frame number",
+    "frame_range": "0–{max}",
+    "frame_range_label": "Frames 0 to {max}",
+    "frame_error_format": "Enter a whole frame number, 0 or higher.",
+    "frame_error_range": "Enter a frame from 0 to {max}.",
+    "transport_speed": "Speed",
+    "transport_seek": "Seek",
+    "transport_loop": "Loop",
+    "transport_loop_in": "Mark loop in (I)",
+    "transport_loop_out": "Mark loop out (O)",
+    "transport_loop_clear": "Clear loop (⌫)",
+    "transport_jump": "Jump to position (G)",
+    "transport_step_back": "Step back",
+    "transport_step_forward": "Step forward",
+    "transport_step_back_long": "Step back ×10",
+    "transport_step_forward_long": "Step forward ×10",
+    "transport_shortcuts": "Shortcuts",
+    "transport_shortcuts_hint": "Space or K play or pause · J and L back and forward · {arrows} · I and O loop · ⌫ clear loop · 1–5 speed · G jump · F fullscreen",
+    "transport_arrows_time": "← → seek {short} s (Shift: {long} s)",
+    "transport_arrows_frames": "← → step (Shift: ×10)"
+  },
+  "viewer_preview": {
+    "preparing_title": "Preparing the preview",
+    "preparing_body": "This file is still being processed, so there is no preview to show.",
+    "unavailable_title": "Preview unavailable",
+    "unavailable_body": "A preview of this file couldn’t be shown.",
+    "unsupported_title": "No preview for this format",
+    "unsupported_body": "{format} files can’t be previewed here.",
+    "unsupported_body_unknown": "This kind of file can’t be previewed here.",
+    "no_file_title": "No file attached",
+    "no_file_body": "This item has no file, so there is nothing to preview or download.",
+    "download_original": "Download original"
+  },
+  "asset_details": {
+    "version": "Version",
+    "credit": "Credit",
+    "copyright": "Copyright",
+    "technical": "Technical details",
+    "asset_id": "Asset ID",
+    "file_hash": "File hash (SHA-256)",
+    "original_name": "Original file name"
   },
   "collection_fields": {
     "section_title": "Custom fields",
@@ -4286,6 +4373,15 @@
     "comments_enabled_label": "Allow comments on this post",
     "comments_help": "Turning comments off stops new comments and replies. Existing comments stay where they are."
   },
+  "doc_find": {
+    "position": "{index} of {count}",
+    "count": "{count} matches",
+    "count_one": "1 match",
+    "count_capped": "{count}+ matches",
+    "none": "No matches",
+    "invalid": "Not a valid pattern",
+    "source_only": "matches are in the source view"
+  },
   "shortcuts": {
     "title": "Keyboard shortcuts",
     "intro": "Every key the app listens for, grouped by where it works. There is no global shortcut. Each set applies only while that surface is open, and none of them fire while you're typing in a text field.",
@@ -4340,7 +4436,9 @@
       "chapter": "Previous / next chapter"
     },
     "doc": {
-      "find": "Jump to the Find box"
+      "find": "Jump to the Find box",
+      "find_next": "Next match",
+      "find_prev": "Previous match"
     },
     "sprite": {
       "play_pause": "Play / pause the animation",
@@ -4415,7 +4513,9 @@
     "section_waveform": "Waveform",
     "wave_seek": "Seek to position",
     "wave_select_loop": "Set loop region",
-    "wave_zoom": "Zoom waveform"
+    "wave_zoom": "Zoom waveform",
+    "seek_back_forward": "Seek back / forward {seconds} s",
+    "goto_time": "Jump to time"
   },
   "archive": {
     "filter_placeholder": "Filter entries…",
@@ -4483,6 +4583,7 @@
     "whiteboards_heading": "Whiteboards",
     "whiteboards_empty": "No whiteboards yet. Click Tools → Whiteboard to sketch.",
     "metadata_heading": "Metadata",
+    "comments_heading": "Comments",
     "like_button": "Like",
     "unlike_button": "Unlike"
   },

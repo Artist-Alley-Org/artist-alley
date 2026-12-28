@@ -1,5 +1,12 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- Copyright (C) 2026 Kenneth Blossom -->
+<script lang="ts" module>
+  // Exact review sessions are numbered across every MediaView mount, so a
+  // session number held by a pointer scrub never names a session of
+  // another mount (#1836).
+  let reviewSessionSeq = 0;
+</script>
+
 <script lang="ts">
   // MediaView — unified body for video AND audio.
   //
@@ -29,9 +36,12 @@
   // /assets/{id}/variants/{variant_key} which the worker writes
   // alongside the cover/wave variants.
 
-  import { onMount, onDestroy } from 'svelte';
-  import type { ViewAsset, ViewController } from './controller';
-  import { kindForExtension } from './controller';
+  import { onMount, onDestroy, tick as svelteTick, untrack } from 'svelte';
+  import { api } from '$api/client';
+  import { t } from '$stores/lang.svelte';
+  import type { CaptionsCapability, FrameGoToResult, FrameReviewCapability, TimelineAddressing, ViewAsset, ViewController, ViewSubtitleTrack } from './controller';
+  import type { SourceFrameDecoder } from './sourceFrameDecoder';
+  import { formatElapsed, kindForExtension, TIME_UNITS_PER_SECOND } from './controller';
 
   interface SubtitleTrack {
     index: number;
@@ -105,17 +115,29 @@
   // both, the new uploads take priority (they're explicitly user-
   // managed); the legacy metadata array remains as fallback so
   // existing whisper-transcribed tracks keep playing.
-  interface TopLevelTrack {
-    lang: string;
-    label?: string;
-    file_hash: string;
-    source_format: string;
-    confidence: number;
-    created_at?: string;
-  }
-  const topLevelTracks = $derived<TopLevelTrack[]>(
-    ((asset as unknown as Record<string, unknown>).subtitle_tracks as TopLevelTrack[] | undefined) ?? [],
+  //
+  // #1830: only GET /assets/{id} attaches uploads, so the asset route
+  // hands them in (or a known []), while a post member arrives with them
+  // NOT KNOWN (undefined). For that case this body, which is mounted only
+  // for the one selected playable member, makes a single non-blocking
+  // lookup of the same authorized endpoint (see the lookup effect below).
+  //
+  // Everything about that lookup belongs to ONE identity, the asset id
+  // AND its file hash. The body is keyed by id only, so the same mounted
+  // element can be handed the same id with a replacement file (a reload,
+  // or another post carrying the member); a new identity cancels the old
+  // lookup, starts its own, and the old result, bound to the old
+  // identity, can no longer reach the track list even if it lands late.
+  // The answer is accepted only if it is for the active asset and file
+  // and readable; a failure leaves the legacy tracks in place. Playback
+  // never waits for it.
+  const fileIdentity = $derived(`${asset.id}|${asset.file_hash ?? ''}`);
+  const lookupKey = $derived(asset.subtitle_tracks === undefined && !asset.restricted ? fileIdentity : null);
+  let lookedUp = $state<{ key: string; tracks: ViewSubtitleTrack[] } | null>(null);
+  const topLevelTracks = $derived<ViewSubtitleTrack[]>(
+    asset.subtitle_tracks ?? (lookedUp && lookedUp.key === lookupKey ? lookedUp.tracks : []),
   );
+  // Uploaded tracks first; legacy tracks only with a served variant.
   const subtitleTracks = $derived<SubtitleTrack[]>(
     topLevelTracks.length > 0
       ? topLevelTracks.map((t, i) => ({
@@ -144,14 +166,25 @@
   let mediaEl: HTMLMediaElement | undefined = $state();
   let hls: any = null;
 
-  // detectedFps is the "frame rate" the controller surfaces. Video
-  // gets the real FPS once metadata loads; audio uses 1000 (1 ms
-  // granularity per "frame") so the timecode reads true milliseconds
-  // (DAW convention — M:SS.mmm) and scrubbing is sample-precise.
-  // Shift+,/. still steps 10 frames, which at fps=1000 is the 10 ms
-  // increment most audio review actually wants; the bare ,/. step
-  // is 1 ms for the rare "I need one sample over" case.
-  let detectedFps = $state(24);
+  // detectedFps is the timeline's unit rate, surfaced as controller.fps.
+  // Audio uses 1000 (1 ms granularity per "frame") so the timecode reads
+  // true milliseconds (DAW convention — M:SS.mmm) and scrubbing is
+  // sample-precise. Shift+,/. still steps 10 frames, which at fps=1000
+  // is the 10 ms increment most audio review actually wants; the bare
+  // ,/. step is 1 ms for the rare "I need one sample over" case.
+  //
+  // Video (#729, ADR 0076) is time-addressed until a later slice proves
+  // frame timing for the source being played: it runs on the same 1000
+  // units/second base, but as a TIME base. Nothing measured a real rate
+  // here (this used to default to 24 and present it as frames), so the
+  // UI shows media time and steps by relative time seeks instead.
+  let detectedFps = $state(TIME_UNITS_PER_SECOND);
+
+  // How this body's timeline is addressed. Audio keeps its synthetic
+  // 1 ms unit ('frames'); video is 'time' until frame addressing is
+  // proven for its playback path, which is the switch a later slice
+  // flips (tcVideo is the frame display it would use).
+  const addressing: TimelineAddressing = $derived(isAudio ? 'frames' : 'time');
 
   // Waveform progress 0–100 — updated each rAF tick from the audio
   // element's currentTime. Local copy (not derived) so the CSS mask
@@ -168,6 +201,18 @@
   const WAVEFORM_ZOOM_MIN = 1;
   const WAVEFORM_ZOOM_MAX = 16;
   let waveScrollEl: HTMLDivElement | undefined = $state();
+  // The audio seek strip's height: its 1.75rem controls row plus the
+  // slider. A short canvas (short landscape: the header, member strip and
+  // transport leave it a few dozen pixels) gets the compact strip, the
+  // slider alone, never taller than the canvas, so it can never spill over
+  // the transport. AssetViewer measures the strip it gets (data-audio-strip)
+  // to keep captions above it.
+  const AUDIO_STRIP_HEIGHT = 'calc(1.75rem + clamp(2.75rem, 22%, 8rem))';
+  const AUDIO_STRIP_COMPACT = 'min(100%, clamp(1.75rem, calc(100% - 3rem), 4rem))';
+  const AUDIO_COMPACT_BELOW = 150;
+  const AUDIO_INFO_MIN = 96;
+  let audioBodyH = $state(0);
+  const stripCompact = $derived(audioBodyH > 0 && audioBodyH < AUDIO_COMPACT_BELOW);
 
   // Loop derivations from controller — converting frames → percent of
   // total so the same mask + clip-path machinery used for the playhead
@@ -196,8 +241,10 @@
     try {
       const v = localStorage.getItem(VOL_KEY);
       const m = localStorage.getItem(MUTE_KEY);
+      // An unreadable or out-of-range stored level falls back to full.
+      const n = v !== null ? Number(v) : NaN;
       return {
-        vol: v !== null ? Math.max(0, Math.min(1, +v)) : 1,
+        vol: Number.isFinite(n) && n >= 0 && n <= 1 ? n : 1,
         // Audio defaults un-muted (the whole point is to listen);
         // video defaults muted to satisfy browser autoplay policy.
         muted: m === null ? !isAudio : m === '1',
@@ -209,7 +256,8 @@
 
   // ── Anchor formatting (controller surfaces this to the HUD) ──────
 
-  // Video: SMPTE-ish HH:MM:SS:FF.
+  // Video, frame-addressed: SMPTE-ish HH:MM:SS:FF. Only for a video whose
+  // frame timing is proven; unused while every video is time-addressed.
   function tcVideo(frame: number): string {
     if (!Number.isFinite(frame) || frame < 0) frame = 0;
     const fr = Math.round(frame);
@@ -221,6 +269,11 @@
     const h = Math.floor(totSec / 3600);
     const pad = (n: number, w = 2) => n.toString().padStart(w, '0');
     return `${pad(h)}:${pad(m)}:${pad(s)}:${pad(f)}`;
+  }
+  // Video, time-addressed: elapsed media time, M:SS.mmm (H:MM:SS.mmm
+  // from an hour). No frame field: there is no proven frame to name.
+  function tcTime(units: number): string {
+    return formatElapsed(units / Math.max(1, detectedFps));
   }
   // Audio: M:SS.mmm — millisecond precision (DAW idiom). Audio
   // listeners don't think in frames; mm:ss.mmm is the format every
@@ -239,28 +292,523 @@
   // ── Transport implementations (installed onto controller) ────────
 
   function play() {
+    // Normal Play leaves Frame review and resumes from the same element,
+    // at the last confirmed frame's elapsed time.
+    if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
     mediaEl?.play().catch(() => { /* autoplay policy gate; user can recover via play btn */ });
   }
-  function pause() { mediaEl?.pause(); }
+  function pause() {
+    // A pause while a typed frame opens is the user's: a refusal of that
+    // frame must not resume playback over it.
+    if (reviewMine()?.state === 'opening') openTouched = true;
+    mediaEl?.pause();
+  }
   function togglePlay() {
     if (!mediaEl) return;
     if (mediaEl.paused) play(); else pause();
   }
   function seekToFrame(frame: number) {
     if (!mediaEl) return;
+    // A time seek (scrubber, jump, time step) leaves Frame review and goes
+    // through the ordinary time path.
+    if (reviewMine() && reviewMine()!.state !== 'off') exitReview(false);
     const f = Math.max(0, Math.min(controller.totalFrames, frame));
     mediaEl.currentTime = f / detectedFps;
     controller.currentFrame = f;
   }
   function stepFrames(n: number) {
     pause();
-    seekToFrame(controller.currentFrame + n);
+    // Step from the element's own position, not controller.currentFrame:
+    // that is written by the frame-presented callback, which can land
+    // AFTER a seek with the previous frame's time and drag a quick second
+    // step back to where the first one started. currentTime reflects a
+    // seek as soon as it is set.
+    const base = mediaEl ? Math.round(mediaEl.currentTime * detectedFps) : controller.currentFrame;
+    seekToFrame(base + n);
+  }
+  // Mute (#1830): flips the element's own `muted`. The volume is left as
+  // it is, so unmuting returns to the remembered level; volumechange
+  // persists both (VOL_KEY / MUTE_KEY) and mirrors them to the controller.
+  function toggleMute() {
+    if (!mediaEl) return;
+    mediaEl.muted = !mediaEl.muted;
+  }
+  /** Volume (#1830): a bounded level on the element itself. A level above
+   *  zero unmutes, so the change can be heard; zero is silent. The shown
+   *  state is read back from the element, so it stays truthful where the
+   *  browser ignores a programmatic volume. Never seeks or touches play. */
+  function setVolume(v: number) {
+    if (!mediaEl || !Number.isFinite(v)) return;
+    const next = Math.max(0, Math.min(1, v));
+    mediaEl.volume = next;
+    // Unmute only for a positive level the element actually took (to the
+    // slider's 1% precision): where the write is ignored, the old level
+    // would otherwise come back unmuted, at whatever it was.
+    if (next > 0 && mediaEl.muted && Math.abs(mediaEl.volume - next) < 0.005) mediaEl.muted = false;
+    if (controller.mute) {
+      controller.mute.volume = mediaEl.volume;
+      controller.mute.muted = mediaEl.muted;
+    }
   }
   function setRate(r: number) {
     if (!mediaEl) return;
     mediaEl.playbackRate = r;
     controller.rate = r;
   }
+
+  // ── Frame review (#729, #1836) ───────────────────────────────────
+  //
+  // Exact ORIGINAL frames while paused, through the standalone decoder
+  // (sourceFrameDecoder.ts). Offered only for a plausible original MP4/M4V
+  // with a valid file hash, readable, with a known duration and WebCodecs.
+  // Nothing is fetched until the user chooses Frame review: then the
+  // review-timing sidecar is read and the decoder is imported and opened.
+  // The <video> stays mounted with its source, tracks, rate and volume; a
+  // passive canvas over it shows a frame only once it has been decoded and
+  // proven, and the readout (controller.frameReview.ordinal) is set only
+  // together with that paint. Absence of the sidecar, an unsupported or
+  // unproven source, or any refusal leaves the ordinary time controls with
+  // a short "unavailable" status, never a frame number.
+  //
+  // Every session is keyed by asset id AND file hash, and by a generation:
+  // Play, a time seek, another file, losing access or leaving the view
+  // ends it, disposes the decoder and drops any pending result.
+  const REVIEW_EXTS = new Set(['mp4', 'm4v']);
+  const REVIEW_HASH_RE = /^[0-9a-f]{64}$/;
+  let reviewCanvas: HTMLCanvasElement | undefined = $state();
+  let reviewShown = $state(false);
+  let reviewGen = ++reviewSessionSeq;
+  let reviewDecoder: SourceFrameDecoder | null = null;
+  let reviewAbort: AbortController | null = null;
+  /** The latest requested ordinal while a frame is being decoded. */
+  let reviewPending: number | null = null;
+  let reviewRate: { num: number; den: number } | null = null;
+  // Exact requests (#1836): pointer scrub positions AND steps share one
+  // producer. One decode is in flight at a time; the newest intent waits in
+  // scrubNext, replacing any older one.
+  let scrubInflight: number | null = null;
+  /** The gesture the in-flight decode was requested for. */
+  let scrubInflightGesture = 0;
+  let scrubNext: number | null = null;
+  /** The newest accepted exact target (pointer or step), null when the
+   *  confirmed frame is the newest. A decoded frame may paint only while it
+   *  is still this target, and steps count from it. */
+  let scrubTarget: number | null = null;
+  /** Gesture counter: a new gesture and a cancel both advance it, so no
+   *  result of an earlier gesture can paint. */
+  let scrubGesture = 0;
+  /** A pointer scrub is open or still draining: a confirmed frame moves
+   *  the readout and logical playhead only, never the media clock. */
+  let scrubOpen = false;
+  /** The gesture ended; sync the clock once the queue has drained. */
+  let scrubEnded = false;
+  /** The media clock lags the confirmed frame until release or Play. */
+  let clockDeferred = false;
+
+  /** This view's capability, when it is the one installed. */
+  function reviewMine(): FrameReviewCapability | null {
+    const rv = controller.frameReview;
+    return rv && rv.enter === enterReview ? rv : null;
+  }
+
+  function reviewOffered(): boolean {
+    const ext = (asset.file_extension ?? '').toLowerCase().replace(/^\./, '');
+    return (
+      !isAudio &&
+      REVIEW_EXTS.has(ext) &&
+      typeof asset.file_hash === 'string' &&
+      REVIEW_HASH_RE.test(asset.file_hash) &&
+      !asset.restricted &&
+      controller.duration > 0 &&
+      typeof window !== 'undefined' &&
+      window.isSecureContext &&
+      typeof VideoDecoder === 'function'
+    );
+  }
+
+  /** Install or withdraw the capability to match the current asset. */
+  function syncReviewOffer() {
+    const mine = reviewMine();
+    if (reviewOffered()) {
+      if (!mine) {
+        controller.frameReview = {
+          state: 'off', ordinal: null, frameCount: null,
+          enter: enterReview, exit: () => exitReview(), step: stepReview,
+          session: null, scrubTo: scrubReview, endScrub: endScrubReview, goTo: goToReview,
+        };
+      }
+    } else if (mine) {
+      exitReview(false);
+      controller.frameReview = null;
+    }
+  }
+
+  function clearReviewCanvas() {
+    reviewShown = false;
+    const c = reviewCanvas;
+    if (c) c.getContext('2d')?.clearRect(0, 0, c.width, c.height);
+  }
+
+  /** End the session: nothing pending can publish after this. */
+  function endReviewSession() {
+    reviewGen = ++reviewSessionSeq;
+    reviewAbort?.abort();
+    reviewAbort = null;
+    try { reviewDecoder?.dispose(); } catch { /* already gone */ }
+    reviewDecoder = null;
+    reviewPending = null;
+    reviewRate = null;
+    scrubInflight = null;
+    scrubNext = null;
+    scrubTarget = null;
+    scrubGesture++;
+    scrubOpen = false;
+    scrubEnded = false;
+    clockDeferred = false;
+    clearReviewCanvas();
+  }
+
+  /** Leave review. `sync` first moves the media clock to the last
+   *  confirmed frame when a pointer scrub left it behind (Play, the menu);
+   *  a caller about to seek or replace the media passes false. */
+  function exitReview(sync = true) {
+    if (sync) syncClockToConfirmed();
+    endReviewSession();
+    const rv = reviewMine();
+    if (rv) {
+      // The verified count stays: it is a fact about this file, and bounds
+      // a typed frame. Another file clears it.
+      rv.state = 'off';
+      rv.ordinal = null;
+      rv.session = null;
+    }
+  }
+
+  function failReview() {
+    // Ordinary time controls continue from the last confirmed frame.
+    syncClockToConfirmed();
+    failedSession = reviewGen;
+    endReviewSession();
+    failedInto = reviewGen;
+    const rv = reviewMine();
+    if (rv) {
+      rv.state = 'unavailable';
+      rv.ordinal = null;
+      rv.frameCount = null;
+      rv.session = null;
+    }
+  }
+
+  /** Elapsed time of source frame k, inside the ordinary media bounds. */
+  function confirmedElapsed(k: number, rate: { num: number; den: number }): number {
+    const d = mediaEl && Number.isFinite(mediaEl.duration) ? mediaEl.duration : Infinity;
+    return Math.min((k * rate.den) / rate.num, d);
+  }
+
+  /** True while exact review owns the shown position: frame-presented
+   *  and time callbacks must not overwrite it. */
+  function reviewHoldsClock(): boolean {
+    const rv = reviewMine();
+    return !!rv && rv.state === 'active' && rv.ordinal !== null && reviewRate !== null;
+  }
+
+  /** Move the media clock to the last confirmed exact frame, once, when a
+   *  pointer scrub left it behind. */
+  function syncClockToConfirmed() {
+    const rv = reviewMine();
+    const deferred = clockDeferred;
+    clockDeferred = false;
+    if (!deferred || !mediaEl || !reviewRate || !rv || rv.ordinal === null) return;
+    const t = confirmedElapsed(rv.ordinal, reviewRate);
+    mediaEl.currentTime = t;
+    controller.currentFrame = toUnits(t);
+  }
+
+  /** The source frame whose interval holds an elapsed time (a hint only:
+   *  the decoder proves the frame itself). Frame 0 starts at elapsed 0. */
+  function ordinalForSeconds(t: number, count: number, rate: { num: number; den: number }): number {
+    const k = Math.floor((Number.isFinite(t) ? Math.max(0, t) : 0) * (rate.num / rate.den) + 1e-6);
+    return Math.max(0, Math.min(count - 1, k));
+  }
+
+  /** Typed open in progress: resume playback if its frame is refused. */
+  let openResume = false;
+  /** The user acted on playback during the typed open (a pause). */
+  let openTouched = false;
+  /** The session failReview ended, and the generation it left behind: a
+   *  refusal is this open's own only while nothing newer has started. */
+  let failedSession = 0;
+  let failedInto = 0;
+  /** One native play event is ours (restoring playback after a refused
+   *  typed frame): it must not dismiss the unavailable status. */
+  let restoringPlay = false;
+
+  /** Open exact review: at the current time (the Playback settings entry),
+   *  or with a typed `target` as its FIRST frame (#729), so no current-time
+   *  frame is painted on the way. A typed request while opening restarts
+   *  the open with the newest target. */
+  async function enterReview(target?: number): Promise<FrameGoToResult> {
+    const rv = reviewMine();
+    if (!rv || !mediaEl) return { kind: 'unavailable' };
+    const typed = typeof target === 'number';
+    if (rv.state === 'active' || (rv.state === 'opening' && !typed)) return { kind: 'superseded' };
+    // A restarted open carries the effective play state: the one the first
+    // open found, unless the user paused since (that pause wins).
+    const resume = typed && (rv.state === 'opening' ? openResume && !openTouched : !mediaEl.paused);
+    endReviewSession();
+    const gen = reviewGen;
+    const identity = fileIdentity;
+    const assetId = asset.id;
+    const hash = asset.file_hash as string;
+    const abort = new AbortController();
+    reviewAbort = abort;
+    openResume = resume;
+    openTouched = false;
+    rv.state = 'opening';
+    rv.ordinal = null;
+    rv.session = gen;
+    mediaEl.pause();
+    const startSeconds = mediaEl.currentTime;
+    const live = () => gen === reviewGen && !destroyed && fileIdentity === identity && reviewMine() !== null;
+    /** A refused typed frame: ordinary playback continues as it was before
+     *  the attempt (playing again only if it was playing, nobody paused
+     *  meanwhile, and the same file is still mounted). */
+    const restore = () => {
+      if (!resume || openTouched || destroyed || fileIdentity !== identity || !mediaEl || !mediaEl.paused) return;
+      restoringPlay = true;
+      mediaEl.play().catch(() => { restoringPlay = false; });
+    };
+    try {
+      const res = await fetch(`/api/v1/assets/${assetId}/variants/review-timing-v1.json`, {
+        credentials: 'include', cache: 'no-store', signal: abort.signal,
+      });
+      if (!live()) return { kind: 'superseded' };
+      if (!res.ok) throw new Error(`review timing ${res.status}`);
+      const timing: unknown = await res.json();
+      if (!live()) return { kind: 'superseded' };
+      const mod = await import('./sourceFrameDecoder');
+      if (!live()) return { kind: 'superseded' };
+      const dec = await mod.openSourceFrameDecoder({ assetId, expectedFileHash: hash, timing, signal: abort.signal });
+      if (!live()) {
+        dec.dispose();
+        return { kind: 'superseded' };
+      }
+      reviewDecoder = dec;
+      reviewRate = dec.frameRate;
+      reviewMine()!.frameCount = dec.frameCount;
+      if (typed && target >= dec.frameCount) {
+        // Not honoured: back to ordinary playback, where and as it was.
+        exitReview(false);
+        restore();
+        return { kind: 'out_of_range', max: dec.frameCount - 1 };
+      }
+      await showReviewFrame(typed ? target : ordinalForSeconds(startSeconds, dec.frameCount, dec.frameRate), gen);
+      if (live() && reviewMine()?.state === 'active') return { kind: 'ok' };
+      // The first frame was refused (failReview ended THIS session, and
+      // nothing newer started since) or a newer intent took over.
+      const now = reviewMine();
+      if (
+        now?.state === 'unavailable' && failedSession === gen && reviewGen === failedInto &&
+        !destroyed && fileIdentity === identity
+      ) {
+        restore();
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'superseded' };
+    } catch {
+      if (live()) {
+        failReview();
+        restore();
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'superseded' };
+    }
+  }
+
+  /** A typed frame (#729): the newest target while active, else a lazy
+   *  open with it as the first frame. */
+  function goToReview(k: number): Promise<FrameGoToResult> {
+    const rv = reviewMine();
+    if (!rv || !mediaEl || !Number.isSafeInteger(k) || k < 0) return Promise.resolve({ kind: 'unavailable' });
+    if (rv.frameCount !== null && k >= rv.frameCount) {
+      return Promise.resolve({ kind: 'out_of_range', max: rv.frameCount - 1 });
+    }
+    if (rv.state === 'active') {
+      requestExact(k, reviewGen);
+      return Promise.resolve({ kind: 'ok' });
+    }
+    return enterReview(k);
+  }
+
+  /** Decode and paint ordinal k; only the newest request may publish.
+   *  `current` (pointer scrub) must still hold when the frame is decoded,
+   *  or the frame is closed unpainted. */
+  async function showReviewFrame(k: number, gen: number, current?: () => boolean) {
+    const dec = reviewDecoder;
+    if (!dec || gen !== reviewGen) return;
+    reviewPending = k;
+    let frame;
+    try {
+      frame = await dec.frameAt(k);
+    } catch (e) {
+      if (gen !== reviewGen) return;
+      const reason = (e as { reason?: string } | null)?.reason;
+      if (reason === 'superseded') return; // a newer step owns the canvas
+      failReview();
+      return;
+    }
+    const c = reviewCanvas;
+    if (gen !== reviewGen || reviewPending !== k || !c || (current && !current())) {
+      frame.close();
+      return;
+    }
+    try {
+      c.width = frame.width;
+      c.height = frame.height;
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('no 2d context');
+      frame.sample.draw(ctx, 0, 0, frame.width, frame.height);
+    } catch {
+      frame.close();
+      failReview();
+      return;
+    } finally {
+      frame.close();
+    }
+    reviewPending = null;
+    const rv = reviewMine();
+    if (!rv) return;
+    // Readout and pixels change together.
+    rv.ordinal = k;
+    rv.state = 'active';
+    reviewShown = true;
+    // Keep elapsed time on the confirmed frame (ordinary media bounds).
+    // During a pointer scrub only the logical playhead moves; the media
+    // clock is synced once on release or Play, not per pointer frame.
+    if (mediaEl && reviewRate) {
+      const t = confirmedElapsed(k, reviewRate);
+      controller.currentFrame = toUnits(t);
+      if (scrubOpen) {
+        clockDeferred = true;
+      } else {
+        mediaEl.currentTime = t;
+        clockDeferred = false;
+      }
+    }
+  }
+
+  /** Exact pointer scrub (#1836): the rail position names the source frame
+   *  whose interval holds it, through the same planner and decoder as the
+   *  step controls. */
+  function scrubReview(seconds: number, session: number): boolean {
+    const rv = reviewMine();
+    if (
+      !rv || rv.state !== 'active' || rv.session !== session || session !== reviewGen ||
+      !reviewDecoder || !reviewRate || rv.frameCount === null || !Number.isFinite(seconds)
+    ) return false;
+    const end = controller.duration;
+    const k = seconds <= 0
+      ? 0
+      : end > 0 && seconds >= end
+        ? rv.frameCount - 1
+        : ordinalForSeconds(seconds, rv.frameCount, reviewRate);
+    if (!scrubOpen) scrubGesture++; // a new gesture
+    scrubOpen = true;
+    scrubEnded = false;
+    requestExact(k, session);
+    return true;
+  }
+
+  /** Step by n source frames from the newest accepted target (the last
+   *  confirmed frame only when nothing valid is pending), through the same
+   *  producer as the pointer. */
+  function stepReview(n: number) {
+    const rv = reviewMine();
+    if (!rv || rv.state !== 'active' || !reviewDecoder || rv.frameCount === null || !Number.isSafeInteger(n)) return;
+    const base = scrubTarget ?? rv.ordinal ?? 0;
+    const k = Math.max(0, Math.min(rv.frameCount - 1, base + n));
+    if (k === base) return; // clamped at an end: nothing changes
+    requestExact(k, reviewGen);
+  }
+
+  /** Accept k as the newest exact intent of this session. */
+  function requestExact(k: number, session: number) {
+    const rv = reviewMine();
+    if (!rv || session !== reviewGen) return;
+    scrubTarget = k;
+    if (scrubInflight !== null) {
+      // One decode at a time. The in-flight one covers k only when it was
+      // requested for this gesture; anything else waits as the newest
+      // intent, and the in-flight result is closed unpainted.
+      scrubNext = k === scrubInflight && scrubInflightGesture === scrubGesture ? null : k;
+      return;
+    }
+    scrubNext = null;
+    if (k === rv.ordinal) {
+      scrubTarget = null; // already the confirmed frame
+      return;
+    }
+    void runExact(k, session);
+  }
+
+  async function runExact(k: number, session: number) {
+    const gesture = scrubGesture;
+    scrubInflight = k;
+    scrubInflightGesture = gesture;
+    // Paint only while k is still the newest target of the same gesture,
+    // in the same session (no cancel, no newer position or step).
+    await showReviewFrame(k, session, () => session === reviewGen && scrubGesture === gesture && scrubTarget === k);
+    // A finished session (Play, a refusal, another file) already reset
+    // every field; nothing of it may run on.
+    if (session !== reviewGen) return;
+    scrubInflight = null;
+    // An unpainted result leaves no pending request behind.
+    if (reviewPending === k) reviewPending = null;
+    const rv = reviewMine();
+    const confirmed = rv?.ordinal ?? null;
+    if (scrubTarget === confirmed) scrubTarget = null;
+    const next = scrubNext;
+    scrubNext = null;
+    if (rv && rv.state === 'active' && next !== null && next !== confirmed) {
+      void runExact(next, session);
+      return;
+    }
+    drainScrub();
+  }
+
+  function drainScrub() {
+    if (!scrubEnded || scrubInflight !== null || scrubNext !== null) return;
+    scrubOpen = false;
+    scrubEnded = false;
+    syncClockToConfirmed();
+  }
+
+  function endScrubReview(commit: boolean, session: number) {
+    const rv = reviewMine();
+    if (!rv || rv.session !== session || session !== reviewGen || !scrubOpen) return;
+    scrubEnded = true;
+    if (!commit) {
+      // Cancel: nothing unconfirmed may publish; the last confirmed frame
+      // stays on screen.
+      scrubNext = null;
+      scrubTarget = null;
+      scrubGesture++;
+    }
+    drainScrub();
+  }
+
+  // Another file (same id, replaced bytes), or losing access, ends the
+  // session and re-evaluates the offer.
+  $effect(() => {
+    void fileIdentity;
+    void asset.restricted;
+    untrack(() => {
+      if (reviewMine() && reviewMine()!.state !== 'off') exitReview(false);
+      const rv = reviewMine();
+      if (rv) rv.frameCount = null; // another file: its count is unknown
+      syncReviewOffer();
+    });
+  });
 
   // ── Lifecycle ────────────────────────────────────────────────────
 
@@ -271,15 +819,17 @@
     // function even while HLS is resolving.
     controller.kind = isAudio ? 'audio' : 'video';
     controller.hasTimeline = true;
+    controller.addressing = addressing;
     if (isAudio) {
       detectedFps = 1000;
       controller.formatAnchor = tcAudio;
       controller.spritesUrl = '';
       controller.spritesVttUrl = '';
     } else {
+      detectedFps = TIME_UNITS_PER_SECOND;
       controller.spritesUrl = spritesJpg;
       controller.spritesVttUrl = spriteVtt;
-      controller.formatAnchor = tcVideo;
+      controller.formatAnchor = addressing === 'time' ? tcTime : tcVideo;
     }
     controller.play = play;
     controller.pause = pause;
@@ -291,16 +841,30 @@
     const { vol, muted } = readSavedVolume();
     mediaEl.volume = vol;
     mediaEl.muted = muted;
+    controller.mute = { muted: mediaEl.muted, volume: mediaEl.volume, toggle: toggleMute, setVolume };
     mediaEl.autoplay = true;
     (mediaEl as HTMLVideoElement).playsInline = true;
     if (!isAudio) {
       (mediaEl as HTMLVideoElement).poster = posterUrl;
     }
 
-    mediaEl.addEventListener('play', () => (controller.playing = true));
+    mediaEl.addEventListener('play', () => {
+      controller.playing = true;
+      // Playback from anywhere leaves Frame review, except our own restore
+      // after a refused typed frame: its unavailable status stays.
+      if (restoringPlay) {
+        restoringPlay = false;
+        return;
+      }
+      if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
+    });
     mediaEl.addEventListener('pause', () => (controller.playing = false));
     mediaEl.addEventListener('volumechange', () => {
       if (!mediaEl) return;
+      if (controller.mute) {
+        controller.mute.muted = mediaEl.muted;
+        controller.mute.volume = mediaEl.volume;
+      }
       try {
         localStorage.setItem(VOL_KEY, String(mediaEl.volume));
         localStorage.setItem(MUTE_KEY, mediaEl.muted ? '1' : '0');
@@ -364,18 +928,36 @@
     // shell's scrubber tracks the playhead; audio additionally updates
     // progressPct for the waveform mask.
     if (!isAudio && 'requestVideoFrameCallback' in mediaEl) {
+      // The element this chain belongs to. A callback that arrives after
+      // the view is gone, or after the element was replaced, writes
+      // nothing: the controller is shared with whatever is mounted next.
+      const el = mediaEl;
       const cb = (_now: number, meta: any) => {
-        if (typeof meta?.mediaTime === 'number') {
-          controller.currentFrame = Math.round(meta.mediaTime * detectedFps);
+        if (destroyed || mediaEl !== el) return;
+        if (reviewHoldsClock()) {
+          // Exact review owns the shown position (#1836).
+          (el as any).requestVideoFrameCallback(cb);
+          return;
         }
-        if (mediaEl) (mediaEl as any).requestVideoFrameCallback(cb);
+        if (addressing === 'time') {
+          // Time-addressed video (#1836): progress is the element's live
+          // position. A presented-frame callback can arrive late, carrying
+          // the time of a frame from BEFORE the latest seek (a held drag,
+          // a release); writing that would jump the playhead, HUD and
+          // slider backwards while the media is already at the target.
+          controller.currentFrame = toUnits(el.currentTime);
+        } else if (typeof meta?.mediaTime === 'number') {
+          // Frame-addressed: the presented frame's own time is the truth.
+          controller.currentFrame = toUnits(meta.mediaTime);
+        }
+        (el as any).requestVideoFrameCallback(cb);
       };
-      (mediaEl as any).requestVideoFrameCallback(cb);
+      (el as any).requestVideoFrameCallback(cb);
     } else {
       const tick = () => {
         if (!mediaEl) return;
         const t = mediaEl.currentTime;
-        controller.currentFrame = Math.round(t * detectedFps);
+        if (!reviewHoldsClock()) controller.currentFrame = toUnits(t);
         if (isAudio && controller.totalFrames > 0) {
           progressPct = (controller.currentFrame / controller.totalFrames) * 100;
         }
@@ -385,17 +967,237 @@
     }
   });
 
+  // Set on unmount so late frame callbacks stop writing (see the
+  // requestVideoFrameCallback chain in onMount).
+  let destroyed = false;
+
+  // ── Uploaded subtitle lookup (#1830) ─────────────────────────────
+  // One exact request per unknown identity (lookupKey only changes when
+  // the id, the file or knowledge of the tracks does), cancelled when
+  // that identity ends. The result is checked against the request AND
+  // the identity active when it lands, then stored with its key.
+  $effect(() => {
+    const key = lookupKey;
+    if (!key) return;
+    const sep = key.indexOf('|');
+    const id = key.slice(0, sep);
+    const fileHash = key.slice(sep + 1) || null;
+    const ctrl = new AbortController();
+    void (async () => {
+      try {
+        const { data } = await api.GET('/assets/{id}', { params: { path: { id } }, signal: ctrl.signal });
+        if (destroyed || ctrl.signal.aborted || !data || lookupKey !== key) return;
+        // Same asset, same file, readable: anything else is not this
+        // identity's answer (a replaced file, or a withheld placeholder).
+        if (data.id !== id || data.restricted || (data.file_hash ?? null) !== fileHash) return;
+        lookedUp = { key, tracks: data.subtitle_tracks ?? [] };
+      } catch {
+        // Aborted (identity changed or unmount) or failed: keep legacy.
+      }
+    })();
+    return () => ctrl.abort();
+  });
+
+  // ── Captions (#1830) ─────────────────────────────────────────────
+  // The native <track> elements rendered below are the one source of
+  // truth: their URLs, labels and languages. Only subtitles / captions
+  // tracks are selectable; the video's sprite `metadata` track is never
+  // touched. The chosen track runs in `hidden` mode (the browser loads
+  // and times its cues but draws nothing, which is also all an <audio>
+  // element can do) and every other selectable track is `disabled`. Its
+  // active cues are mirrored as plain text into controller.captions.cue
+  // for the shell's single overlay: the browser's own cue-to-DOM
+  // conversion supplies the text, so cue markup is dropped, never
+  // rendered, and no WebVTT is parsed here. A generation counter retires
+  // late load / cuechange deliveries from a track that is no longer the
+  // chosen one, and unmount disables every track and clears the cue.
+  let captionEls: HTMLTrackElement[] = [];
+  let captionGen = 0;
+  let activeCaption: { el: HTMLTrackElement; track: TextTrack; gen: number } | null = null;
+  const failedCaptions = new WeakSet<HTMLTrackElement>();
+
+  function ownCaptions(): CaptionsCapability | null {
+    const c = controller.captions;
+    return c && c.setEnabled === setCaptionsEnabled ? c : null;
+  }
+  function activeCueText(track: TextTrack): string {
+    const cues = track.activeCues;
+    if (!cues) return '';
+    const lines: string[] = [];
+    for (let i = 0; i < cues.length; i++) {
+      const cue = cues[i] as VTTCue;
+      let text = '';
+      try {
+        text = typeof cue.getCueAsHTML === 'function' ? (cue.getCueAsHTML().textContent ?? '') : (cue.text ?? '');
+      } catch {
+        text = cue.text ?? '';
+      }
+      if (text.trim()) lines.push(text);
+    }
+    return lines.join('\n');
+  }
+  function onCaptionCueChange() {
+    const a = activeCaption;
+    const c = ownCaptions();
+    if (destroyed || !a || !c || a.gen !== captionGen) return;
+    c.cue = activeCueText(a.track);
+  }
+  function onCaptionLoad(e: Event) {
+    const a = activeCaption;
+    if (destroyed || !a || a.el !== e.currentTarget || a.gen !== captionGen) return;
+    onCaptionCueChange();
+  }
+  function onCaptionError(e: Event) {
+    // A track whose file cannot be loaded is not usable: drop it.
+    const el = e.currentTarget as HTMLTrackElement;
+    if (destroyed || failedCaptions.has(el)) return;
+    failedCaptions.add(el);
+    syncCaptionTracks();
+  }
+  function releaseActiveCaption() {
+    const a = activeCaption;
+    activeCaption = null;
+    captionGen++;
+    if (!a) return;
+    a.track.removeEventListener('cuechange', onCaptionCueChange);
+    a.el.removeEventListener('load', onCaptionLoad);
+  }
+  /** Put every selectable track in the mode the capability asks for. */
+  function applyCaptionMode() {
+    const c = ownCaptions();
+    releaseActiveCaption();
+    for (let i = 0; i < captionEls.length; i++) {
+      const on = !!c && c.enabled && i === c.selected;
+      captionEls[i].track.mode = on ? 'hidden' : 'disabled';
+    }
+    if (!c) return;
+    c.cue = '';
+    if (!c.enabled) return;
+    const el = captionEls[c.selected];
+    if (!el) return;
+    activeCaption = { el, track: el.track, gen: captionGen };
+    el.track.addEventListener('cuechange', onCaptionCueChange);
+    el.addEventListener('load', onCaptionLoad);
+    // An already-loaded track has its active cues now; a loading one
+    // reports through load / cuechange.
+    if (el.readyState === 2) onCaptionCueChange();
+  }
+  function setCaptionsEnabled(on: boolean) {
+    const c = ownCaptions();
+    if (!c || c.tracks.length === 0) return;
+    c.enabled = on;
+    applyCaptionMode();
+  }
+  function selectCaptions(id: number) {
+    const c = ownCaptions();
+    if (!c || id < 0 || id >= c.tracks.length) return;
+    c.selected = id;
+    c.enabled = true;
+    applyCaptionMode();
+  }
+  /** (Re)read the selectable tracks from the DOM and (re)install the
+   *  capability, keeping the chosen track by language and label when it
+   *  is still there. */
+  let captionsFor = '';
+  function syncCaptionTracks() {
+    if (destroyed || !mediaEl) return;
+    // A previous choice and on/off state carry over only for the same
+    // asset file; a replacement file starts with captions off.
+    const prev = captionsFor === fileIdentity ? ownCaptions() : null;
+    const prevChoice = prev && prev.tracks[prev.selected];
+    for (const el of captionEls) el.removeEventListener('error', onCaptionError);
+    const els = Array.from(mediaEl.querySelectorAll('track')).filter(
+      (el) => (el.kind === 'subtitles' || el.kind === 'captions') && !failedCaptions.has(el),
+    );
+    captionEls = els;
+    for (const el of els) el.addEventListener('error', onCaptionError);
+    if (els.length === 0) {
+      releaseActiveCaption();
+      if (ownCaptions()) controller.captions = null;
+      return;
+    }
+    const tracks = els.map((el, i) => ({
+      id: i,
+      label: el.label || el.srclang || `Track ${i + 1}`,
+      lang: el.srclang || '',
+    }));
+    let selected = 0;
+    if (prevChoice) {
+      const keep = tracks.findIndex((t) => t.lang === prevChoice.lang && t.label === prevChoice.label);
+      if (keep >= 0) selected = keep;
+    }
+    controller.captions = {
+      tracks,
+      selected,
+      enabled: prev ? prev.enabled : false,
+      cue: '',
+      setEnabled: setCaptionsEnabled,
+      select: selectCaptions,
+    };
+    captionsFor = fileIdentity;
+    applyCaptionMode();
+  }
+  function teardownCaptions() {
+    releaseActiveCaption();
+    for (const el of captionEls) {
+      el.removeEventListener('error', onCaptionError);
+      try { el.track.mode = 'disabled'; } catch { /* ignore */ }
+    }
+    captionEls = [];
+    if (ownCaptions()) controller.captions = null;
+  }
+  // Rebuild after the track list renders (mount, and whenever the
+  // declared tracks change for this asset).
+  $effect(() => {
+    void subtitleTracks;
+    void fileIdentity;
+    if (!mediaEl) return;
+    void svelteTick().then(syncCaptionTracks);
+  });
+
   onDestroy(() => {
+    destroyed = true;
+    // The mute capability belongs to this body's element.
+    if (controller.mute?.toggle === toggleMute) controller.mute = null;
+    // Frame review: dispose the decoder and withdraw the capability.
+    endReviewSession();
+    if (reviewMine()) controller.frameReview = null;
+    teardownCaptions();
     if (hls) {
       try { hls.destroy(); } catch { /* ignore */ }
       hls = null;
     }
   });
 
+  /** A position in timeline units, never past the known total (#1830).
+   *  Display state only: the element's own position is untouched. HLS can
+   *  report a duration a little shorter than the last presented time,
+   *  which showed as "1:02.750 / 1:02.733". */
+  function toUnits(seconds: number): number {
+    const u = Math.round(seconds * detectedFps);
+    return controller.totalFrames > 0 ? Math.min(u, controller.totalFrames) : u;
+  }
+
+  /** Adopt the element's CURRENT duration when it is a real one (finite and
+   *  positive); an unknown, live or zero duration publishes nothing. Runs on
+   *  loadedmetadata and on every durationchange, so a corrected duration
+   *  replaces the first one, and the shown position follows it. */
+  function applyDuration() {
+    if (!mediaEl) return;
+    const d = mediaEl.duration;
+    if (!Number.isFinite(d) || d <= 0) return;
+    controller.duration = d;
+    controller.totalFrames = Math.round(d * detectedFps);
+    const rv = reviewMine();
+    controller.currentFrame = reviewHoldsClock() && rv && rv.ordinal !== null && reviewRate
+      ? toUnits(confirmedElapsed(rv.ordinal, reviewRate))
+      : toUnits(mediaEl.currentTime);
+    syncReviewOffer();
+  }
+
   function onLoadedMetadata() {
     if (!mediaEl) return;
-    controller.duration = mediaEl.duration || 0;
-    controller.totalFrames = Math.round((mediaEl.duration || 0) * detectedFps);
+    applyDuration();
     controller.fps = detectedFps;
     if (isAudio) {
       const parts = [
@@ -407,122 +1209,194 @@
           : null,
       ].filter(Boolean);
       controller.hudExtra = parts.join(' · ');
+    } else if (addressing === 'time') {
+      // The element's real picture size; never a rate nobody measured.
+      const v = mediaEl as HTMLVideoElement;
+      controller.hudExtra = v.videoWidth > 0 && v.videoHeight > 0 ? `${v.videoWidth}×${v.videoHeight}` : '';
     } else {
       controller.hudExtra = `${detectedFps.toFixed(2)} fps`;
     }
   }
 
-  // ── Audio waveform interactions ──────────────────────────────────
+  // ── Audio seek surface (#1834) ───────────────────────────────────
   //
-  //   plain click          → seek to that x position (+ play if paused)
-  //   shift + drag         → set loop region (in/out clamped to range)
-  //   wheel + Ctrl/Meta    → horizontal zoom (1× ↔ 16×); centered on
-  //                          the pointer so the user can drill into a
-  //                          specific moment without losing their place
-  //   wheel (no modifier)  → falls through to the shell's per-frame
-  //                          scrub (controller.stepFrames via AssetViewer
-  //                          onCanvasWheel), so audio gets the same
-  //                          mouse-wheel scrub video has
+  // For audio this body owns the ONE seek control (the shell draws no
+  // second rail for it). It is a single slider element whose picture is
+  // the server's waveform derivative when that loaded and decoded, and a
+  // plain rail otherwise (pending, missing, unreadable, or still loading),
+  // so focus and playback survive the swap. It seeks through the same
+  // seekToFrame every other control uses, so it agrees with the transport
+  // clock and bounds, and it offers no range while the duration is unknown.
   //
-  // All three are gated on the audio element actually having loaded
-  // duration data; before then we no-op rather than seek to NaN.
+  //   press / tap          → seek there; a paused clip stays paused
+  //   drag                 → follows the pointer, at most one seek per
+  //                          animation frame, exact on release
+  //   shift + drag         → set the loop region (in ≤ out)
+  //   Home / End           → start / end (arrows keep the shell's steps)
+  //   Ctrl/Meta + wheel    → zoom around the pointer; − / + / reset in the
+  //                          strip's own controls do the same around the
+  //                          playhead
+  //   wheel (no modifier)  → falls through to the shell's step scrub
 
-  function ratioFromEvent(e: MouseEvent): number {
-    const inner = (e.currentTarget as HTMLElement);
-    const rect = inner.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const audioSeekable = $derived(controller.totalFrames > 0);
+
+  // The waveform derivative, read once per asset file and decoded before
+  // use. One object URL feeds both mask layers (no second request); it is
+  // revoked, and a read still in flight cancelled, when the file changes
+  // or the body unmounts.
+  let waveStatus = $state<'loading' | 'ready' | 'fallback'>('loading');
+  let waveObjectUrl = $state<string | null>(null);
+  $effect(() => {
+    if (!isAudio) return;
+    void fileIdentity;
+    const url = waveUrl;
+    const ctrl = new AbortController();
+    let made: string | null = null;
+    waveStatus = 'loading';
+    waveObjectUrl = null;
+    void (async () => {
+      try {
+        const res = await fetch(url, { credentials: 'include', signal: ctrl.signal });
+        if (!res.ok) throw new Error(`waveform ${res.status}`);
+        const blob = await res.blob();
+        if (ctrl.signal.aborted) return;
+        made = URL.createObjectURL(blob);
+        const img = new Image();
+        img.src = made;
+        await img.decode();
+        if (ctrl.signal.aborted) return;
+        if (!img.naturalWidth || !img.naturalHeight) throw new Error('waveform empty');
+        waveObjectUrl = made;
+        waveStatus = 'ready';
+      } catch {
+        if (ctrl.signal.aborted) return;
+        if (made) {
+          URL.revokeObjectURL(made);
+          made = null;
+        }
+        waveStatus = 'fallback';
+      }
+    })();
+    return () => {
+      ctrl.abort();
+      if (made) URL.revokeObjectURL(made);
+    };
+  });
+
+  interface WaveDrag {
+    pointerId: number;
+    loop: boolean;
+    startFrame: number;
+    pendingFrame: number | null;
+    raf: number | null;
   }
+  let waveDrag: WaveDrag | null = null;
+  let lastSeekFrame: number | null = null;
 
-  function onWaveformMouseDown(e: MouseEvent) {
-    if (!mediaEl) return;
-    // Stop the shell from interpreting this as a canvas click-to-
-    // toggle-play (AssetViewer's mousedown handler defers a togglePlay
-    // for any mousedown on a timeline kind).
+  function frameAt(el: HTMLElement, clientX: number): number {
+    const rect = el.getBoundingClientRect();
+    const r = rect.width > 0 ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0;
+    return Math.round(r * controller.totalFrames);
+  }
+  function seekWave(frame: number) {
+    if (!audioSeekable) return;
+    if (frame === lastSeekFrame && mediaEl && Math.round(mediaEl.currentTime * detectedFps) === frame) return;
+    lastSeekFrame = frame;
+    seekToFrame(frame);
+    if (controller.totalFrames > 0) progressPct = (controller.currentFrame / controller.totalFrames) * 100;
+  }
+  function setLoopSpan(a: number, b: number) {
+    controller.loopIn = Math.min(a, b);
+    controller.loopOut = Math.max(a, b);
+  }
+  function onWavePointerDown(e: PointerEvent) {
+    // The canvas below toggles play and pans on a press; never for the strip.
     e.stopPropagation();
-    const dur = mediaEl.duration;
-    if (!Number.isFinite(dur) || dur <= 0) return;
-
-    if (e.shiftKey) {
-      // Shift-drag = mark loop region. Start a drag tracker that
-      // updates loopIn/loopOut as the user drags; commit on mouseup.
-      e.preventDefault();
-      const inner = e.currentTarget as HTMLElement;
-      const rect = inner.getBoundingClientRect();
-      const total = controller.totalFrames;
-      const startRatio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const startFrame = Math.round(startRatio * total);
-      controller.loopIn = startFrame;
-      controller.loopOut = startFrame;
-      const move = (mv: MouseEvent) => {
-        const r = Math.max(0, Math.min(1, (mv.clientX - rect.left) / rect.width));
-        const f = Math.round(r * total);
-        // Always keep loopIn ≤ loopOut so the enforcer's "if past out
-        // jump to in" stays sensible no matter which direction the
-        // user dragged.
-        if (f < startFrame) {
-          controller.loopIn = f;
-          controller.loopOut = startFrame;
-        } else {
-          controller.loopIn = startFrame;
-          controller.loopOut = f;
-        }
-      };
-      const up = () => {
-        window.removeEventListener('mousemove', move);
-        window.removeEventListener('mouseup', up);
-        // Tiny drags (< 1% of the track) are almost always misclicks
-        // — the user shift-clicked without intending to drag. Clear
-        // the loop in that case so they don't get stuck in a 0-second
-        // loop.
-        if (controller.loopIn !== null
-          && controller.loopOut !== null
-          && (controller.loopOut - controller.loopIn) < Math.max(1, total / 100)) {
-          controller.loopIn = null;
-          controller.loopOut = null;
-        }
-      };
-      window.addEventListener('mousemove', move);
-      window.addEventListener('mouseup', up);
+    if (!audioSeekable || !e.isPrimary || e.button !== 0 || waveDrag) return;
+    const el = e.currentTarget as HTMLElement;
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
       return;
     }
-
-    // Plain click → seek. Respect the prior play/pause state — if the
-    // user paused, the click should land them at a new position
-    // *paused*, not yank them back into playback. (Earlier this
-    // auto-played on click; user feedback called it out as wrong.)
-    const r = ratioFromEvent(e);
-    mediaEl.currentTime = r * dur;
+    e.preventDefault();
+    el.focus({ preventScroll: true });
+    const f = frameAt(el, e.clientX);
+    waveDrag = { pointerId: e.pointerId, loop: e.shiftKey, startFrame: f, pendingFrame: null, raf: null };
+    if (e.shiftKey) setLoopSpan(f, f);
+    else seekWave(f);
+  }
+  function onWavePointerMove(e: PointerEvent) {
+    const d = waveDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    const f = frameAt(e.currentTarget as HTMLElement, e.clientX);
+    if (d.loop) {
+      setLoopSpan(d.startFrame, f);
+      return;
+    }
+    d.pendingFrame = f;
+    if (d.raf === null) {
+      d.raf = requestAnimationFrame(() => {
+        d.raf = null;
+        if (waveDrag !== d || d.pendingFrame === null) return;
+        const p = d.pendingFrame;
+        d.pendingFrame = null;
+        seekWave(p);
+      });
+    }
+  }
+  function endWaveDrag(e: PointerEvent, commit: boolean) {
+    const d = waveDrag;
+    if (!d || e.pointerId !== d.pointerId) return;
+    waveDrag = null;
+    if (d.raf !== null) cancelAnimationFrame(d.raf);
+    const el = e.currentTarget as HTMLElement;
+    if (d.loop) {
+      // A shift-click without a real drag (< 1% of the track) is not a loop.
+      const total = controller.totalFrames;
+      if (controller.loopIn !== null && controller.loopOut !== null
+        && controller.loopOut - controller.loopIn < Math.max(1, total / 100)) {
+        controller.loopIn = null;
+        controller.loopOut = null;
+      }
+    } else if (commit) {
+      seekWave(frameAt(el, e.clientX));
+    }
+    try {
+      if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+    } catch { /* ignore */ }
+  }
+  function onWaveKeydown(e: KeyboardEvent) {
+    if (!audioSeekable) return;
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      e.stopPropagation();
+      seekWave(e.key === 'Home' ? 0 : controller.totalFrames);
+    }
   }
 
+  function setWaveformZoom(next: number, anchorRatio: number | null, anchorClientX: number | null) {
+    const prev = waveformZoom;
+    const z = Math.max(WAVEFORM_ZOOM_MIN, Math.min(WAVEFORM_ZOOM_MAX, next));
+    waveformZoom = z;
+    if (prev === z) return;
+    requestAnimationFrame(() => {
+      if (!waveScrollEl) return;
+      const w = waveScrollEl.clientWidth;
+      const ratio = anchorRatio ?? progressPct / 100;
+      const local = anchorClientX !== null ? anchorClientX - waveScrollEl.getBoundingClientRect().left : w / 2;
+      waveScrollEl.scrollLeft = Math.max(0, ratio * w * z - local);
+    });
+  }
   function onWaveformWheel(e: WheelEvent) {
-    // Ctrl/Cmd + wheel = horizontal zoom. Bare wheel falls through to
-    // the shell's onCanvasWheel which scrubs the timeline a frame at
-    // a time — same mental model as video.
+    // Ctrl/Cmd + wheel = horizontal zoom around the pointer. A bare wheel
+    // falls through to the shell's step scrub, the same model as video.
     if (!(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
     e.stopPropagation();
-    if (!waveScrollEl) return;
-    const inner = e.currentTarget as HTMLElement;
-    const innerRect = inner.getBoundingClientRect();
-    // Where the pointer sits in track-percent terms (0–1) before zoom.
-    const pointerRatio = Math.max(0, Math.min(1,
-      (e.clientX - innerRect.left) / innerRect.width));
-    const prevZoom = waveformZoom;
-    const next = Math.max(WAVEFORM_ZOOM_MIN,
-      Math.min(WAVEFORM_ZOOM_MAX,
-        waveformZoom * (e.deltaY > 0 ? 0.8 : 1.25)));
-    waveformZoom = next;
-    if (prevZoom === next) return;
-    // After zooming, keep the pointer's track-position anchored under
-    // the cursor: scroll so the same track-percent stays at the same
-    // viewport-x. This is the same arithmetic image zoom uses.
-    requestAnimationFrame(() => {
-      if (!waveScrollEl) return;
-      const containerW = waveScrollEl.clientWidth;
-      const newInnerW = containerW * next;
-      const pointerLocal = e.clientX - waveScrollEl.getBoundingClientRect().left;
-      waveScrollEl.scrollLeft = (pointerRatio * newInnerW) - pointerLocal;
-    });
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) : 0;
+    setWaveformZoom(waveformZoom * (e.deltaY > 0 ? 0.8 : 1.25), ratio, e.clientX);
   }
 
   // Auto-scroll: keep the playhead visible inside the scroll viewport
@@ -530,7 +1404,7 @@
   // visible band (gives a 15% headroom on either side so we're not
   // ping-ponging on every pixel).
   $effect(() => {
-    if (!isAudio || !waveScrollEl || waveformZoom <= 1) return;
+    if (!isAudio || !waveScrollEl || waveformZoom <= 1 || waveDrag) return;
     const viewportW = waveScrollEl.clientWidth;
     const innerW = viewportW * waveformZoom;
     const playheadX = (progressPct / 100) * innerW;
@@ -548,162 +1422,201 @@
     waveformZoom = 1;
     if (waveScrollEl) waveScrollEl.scrollLeft = 0;
   }
+  const captionsShown = $derived(!!controller.captions?.enabled);
+  let coverFailed = $state(false);
 </script>
 
 {#if isAudio}
   <!--
-    Audio surface — the "video" is the waveform. Layering top-to-bottom:
-      1. Cover art backdrop (z-0): dimmed + blurred fill so the
-         waveform reads on top.
-      2. Vignette (z-0): subtle gradient so neither pure-white nor
-         pure-black covers wash the waveform out.
-      3. Title card (z-20): centered name/artist/album block. Pointer-
-         events-none so clicks fall through to the waveform.
-      4. Waveform (z-30): full-width clickable seek surface at the
-         bottom. Two stacked CSS-masked divs — "played" (accent) and
-         "unplayed" (muted) — clip-pathed at progressPct. Shared
-         waveform PNG as the alpha mask.
-      5. <audio> element (sr-only): the actual playback; invisible.
+    Audio surface (#1834), top to bottom:
+      1. Cover art backdrop (only with a cover): dimmed + blurred fill.
+      2. Info: the cover itself beside the track title and artist, laid
+         out together and centred in the space above the strip. It makes
+         room at the bottom while captions show (the shell draws them
+         just above the strip).
+      3. The seek strip: its own controls row (loop hint, zoom − / + and
+         reset, outside the scroll area so nothing pushes the waveform),
+         then the one audio seek slider, waveform or plain rail.
+      4. <audio> element (sr-only): the actual playback; invisible.
+    The strip's height is AUDIO_STRIP_HEIGHT, or the compact one on a short
+    canvas; the shell measures it to keep captions above, so they never meet.
   -->
-  <div class="relative h-full w-full overflow-hidden bg-black">
-    {#if showCover}
+  <div class="relative flex h-full w-full flex-col overflow-hidden bg-black" bind:clientHeight={audioBodyH} data-testid="audio-body">
+    {#if showCover && !coverFailed}
       <img
         src={coverUrl}
-        alt={displayAlbum || displayTitle}
-        class="absolute inset-0 h-full w-full object-cover opacity-50 blur-sm"
-        loading="lazy"
-        onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+        alt=""
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-40 blur-md"
+        onerror={() => (coverFailed = true)}
       />
-      <div class="absolute inset-0 bg-gradient-to-b from-black/40 via-black/20 to-black/60"></div>
+      <div class="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/40 via-black/20 to-black/70"></div>
     {/if}
 
-    <!-- Centered title card. Pointer-events-none so the audio surface
-         remains clickable beneath it. -->
-    <div class="pointer-events-none absolute inset-x-0 top-1/2 z-20 -translate-y-1/2 px-6 text-center">
-      {#if showCover}
+    <!-- No room at all for the title (a very short canvas): the strip
+         takes the whole body; the header still names the asset. -->
+    {#if !(stripCompact && audioBodyH < AUDIO_INFO_MIN)}
+    <div
+      class={`pointer-events-none relative z-10 flex min-h-0 flex-1 items-center justify-center gap-4 overflow-hidden px-4 pt-3 ${captionsShown ? 'pb-16' : 'pb-3'}`}
+      data-testid="audio-info"
+    >
+      {#if showCover && !coverFailed}
         <img
           src={coverUrl}
-          alt=""
-          class="mx-auto mb-4 max-h-[40vh] max-w-[40vh] rounded-md object-contain shadow-2xl"
-          loading="lazy"
-          onerror={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
+          alt={displayAlbum || displayTitle}
+          class="aspect-square h-full max-h-48 w-auto max-w-[40%] shrink-0 rounded-md object-cover shadow-2xl"
+          data-testid="audio-cover"
+          onerror={() => (coverFailed = true)}
         />
       {/if}
-      <div class="mx-auto inline-block max-w-[min(640px,90%)] rounded-md bg-black/55 px-6 py-3 backdrop-blur-sm">
-        <div class="truncate text-2xl font-semibold text-white">
+      <div class="min-w-0 max-w-[min(640px,100%)] rounded-md bg-black/55 px-4 py-2 backdrop-blur-sm" data-testid="audio-title">
+        <div class="truncate text-lg font-semibold text-white sm:text-2xl">
           {displayTitle || '(untitled)'}
         </div>
         {#if displayArtist || displayAlbum}
-          <div class="mt-1 truncate text-sm text-white/70">
+          <div class="mt-0.5 truncate text-sm text-white/70">
             {displayArtist}
-            {#if displayArtist && displayAlbum} — {/if}
+            {#if displayArtist && displayAlbum} · {/if}
             {displayAlbum}
           </div>
         {/if}
       </div>
     </div>
+    {:else}
+      <div class="min-h-0 flex-1"></div>
+    {/if}
 
-    <!-- Waveform bottom strip — outer container scrolls horizontally
-         when the inner waveform is zoomed beyond 1×. All masked
-         layers (played / unplayed / loop band / playhead) live on
-         the same zoomable inner so they stay perfectly aligned. -->
+    <!-- The seek strip. Presses here never reach the canvas below (play
+         toggle, pan, double-click). -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      bind:this={waveScrollEl}
-      class="absolute inset-x-0 bottom-0 z-30 h-[18vh] overflow-x-auto overflow-y-hidden select-none"
-      style:scrollbar-width="thin"
+      class="relative z-20 flex shrink-0 flex-col border-t border-white/10 bg-black/40"
+      style:height={stripCompact ? AUDIO_STRIP_COMPACT : AUDIO_STRIP_HEIGHT}
+      onmousedown={(e) => e.stopPropagation()}
+      ondblclick={(e) => e.stopPropagation()}
+      data-audio-strip
+      data-compact={stripCompact ? 'true' : undefined}
+      data-testid="audio-strip"
     >
-      <!-- Zoom-reset chip — only visible when zoomed; sits inside
-           the scroll viewport so it's not pushed off when zoomed in.
-           Fixed-position relative to the viewport via sticky. -->
-      {#if waveformZoom > 1}
+      {#if !stripCompact}
+      <div class="flex h-7 shrink-0 items-center justify-end gap-1 px-2 text-[11px] text-white/70" data-testid="audio-strip-controls">
+        <span class="mr-auto hidden truncate sm:inline" id="audio-seek-hint-{asset.id}">{t('viewer_menu.audio_seek_hint')}</span>
+        <button
+          type="button"
+          onclick={() => setWaveformZoom(waveformZoom / 1.5, null, null)}
+          disabled={waveformZoom <= WAVEFORM_ZOOM_MIN}
+          class="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+          title={t('viewer_menu.audio_zoom_out')}
+          aria-label={t('viewer_menu.audio_zoom_out')}
+          data-testid="audio-zoom-out"
+        >−</button>
+        <span class="min-w-[2.5rem] text-center font-mono tabular-nums" data-testid="audio-zoom-level">{waveformZoom.toFixed(1)}×</span>
+        <button
+          type="button"
+          onclick={() => setWaveformZoom(waveformZoom * 1.5, null, null)}
+          disabled={waveformZoom >= WAVEFORM_ZOOM_MAX}
+          class="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+          title={t('viewer_menu.audio_zoom_in')}
+          aria-label={t('viewer_menu.audio_zoom_in')}
+          data-testid="audio-zoom-in"
+        >+</button>
         <button
           type="button"
           onclick={resetWaveformZoom}
-          onmousedown={(e) => e.stopPropagation()}
-          class="sticky left-2 top-2 z-50 inline-flex items-center gap-1 rounded bg-black/70 px-2 py-0.5 text-[10px] font-mono text-white/90 hover:bg-black/90"
-          title="Reset waveform zoom (Ctrl/Cmd + Wheel to zoom)"
-        >
-          {waveformZoom.toFixed(1)}× — reset
-        </button>
-      {/if}
-
-      <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-      <div
-        class="relative h-full cursor-pointer"
-        style:width={`${100 * waveformZoom}%`}
-        onmousedown={onWaveformMouseDown}
-        onwheel={onWaveformWheel}
-        role="slider"
-        aria-label="Audio scrubber (shift-drag to set loop region; Ctrl/Cmd + wheel to zoom)"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(progressPct)}
-        tabindex="0"
-      >
-        <!-- Unplayed: muted gray, masked to the waveform shape,
-             clipped to the *right* of the playhead. -->
-        <div
-          class="absolute inset-0 bg-fg-muted/40"
-          style:-webkit-mask-image="url({waveUrl})"
-          style:mask-image="url({waveUrl})"
-          style:-webkit-mask-size="100% 100%"
-          style:mask-size="100% 100%"
-          style:-webkit-mask-repeat="no-repeat"
-          style:mask-repeat="no-repeat"
-          style:-webkit-mask-mode="alpha"
-          style:mask-mode="alpha"
-          style:clip-path={`inset(0 0 0 ${progressPct}%)`}
-        ></div>
-        <!-- Played: accent, same mask, clipped to the *left* of the
-             playhead. -->
-        <div
-          class="absolute inset-0 bg-accent"
-          style:-webkit-mask-image="url({waveUrl})"
-          style:mask-image="url({waveUrl})"
-          style:-webkit-mask-size="100% 100%"
-          style:mask-size="100% 100%"
-          style:-webkit-mask-repeat="no-repeat"
-          style:mask-repeat="no-repeat"
-          style:-webkit-mask-mode="alpha"
-          style:mask-mode="alpha"
-          style:clip-path={`inset(0 ${100 - progressPct}% 0 0)`}
-        ></div>
-
-        <!-- Loop region band — translucent yellow between loop in /
-             out, with thin vertical markers at the boundaries.
-             Pointer-events-none so the user can still click + drag
-             through it to seek or re-mark. -->
-        {#if hasLoop}
-          <div
-            class="pointer-events-none absolute top-0 bottom-0 bg-yellow-400/20 ring-1 ring-yellow-400/60"
-            style:left={`${loopInPct}%`}
-            style:width={`${loopOutPct - loopInPct}%`}
-          ></div>
-          <div
-            class="pointer-events-none absolute top-0 bottom-0 w-px bg-yellow-300"
-            style:left={`${loopInPct}%`}
-          ></div>
-          <div
-            class="pointer-events-none absolute top-0 bottom-0 w-px bg-yellow-300"
-            style:left={`${loopOutPct}%`}
-          ></div>
-        {/if}
-
-        <!-- Playhead bar — precise visual cue regardless of how much
-             is played. -->
-        <div
-          class="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-white/90 shadow-[0_0_6px_2px_rgba(255,255,255,0.45)]"
-          style:left={`${progressPct}%`}
-        ></div>
+          disabled={waveformZoom <= WAVEFORM_ZOOM_MIN}
+          class="inline-flex h-6 items-center justify-center rounded px-1.5 hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+          title={t('viewer_menu.audio_zoom_reset')}
+          data-testid="audio-zoom-reset"
+        >{t('viewer_menu.audio_zoom_reset')}</button>
       </div>
-    </div>
+      {/if}
+      <div
+        bind:this={waveScrollEl}
+        class="relative min-h-0 flex-1 overflow-x-auto overflow-y-hidden select-none"
+        style:scrollbar-width="thin"
+      >
+        <!-- The one audio seek control: a slider while the duration is
+             known, an inert progress bar until then. -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+        <div
+          class={`relative h-full touch-pan-y ${audioSeekable ? 'cursor-pointer' : 'cursor-default'}`}
+          style:width={`${100 * waveformZoom}%`}
+          role={audioSeekable ? 'slider' : 'progressbar'}
+          aria-label={t('viewer_menu.audio_position')}
+          aria-describedby={stripCompact ? undefined : `audio-seek-hint-${asset.id}`}
+          aria-disabled={audioSeekable ? undefined : 'true'}
+          aria-valuemin={audioSeekable ? 0 : undefined}
+          aria-valuemax={audioSeekable ? controller.totalFrames / controller.fps : undefined}
+          aria-valuenow={audioSeekable ? Math.round(controller.currentFrame) / controller.fps : undefined}
+          aria-valuetext={audioSeekable
+            ? t('viewer_menu.scrub_position', {
+                position: controller.formatAnchor(controller.currentFrame),
+                duration: controller.formatAnchor(controller.totalFrames),
+              })
+            : undefined}
+          tabindex={audioSeekable ? 0 : -1}
+          data-testid="audio-seek"
+          data-surface={waveStatus === 'ready' ? 'waveform' : 'rail'}
+          onpointerdown={onWavePointerDown}
+          onpointermove={onWavePointerMove}
+          onpointerup={(e) => endWaveDrag(e, true)}
+          onpointercancel={(e) => endWaveDrag(e, false)}
+          onlostpointercapture={(e) => endWaveDrag(e, false)}
+          onkeydown={onWaveKeydown}
+          onwheel={onWaveformWheel}
+        >
+          {#if waveStatus === 'ready' && waveObjectUrl}
+            <!-- Unplayed: muted, masked to the waveform, right of the playhead. -->
+            <div
+              class="pointer-events-none absolute inset-0 bg-fg-muted/45"
+              style:-webkit-mask-image="url({waveObjectUrl})"
+              style:mask-image="url({waveObjectUrl})"
+              style:-webkit-mask-size="100% 100%"
+              style:mask-size="100% 100%"
+              style:-webkit-mask-repeat="no-repeat"
+              style:mask-repeat="no-repeat"
+              style:-webkit-mask-mode="alpha"
+              style:mask-mode="alpha"
+              style:clip-path={`inset(0 0 0 ${progressPct}%)`}
+            ></div>
+            <!-- Played: accent, same mask, left of the playhead. -->
+            <div
+              class="pointer-events-none absolute inset-0 bg-accent"
+              style:-webkit-mask-image="url({waveObjectUrl})"
+              style:mask-image="url({waveObjectUrl})"
+              style:-webkit-mask-size="100% 100%"
+              style:mask-size="100% 100%"
+              style:-webkit-mask-repeat="no-repeat"
+              style:mask-repeat="no-repeat"
+              style:-webkit-mask-mode="alpha"
+              style:mask-mode="alpha"
+              style:clip-path={`inset(0 ${100 - progressPct}% 0 0)`}
+            ></div>
+          {:else}
+            <!-- Plain rail: waveform pending, missing or unreadable. -->
+            <div class="pointer-events-none absolute inset-x-0 top-1/2 h-2 -translate-y-1/2 rounded-full bg-fg-muted/35" data-testid="audio-rail-track">
+              <div class="h-full rounded-full bg-accent" style:width={`${progressPct}%`}></div>
+            </div>
+          {/if}
 
-    <!-- Tiny help text below the waveform: shift-drag + zoom hint.
-         Only visible until the user has interacted with either; we
-         don't have telemetry of that yet, so leave it always-on for
-         now (it's small + faint). -->
-    <div class="pointer-events-none absolute bottom-[19vh] right-3 z-30 rounded bg-black/55 px-2 py-0.5 text-[10px] text-white/60">
-      ⇧-drag = loop · Ctrl/⌘ + wheel = zoom
+          <!-- Loop band: between loop in and out. -->
+          {#if hasLoop}
+            <div
+              class="pointer-events-none absolute top-0 bottom-0 bg-yellow-400/20 ring-1 ring-yellow-400/60"
+              style:left={`${loopInPct}%`}
+              style:width={`${loopOutPct - loopInPct}%`}
+              data-testid="audio-loop-band"
+            ></div>
+          {/if}
+
+          <!-- Playhead. -->
+          <div
+            class="pointer-events-none absolute top-0 bottom-0 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_6px_2px_rgba(255,255,255,0.45)]"
+            style:left={`${progressPct}%`}
+            data-testid="audio-playhead"
+          ></div>
+        </div>
+      </div>
     </div>
 
     <!-- Actual playback. sr-only keeps the element interactable to
@@ -712,10 +1625,11 @@
     <audio
       bind:this={mediaEl}
       onloadedmetadata={onLoadedMetadata}
+      ondurationchange={applyDuration}
       preload="metadata"
       class="sr-only"
     >
-      {#each subtitleTracks as track (track.index)}
+      {#each subtitleTracks as track (`${track.index}:${track.variant_key ?? ''}`)}
         {#if track.variant_key}
           <track
             kind="subtitles"
@@ -733,16 +1647,18 @@
   <!-- Video surface — the shell wraps us with its pan/zoom transform
        and HUD, so the markup stays minimal: a sized <video> element
        that fills the canvas. -->
+  <div class="relative h-full w-full">
   <video
     bind:this={mediaEl}
     class="max-h-full max-w-full"
     style="width: 100%; height: 100%; object-fit: contain;"
     onloadedmetadata={onLoadedMetadata}
+    ondurationchange={applyDuration}
     preload="metadata"
     playsinline
   >
     <track kind="metadata" src={spriteVtt} default />
-    {#each subtitleTracks as track (track.index)}
+    {#each subtitleTracks as track (`${track.index}:${track.variant_key ?? ''}`)}
       {#if track.variant_key}
         <track
           kind="subtitles"
@@ -755,4 +1671,15 @@
       {/if}
     {/each}
   </video>
+  <!-- Frame review (#729): a passive layer over the video, shown only
+       while it holds a confirmed original frame of THIS file. -->
+  <canvas
+    bind:this={reviewCanvas}
+    aria-hidden="true"
+    class="pointer-events-none absolute inset-0 h-full w-full"
+    class:hidden={!reviewShown}
+    style="object-fit: contain;"
+    data-testid="viewer-frame-canvas"
+  ></canvas>
+  </div>
 {/if}

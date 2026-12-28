@@ -13,18 +13,27 @@
  *  hits the same thing, so the fix belongs here rather than at each
  *  call site.
  *
- *  The target is an OPEN native `<dialog>` if there is one, and
- *  `document.body` otherwise. A `<dialog>` opened with showModal()
- *  lives in the browser's top layer, and anything appended to the body
- *  renders beneath it and swallows every click — which is the other
- *  half of the same bug, seen from the maximized asset viewer
+ *  The target is an open native `<dialog>` IN THE TOP LAYER if there is
+ *  one, and `document.body` otherwise. A `<dialog>` opened with
+ *  showModal() lives in the browser's top layer, and anything appended
+ *  to the body renders beneath it and swallows every click — which is
+ *  the other half of the same bug, seen from the maximized asset viewer
  *  (AssetPlaylist calls showModal() when maximized and show() when
  *  windowed).
  *
+ *  A `show()`n dialog is NOT adopted, under either scope (#1418). It is
+ *  not in the top layer; it obeys z-index like any fixed box, so a
+ *  body-level overlay at z-50 already sits above it. Adopting it would
+ *  be actively wrong: the dialog is its own stacking context, so an
+ *  overlay inside it can paint no higher than the dialog itself. The
+ *  windowed asset viewer is at 40 and the navbar's chrome layer at 45,
+ *  so its delete confirm, parented into it, painted UNDER the navbar,
+ *  with the navbar still clickable above the scrim.
+ *
  *  ## Which dialog — `scope`, and why the default is not enough
  *
- *  `scope: 'ancestor'` (the default) resolves `closest('dialog[open]')`
- *  from where the node was DECLARED. That is right for a modal, which
+ *  `scope: 'ancestor'` (the default) resolves the nearest open ancestor
+ *  dialog, if it is in the top layer, from where the node was DECLARED. That is right for a modal, which
  *  is declared inside the surface that raised it.
  *
  *  It is wrong for anything declared at the root layout, and silently
@@ -112,14 +121,69 @@ function topLayerHost(): HTMLElement | null {
   }
 }
 
+/** The nearest open ancestor `<dialog>` of `node`, but only if it is in
+ *  the top layer (see the header: a `show()`n one is not a host). An
+ *  engine that does not know `:modal` keeps the adoption it had before
+ *  #1418: wrongly skipping a top-layer dialog hides the overlay
+ *  outright, while wrongly adopting a windowed one only lets the navbar
+ *  overlap it. */
+function topLayerAncestor(node: HTMLElement): HTMLElement | null {
+  const dialog = node.closest<HTMLDialogElement>('dialog[open]');
+  if (!dialog) return null;
+  try {
+    return dialog.matches(':modal') ? dialog : null;
+  } catch {
+    return dialog;
+  }
+}
+
+/** ## `fullscreen` — follow BROWSER fullscreen too (opt-in, #1828)
+ *
+ *  Element fullscreen (requestFullscreen) is a top layer of its own,
+ *  separate from a showModal() dialog: while an element is fullscreen,
+ *  only its subtree paints. An overlay parented to the body or to the
+ *  maximized viewer's dialog is then invisible and unclickable, even
+ *  though it is in the DOM and holds focus. With `fullscreen: true`,
+ *  a node DECLARED inside the active fullscreen element is hosted in
+ *  that element instead, and it moves between that host and its normal
+ *  one as fullscreen starts and ends, keeping focus if it had it. The
+ *  normal host is resolved exactly as without the option. Off by
+ *  default: no other caller changes.
+ *
+ *  The rehome-on-close watch above applies to the INITIAL host only;
+ *  the one caller of this option (Modal) passes `rehome: false`. */
 export function portal(
   node: HTMLElement,
-  opts: { rehome?: boolean; scope?: 'ancestor' | 'document' } = {},
+  opts: { rehome?: boolean; scope?: 'ancestor' | 'document'; fullscreen?: boolean } = {},
 ) {
   const rehome = opts.rehome ?? true;
-  const host =
-    (opts.scope === 'document' ? topLayerHost() : node.closest('dialog[open]')) ?? document.body;
+  // Where the node was declared. Resolution after a move asks this, not
+  // the node, whose own ancestors are by then the host's.
+  const anchor = node.parentElement;
+  const normalHost = (): HTMLElement =>
+    (opts.scope === 'document' ? topLayerHost() : topLayerAncestor(anchor ?? node)) ??
+    document.body;
+  const fullscreenHost = (): HTMLElement | null => {
+    if (!opts.fullscreen || !anchor) return null;
+    const fs = document.fullscreenElement;
+    return fs instanceof HTMLElement && fs.contains(anchor) ? fs : null;
+  };
+  const host = fullscreenHost() ?? normalHost();
   host.appendChild(node);
+
+  let onFullscreenChange: (() => void) | null = null;
+  if (opts.fullscreen) {
+    onFullscreenChange = () => {
+      const next = fullscreenHost() ?? normalHost();
+      if (node.parentNode === next) return;
+      // Moving a subtree drops focus from whatever inside it had it.
+      const active = document.activeElement;
+      const keep = active instanceof HTMLElement && node.contains(active) ? active : null;
+      next.appendChild(node);
+      keep?.focus({ preventScroll: true });
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+  }
 
   let onClose: (() => void) | null = null;
   let detachWatch: MutationObserver | null = null;
@@ -151,6 +215,10 @@ export function portal(
 
   return {
     destroy() {
+      if (onFullscreenChange) {
+        document.removeEventListener('fullscreenchange', onFullscreenChange);
+        onFullscreenChange = null;
+      }
       detachWatch?.disconnect();
       detachWatch = null;
       if (onClose && host instanceof HTMLDialogElement) {

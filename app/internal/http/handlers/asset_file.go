@@ -5,6 +5,8 @@ package handlers
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -159,10 +161,40 @@ func (h *AssetFileHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rangeBody.Close()
 
+	// Source identity (#729). A range of the original carries the digest
+	// of the WHOLE selected representation (RFC 9530 Repr-Digest; Appendix
+	// B.3 covers partial content), so a client can bind every slice to the
+	// exact upload it expects even if the asset is replaced between its
+	// requests. It is rendered from the stored content hash of the very
+	// object DownloadRange just opened, nothing is re-hashed or streamed;
+	// set only on a successful identity-encoded 206 (this handler sets no
+	// Content-Encoding). A malformed stored hash omits it, and playback is
+	// unaffected either way.
+	if w.Header().Get("Content-Encoding") == "" {
+		if d := reprDigestSHA256(hash); d != "" {
+			w.Header().Set("Repr-Digest", d)
+		}
+	}
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 	w.WriteHeader(http.StatusPartialContent)
 	_, _ = io.Copy(w, rangeBody)
+}
+
+// reprDigestSHA256 renders the canonical RFC 9530 Repr-Digest value,
+// `sha-256=:<standard base64 of the 32-byte digest>:`, for a stored
+// sha-256 content hash in hex. It returns "" for anything that is not
+// exactly 32 bytes of hex, so a malformed stored hash never produces a
+// header.
+func reprDigestSHA256(hexHash string) string {
+	if len(hexHash) != 64 {
+		return ""
+	}
+	b, err := hex.DecodeString(hexHash)
+	if err != nil || len(b) != 32 {
+		return ""
+	}
+	return "sha-256=:" + base64.StdEncoding.EncodeToString(b) + ":"
 }
 
 func (h *AssetFileHandler) resolveHashExt(ctx context.Context, id uuid.UUID) (string, string, bool, error) {

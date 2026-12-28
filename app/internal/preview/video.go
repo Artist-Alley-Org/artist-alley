@@ -39,6 +39,15 @@ type VideoResult struct {
 	DurationS float64  `json:"duration_s"`
 	Probe     Probe    `json:"probe"`
 	WorkS     float64  `json:"work_s"`
+	// SourceCadence is advisory evidence about the ORIGINAL source's
+	// frame timing (#729, video_timing.go). It says nothing about the HLS
+	// renditions. Absent on results written before it existed.
+	SourceCadence *SourceCadence `json:"source_cadence,omitempty"`
+	// ReviewTiming is the outcome of publishing the review-timing
+	// sidecar (video_timing.go): "published", "not_recorded" or
+	// "failed". Absent when the scan proved no constant cadence, in which
+	// case nothing is published.
+	ReviewTiming string `json:"review_timing,omitempty"`
 }
 
 // Probe captures the source-video metadata that drives encode
@@ -82,6 +91,13 @@ type VideoHandler struct {
 	// context is derived from this. Default 2h covers a typical 4K
 	// 10-minute encode comfortably.
 	MaxJobDuration time.Duration
+
+	// cadenceLimits bounds the source cadence scan. Zero = the defaults
+	// in video_timing.go.
+	cadenceLimits cadenceLimits
+	// beforeCadence, when set (tests only), runs just before the cadence
+	// scan, after every required output and the ready mark.
+	beforeCadence func()
 
 	// Encoder is the cached probe result — populated lazily on the
 	// first Handle call. Atomic-ish via the once.
@@ -267,6 +283,22 @@ func (h *VideoHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 
 	h.markReady(jobCtx, job, p)
 	result.DurationS = probe.DurationS
+
+	// --- source cadence evidence (#729) -----------------------------------
+	// Advisory, so it runs LAST: after every required output and the ready
+	// mark, on the source still staged. It can only spend what is left of
+	// jobCtx (its own bound is a child of it), it never returns an error,
+	// and it leaves probe (and so the ladder, GIF and poster) as it was.
+	// A required output that failed returned above, so it never gets here.
+	if h.beforeCadence != nil {
+		h.beforeCadence()
+	}
+	cadence := h.scanCadence(jobCtx, work.sourcePath)
+	result.SourceCadence = &cadence
+	// The proved timing, published as a derived variant of the bytes this
+	// job staged (#729). Advisory like the scan: a short child deadline of
+	// the remaining budget, and a storage failure is reported, not raised.
+	result.ReviewTiming = publishReviewTiming(jobCtx, h.Storage, h.Logger, p.FileHash, cadence)
 	result.WorkS = time.Since(started).Seconds()
 	return json.Marshal(result)
 }
@@ -331,6 +363,20 @@ func stageSource(ctx context.Context, st *storage.Service, tempDir, pattern, has
 
 func (h *VideoHandler) probe(ctx context.Context, path string) (Probe, error) {
 	return probeMedia(ctx, h.ffprobeBin(), path)
+}
+
+// scanCadence runs the source cadence scan with this handler's bounds.
+func (h *VideoHandler) scanCadence(ctx context.Context, path string) SourceCadence {
+	lim := h.cadenceLimits
+	if lim == (cadenceLimits{}) {
+		lim = defaultCadenceLimits
+	}
+	c := scanSourceCadence(ctx, h.ffprobeBin(), path, lim)
+	if h.Logger != nil {
+		h.Logger.Info("preview.video: source cadence",
+			"status", c.Status, "reason", c.Reason, "frame_rate", c.FrameRate, "frames", c.Frames)
+	}
+	return c
 }
 
 // probeMedia reads a staged file's duration, frame shape and fps.
