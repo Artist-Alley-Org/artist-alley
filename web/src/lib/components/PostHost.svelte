@@ -285,6 +285,28 @@
   }
 
   const post = $derived(pl.aux.post);
+  // #994: the post on screen is the one ASKED for. On an in-app move to
+  // another post the host keeps showing the previous post until the new
+  // data arrives (see the source comment above), so for that interval the
+  // loaded post is not the requested one. Post-scoped actions act only on
+  // the requested post: while the two disagree they are unavailable.
+  const postCurrent = $derived(!!post && post.id.toLowerCase() === postId.toLowerCase());
+  // The Post actions trigger and its pending stand-in swap when the post
+  // changes. If focus was on one, it moves to the other rather than being
+  // dropped to the page.
+  let postActionsEl: HTMLElement | undefined = $state();
+  let postActionsHadFocus = false;
+  $effect.pre(() => {
+    void postCurrent;
+    postActionsHadFocus = !!postActionsEl && postActionsEl.contains(document.activeElement);
+  });
+  $effect(() => {
+    void postCurrent;
+    if (postActionsHadFocus) {
+      postActionsHadFocus = false;
+      postActionsEl?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+    }
+  });
   const currentItem = $derived(pl.source.items[pl.source.cursor] ?? null);
   const currentAssetId = $derived(currentItem?.id ?? null);
   // Title of the asset under the cursor, trimmed. Empty when there's
@@ -714,7 +736,8 @@
   let deleteError = $state<string | null>(null);
 
   function deletePost() {
-    if (!post) return;
+    // #994: never offer to delete a post that is no longer the one asked for.
+    if (!post || !postCurrent) return;
     deleteError = null;
     deleteTarget = {
       id: post.id,
@@ -729,9 +752,36 @@
     deleteError = null;
   }
 
+  // #994: a confirmation opened for one post does not survive a move to
+  // another. Once a delete has been sent it is left to finish: its outcome
+  // belongs to the post it was sent for.
+  //
+  // Closing it here cannot hand focus back the usual way: Modal returns it
+  // to the Delete item or the Post actions trigger it came from, and the
+  // move has removed both. So once Modal has had its turn, focus that
+  // ended up nowhere (on the page body) goes to the pending Post actions,
+  // which stays in the viewer. Focus on anything else is left alone.
+  $effect(() => {
+    if (deleteTarget && !deleteBusy && deleteTarget.id.toLowerCase() !== postId.toLowerCase()) {
+      deleteTarget = null;
+      deleteError = null;
+      void tick().then(() => {
+        const a = document.activeElement;
+        if (!a || a === document.body) postActionsEl?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+      });
+    }
+  });
+
   async function confirmDelete(reason: string) {
     const target = deleteTarget;
     if (!target || deleteBusy) return;
+    // #994: the confirmation names a post that is no longer the one asked
+    // for (the effect above closes it; this is the last line of defence).
+    if (target.id.toLowerCase() !== postId.toLowerCase()) {
+      deleteTarget = null;
+      deleteError = null;
+      return;
+    }
     deleteBusy = true;
     deleteError = null;
     const err = await deleteEntity('post', target.id, reason);
@@ -759,13 +809,20 @@
     // the dialog is gone, because `onClose` below may be the
     // close-to-origin policy and that `history.back()`s. Surviving a
     // host that ends is $lib/portal's job (#991).
-    if (standalone) {
-      try {
-        await (onDeleted ? onDeleted(target.id) : goto('/', { replaceState: true }));
-      } catch {
-        // Wherever routing ended, the deletion is still reported below.
-      }
-    } else onClose();
+    //
+    // #994: if the user has meanwhile moved to another post, this surface
+    // now shows that post, and the deleted one is already off screen. The
+    // delete is still acknowledged (with Undo for the post it was sent
+    // for), but the newer post is not routed away or closed.
+    if (target.id.toLowerCase() === postId.toLowerCase()) {
+      if (standalone) {
+        try {
+          await (onDeleted ? onDeleted(target.id) : goto('/', { replaceState: true }));
+        } catch {
+          // Wherever routing ended, the deletion is still reported below.
+        }
+      } else onClose();
+    }
     await tick();
 
     toasts.push({
@@ -1010,7 +1067,30 @@
            `hasMenuItems` keeps the trigger from opening an empty panel
            in the one case where nothing at all qualifies — a reader on a
            memberless post they did not write. -->
+      <!-- #994: while the requested post is still loading, the previous post
+           stays on screen but its actions do not: an aria-disabled
+           stand-in with the same look and name takes the trigger's place
+           (Menu has no disabled state), and focus moves between the two. -->
       {#if hasMenuItems}
+       <span class="inline-flex" bind:this={postActionsEl}>
+       {#if !postCurrent}
+        <button
+          type="button"
+          aria-disabled="true"
+          aria-label={t('post_menu.actions_button')}
+          title={t('post_menu.actions_button')}
+          data-testid="post-actions-pending"
+          class="inline-flex cursor-default rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <span class="inline-flex h-8 w-8 items-center justify-center rounded-full text-fg-muted opacity-50">
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="5" r="1.5" />
+              <circle cx="12" cy="12" r="1.5" />
+              <circle cx="12" cy="19" r="1.5" />
+            </svg>
+          </span>
+        </button>
+       {:else}
         <Menu
           align="right"
           panelClass="min-w-[12rem]"
@@ -1096,6 +1176,8 @@
             </button>
           {/if}
         </Menu>
+       {/if}
+       </span>
       {/if}
     </header>
 
