@@ -119,10 +119,23 @@
   let sleepInterval: ReturnType<typeof setInterval> | null = null;
   let endOfChapterArm = $state(false);
 
+  // The speeds session.setSpeed accepts (it clamps to 0.5 to 4), so the
+  // shell offers no speed that would silently become another (#1843).
+  const RATE_CHOICES = [0.5, 1, 2, 4];
+  // Long skips are 30 s in both directions; short skips use the listener's
+  // configured skip-back / skip-forward intervals.
+  const LONG_SKIP_S = 30;
+
   onMount(() => {
     controller.kind = 'audiobook';
     controller.hasTimeline = true;
-    controller.fps = 1000; // audio convention — 1 frame = 1 ms
+    // #1843: the timeline is media time, 1 unit = 1 ms (TIME_UNITS_PER_SECOND),
+    // never frames. Time addressing gives the compact media transport an
+    // elapsed / total clock, Jump to time and time-based seeks; the shell
+    // steps by controller.timeSteps, kept in step with the session below.
+    controller.addressing = 'time';
+    controller.fps = 1000;
+    controller.rateChoices = RATE_CHOICES;
     controller.formatAnchor = (frame) => fmtClock(frame / 1000);
     controller.hudExtra = ext.toUpperCase();
     controller.spritesUrl = null;
@@ -143,22 +156,14 @@
       audioEl.currentTime = frame / 1000;
     };
     controller.stepFrames = (n) => {
-      // The shell ships ±1 / ±10 step buttons + ,/. and Shift+,/.
-      // hotkeys for every timeline kind. For audiobook those frame
-      // deltas are useless (1 frame = 1 ms), so we re-map them to
-      // the user's configured skip-back / skip-fwd intervals:
-      //   ±1   → ±skipBackS / ±skipFwdS  (button: −/+10s default)
-      //   ±10  → ±30s              (Shift+button: bigger jump)
-      // The shell label still reads "−10 / +10" but the action
-      // matches Audiobookshelf muscle memory.
+      // #1843: `n` is in timeline units (ms). The shell computes it from
+      // controller.timeSteps: the configured skip-back / skip-forward for
+      // a short step (buttons, , . ← → J, the wheel) and 30 s for a long
+      // one (Shift, Playback settings), so the labels it shows are exactly
+      // the seeks made here.
       if (!audioEl) return;
-      const mag = Math.abs(n);
-      const dir = n < 0 ? -1 : 1;
-      let deltaS = 0;
-      if (mag === 1)       deltaS = dir < 0 ? -session.skipBackS : session.skipFwdS;
-      else if (mag === 10) deltaS = dir < 0 ? -30 : 30;
-      else                 deltaS = n; // fall back to seconds for any other delta
-      audioEl.currentTime = Math.max(0, audioEl.currentTime + deltaS);
+      const end = session.durationS || audioEl.duration || 0;
+      audioEl.currentTime = Math.max(0, Math.min(end, audioEl.currentTime + n / 1000));
     };
     controller.setRate = (r) => {
       session.setSpeed(r);
@@ -303,6 +308,10 @@
   onDestroy(() => {
     if (resumePersistTimer) clearTimeout(resumePersistTimer);
     if (sleepInterval) clearInterval(sleepInterval);
+    // The shell keeps one controller across assets; leave nothing of the
+    // audiobook's own seeks or speeds behind for the next body (#1843).
+    controller.timeSteps = null;
+    controller.rateChoices = null;
     session.seekTo = undefined;
     session.togglePlay = undefined;
     session.skipRelative = undefined;
@@ -313,9 +322,13 @@
   // ── Audio event handlers ───────────────────────────────────
   function onLoadedMetadata() {
     if (!audioEl) return;
-    session.durationS = audioEl.duration || session.durationS;
+    // Only a finite, positive duration gives the transport a seek range;
+    // otherwise keep the probed one (or none: totalFrames 0 leaves seeking
+    // unavailable and the clock shows an unknown total, #1843).
+    const d = audioEl.duration;
+    session.durationS = Number.isFinite(d) && d > 0 ? d : session.durationS;
     controller.duration = session.durationS;
-    controller.totalFrames = Math.round(session.durationS * 1000);
+    controller.totalFrames = Number.isFinite(session.durationS) && session.durationS > 0 ? Math.round(session.durationS * 1000) : 0;
     audioEl.playbackRate = session.speed;
     // Restore from persisted resume position — auto-rewind a few
     // seconds so the user doesn't drop straight into the middle of
@@ -404,9 +417,16 @@
     if (nextId) session.goToSibling?.(nextId);
   }
 
-  // Apply speed live when the session changes.
+  // Apply speed live when the session changes, and mirror it on the
+  // controller so the transport's speed choices show the real one (#1843).
   $effect(() => {
     if (audioEl) audioEl.playbackRate = session.speed;
+    controller.rate = session.speed;
+  });
+
+  // The shell's seeks follow the listener's skip settings (#1843).
+  $effect(() => {
+    controller.timeSteps = { back: session.skipBackS, forward: session.skipFwdS, long: LONG_SKIP_S };
   });
 
   // Sleep-timer mode changes need to (re)arm correctly.
@@ -429,7 +449,7 @@
   // from the side-panel AudiobookTool list.
 </script>
 
-<div class="relative flex h-full w-full flex-col overflow-hidden bg-gradient-to-b from-zinc-950 to-black text-white">
+<div class="relative flex h-full w-full flex-col overflow-hidden bg-gradient-to-b from-zinc-950 to-black text-white [container-type:size]">
   <!-- Using <source> inside <audio> so the browser sees the
        explicit MIME — bare <audio src> can mis-guess m4b as
        octet-stream and refuse to decode. -->
@@ -446,10 +466,14 @@
     <source src={fileUrl} type={srcType} />
   </audio>
 
-  <div class="flex flex-1 flex-col items-center justify-center gap-6 px-6 py-8">
+  <!-- #1843: in a short view (a phone held sideways, measured on this
+       view's own height) the cover, gaps and padding shrink, and in a very
+       short one the cover steps aside, so the title and current chapter
+       stay in view above the transport. -->
+  <div class="flex flex-1 flex-col items-center justify-center gap-6 px-6 py-8 [@container(max-height:420px)]:gap-2 [@container(max-height:420px)]:py-2">
     <!-- Cover art — large, centered. Falls back to a styled book
          icon when no embedded art is available yet. -->
-    <div class="relative h-56 w-56 shrink-0 overflow-hidden rounded-md border border-white/10 shadow-2xl md:h-72 md:w-72">
+    <div class="relative h-56 w-56 shrink-0 overflow-hidden rounded-md border border-white/10 shadow-2xl md:h-72 md:w-72 [@container(max-height:420px)]:h-24 [@container(max-height:420px)]:w-24 [@container(max-height:240px)]:hidden">
       {#if session.coverUrl}
         <img
           src={session.coverUrl}
@@ -490,11 +514,10 @@
 
     <!-- Sleep-timer indicator + remaining-at-speed pill. The actual
          transport (play / pause / skip / speed) lives in the
-         AssetViewer shell's bottom rail so one set of controls
-         covers video, audio, and audiobook. For audiobook we
-         override controller.stepFrames so the shell's ±1 / ±10
-         buttons + hotkeys land as Audiobookshelf-style ±10s / ±30s
-         skips instead of useless ±1ms / ±10ms frame steps. -->
+         AssetViewer shell's compact media transport (#1843), so one
+         set of controls covers video, audio, and audiobook. Its
+         skips read controller.timeSteps: the configured skip-back /
+         skip-forward and 30 s long skips, labelled with those amounts. -->
     <div class="flex flex-wrap items-center justify-center gap-2 text-xs text-white/70">
       {#if session.sleepTimer !== 'off'}
         <div class="flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-0.5 text-yellow-300">
