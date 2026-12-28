@@ -804,6 +804,7 @@
     "grant_body": "Il ne part que vers la personne nommée ci-dessous, si son pair a mis en place le chiffrement de bout en bout avec cette instance et que cette instance a sa clé. Sinon, le partage est enregistré mais n'est pas envoyé."
   },
   "viewer_menu": {
+    "reset_camera": "Réinitialiser la caméra (R)",
     "more": "Plus d’actions",
     "find_similar": "Trouver des ressources similaires",
     "tool_active": "(actif)",
@@ -890,5 +891,41 @@
       "empty": "Aucune ressource similaire trouvée.",
       "distance_label": "distance cosinus : {d}"
     }
+  },
+  "model_tool": {
+    "view": "Vue",
+    "named_views": "Vues prédéfinies",
+    "view_iso": "Isométrique",
+    "view_front": "Face",
+    "view_back": "Arrière",
+    "view_left": "Gauche",
+    "view_right": "Droite",
+    "view_top": "Dessus",
+    "view_bottom": "Dessous",
+    "view_title": "Vue : {name}",
+    "fit_model": "Cadrer le modèle",
+    "fit_model_hint": "Afficher le modèle entier",
+    "reset_camera": "Réinitialiser la caméra",
+    "reset_camera_hint": "Revenir à la caméra de départ (R)",
+    "saved_view": "Vue enregistrée",
+    "save_view": "Enregistrer la vue",
+    "save_view_hint": "Enregistrer la caméra actuelle pour cette ressource",
+    "restore_view": "Restaurer",
+    "clear_view": "Effacer",
+    "clear_view_hint": "Effacer la caméra enregistrée",
+    "lighting_environment": "Éclairage et environnement",
+    "environment": "Environnement",
+    "lighting": "Éclairage",
+    "display": "Affichage",
+    "materials": "Matériaux",
+    "animation": "Animation",
+    "advanced": "Réglages fins et statistiques",
+    "camera_settings": "Réglages de la caméra",
+    "lights": "Lumières",
+    "tone_exposure": "Tons et exposition",
+    "statistics": "Statistiques du modèle",
+    "reset_defaults": "Rétablir les valeurs par défaut",
+    "reset_defaults_hint": "Remettre tous les réglages 3D, y compris l’éclairage, l’affichage et les matériaux, à leurs valeurs par défaut",
+    "reset_defaults_confirm": "Rétablir toutes les préférences du visualiseur 3D à leurs valeurs par défaut ? La vue enregistrée de cette ressource sera aussi effacée."
   }
 }

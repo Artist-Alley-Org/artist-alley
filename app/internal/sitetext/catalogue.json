@@ -4135,6 +4135,7 @@
     "error_no_such_user": "No user called \"{name}\"."
   },
   "viewer_menu": {
+    "reset_camera": "Reset camera (R)",
     "file": "File",
     "edit": "Edit",
     "about": "About",
@@ -5054,5 +5055,41 @@
       "vocabulary_drift": "The vocabulary changed since the preview. Preview again.",
       "vocabulary_extend_required": "You may not add terms to this vocabulary."
     }
+  },
+  "model_tool": {
+    "view": "View",
+    "named_views": "Named views",
+    "view_iso": "Isometric",
+    "view_front": "Front",
+    "view_back": "Back",
+    "view_left": "Left",
+    "view_right": "Right",
+    "view_top": "Top",
+    "view_bottom": "Bottom",
+    "view_title": "{name} view",
+    "fit_model": "Fit model",
+    "fit_model_hint": "Show the whole model",
+    "reset_camera": "Reset camera",
+    "reset_camera_hint": "Return to the starting camera (R)",
+    "saved_view": "Saved view",
+    "save_view": "Save view",
+    "save_view_hint": "Save the current camera for this asset",
+    "restore_view": "Restore",
+    "clear_view": "Clear",
+    "clear_view_hint": "Clear the saved camera",
+    "lighting_environment": "Lighting and environment",
+    "environment": "Environment",
+    "lighting": "Lighting",
+    "display": "Display",
+    "materials": "Materials",
+    "animation": "Animation",
+    "advanced": "Fine tuning and statistics",
+    "camera_settings": "Camera settings",
+    "lights": "Lights",
+    "tone_exposure": "Tone and exposure",
+    "statistics": "Model statistics",
+    "reset_defaults": "Reset to defaults",
+    "reset_defaults_hint": "Return every 3D setting, including lighting, display and materials, to its default",
+    "reset_defaults_confirm": "Reset every 3D Viewer preference back to its default? Your saved view for this asset will also be cleared."
   }
 }

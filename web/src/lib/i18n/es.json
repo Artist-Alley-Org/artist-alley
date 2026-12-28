@@ -821,6 +821,7 @@
     "grant_body": "Solo llega a la persona indicada abajo, si su par configuró el cifrado de extremo a extremo con esta instancia y esta instancia tiene su clave. Si no, el permiso se registra pero no se envía."
   },
   "viewer_menu": {
+    "reset_camera": "Restablecer cámara (R)",
     "more": "Más acciones",
     "find_similar": "Buscar recursos similares",
     "tool_active": "(activo)",
@@ -907,5 +908,41 @@
       "empty": "No se han encontrado recursos similares.",
       "distance_label": "distancia coseno: {d}"
     }
+  },
+  "model_tool": {
+    "view": "Vista",
+    "named_views": "Vistas predefinidas",
+    "view_iso": "Isométrica",
+    "view_front": "Frontal",
+    "view_back": "Trasera",
+    "view_left": "Izquierda",
+    "view_right": "Derecha",
+    "view_top": "Superior",
+    "view_bottom": "Inferior",
+    "view_title": "Vista: {name}",
+    "fit_model": "Encuadrar modelo",
+    "fit_model_hint": "Mostrar el modelo completo",
+    "reset_camera": "Restablecer cámara",
+    "reset_camera_hint": "Volver a la cámara inicial (R)",
+    "saved_view": "Vista guardada",
+    "save_view": "Guardar vista",
+    "save_view_hint": "Guardar la cámara actual para este recurso",
+    "restore_view": "Restaurar",
+    "clear_view": "Borrar",
+    "clear_view_hint": "Borrar la cámara guardada",
+    "lighting_environment": "Iluminación y entorno",
+    "environment": "Entorno",
+    "lighting": "Iluminación",
+    "display": "Visualización",
+    "materials": "Materiales",
+    "animation": "Animación",
+    "advanced": "Ajustes finos y estadísticas",
+    "camera_settings": "Ajustes de cámara",
+    "lights": "Luces",
+    "tone_exposure": "Tono y exposición",
+    "statistics": "Estadísticas del modelo",
+    "reset_defaults": "Restablecer valores predeterminados",
+    "reset_defaults_hint": "Devolver todos los ajustes 3D, incluidas la iluminación, la visualización y los materiales, a sus valores predeterminados",
+    "reset_defaults_confirm": "¿Restablecer todas las preferencias del visor 3D a sus valores predeterminados? También se borrará la vista guardada de este recurso."
   }
 }

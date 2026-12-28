@@ -171,6 +171,16 @@ export interface ModelSession {
    *  Marmoset's built-in in-canvas chrome instead. `null` while
    *  loading. */
   backend: 'three' | 'marmoset' | null;
+
+  // ── Camera commands (#1845) ──────────────────────────────────
+  /** Request counters for the repeatable camera moves. frameAll() and
+   *  resetCamera() increment them; ModelView watches them and moves the
+   *  mounted backend's camera once per request. They live on the state
+   *  itself so they stay reactive (getters copied by Object.assign were
+   *  read once and froze at 0). Never persisted; a new asset gets a new
+   *  session, so they start again at 0. */
+  frameAllRequests: number;
+  resetCameraRequests: number;
 }
 
 export interface ModelSessionOpts { assetId: string; }
@@ -380,14 +390,9 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     loading: true,
     loadError: null,
     backend: null,
+    frameAllRequests: 0,
+    resetCameraRequests: 0,
   });
-
-  // Sentinel actions the panel emits to ask the viewer for an
-  // imperative move (Frame all / Reset camera / Save view). Implemented
-  // as a monotonically-incrementing counter the viewer watches via
-  // $effect — same idiom the EbookSession's reload trigger uses but
-  // shorter to read at the call site.
-  const triggers = $state({ frameAll: 0, resetCamera: 0 });
 
   // ─── Camera helpers ──────────────────────────────────────────
   function setCameraPreset(p: CameraPresetId) { state.cameraPreset = p; }
@@ -412,8 +417,10 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     state.savedView = null;
     writeStoredJSON(VIEW_KEY(opts.assetId), null);
   }
-  function frameAll() { triggers.frameAll++; }
-  function resetCamera() { triggers.resetCamera++; }
+  // Imperative camera moves the panel and the shared Reset view ask
+  // the viewer for. Each call is one request, so repeating works.
+  function frameAll() { state.frameAllRequests++; }
+  function resetCamera() { state.resetCameraRequests++; }
   function toggleAutoRotate() {
     state.autoRotate = !state.autoRotate;
     writeStoredJSON(G_AUTO_ROTATE, state.autoRotate);
@@ -596,10 +603,6 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
 
   return Object.assign(state as ModelSessionInstance, {
     assetId: opts.assetId,
-    // Trigger counters exposed on the instance so ModelView's
-    // $effect can read them as reactive dependencies.
-    get _frameAllTrigger() { return triggers.frameAll; },
-    get _resetCameraTrigger() { return triggers.resetCamera; },
     setCameraPreset, setProjection, setFov, setUpAxis,
     saveCurrentView, clearSavedView, frameAll, resetCamera,
     toggleAutoRotate, setAutoRotateSpeed,

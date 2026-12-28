@@ -242,6 +242,11 @@
 
   const ITEM =
     'block w-full px-3 py-1.5 text-left text-sm text-fg hover:bg-surface-elevated';
+  // #1845: for a 3D model the view IS the camera, so the same command
+  // (and its R shortcut) says so. Every other kind keeps "Reset view".
+  const resetLabel = $derived(
+    controller?.kind === '3d' ? t('viewer_menu.reset_camera') : t('viewer_menu.reset_view'),
+  );
   const SECTION =
     'px-3 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-fg-muted';
 </script>
@@ -369,8 +374,8 @@
       type="button"
       onclick={onResetView}
       class={control()}
-      title={t('viewer_menu.reset_view')}
-      aria-label={t('viewer_menu.reset_view')}
+      title={resetLabel}
+      aria-label={resetLabel}
     >
       <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <polyline points="1 4 1 10 7 10" />
@@ -483,7 +488,7 @@
           {/if}
           {#if !(zoomPresets && zoomPresets.length > 0 && onZoomPreset)}
             <button type="button" role="menuitem" onclick={() => onResetView?.()} class={ITEM}>
-              {t('viewer_menu.reset_view')}
+              {resetLabel}
             </button>
           {/if}
           {#if onToggleMaximize}
