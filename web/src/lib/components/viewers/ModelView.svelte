@@ -327,13 +327,86 @@
     const maxDim = Math.max(size.x, size.y, size.z) || 1;
     const minY = -size.y / 2;
 
-    // Initial camera pose — kept as a Frame All target.
-    const initialCamPos = new THREE.Vector3();
+    // Camera framing. The angle and target are fixed per named view; the
+    // distance is the long-standing default (maxDim * 2.2 per axis) unless
+    // the model would not fit the canvas at the current field of view and
+    // aspect, as with a narrow look (#1849) on a portrait phone canvas.
     const initialTarget = new THREE.Vector3(0, 0, 0);
     const dist = maxDim * 2.2;
-    initialCamPos.set(dist, dist * 0.6, dist);
+    // The Isometric direction and its default distance (dist, 0.6 dist, dist).
+    const ISO_DIR = new THREE.Vector3(1, 0.6, 1).normalize();
+    const ISO_DIST = new THREE.Vector3(dist, dist * 0.6, dist).length();
+    const PRESET_DIRS: Record<import('$lib/3d/session.svelte').CameraPresetId, InstanceType<typeof THREE.Vector3>> = {
+      iso: ISO_DIR,
+      front: new THREE.Vector3(0, 0, 1),
+      back: new THREE.Vector3(0, 0, -1),
+      right: new THREE.Vector3(1, 0, 0),
+      left: new THREE.Vector3(-1, 0, 0),
+      // Top and bottom keep their small z offset so lookAt has an up vector.
+      top: new THREE.Vector3(0, dist, 0.001).normalize(),
+      bottom: new THREE.Vector3(0, -dist, 0.001).normalize(),
+    };
+    const FIT_MARGIN = 1.08;
+    const WORLD_UP = new THREE.Vector3(0, 1, 0);
+
+    // The current canvas aspect, read from layout (not a cached size) so an
+    // explicit Fit or Reset after a resize uses the latest dimensions. Null
+    // when the canvas has no usable size.
+    function canvasAspect(): number | null {
+      const cw = container?.clientWidth ?? 0;
+      const ch = container?.clientHeight ?? 0;
+      const a = cw / ch;
+      return cw > 0 && ch > 0 && Number.isFinite(a) ? a : null;
+    }
+    /** The camera distance along `dir` (from the target) that keeps the
+     *  model inside the perspective frustum at the current vertical FOV and
+     *  canvas aspect, never closer than `base`. The model's world bounding
+     *  box (so the Up axis rotation counts) is projected corner by corner
+     *  into the camera basis lookAt builds: a corner at depth d - p.u must
+     *  satisfy |x| <= (d - p.u) tanH and |y| <= (d - p.u) tanV, with a small
+     *  margin. Box corners bound the mesh, so this is conservative. Any
+     *  unusable input (no size, a degenerate box, a bad FOV) keeps `base`. */
+    function fitDistance(dir: InstanceType<typeof THREE.Vector3>, base: number, aspect: number | null): number {
+      const vfov = perspectiveCam.fov;
+      if (!aspect || !(vfov > 0 && vfov < 180)) return base;
+      model.updateMatrixWorld(true);
+      const b = new THREE.Box3().setFromObject(model);
+      const ends = [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+      if (b.isEmpty() || !ends.every(Number.isFinite)) return base;
+      const tanV = Math.tan(THREE.MathUtils.degToRad(vfov) / 2);
+      const tanH = tanV * aspect;
+      if (!(tanV > 0) || !(tanH > 0)) return base;
+      const u = dir.clone().normalize();
+      const right = new THREE.Vector3().crossVectors(WORLD_UP, u);
+      if (right.lengthSq() < 1e-12) right.set(1, 0, 0);
+      right.normalize();
+      const up = new THREE.Vector3().crossVectors(u, right);
+      const p = new THREE.Vector3();
+      let need = 0;
+      for (let i = 0; i < 8; i++) {
+        p.set(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z).sub(initialTarget);
+        const along = p.dot(u);
+        need = Math.max(
+          need,
+          along + (Math.abs(p.dot(right)) * FIT_MARGIN) / tanH,
+          along + (Math.abs(p.dot(up)) * FIT_MARGIN) / tanV,
+        );
+      }
+      return Number.isFinite(need) ? Math.max(base, need) : base;
+    }
+    /** Where a named view puts the camera, fitted to the current canvas. */
+    function presetPosition(id: import('$lib/3d/session.svelte').CameraPresetId, aspect: number | null = canvasAspect()) {
+      const dir = PRESET_DIRS[id] ?? ISO_DIR;
+      const base = dir === ISO_DIR ? ISO_DIST : dist;
+      return dir.clone().multiplyScalar(fitDistance(dir, base, aspect));
+    }
 
     const perspectiveCam = new THREE.PerspectiveCamera(session.fov, w / h, maxDim / 1000, maxDim * 100);
+    // The starting pose is Isometric, fitted with the Up axis and the look
+    // already in effect at mount (the up-axis effect sets the same rotation
+    // again later).
+    model.rotation.x = session.upAxis === 'z' ? -Math.PI / 2 : 0;
+    const initialCamPos = presetPosition('iso', w / h);
     perspectiveCam.position.copy(initialCamPos);
     perspectiveCam.lookAt(initialTarget);
     const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, maxDim / 1000, maxDim * 100);
@@ -713,21 +786,17 @@
     }
 
     function applyCameraPreset(p: import('$lib/3d/session.svelte').CameraPresetId) {
-      const r = dist;
-      let pos = new THREE.Vector3(r, r * 0.6, r);
-      if (p === 'front')  pos = new THREE.Vector3(0, 0, r);
-      if (p === 'back')   pos = new THREE.Vector3(0, 0, -r);
-      if (p === 'right')  pos = new THREE.Vector3(r, 0, 0);
-      if (p === 'left')   pos = new THREE.Vector3(-r, 0, 0);
-      if (p === 'top')    pos = new THREE.Vector3(0, r, 0.001);
-      if (p === 'bottom') pos = new THREE.Vector3(0, -r, 0.001);
-      camera.position.copy(pos);
+      // Same direction as before; the distance is fitted to the canvas as
+      // it is now (#1849).
+      camera.position.copy(presetPosition(p));
       controls.target.copy(initialTarget);
       camera.lookAt(initialTarget);
       controls.update();
     }
     function doFrameAll() {
-      camera.position.copy(initialCamPos);
+      // The Isometric pose fitted to the current canvas, field of view and
+      // Up axis: exactly what the Isometric named view computes (#1849).
+      camera.position.copy(presetPosition('iso'));
       controls.target.copy(initialTarget);
       camera.lookAt(initialTarget);
       controls.update();

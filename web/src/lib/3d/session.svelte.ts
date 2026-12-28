@@ -38,9 +38,27 @@ import {
   DEFAULT_KEY_INTENSITY,
   DEFAULT_FILL_INTENSITY,
   DEFAULT_RIM_INTENSITY,
-  DEFAULT_TONE_MAPPING,
-  DEFAULT_EXPOSURE,
 } from './defaultLighting';
+// #1849 viewport looks: the canonical default appearance lives there, and
+// the factory DEFAULTS below are built from it rather than copying it.
+import {
+  BUILTIN_VIEWPORTS,
+  DEFAULT_VIEWPORT_LOOK,
+  VIEWPORT_CUSTOM_KEY,
+  VIEWPORT_SELECTION_KEY,
+  VIEWPORT_STORE_VERSION,
+  activeViewport,
+  clampLookNumber,
+  normalizeAzimuth,
+  parseCustom,
+  parseLook,
+  parseSelection,
+  snapshotLook,
+  type BuiltinViewportId,
+  type ViewportActive,
+  type ViewportLook,
+  type ViewportPresetId,
+} from './viewportPresets';
 
 export type LightingPresetId =
   | 'three-point' | 'studio' | 'outdoor' | 'showroom' | 'custom';
@@ -181,6 +199,15 @@ export interface ModelSession {
    *  session, so they start again at 0. */
   frameAllRequests: number;
   resetCameraRequests: number;
+
+  // ── Viewport looks (#1849) ───────────────────────────────────
+  /** The look last chosen (a built-in or the saved Custom), or null when
+   *  none has been chosen yet. Persisted. Manual edits leave it as is;
+   *  currentViewport() reports whether the settings still match it. */
+  viewportSelection: ViewportPresetId | null;
+  /** The user's saved Custom look: a value snapshot of the supported
+   *  visual settings, or null when none has been saved. Persisted. */
+  customViewport: ViewportLook | null;
 }
 
 export interface ModelSessionOpts { assetId: string; }
@@ -254,6 +281,19 @@ export interface ModelSessionMethods {
    *  reactively. */
   resetAll(): void;
 
+  // Viewport looks (#1849)
+  /** Set every supported visual setting to a built-in look and select it. */
+  applyViewportPreset(id: BuiltinViewportId): void;
+  /** Save the current visual settings as Custom (a copy) and select it.
+   *  False, with the previous Custom kept, when a current value is not one
+   *  the viewer accepts (out of range or not finite). */
+  saveCustomViewport(): boolean;
+  /** Apply the saved Custom look and select it. False when none is saved. */
+  restoreCustomViewport(): boolean;
+  /** The look the viewer currently shows, or 'modified' after manual edits
+   *  that match no look. A method, not a getter, so it stays live. */
+  currentViewport(): ViewportActive;
+
   /** Viewer-published callbacks — populated by ModelView when the
    *  three.js scene mounts. Undefined while loading or for the
    *  marmoset path (which doesn't expose camera state). The panel
@@ -298,43 +338,21 @@ const G_FOV          = 'aa.model.fov';
 const G_UP_AXIS      = 'aa.model.upAxis';
 const G_AUTO_ROTATE  = 'aa.model.autoRotate';
 const G_AUTO_SPEED   = 'aa.model.autoRotateSpeed';
+// #1849: VIEWPORT_SELECTION_KEY and VIEWPORT_CUSTOM_KEY (viewportPresets.ts).
 
 // Factory defaults. Centralised so the createModelSession initial
 // reads AND the user-facing "Reset to defaults" button agree on
 // the canonical starting point. Anything tweaked through the panel
 // drifts away from these values; resetAll() snaps everything back.
+//
+// #1849: the visual settings ARE the Artist Alley viewport look
+// (DEFAULT_VIEWPORT_LOOK, whose intensities come from the shared default
+// rig, #509); only the settings outside a look are added here.
 const DEFAULTS = {
-  projection: 'perspective' as ProjectionId,
-  fov: 45,
+  ...DEFAULT_VIEWPORT_LOOK,
   upAxis: 'y' as UpAxisId,
   autoRotate: false,
   autoRotateSpeed: 2.0,
-  envPreset: 'studio' as EnvPresetId,
-  envIntensity: 1.0,
-  backgroundVisible: false,
-  toneMapping: DEFAULT_TONE_MAPPING,
-  exposure: DEFAULT_EXPOSURE,
-  lightingPreset: 'three-point' as LightingPresetId,
-  keyEnabled: true,
-  // Intensities come from the shared default rig so a freshly-opened
-  // model reads like its browse-grid thumbnail (#509). See
-  // defaultLighting.ts — keep in sync with scripts/threejs/render.html.
-  keyIntensity: DEFAULT_KEY_INTENSITY,
-  keyAzimuth: 45,
-  keyElevation: 55,
-  keyColor: '#ffffff',
-  fillEnabled: true,
-  fillIntensity: DEFAULT_FILL_INTENSITY,
-  rimEnabled: true,
-  rimIntensity: DEFAULT_RIM_INTENSITY,
-  shadows: true,
-  shadowSoftness: 0.5,
-  groundPlane: false,
-  contactShadow: true,
-  renderMode: 'solid' as RenderModeId,
-  showGrid: false,
-  showAxes: false,
-  showBoundingBox: false,
 };
 
 export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance {
@@ -392,6 +410,12 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     backend: null,
     frameAllRequests: 0,
     resetCameraRequests: 0,
+
+    // Viewport looks (#1849). Read only: nothing is written on start-up,
+    // so the existing aa.model.* preferences above stay exactly as stored
+    // and an absent or invalid record simply means "none".
+    viewportSelection: parseSelection(readStoredJSON<unknown>(VIEWPORT_SELECTION_KEY, null)),
+    customViewport: parseCustom(readStoredJSON<unknown>(VIEWPORT_CUSTOM_KEY, null)),
   });
 
   // ─── Camera helpers ──────────────────────────────────────────
@@ -401,7 +425,7 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     writeStoredJSON(G_PROJECTION, p);
   }
   function setFov(deg: number) {
-    const clamped = Math.max(15, Math.min(90, Math.round(deg)));
+    const clamped = clampLookNumber('fov', deg);
     state.fov = clamped;
     writeStoredJSON(G_FOV, clamped);
   }
@@ -437,7 +461,7 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     writeStoredJSON(G_ENV, p);
   }
   function setEnvIntensity(v: number) {
-    const clamped = Math.max(0, Math.min(3, v));
+    const clamped = clampLookNumber('envIntensity', v);
     state.envIntensity = clamped;
     writeStoredJSON(G_ENV_INT, clamped);
   }
@@ -450,7 +474,7 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     writeStoredJSON(G_TONE, t);
   }
   function setExposure(v: number) {
-    const clamped = Math.max(0.1, Math.min(3, v));
+    const clamped = clampLookNumber('exposure', v);
     state.exposure = clamped;
     writeStoredJSON(G_EXPOSURE, clamped);
   }
@@ -487,18 +511,30 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
       state.rimEnabled = true;  state.rimIntensity = 1.2;
       state.shadows = false;
     }
+    // #1849: persist what the recipe stamped, so a reload shows the same
+    // lighting. These values used to live only in memory: choosing
+    // Showroom (shadows off) and reopening brought shadows back on.
+    if (p !== 'custom') {
+      writeStoredJSON(G_KEY_ENABLED, state.keyEnabled);
+      writeStoredJSON(G_KEY_INTENS, state.keyIntensity);
+      writeStoredJSON(G_FILL_EN, state.fillEnabled);
+      writeStoredJSON(G_FILL_INT, state.fillIntensity);
+      writeStoredJSON(G_RIM_EN, state.rimEnabled);
+      writeStoredJSON(G_RIM_INT, state.rimIntensity);
+      writeStoredJSON(G_SHADOWS, state.shadows);
+    }
   }
   function setKeyEnabled(v: boolean) { state.keyEnabled = v; writeStoredJSON(G_KEY_ENABLED, v); }
-  function setKeyIntensity(v: number) { const c = Math.max(0, Math.min(8, v)); state.keyIntensity = c; writeStoredJSON(G_KEY_INTENS, c); }
-  function setKeyAzimuth(d: number) { const c = ((d % 360) + 360) % 360; state.keyAzimuth = c; writeStoredJSON(G_KEY_AZ, c); }
-  function setKeyElevation(d: number) { const c = Math.max(-90, Math.min(90, d)); state.keyElevation = c; writeStoredJSON(G_KEY_EL, c); }
+  function setKeyIntensity(v: number) { const c = clampLookNumber('keyIntensity', v); state.keyIntensity = c; writeStoredJSON(G_KEY_INTENS, c); }
+  function setKeyAzimuth(d: number) { const c = normalizeAzimuth(d); state.keyAzimuth = c; writeStoredJSON(G_KEY_AZ, c); }
+  function setKeyElevation(d: number) { const c = clampLookNumber('keyElevation', d); state.keyElevation = c; writeStoredJSON(G_KEY_EL, c); }
   function setKeyColor(hex: string) { state.keyColor = hex; writeStoredJSON(G_KEY_COLOR, hex); }
   function setFillEnabled(v: boolean) { state.fillEnabled = v; writeStoredJSON(G_FILL_EN, v); }
-  function setFillIntensity(v: number) { const c = Math.max(0, Math.min(4, v)); state.fillIntensity = c; writeStoredJSON(G_FILL_INT, c); }
+  function setFillIntensity(v: number) { const c = clampLookNumber('fillIntensity', v); state.fillIntensity = c; writeStoredJSON(G_FILL_INT, c); }
   function setRimEnabled(v: boolean) { state.rimEnabled = v; writeStoredJSON(G_RIM_EN, v); }
-  function setRimIntensity(v: number) { const c = Math.max(0, Math.min(4, v)); state.rimIntensity = c; writeStoredJSON(G_RIM_INT, c); }
+  function setRimIntensity(v: number) { const c = clampLookNumber('rimIntensity', v); state.rimIntensity = c; writeStoredJSON(G_RIM_INT, c); }
   function toggleShadows() { state.shadows = !state.shadows; writeStoredJSON(G_SHADOWS, state.shadows); }
-  function setShadowSoftness(v: number) { const c = Math.max(0, Math.min(1, v)); state.shadowSoftness = c; writeStoredJSON(G_SHADOW_SOFT, c); }
+  function setShadowSoftness(v: number) { const c = clampLookNumber('shadowSoftness', v); state.shadowSoftness = c; writeStoredJSON(G_SHADOW_SOFT, c); }
   function toggleGroundPlane() { state.groundPlane = !state.groundPlane; writeStoredJSON(G_GROUND, state.groundPlane); }
   function toggleContactShadow() { state.contactShadow = !state.contactShadow; writeStoredJSON(G_CONTACT, state.contactShadow); }
 
@@ -558,47 +594,92 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     // Re-stamp every persisted field from the canonical defaults.
     // Setters write through to localStorage so a fresh page load
     // sees the factory state, not the user's old picks.
-    setProjection(DEFAULTS.projection);
-    setFov(DEFAULTS.fov);
     setUpAxis(DEFAULTS.upAxis);
     if (state.autoRotate !== DEFAULTS.autoRotate) toggleAutoRotate();
     setAutoRotateSpeed(DEFAULTS.autoRotateSpeed);
 
-    setEnvPreset(DEFAULTS.envPreset);
-    setEnvIntensity(DEFAULTS.envIntensity);
-    if (state.backgroundVisible !== DEFAULTS.backgroundVisible) toggleBackgroundVisible();
-    setToneMapping(DEFAULTS.toneMapping);
-    setExposure(DEFAULTS.exposure);
-
-    // setLightingPreset stamps key/fill/rim/shadows from the preset
-    // recipe — call it FIRST, then explicitly write the individual
-    // knobs the defaults want (so users who tweaked elevation /
-    // azimuth / colors get them snapped back too).
-    setLightingPreset(DEFAULTS.lightingPreset);
-    setKeyEnabled(DEFAULTS.keyEnabled);
-    setKeyIntensity(DEFAULTS.keyIntensity);
-    setKeyAzimuth(DEFAULTS.keyAzimuth);
-    setKeyElevation(DEFAULTS.keyElevation);
-    setKeyColor(DEFAULTS.keyColor);
-    setFillEnabled(DEFAULTS.fillEnabled);
-    setFillIntensity(DEFAULTS.fillIntensity);
-    setRimEnabled(DEFAULTS.rimEnabled);
-    setRimIntensity(DEFAULTS.rimIntensity);
-    if (state.shadows !== DEFAULTS.shadows) toggleShadows();
-    setShadowSoftness(DEFAULTS.shadowSoftness);
-    if (state.groundPlane !== DEFAULTS.groundPlane) toggleGroundPlane();
-    if (state.contactShadow !== DEFAULTS.contactShadow) toggleContactShadow();
-
-    setRenderMode(DEFAULTS.renderMode);
-    if (state.showGrid !== DEFAULTS.showGrid) toggleGrid();
-    if (state.showAxes !== DEFAULTS.showAxes) toggleAxes();
-    if (state.showBoundingBox !== DEFAULTS.showBoundingBox) toggleBoundingBox();
+    // Every visual setting: the Artist Alley look (#1849), through the
+    // same setters a manual edit uses (lighting preset first, then the
+    // individual knobs, so tweaked elevation / azimuth / colours snap
+    // back too).
+    applyLook(DEFAULT_VIEWPORT_LOOK);
 
     resetAllMaterials();
     clearSavedView();
     // Camera position — let the viewer respond to the trigger.
     state.cameraPreset = 'iso';
     resetCamera();
+    // #1849: the factory look is the Artist Alley look. A saved Custom
+    // look is kept for later recall.
+    selectViewport('artist-alley');
+  }
+
+  // ─── Viewport looks (#1849) ──────────────────────────────────
+  function selectViewport(id: ViewportPresetId) {
+    state.viewportSelection = id;
+    writeStoredJSON(VIEWPORT_SELECTION_KEY, { v: VIEWPORT_STORE_VERSION, id });
+  }
+  /** Every supported visual setting through its own setter, so values are
+   *  clamped and persisted exactly as manual edits are. The lighting
+   *  preset goes first: its recipe stamps key/fill/rim/shadows, and the
+   *  look's own values then win. */
+  function applyLook(l: ViewportLook) {
+    setProjection(l.projection);
+    setFov(l.fov);
+    setEnvPreset(l.envPreset);
+    setEnvIntensity(l.envIntensity);
+    setBool('backgroundVisible', G_BG_VIS, l.backgroundVisible);
+    setToneMapping(l.toneMapping);
+    setExposure(l.exposure);
+    setLightingPreset(l.lightingPreset);
+    setKeyEnabled(l.keyEnabled);
+    setKeyIntensity(l.keyIntensity);
+    setKeyAzimuth(l.keyAzimuth);
+    setKeyElevation(l.keyElevation);
+    setKeyColor(l.keyColor);
+    setFillEnabled(l.fillEnabled);
+    setFillIntensity(l.fillIntensity);
+    setRimEnabled(l.rimEnabled);
+    setRimIntensity(l.rimIntensity);
+    setBool('shadows', G_SHADOWS, l.shadows);
+    setShadowSoftness(l.shadowSoftness);
+    setBool('groundPlane', G_GROUND, l.groundPlane);
+    setBool('contactShadow', G_CONTACT, l.contactShadow);
+    setRenderMode(l.renderMode);
+    setBool('showGrid', G_GRID, l.showGrid);
+    setBool('showAxes', G_AXES, l.showAxes);
+    setBool('showBoundingBox', G_BBOX, l.showBoundingBox);
+  }
+  /** A boolean display setting set to a value and persisted, whatever it
+   *  was (the toggles flip; a look must land on an exact value). */
+  type BoolField = 'backgroundVisible' | 'shadows' | 'groundPlane' | 'contactShadow' | 'showGrid' | 'showAxes' | 'showBoundingBox';
+  function setBool(field: BoolField, key: string, v: boolean) {
+    state[field] = v;
+    writeStoredJSON(key, v);
+  }
+  function applyViewportPreset(id: BuiltinViewportId) {
+    applyLook(BUILTIN_VIEWPORTS[id].look);
+    selectViewport(id);
+  }
+  function saveCustomViewport(): boolean {
+    // The exact current values, validated the same way a stored record is;
+    // an invalid live value leaves the previous saved Custom in place.
+    const snap = parseLook(snapshotLook(state));
+    if (!snap) return false;
+    state.customViewport = snap;
+    writeStoredJSON(VIEWPORT_CUSTOM_KEY, { v: VIEWPORT_STORE_VERSION, look: snap });
+    selectViewport('custom');
+    return true;
+  }
+  function restoreCustomViewport(): boolean {
+    const saved = state.customViewport;
+    if (!saved) return false;
+    applyLook(saved);
+    selectViewport('custom');
+    return true;
+  }
+  function currentViewport(): ViewportActive {
+    return activeViewport(snapshotLook(state), state.viewportSelection, state.customViewport);
   }
 
   return Object.assign(state as ModelSessionInstance, {
@@ -617,5 +698,6 @@ export function createModelSession(opts: ModelSessionOpts): ModelSessionInstance
     selectClip, toggleAnimationPlaying, setAnimationSpeed,
     toggleAnimationLoop, scrubAnimation,
     resetForReload, resetAll,
+    applyViewportPreset, saveCustomViewport, restoreCustomViewport, currentViewport,
   });
 }
