@@ -823,6 +823,8 @@
     "seek_back": "Reculer de {seconds} s",
     "seek_forward": "Avancer de {seconds} s",
     "scrub_position": "{position} sur {duration}",
+    "scrub_position_chapter": "{position} sur {duration}, {chapter}",
+    "chapter_number": "Chapitre {n}",
     "transport_play": "Lecture",
     "transport_pause": "Pause",
     "transport_mute": "Couper le son",
@@ -849,6 +851,7 @@
     "transport_shortcuts": "Raccourcis",
     "transport_shortcuts_hint": "Espace ou K lecture ou pause · J et L reculer et avancer · {arrows} · I et O boucle · ⌫ effacer la boucle · 1–5 vitesse · G aller à · F plein écran",
     "transport_arrows_time": "← → se déplacer de {short} s (Maj : {long} s)",
+    "transport_arrows_time_split": "← reculer de {back} s, → avancer de {forward} s (Maj : {long} s)",
     "transport_arrows_frames": "← → pas à pas (Maj : ×10)"
   },
   "viewer_hotkeys": {

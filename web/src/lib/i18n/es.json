@@ -840,6 +840,8 @@
     "seek_back": "Atrás {seconds} s",
     "seek_forward": "Adelante {seconds} s",
     "scrub_position": "{position} de {duration}",
+    "scrub_position_chapter": "{position} de {duration}, {chapter}",
+    "chapter_number": "Capítulo {n}",
     "transport_play": "Reproducir",
     "transport_pause": "Pausar",
     "transport_mute": "Silenciar",
@@ -866,6 +868,7 @@
     "transport_shortcuts": "Atajos",
     "transport_shortcuts_hint": "Espacio o K reproducir o pausar · J y L atrás y adelante · {arrows} · I y O bucle · ⌫ borrar bucle · 1–5 velocidad · G ir a · F pantalla completa",
     "transport_arrows_time": "← → desplazarse {short} s (Mayús: {long} s)",
+    "transport_arrows_time_split": "← atrás {back} s, → adelante {forward} s (Mayús: {long} s)",
     "transport_arrows_frames": "← → paso a paso (Mayús: ×10)"
   },
   "viewer_hotkeys": {

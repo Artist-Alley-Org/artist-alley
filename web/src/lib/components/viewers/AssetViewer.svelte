@@ -55,8 +55,7 @@
     kindForAsset,
     parseElapsedTime,
     stepUnits,
-    TIME_STEP_LONG_S,
-    TIME_STEP_SHORT_S,
+    timeStepSeconds,
   } from './controller';
   import ImageView from './ImageView.svelte';
   import MediaView from './MediaView.svelte';
@@ -424,7 +423,7 @@
       controller.frameReview.step(dir * (long ? 10 : 1));
       return;
     }
-    controller.stepFrames(dir * stepUnits(controller, long));
+    controller.stepFrames(dir * stepUnits(controller, long, dir));
   }
   // Frame review (#729, #1836): offered by the body (MediaView) only for a
   // plausible original MP4. While it is opening or active, step controls,
@@ -1380,11 +1379,31 @@
 
   // #1830: an ACTIVE audio/video timeline gets the artist-facing media
   // transport (primary controls on one compact row, the rest in Playback
-  // settings) and a taller seek rail. Every other timeline (audiobook,
-  // animation, documents) keeps the existing transport, unchanged.
+  // settings) and a taller seek rail. #1843: the audiobook uses it too,
+  // with its own skip amounts (controller.timeSteps) and speeds
+  // (controller.rateChoices), and its chapter ticks on the rail. Every
+  // other timeline (animation, documents) keeps the existing transport.
   const mediaTransport = $derived(
-    controller.hasTimeline && (controller.kind === 'video' || controller.kind === 'audio'),
+    controller.hasTimeline &&
+      (controller.kind === 'video' || controller.kind === 'audio' || controller.kind === 'audiobook'),
   );
+  // Relative seeks on a time timeline, in seconds: what each control is
+  // labelled with is what step() seeks (#1843).
+  const seekBackS = $derived(timeStepSeconds(controller, -1, false));
+  const seekForwardS = $derived(timeStepSeconds(controller, 1, false));
+  const seekLongS = $derived(timeStepSeconds(controller, 1, true));
+  // A body with its own skip amounts (the audiobook) shows them on the
+  // skip buttons as well as in their names.
+  const numberedSkips = $derived(timeAddressed && !!controller.timeSteps);
+  // The audiobook chapter under the playhead, for the rail's spoken value.
+  const railChapter = $derived.by(() => {
+    if (kind !== 'audiobook' || !audiobookSession || audiobookSession.chapters.length < 2) return null;
+    const ch = audiobookSession.chapters;
+    const now = railNowS;
+    let i = ch.findIndex((c) => now >= c.start && now < c.end);
+    if (i < 0) i = now >= ch[ch.length - 1].start ? ch.length - 1 : 0;
+    return ch[i].title || t('viewer_menu.chapter_number', { n: i + 1 });
+  });
   // #1830: audio or video whose duration is not known yet (no finite,
   // positive total since load) has no seek range. The media layer clamps
   // every seek to the total, so any seek would jump to zero: the rail,
@@ -1470,8 +1489,12 @@
     return () => ro.disconnect();
   });
   /** The speeds shown directly when wide; the rest stay in settings. */
+  // The speeds offered: the body's own where it has a narrower range
+  // (#1843, the audiobook), else the standard set.
+  const rateChips = $derived(controller.rateChoices ?? playRateChips);
   const DIRECT_RATES = [0.5, 1, 2];
-  const menuRates = $derived(transportWide ? playRateChips.filter((r) => !DIRECT_RATES.includes(r)) : playRateChips);
+  const directRates = $derived(DIRECT_RATES.filter((r) => rateChips.includes(r)));
+  const menuRates = $derived(transportWide ? rateChips.filter((r) => !directRates.includes(r)) : rateChips);
 
   /** Open Jump after the settings menu has closed and handed focus back. */
   function openJumpFromMenu() {
@@ -2026,10 +2049,16 @@
         aria-valuemin={seekAvailable ? 0 : undefined}
         aria-valuemax={!seekAvailable ? undefined : timeAddressed ? railMaxS : controller.totalFrames || 0}
         aria-valuetext={timeAddressed && seekAvailable
-          ? t('viewer_menu.scrub_position', {
-              position: formatElapsed(railNowS),
-              duration: formatElapsed(railMaxS),
-            })
+          ? railChapter
+            ? t('viewer_menu.scrub_position_chapter', {
+                position: formatElapsed(railNowS),
+                duration: formatElapsed(railMaxS),
+                chapter: railChapter,
+              })
+            : t('viewer_menu.scrub_position', {
+                position: formatElapsed(railNowS),
+                duration: formatElapsed(railMaxS),
+              })
           : undefined}
         aria-label="Scrubber"
         data-testid="viewer-scrubber"
@@ -2051,6 +2080,7 @@
               <span
                 class="pointer-events-none absolute inset-y-0 w-px bg-white/40"
                 style="left: {(ch.start / audiobookSession.durationS) * 100}%"
+                data-testid="viewer-chapter-tick"
               ></span>
             {/if}
           {/each}
@@ -2204,11 +2234,26 @@
           {/if}
         </button>
         {#if timeAddressed}
-          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
+          <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: seekBackS })} (←)" aria-label={reviewing ? t('viewer_menu.frame_prev') : t('viewer_menu.seek_back', { seconds: seekBackS })} data-testid="viewer-seek-back">
+            {#if numberedSkips}
+              <!-- #1843: the skip amount, shown as well as named. -->
+              <span class="relative inline-flex h-7 w-7 items-center justify-center" aria-hidden="true">
+                <svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="absolute inset-0 m-auto"><path d="M3 12a9 9 0 1 0 3-6.7" /><polyline points="3 3 3 8 8 8" /></svg>
+                <span class="relative mt-0.5 font-mono text-[9px] font-semibold leading-none tabular-nums" data-testid="viewer-seek-back-amount">{seekBackS}</span>
+              </span>
+            {:else}
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="11 17 6 12 11 7" /><polyline points="18 17 13 12 18 7" /></svg>
+            {/if}
           </button>
-          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">
-            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
+          <button type="button" onclick={() => step(1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: seekForwardS })} (→)" aria-label={reviewing ? t('viewer_menu.frame_next') : t('viewer_menu.seek_forward', { seconds: seekForwardS })} data-testid="viewer-seek-forward">
+            {#if numberedSkips}
+              <span class="relative inline-flex h-7 w-7 items-center justify-center" aria-hidden="true">
+                <svg xmlns="http://www.w3.org/2000/svg" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="absolute inset-0 m-auto"><path d="M21 12a9 9 0 1 1-3-6.7" /><polyline points="21 3 21 8 16 8" /></svg>
+                <span class="relative mt-0.5 font-mono text-[9px] font-semibold leading-none tabular-nums" data-testid="viewer-seek-forward-amount">{seekForwardS}</span>
+              </span>
+            {:else}
+              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="13 17 18 12 13 7" /><polyline points="6 17 11 12 6 7" /></svg>
+            {/if}
           </button>
         {:else}
           <button type="button" onclick={() => step(-1, false)} class={TRANSPORT_CONTROL} disabled={!seekAvailable} title="{t('viewer_menu.transport_step_back')} (,)" aria-label={t('viewer_menu.transport_step_back')} data-testid="viewer-seek-back">
@@ -2231,7 +2276,7 @@
         <span class="flex-1"></span>
         {#if transportWide}
           <div class="flex shrink-0 items-center gap-0.5" role="group" aria-label={t('viewer_menu.transport_speed')}>
-            {#each DIRECT_RATES as r (r)}
+            {#each directRates as r (r)}
               <button
                 type="button"
                 onclick={() => controller.setRate(r)}
@@ -2388,8 +2433,8 @@
           <div role="group" aria-labelledby="viewer-transport-seek">
             <div class={TRANSPORT_SECTION} id="viewer-transport-seek">{t('viewer_menu.transport_seek')}</div>
             {#if timeAddressed}
-              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-back-long">{reviewing ? t('viewer_menu.frame_back_10') : t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
-              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-forward-long">{reviewing ? t('viewer_menu.frame_forward_10') : t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
+              <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-back-long">{reviewing ? t('viewer_menu.frame_back_10') : t('viewer_menu.seek_back', { seconds: seekLongS })}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
+              <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable} data-testid="viewer-seek-forward-long">{reviewing ? t('viewer_menu.frame_forward_10') : t('viewer_menu.seek_forward', { seconds: seekLongS })}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
             {:else}
               <button type="button" role="menuitem" onclick={() => step(-1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_back_long')}<span class="font-mono text-xs text-fg-muted">⇧←</span></button>
               <button type="button" role="menuitem" onclick={() => step(1, true)} class={TRANSPORT_ITEM} disabled={!seekAvailable}>{t('viewer_menu.transport_step_forward_long')}<span class="font-mono text-xs text-fg-muted">⇧→</span></button>
@@ -2423,9 +2468,11 @@
           <div class={TRANSPORT_SECTION}>{t('viewer_menu.transport_shortcuts')}</div>
           <p class="px-3 pb-2 text-xs leading-relaxed text-fg-muted" data-testid="viewer-transport-shortcuts">
             {t('viewer_menu.transport_shortcuts_hint', {
-              arrows: timeAddressed
-                ? t('viewer_menu.transport_arrows_time', { short: TIME_STEP_SHORT_S, long: TIME_STEP_LONG_S })
-                : t('viewer_menu.transport_arrows_frames'),
+              arrows: !timeAddressed
+                ? t('viewer_menu.transport_arrows_frames')
+                : seekBackS === seekForwardS
+                  ? t('viewer_menu.transport_arrows_time', { short: seekBackS, long: seekLongS })
+                  : t('viewer_menu.transport_arrows_time_split', { back: seekBackS, forward: seekForwardS, long: seekLongS }),
             })}
           </p>
         </Menu>
@@ -2480,8 +2527,8 @@
     {:else}
     <div class="flex items-center gap-3 border-t border-zinc-800 bg-zinc-950 px-3 py-2 text-sm">
       {#if timeAddressed}
-        <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} (Shift+←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-back-long">⏮</button>
-        <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} (←)" aria-label={t('viewer_menu.seek_back', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-back">◀|</button>
+        <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: seekLongS })} (Shift+←)" aria-label={t('viewer_menu.seek_back', { seconds: seekLongS })} data-testid="viewer-seek-back-long">⏮</button>
+        <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_back', { seconds: seekBackS })} (←)" aria-label={t('viewer_menu.seek_back', { seconds: seekBackS })} data-testid="viewer-seek-back">◀|</button>
       {:else}
         <button type="button" onclick={() => step(-1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="−10 (Shift+←)">⏮</button>
         <button type="button" onclick={() => step(-1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step back (,)">◀|</button>
@@ -2490,8 +2537,8 @@
         {controller.playing ? '⏸' : '▶'}
       </button>
       {#if timeAddressed}
-        <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} (→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_SHORT_S })} data-testid="viewer-seek-forward">|▶</button>
-        <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })} (Shift+→)" aria-label={t('viewer_menu.seek_forward', { seconds: TIME_STEP_LONG_S })} data-testid="viewer-seek-forward-long">⏭</button>
+        <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: seekForwardS })} (→)" aria-label={t('viewer_menu.seek_forward', { seconds: seekForwardS })} data-testid="viewer-seek-forward">|▶</button>
+        <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="{t('viewer_menu.seek_forward', { seconds: seekLongS })} (Shift+→)" aria-label={t('viewer_menu.seek_forward', { seconds: seekLongS })} data-testid="viewer-seek-forward-long">⏭</button>
       {:else}
         <button type="button" onclick={() => step(1, false)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="Step fwd (.)">|▶</button>
         <button type="button" onclick={() => step(1, true)} class="px-1.5 py-0.5 hover:bg-zinc-800" title="+10 (Shift+→)">⏭</button>
