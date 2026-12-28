@@ -239,7 +239,11 @@ func New(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool, version str
 	jobRegistry.Register(preview.NewVideoPosterHandler(pool, storageSvc, sysCfg, logger))
 	jobRegistry.Register(preview.NewGifHandler(pool, storageSvc, sysCfg, logger))
 	jobRegistry.Register(preview.NewModelHandler(pool, storageSvc, sysCfg, logger))
-	jobRegistry.Register(preview.NewAudioHandler(pool, storageSvc, sysCfg, logger))
+	audioHandler := preview.NewAudioHandler(pool, storageSvc, sysCfg, logger)
+	// #1834: the same registry the post cache registers with below, so a
+	// finished audio job drops the posts cached before it ran.
+	audioHandler.Caches = cacheReg
+	jobRegistry.Register(audioHandler)
 	jobRegistry.Register(preview.NewPDFHandler(pool, storageSvc, sysCfg, logger))
 	jobRegistry.Register(preview.NewFontHandler(pool, storageSvc, sysCfg, logger))
 	jobRegistry.Register(preview.NewEPUBHandler(pool, storageSvc, sysCfg, logger))

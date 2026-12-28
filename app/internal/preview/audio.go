@@ -25,9 +25,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cue"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/nfo"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/posts"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
@@ -206,6 +208,11 @@ type AudioHandler struct {
 	// alpha-preserving encoder lets the card backdrop show through.
 	WaveformColor      string // e.g. "0x4f46e5"
 	WaveformBackground string // "0x00000000" = transparent
+
+	// Caches is the process's cache registry, set where the server wires
+	// its workers. The job uses it to drop cached posts that hold the
+	// asset once new metadata is stored (#1834). nil drops nothing.
+	Caches *cache.Registry
 }
 
 // NewAudioHandler — recommended constructor with sensible defaults.
@@ -334,6 +341,14 @@ func (h *AudioHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	// show duration / artist / title without re-probing.
 	if err := h.persistMetadata(jobCtx, p.AssetID, p.FileHash, meta); err != nil {
 		h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.persist_meta_failed",
+			slog.String("err", err.Error()))
+	} else if err := posts.InvalidateForAsset(jobCtx, h.Caches, h.Pool, p.AssetID); err != nil {
+		// A post made while this job was pending is already cached with
+		// the asset as it was then (#1834). Dropped before markReady, so
+		// a reader that sees "ready" does not get the old copy. Best
+		// effort: the metadata is stored, so the job still succeeds.
+		h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.posts_cache_invalidate_failed",
+			slog.String("asset_id", p.AssetID.String()),
 			slog.String("err", err.Error()))
 	}
 
