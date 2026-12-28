@@ -241,10 +241,38 @@ export const TIME_UNITS_PER_SECOND = 1000;
 export const TIME_STEP_SHORT_S = 1;
 export const TIME_STEP_LONG_S = 10;
 
+/** A body's own relative seeks on a `'time'` timeline, in seconds (#1843).
+ *  An audiobook skips back and forward by separately configured amounts
+ *  and makes long skips of 30 s; without this a time timeline uses
+ *  TIME_STEP_SHORT_S and TIME_STEP_LONG_S in both directions. */
+export interface TimeSteps {
+  back: number;
+  forward: number;
+  long: number;
+}
+
+/** The relative seek, in seconds, for one step back (-1) or forward (+1)
+ *  on a `'time'` timeline. Labels and the seek itself both read this, so
+ *  what a control says is what it does. */
+export function timeStepSeconds(
+  c: Partial<Pick<ViewController, 'timeSteps'>>,
+  dir: 1 | -1,
+  long: boolean,
+): number {
+  const s = c.timeSteps;
+  if (s) return long ? s.long : dir < 0 ? s.back : s.forward;
+  return long ? TIME_STEP_LONG_S : TIME_STEP_SHORT_S;
+}
+
 /** One step, in timeline units: a frame (or the kind's own unit) on a
- *  `'frames'` timeline, a short or long time seek on a `'time'` one. */
-export function stepUnits(c: Pick<ViewController, 'addressing' | 'fps'>, long: boolean): number {
-  if (c.addressing === 'time') return (long ? TIME_STEP_LONG_S : TIME_STEP_SHORT_S) * c.fps;
+ *  `'frames'` timeline, a short or long time seek on a `'time'` one.
+ *  `dir` picks the direction's own amount where a body sets TimeSteps. */
+export function stepUnits(
+  c: Pick<ViewController, 'addressing' | 'fps'> & Partial<Pick<ViewController, 'timeSteps'>>,
+  long: boolean,
+  dir: 1 | -1 = 1,
+): number {
+  if (c.addressing === 'time') return timeStepSeconds(c, dir, long) * c.fps;
   return long ? 10 : 1;
 }
 
@@ -426,6 +454,14 @@ export interface ViewController {
 
   // Frame review (#729). Null unless the mounted body can offer it.
   frameReview: FrameReviewCapability | null;
+
+  // Relative seeks for a `'time'` timeline whose body defines its own
+  // (#1843, the audiobook). Null: TIME_STEP_SHORT_S / TIME_STEP_LONG_S.
+  timeSteps: TimeSteps | null;
+
+  // The playback speeds the body accepts, for the shell's speed choices
+  // (#1843). Null: the shell's standard set.
+  rateChoices: number[] | null;
 }
 
 export function defaultController(): ViewController {
@@ -455,6 +491,8 @@ export function defaultController(): ViewController {
     mute: null,
     captions: null,
     frameReview: null,
+    timeSteps: null,
+    rateChoices: null,
   };
 }
 

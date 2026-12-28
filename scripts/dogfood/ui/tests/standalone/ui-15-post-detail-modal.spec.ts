@@ -3537,7 +3537,7 @@ test.describe('UI-15 #1830 media transport', () => {
     }
   });
 
-  test('a non-media timeline (audiobook) shows no mute control and keeps the header Fullscreen', async ({ page }) => {
+  test('an audiobook uses the compact transport without Mute or Volume; Fullscreen sits in that transport, not the header (#1843)', async ({ page }) => {
     const { assetId } = await pick(page, 'audio');
     await page.route(
       (url) => url.pathname === `/api/v1/assets/${assetId}`,
@@ -3554,8 +3554,12 @@ test.describe('UI-15 #1830 media transport', () => {
     await expect(dialog.getByTestId('viewer-scrubber')).toBeVisible({ timeout: 20_000 });
     await expect(dialog.getByRole('button', { name: /^(Mute|Unmute)$/ })).toHaveCount(0);
     await expect(dialog.getByRole('slider', { name: 'Volume' }), 'no volume on a non-media timeline').toHaveCount(0);
-    await expect(dialog.getByTestId('viewer-transport')).toHaveCount(0);
-    await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toBeVisible();
+    // #1843: the audiobook has the compact media transport, with Fullscreen
+    // reachable there and no duplicate Fullscreen in the header.
+    const transport = dialog.getByTestId('viewer-transport');
+    await expect(transport).toBeVisible();
+    await expect(transport.getByTestId('viewer-transport-fullscreen')).toBeVisible();
+    await expect(dialog.getByTestId('viewer-actions').getByRole('button', { name: 'Fullscreen (F)' })).toHaveCount(0);
     // The intercepted read can still be in flight (the audiobook view keeps
     // fetching); never let it end up in the next test on this worker.
     await page.unrouteAll({ behavior: 'ignoreErrors' });

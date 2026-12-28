@@ -4189,6 +4189,8 @@
     "seek_back": "Back {seconds} s",
     "seek_forward": "Forward {seconds} s",
     "scrub_position": "{position} of {duration}",
+    "scrub_position_chapter": "{position} of {duration}, {chapter}",
+    "chapter_number": "Chapter {n}",
     "transport_play": "Play",
     "transport_pause": "Pause",
     "transport_mute": "Mute",
@@ -4234,6 +4236,7 @@
     "transport_shortcuts": "Shortcuts",
     "transport_shortcuts_hint": "Space or K play or pause · J and L back and forward · {arrows} · I and O loop · ⌫ clear loop · 1–5 speed · G jump · F fullscreen",
     "transport_arrows_time": "← → seek {short} s (Shift: {long} s)",
+    "transport_arrows_time_split": "← back {back} s, → forward {forward} s (Shift: {long} s)",
     "transport_arrows_frames": "← → step (Shift: ×10)"
   },
   "viewer_preview": {
