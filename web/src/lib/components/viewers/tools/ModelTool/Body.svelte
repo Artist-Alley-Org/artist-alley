@@ -8,7 +8,8 @@
   //
   // Groups (top → bottom), #1845:
   //   1. View        — always visible: named views, Fit model, Reset
-  //                    camera, then the saved view. Everyday inspection.
+  //                    camera, the viewport look (#1849), then the saved
+  //                    view. Everyday inspection.
   //   2. Lighting and environment — environment preset, background,
   //                    intensity, lighting preset, shadows, ground.
   //   3. Display     — render mode and the visual aids (grid, axes,
@@ -39,6 +40,7 @@
     ProjectionId,
     UpAxisId,
   } from '$lib/3d/session.svelte';
+  import type { BuiltinViewportId, ViewportPresetId } from '$lib/3d/viewportPresets';
 
   let { ctx }: { ctx: ToolContext } = $props();
   const session = $derived(ctx.modelSession);
@@ -98,6 +100,35 @@
     { id: 'normals', label: 'Normals' },
     { id: 'matcap', label: 'Matcap' },
   ];
+
+  // Viewport looks (#1849): appearance only (lighting, display, field of
+  // view). The camera pose and the saved view are separate controls.
+  // Product names are not translated.
+  const VIEWPORT_LOOKS: { id: BuiltinViewportId; label: string }[] = [
+    { id: 'artist-alley', label: 'Artist Alley' },
+    { id: 'unity', label: 'Unity' },
+    { id: 'maya', label: 'Maya' },
+    { id: '3dsmax', label: '3ds Max' },
+  ];
+  function lookName(id: ViewportPresetId): string {
+    return id === 'custom' ? t('model_tool.look_custom') : (VIEWPORT_LOOKS.find((l) => l.id === id)?.label ?? id);
+  }
+  // The outcome of the last Save as Custom, until the next look action.
+  let lookNotice = $state<'saved' | 'failed' | null>(null);
+  function chooseLook(id: string) {
+    const s = session;
+    if (!s) return;
+    lookNotice = null;
+    if (id === 'custom') s.restoreCustomViewport();
+    else if (VIEWPORT_LOOKS.some((l) => l.id === id)) s.applyViewportPreset(id as BuiltinViewportId);
+  }
+  function saveLook() {
+    const s = session;
+    if (!s) return;
+    // One saved look: replacing a different one asks first.
+    if (s.customViewport && s.currentViewport() !== 'custom' && !confirm(t('model_tool.look_replace_confirm'))) return;
+    lookNotice = s.saveCustomViewport() ? 'saved' : 'failed';
+  }
 
   function fmtBytes(n: number | null): string {
     if (n == null) return '—';
@@ -180,6 +211,45 @@
         >{t('model_tool.reset_camera')}</button>
       </div>
       {#if !isMarmoset}
+        {@const activeLook = session.currentViewport()}
+        <div class="mt-3 border-t border-border/60 pt-2" data-testid="model-tool-look">
+          <label class="block">
+            <span class={SUB}>{t('model_tool.look')}</span>
+            <select
+              value={activeLook}
+              onchange={(e) => chooseLook((e.currentTarget as HTMLSelectElement).value)}
+              class="min-h-9 w-full rounded border border-border-strong bg-surface px-2 text-xs text-fg focus-visible:ring-2 focus-visible:ring-ring focus:outline-none"
+            >
+              {#if activeLook === 'modified'}
+                <option value="modified" disabled>{t('model_tool.look_modified')}</option>
+              {/if}
+              {#each VIEWPORT_LOOKS as l (l.id)}
+                <option value={l.id}>{l.label}</option>
+              {/each}
+              {#if session.customViewport}
+                <option value="custom">{t('model_tool.look_custom')}</option>
+              {/if}
+            </select>
+          </label>
+          <div class="mt-1 flex flex-wrap items-center gap-1">
+            <p class="mr-auto min-w-0 text-[10px] text-fg-muted" aria-live="polite" data-testid="model-tool-look-status">
+              {#if lookNotice === 'saved' && activeLook === 'custom'}
+                {t('model_tool.look_saved')}
+              {:else if activeLook === 'modified' && session.viewportSelection}
+                {t('model_tool.look_changed_from', { name: lookName(session.viewportSelection) })}
+              {/if}
+            </p>
+            <button
+              type="button"
+              onclick={saveLook}
+              class="min-h-8 rounded border border-border bg-surface px-2 text-[10px] font-medium text-fg hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >{t('model_tool.look_save')}</button>
+          </div>
+          {#if lookNotice === 'failed'}
+            <p role="alert" class="mt-1 text-[10px] leading-snug text-danger">{t('model_tool.look_save_failed')}</p>
+          {/if}
+          <p class="mt-1 text-[10px] leading-snug text-fg-muted">{t('model_tool.look_help')}</p>
+        </div>
         <div class="mt-2 flex flex-wrap items-center gap-1" role="group" aria-label={t('model_tool.saved_view')}>
           <span class="mr-auto text-[10px] text-fg-muted">{t('model_tool.saved_view')}</span>
           <button
@@ -762,6 +832,7 @@
         type="button"
         onclick={() => {
           if (confirm(t('model_tool.reset_defaults_confirm'))) {
+            lookNotice = null;
             session.resetAll();
           }
         }}
