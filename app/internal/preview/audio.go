@@ -62,6 +62,11 @@ type AudioMetadata struct {
 	// art — the frontend falls back to the waveform-only display.
 	HasCover bool `json:"has_cover,omitempty"`
 
+	// coverStream is the input index of the first attached picture, as
+	// ffprobe numbers it. Set together with HasCover, only for the cover
+	// extraction of the same job; unexported, so it is never published.
+	coverStream int
+
 	// Chapters extracted from the container — m4b's chpl atom,
 	// MP4 nero-chap track, ID3v2 CHAP frames, Vorbis CHAPTER tags.
 	// Populated via ffprobe -show_chapters. Empty for files that
@@ -312,7 +317,7 @@ func (h *AudioHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	// Skip when the variant already exists (re-queue idempotency
 	// matches the raster ladder above).
 	if meta.HasCover && !variantDone(jobCtx, h.Storage, p.FileHash, "cover", p.Force) {
-		if err := h.extractCover(jobCtx, src, p.FileHash); err != nil {
+		if err := h.extractCover(jobCtx, src, p.FileHash, meta.coverStream); err != nil {
 			h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.cover_failed",
 				slog.String("asset_id", p.AssetID.String()),
 				slog.String("err", err.Error()))
@@ -472,8 +477,9 @@ func (h *AudioHandler) probeMetadata(ctx context.Context, src string) (AudioMeta
 			// In audio containers a video stream is almost always the
 			// attached album picture (APIC/METADATA_BLOCK_PICTURE/covr).
 			// Disposition.attached_pic is ffprobe's canonical signal.
-			if s.Disposition.AttachedPic == 1 {
+			if s.Disposition.AttachedPic == 1 && !meta.HasCover {
 				meta.HasCover = true
+				meta.coverStream = s.Index
 			}
 		case "subtitle":
 			meta.SubtitleTracks = append(meta.SubtitleTracks, SubtitleTrack{
@@ -569,16 +575,23 @@ func (h *AudioHandler) renderWaveform(ctx context.Context, src, outPath string) 
 //
 //	-an: drop audio streams from the output (we only want the picture)
 //	-vn implicit-off: we DO want the video stream (the cover)
+//	-map 0:<stream>: exactly the attached picture the probe found. A file
+//	  can also carry an ordinary video stream ahead of it, or several
+//	  pictures (front, back), and image2pipe may write every mapped one
+//	  into the output
 //	-frames:v 1: cap at one frame so multi-page TIFF-style covers
 //	  don't bloat the output
 //	-c copy: pass the embedded picture through without re-encoding —
 //	  the embedded format is already JPEG or PNG in 99% of cases and
 //	  re-encoding loses quality for no gain. The "cover" variant's
-//	  content-type is set from the codec we read out of ffprobe.
+//	  content-type is sniffed from the extracted bytes.
+//	-f image2pipe: write the picture's bytes as they are. The output has
+//	  no image extension, so ffmpeg cannot pick a format by itself and
+//	  would fail before writing anything (#1834)
 //
 // Output sits in the same temp dir as the waveform render so the
 // existing cleanup defers it cleanly.
-func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error {
+func (h *AudioHandler) extractCover(ctx context.Context, src, hash string, stream int) error {
 	dir := filepath.Dir(src)
 	// We don't yet know whether the embedded picture is JPEG or PNG;
 	// ffmpeg's -c copy preserves the original encoding. Write to a
@@ -588,9 +601,10 @@ func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error
 		"-hide_banner", "-loglevel", "error",
 		"-i", src,
 		"-an",
-		"-map", "0:v?",
+		"-map", "0:"+strconv.Itoa(stream),
 		"-frames:v", "1",
 		"-c", "copy",
+		"-f", "image2pipe",
 		"-y", outPath,
 	)
 	var stderr bytes.Buffer
@@ -612,7 +626,7 @@ func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error
 	}
 	ctype := http.DetectContentType(data)
 	if !strings.HasPrefix(ctype, "image/") {
-		// Defensive: -map 0:v? matches non-image attached pics too
+		// Defensive: an attached picture need not be an image
 		// (rare, but possible — e.g. video clips embedded as cover).
 		// Skip rather than serve them as cover art.
 		return fmt.Errorf("cover bytes not an image: %s", ctype)
