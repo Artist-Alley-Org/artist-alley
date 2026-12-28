@@ -679,6 +679,14 @@
     panY = 0;
   }
 
+  // The user's Reset view (header button, More, R). A 3D model's view
+  // is its camera, so it is reset too (#1845). resetView() alone stays
+  // the outer pan/zoom reset that zoom Fit and other callers use.
+  function resetViewAction() {
+    resetView();
+    if (kind === '3d' && modelSession) modelSession.resetCamera();
+  }
+
   // ── Tile mode (image / texture only) ───────────────────────────
   // Two states: off (single pan-zoomable image, default) and
   // tile (repeat across the full canvas, both directions, so the
@@ -1348,7 +1356,7 @@
       case '4': if (controller.hasTimeline) { owned = true; controller.setRate(2); } break;
       case '5': if (controller.hasTimeline) { owned = true; controller.setRate(4); } break;
       case 'f': own(); toggleFullscreen(); break;
-      case 'r': own(); resetView(); break;
+      case 'r': own(); resetViewAction(); break;
       case 'g': if (controller.hasTimeline) { own(); goToOpen = true; } break;
       case 't': if (canTile) { own(); toggleTileMode(); } break;
     }
@@ -1620,7 +1628,7 @@
     {titleSlot}
     {maximized}
     {onToggleMaximize}
-    onResetView={resetView}
+    onResetView={resetViewAction}
     onToggleFullscreen={toggleFullscreen}
     onTogglePane={togglePane}
     {onClose}

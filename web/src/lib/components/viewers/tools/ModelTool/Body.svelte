@@ -6,21 +6,28 @@
   // the same $state object so flipping a preset here updates the
   // renderer without an event bus.
   //
-  // Sections (top → bottom):
-  //   1. Camera      — presets, projection, FOV, frame/reset, save view
-  //   2. Environment — HDRI preset, env intensity, BG, tone-map, exposure
-  //   3. Lighting    — preset, key/fill/rim toggles + intensity, shadows
-  //   4. Display     — render mode, grid/axes/bbox, up axis
-  //   5. Materials   — per-material color/metalness/roughness overrides
-  //   6. Animation   — clip selector + transport + scrub
-  //   7. Stats       — verts/tris/materials/textures/draw calls/size
-  //   8. Annotations — placeholder for surface-pinned comments (next)
+  // Groups (top → bottom), #1845:
+  //   1. View        — always visible: named views, Fit model, Reset
+  //                    camera, then the saved view. Everyday inspection.
+  //   2. Lighting and environment — environment preset, background,
+  //                    intensity, lighting preset, shadows, ground.
+  //   3. Display     — render mode and the visual aids (grid, axes,
+  //                    bounding box).
+  //   4. Materials   — per-material overrides (when the model has any).
+  //   5. Animation   — clip transport (only when the model has clips).
+  //   6. Fine tuning and statistics — collapsed: camera settings
+  //                    (projection, FOV, up axis, auto-rotate), the
+  //                    individual lights, tone and exposure, statistics.
+  //   7. Reset to defaults — set apart from Reset camera.
+  // Groups 2 to 6 are native <details>, so the expanded state and the
+  // keyboard come from the platform.
   //
   // Compact-rail support isn't enabled (the controls don't fit a
   // 3.5rem rail meaningfully); the user collapses the whole pane if
   // they want more canvas.
 
   import type { ToolContext } from '../contract';
+  import { t } from '$stores/lang.svelte';
   import type {
     EnvPresetId,
     ToneMappingId,
@@ -46,15 +53,20 @@
   // Section enums declared at module scope so the template's #each
   // iterations don't churn (Svelte 5 keys on identity for primitives,
   // but keeping them constant avoids needless reactivity hops).
-  const CAMERA_PRESETS: { id: CameraPresetId; label: string }[] = [
-    { id: 'iso', label: 'Iso' },
-    { id: 'front', label: 'Front' },
-    { id: 'back', label: 'Back' },
-    { id: 'left', label: 'Left' },
-    { id: 'right', label: 'Right' },
-    { id: 'top', label: 'Top' },
-    { id: 'bottom', label: 'Bottom' },
+  const CAMERA_PRESETS: { id: CameraPresetId; key: string }[] = [
+    { id: 'iso', key: 'model_tool.view_iso' },
+    { id: 'front', key: 'model_tool.view_front' },
+    { id: 'back', key: 'model_tool.view_back' },
+    { id: 'left', key: 'model_tool.view_left' },
+    { id: 'right', key: 'model_tool.view_right' },
+    { id: 'top', key: 'model_tool.view_top' },
+    { id: 'bottom', key: 'model_tool.view_bottom' },
   ];
+  // Group chrome, shared so every group reads the same.
+  const GROUP = 'group border-b border-border';
+  const SUMMARY =
+    'flex min-h-10 cursor-pointer list-none select-none items-center justify-between gap-2 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-fg hover:bg-surface-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden';
+  const SUB = 'mb-1 block text-[10px] font-medium uppercase tracking-wider text-fg-muted';
   const ENV_PRESETS: { id: EnvPresetId; label: string }[] = [
     { id: 'studio', label: 'Studio' },
     { id: 'park', label: 'Park' },
@@ -137,7 +149,63 @@
 {#if !session}
   <div class="p-4 text-sm text-fg-muted"><p>3D viewer is loading…</p></div>
 {:else}
-  <div class="flex flex-col">
+  <div class="flex flex-col text-xs">
+
+    <!-- ── 1. View: first, always visible ────────────────────── -->
+    <section class="border-b border-border bg-accent/5 p-3" aria-labelledby="model-tool-view" data-testid="model-tool-view">
+      <h3 id="model-tool-view" class="mb-2 text-[11px] font-semibold uppercase tracking-wider text-fg">{t('model_tool.view')}</h3>
+      <div role="group" aria-label={t('model_tool.named_views')} class="mb-2 grid grid-cols-4 gap-1">
+        {#each CAMERA_PRESETS as p (p.id)}
+          <button
+            type="button"
+            onclick={() => session.setCameraPreset(p.id)}
+            class={`min-h-9 rounded border px-1 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${session.cameraPreset === p.id ? 'border-accent bg-accent/20 font-medium text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
+            aria-pressed={session.cameraPreset === p.id}
+            title={t('model_tool.view_title', { name: t(p.key) })}
+          >{t(p.key)}</button>
+        {/each}
+      </div>
+      <div class="grid grid-cols-2 gap-1">
+        <button
+          type="button"
+          onclick={() => session.frameAll()}
+          class="min-h-9 rounded border border-border bg-surface px-2 text-xs font-medium text-fg hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title={t('model_tool.fit_model_hint')}
+        >{t('model_tool.fit_model')}</button>
+        <button
+          type="button"
+          onclick={() => session.resetCamera()}
+          class="min-h-9 rounded border border-border bg-surface px-2 text-xs font-medium text-fg hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title={t('model_tool.reset_camera_hint')}
+        >{t('model_tool.reset_camera')}</button>
+      </div>
+      {#if !isMarmoset}
+        <div class="mt-2 flex flex-wrap items-center gap-1" role="group" aria-label={t('model_tool.saved_view')}>
+          <span class="mr-auto text-[10px] text-fg-muted">{t('model_tool.saved_view')}</span>
+          <button
+            type="button"
+            onclick={() => { if (session.snapshotView) session.saveCurrentView(session.snapshotView()); }}
+            disabled={!session.snapshotView}
+            class="min-h-8 rounded border border-accent bg-accent/15 px-2 text-[10px] font-medium text-fg hover:bg-accent/25 disabled:opacity-40"
+            title={t('model_tool.save_view_hint')}
+          >{t('model_tool.save_view')}</button>
+          {#if session.savedView && session.restoreSavedView}
+            <button
+              type="button"
+              onclick={() => session.restoreSavedView?.()}
+              class="min-h-8 rounded border border-border bg-surface px-2 text-[10px] text-fg hover:border-accent"
+            >{t('model_tool.restore_view')}</button>
+          {/if}
+          <button
+            type="button"
+            onclick={() => session.clearSavedView()}
+            disabled={!session.savedView}
+            class="min-h-8 rounded border border-border bg-surface px-2 text-[10px] text-fg hover:border-accent disabled:opacity-40"
+            title={t('model_tool.clear_view_hint')}
+          >{t('model_tool.clear_view')}</button>
+        </div>
+      {/if}
+    </section>
 
     {#if isMarmoset}
       <!-- Marmoset's WebViewer comes with its own bottom-overlay
@@ -155,431 +223,175 @@
       </section>
     {/if}
 
-    <!-- ── 1. Camera ─────────────────────────────────────────── -->
-    <section class="border-b border-border p-3 text-xs">
-      <h3 class="mb-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">Camera</h3>
-      <div class="mb-2">
-        <span class="mb-1 block text-fg-muted">View</span>
-        <div class="grid grid-cols-4 gap-1">
-          {#each CAMERA_PRESETS as p (p.id)}
-            <button
-              type="button"
-              onclick={() => session.setCameraPreset(p.id)}
-              class={`rounded border px-1.5 py-1 text-[10px] ${session.cameraPreset === p.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
-              title={`${p.label} view`}
-            >{p.label}</button>
-          {/each}
+    {#if !isMarmoset}
+    <!-- ── 2. Lighting and environment ───────────────────────── -->
+    <details class={GROUP} open data-testid="model-tool-lighting">
+      <summary class={SUMMARY}><span>{t('model_tool.lighting_environment')}</span><svg class="shrink-0 text-fg-muted transition-transform group-open:rotate-180" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg></summary>
+      <div class="px-3 pb-3">
+        <span class={SUB}>{t('model_tool.environment')}</span>
+        <div class="mb-2">
+          <span class="mb-1 block text-fg-muted">HDRI preset</span>
+          <div class="grid grid-cols-3 gap-1">
+            {#each ENV_PRESETS as e (e.id)}
+              <button
+                type="button"
+                onclick={() => session.setEnvPreset(e.id)}
+                class={`rounded border px-1.5 py-1 text-[10px] ${session.envPreset === e.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
+                aria-pressed={session.envPreset === e.id}
+                title={`${e.label} HDRI`}
+              >{e.label}</button>
+            {/each}
+          </div>
         </div>
-      </div>
-      <div class="mb-2 flex items-center justify-between">
-        <span class="text-fg-muted">Projection</span>
-        <div class="flex overflow-hidden rounded border border-border">
-          {#each ['perspective', 'orthographic'] as P (P)}
-            <button
-              type="button"
-              onclick={() => session.setProjection(P as ProjectionId)}
-              class={`px-2 py-1 text-[10px] capitalize ${session.projection === P ? 'bg-accent/20 text-fg' : 'bg-surface text-fg hover:bg-surface-elevated'}`}
-            >{P === 'perspective' ? 'Persp' : 'Ortho'}</button>
-          {/each}
-        </div>
-      </div>
-      {#if session.projection === 'perspective'}
         <label class="mb-2 block">
           <span class="mb-1 flex items-center justify-between text-fg-muted">
-            <span>FOV</span>
-            <span class="font-mono text-fg">{session.fov}°</span>
+            <span>Env intensity</span>
+            <span class="font-mono text-fg">{session.envIntensity.toFixed(2)}</span>
           </span>
           <input
-            type="range" min="15" max="90" step="1"
-            value={session.fov}
-            oninput={(e) => session.setFov(+(e.currentTarget as HTMLInputElement).value)}
+            type="range" min="0" max="3" step="0.01"
+            value={session.envIntensity}
+            oninput={(e) => session.setEnvIntensity(+(e.currentTarget as HTMLInputElement).value)}
             class="w-full accent-accent"
           />
         </label>
-      {/if}
-      <div class="mb-2 flex items-center justify-between">
-        <span class="text-fg-muted">Up axis</span>
-        <div class="flex overflow-hidden rounded border border-border">
-          {#each ['y', 'z'] as A (A)}
-            <button
-              type="button"
-              onclick={() => session.setUpAxis(A as UpAxisId)}
-              class={`px-2 py-1 text-[10px] uppercase ${session.upAxis === A ? 'bg-accent/20 text-fg' : 'bg-surface text-fg hover:bg-surface-elevated'}`}
-              title={A === 'y' ? 'Y-up (glTF default)' : 'Z-up (DCC default)'}
-            >{A}-up</button>
-          {/each}
-        </div>
-      </div>
-      <div class="mb-2 grid grid-cols-2 gap-1">
-        <button
-          type="button"
-          onclick={() => session.frameAll()}
-          class="rounded border border-border bg-surface px-2 py-1 text-[10px] text-fg hover:border-accent"
-        >Frame all</button>
-        <button
-          type="button"
-          onclick={() => session.resetCamera()}
-          class="rounded border border-border bg-surface px-2 py-1 text-[10px] text-fg hover:border-accent"
-        >Reset</button>
-      </div>
-      {#if !isMarmoset}
-      <div class="grid grid-cols-2 gap-1">
-        <button
-          type="button"
-          onclick={() => { if (session.snapshotView) session.saveCurrentView(session.snapshotView()); }}
-          disabled={!session.snapshotView}
-          class="rounded border border-accent bg-accent/15 px-2 py-1 text-[10px] font-medium text-fg hover:bg-accent/25 disabled:opacity-40"
-          title="Save the current camera as this asset's bookmark"
-        >Save view</button>
-        <button
-          type="button"
-          onclick={() => session.clearSavedView()}
-          disabled={!session.savedView}
-          class="rounded border border-border bg-surface px-2 py-1 text-[10px] text-fg hover:border-accent disabled:opacity-40"
-          title="Clear the saved camera"
-        >Clear</button>
-      </div>
-      {#if session.savedView && session.restoreSavedView}
-        <button
-          type="button"
-          onclick={() => session.restoreSavedView?.()}
-          class="mt-1 w-full rounded border border-border bg-surface px-2 py-1 text-[10px] text-fg hover:border-accent"
-        >Restore saved</button>
-      {/if}
-      {/if}
-      {#if !isMarmoset}
-      <label class="mt-2 flex items-center justify-between text-fg-muted">
-        <span>Auto-rotate</span>
-        <button
-          type="button"
-          onclick={() => session.toggleAutoRotate()}
-          class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-          class:bg-accent={session.autoRotate}
-          class:bg-border={!session.autoRotate}
-          role="switch"
-          aria-checked={session.autoRotate}
-          aria-label="Auto-rotate"
-        >
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.autoRotate} class:translate-x-0.5={!session.autoRotate}></span>
-        </button>
-      </label>
-      {#if session.autoRotate}
-        <label class="mt-1 block">
-          <span class="mb-1 flex items-center justify-between text-fg-muted">
-            <span>Spin</span>
-            <span class="font-mono text-fg">{session.autoRotateSpeed.toFixed(1)}×</span>
-          </span>
-          <input
-            type="range" min="0.1" max="8" step="0.1"
-            value={session.autoRotateSpeed}
-            oninput={(e) => session.setAutoRotateSpeed(+(e.currentTarget as HTMLInputElement).value)}
-            class="w-full accent-accent"
-          />
-        </label>
-      {/if}
-      {/if}
-    </section>
-
-    {#if !isMarmoset}
-    <!-- ── 2. Environment ────────────────────────────────────── -->
-    <section class="border-b border-border p-3 text-xs">
-      <h3 class="mb-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">Environment</h3>
-      <div class="mb-2">
-        <span class="mb-1 block text-fg-muted">HDRI preset</span>
-        <div class="grid grid-cols-3 gap-1">
-          {#each ENV_PRESETS as e (e.id)}
-            <button
-              type="button"
-              onclick={() => session.setEnvPreset(e.id)}
-              class={`rounded border px-1.5 py-1 text-[10px] ${session.envPreset === e.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
-              title={`${e.label} HDRI`}
-            >{e.label}</button>
-          {/each}
-        </div>
-      </div>
-      <label class="mb-2 block">
-        <span class="mb-1 flex items-center justify-between text-fg-muted">
-          <span>Env intensity</span>
-          <span class="font-mono text-fg">{session.envIntensity.toFixed(2)}</span>
-        </span>
-        <input
-          type="range" min="0" max="3" step="0.01"
-          value={session.envIntensity}
-          oninput={(e) => session.setEnvIntensity(+(e.currentTarget as HTMLInputElement).value)}
-          class="w-full accent-accent"
-        />
-      </label>
-      <label class="mb-2 flex items-center justify-between text-fg-muted">
-        <span>Show as background</span>
-        <button
-          type="button"
-          onclick={() => session.toggleBackgroundVisible()}
-          class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-          class:bg-accent={session.backgroundVisible}
-          class:bg-border={!session.backgroundVisible}
-          role="switch"
-          aria-checked={session.backgroundVisible}
-          aria-label="Show env as background"
-        >
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.backgroundVisible} class:translate-x-0.5={!session.backgroundVisible}></span>
-        </button>
-      </label>
-      <div class="mb-2">
-        <span class="mb-1 block text-fg-muted">Tone mapping</span>
-        <select
-          value={session.toneMapping}
-          onchange={(e) => session.setToneMapping((e.currentTarget as HTMLSelectElement).value as ToneMappingId)}
-          class="w-full rounded border border-border-strong bg-surface px-2 py-1 text-[11px] text-fg focus-visible:ring-2 focus-visible:ring-ring focus:outline-none"
-        >
-          {#each TONE_MAPS as t (t.id)}
-            <option value={t.id}>{t.label}</option>
-          {/each}
-        </select>
-      </div>
-      <label class="block">
-        <span class="mb-1 flex items-center justify-between text-fg-muted">
-          <span>Exposure</span>
-          <span class="font-mono text-fg">{session.exposure.toFixed(2)}</span>
-        </span>
-        <input
-          type="range" min="0.1" max="3" step="0.01"
-          value={session.exposure}
-          oninput={(e) => session.setExposure(+(e.currentTarget as HTMLInputElement).value)}
-          class="w-full accent-accent"
-        />
-      </label>
-    </section>
-
-    <!-- ── 3. Lighting ───────────────────────────────────────── -->
-    <section class="border-b border-border p-3 text-xs">
-      <h3 class="mb-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">Lighting</h3>
-      <div class="mb-2">
-        <span class="mb-1 block text-fg-muted">Preset</span>
-        <div class="grid grid-cols-3 gap-1">
-          {#each LIGHTING_PRESETS as p (p.id)}
-            <button
-              type="button"
-              onclick={() => session.setLightingPreset(p.id)}
-              class={`rounded border px-1.5 py-1 text-[10px] ${session.lightingPreset === p.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
-              title={p.label}
-            >{p.label}</button>
-          {/each}
-        </div>
-      </div>
-
-      <!-- Key light -->
-      <div class="mb-2 rounded border border-border/60 bg-surface/50 p-2">
-        <label class="mb-1 flex items-center justify-between text-fg-muted">
-          <span class="font-medium text-fg">Key</span>
+        <label class="mb-2 flex items-center justify-between text-fg-muted">
+          <span>Show as background</span>
           <button
             type="button"
-            onclick={() => session.setKeyEnabled(!session.keyEnabled)}
+            onclick={() => session.toggleBackgroundVisible()}
             class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-            class:bg-accent={session.keyEnabled}
-            class:bg-border={!session.keyEnabled}
+            class:bg-accent={session.backgroundVisible}
+            class:bg-border={!session.backgroundVisible}
             role="switch"
-            aria-checked={session.keyEnabled}
-            aria-label="Key light enabled"
+            aria-checked={session.backgroundVisible}
+            aria-label="Show env as background"
           >
-            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.keyEnabled} class:translate-x-0.5={!session.keyEnabled}></span>
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.backgroundVisible} class:translate-x-0.5={!session.backgroundVisible}></span>
           </button>
         </label>
-        {#if session.keyEnabled}
-          <label class="mb-1 block">
-            <span class="mb-0.5 flex items-center justify-between text-fg-muted">
-              <span>Intensity</span><span class="font-mono text-fg">{session.keyIntensity.toFixed(2)}</span>
-            </span>
-            <input type="range" min="0" max="8" step="0.05" value={session.keyIntensity}
-              oninput={(e) => session.setKeyIntensity(+(e.currentTarget as HTMLInputElement).value)}
-              class="w-full accent-accent" />
-          </label>
-          <label class="mb-1 block">
-            <span class="mb-0.5 flex items-center justify-between text-fg-muted">
-              <span>Azimuth</span><span class="font-mono text-fg">{session.keyAzimuth}°</span>
-            </span>
-            <input type="range" min="0" max="359" step="1" value={session.keyAzimuth}
-              oninput={(e) => session.setKeyAzimuth(+(e.currentTarget as HTMLInputElement).value)}
-              class="w-full accent-accent" />
-          </label>
-          <label class="mb-1 block">
-            <span class="mb-0.5 flex items-center justify-between text-fg-muted">
-              <span>Elevation</span><span class="font-mono text-fg">{session.keyElevation}°</span>
-            </span>
-            <input type="range" min="-90" max="90" step="1" value={session.keyElevation}
-              oninput={(e) => session.setKeyElevation(+(e.currentTarget as HTMLInputElement).value)}
-              class="w-full accent-accent" />
-          </label>
-          <label class="flex items-center justify-between text-fg-muted">
-            <span>Color</span>
-            <input type="color" value={session.keyColor}
-              oninput={(e) => session.setKeyColor((e.currentTarget as HTMLInputElement).value)}
-              class="h-6 w-12 cursor-pointer rounded border border-border-strong bg-surface" />
-          </label>
-        {/if}
-      </div>
-
-      <!-- Fill light -->
-      <div class="mb-2 rounded border border-border/60 bg-surface/50 p-2">
+        <span class={SUB}>{t('model_tool.lighting')}</span>
+        <div class="mb-2">
+          <span class="mb-1 block text-fg-muted">Preset</span>
+          <div class="grid grid-cols-3 gap-1">
+            {#each LIGHTING_PRESETS as p (p.id)}
+              <button
+                type="button"
+                onclick={() => session.setLightingPreset(p.id)}
+                class={`rounded border px-1.5 py-1 text-[10px] ${session.lightingPreset === p.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
+                aria-pressed={session.lightingPreset === p.id}
+                title={p.label}
+              >{p.label}</button>
+            {/each}
+          </div>
+        </div>
+        <!-- Shadows / ground -->
         <label class="mb-1 flex items-center justify-between text-fg-muted">
-          <span class="font-medium text-fg">Fill</span>
+          <span>Shadows</span>
           <button
             type="button"
-            onclick={() => session.setFillEnabled(!session.fillEnabled)}
+            onclick={() => session.toggleShadows()}
             class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-            class:bg-accent={session.fillEnabled}
-            class:bg-border={!session.fillEnabled}
+            class:bg-accent={session.shadows}
+            class:bg-border={!session.shadows}
             role="switch"
-            aria-checked={session.fillEnabled}
-            aria-label="Fill light enabled"
+            aria-checked={session.shadows}
+            aria-label="Shadows enabled"
           >
-            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.fillEnabled} class:translate-x-0.5={!session.fillEnabled}></span>
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.shadows} class:translate-x-0.5={!session.shadows}></span>
           </button>
         </label>
-        {#if session.fillEnabled}
-          <label class="block">
+        {#if session.shadows}
+          <label class="mb-1 block">
             <span class="mb-0.5 flex items-center justify-between text-fg-muted">
-              <span>Intensity</span><span class="font-mono text-fg">{session.fillIntensity.toFixed(2)}</span>
+              <span>Softness</span><span class="font-mono text-fg">{session.shadowSoftness.toFixed(2)}</span>
             </span>
-            <input type="range" min="0" max="4" step="0.05" value={session.fillIntensity}
-              oninput={(e) => session.setFillIntensity(+(e.currentTarget as HTMLInputElement).value)}
+            <input type="range" min="0" max="1" step="0.01" value={session.shadowSoftness}
+              oninput={(e) => session.setShadowSoftness(+(e.currentTarget as HTMLInputElement).value)}
               class="w-full accent-accent" />
           </label>
         {/if}
-      </div>
-
-      <!-- Rim light -->
-      <div class="mb-2 rounded border border-border/60 bg-surface/50 p-2">
         <label class="mb-1 flex items-center justify-between text-fg-muted">
-          <span class="font-medium text-fg">Rim</span>
+          <span>Ground plane</span>
           <button
             type="button"
-            onclick={() => session.setRimEnabled(!session.rimEnabled)}
+            onclick={() => session.toggleGroundPlane()}
             class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-            class:bg-accent={session.rimEnabled}
-            class:bg-border={!session.rimEnabled}
+            class:bg-accent={session.groundPlane}
+            class:bg-border={!session.groundPlane}
             role="switch"
-            aria-checked={session.rimEnabled}
-            aria-label="Rim light enabled"
+            aria-checked={session.groundPlane}
+            aria-label="Ground plane visible"
           >
-            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.rimEnabled} class:translate-x-0.5={!session.rimEnabled}></span>
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.groundPlane} class:translate-x-0.5={!session.groundPlane}></span>
           </button>
         </label>
-        {#if session.rimEnabled}
-          <label class="block">
-            <span class="mb-0.5 flex items-center justify-between text-fg-muted">
-              <span>Intensity</span><span class="font-mono text-fg">{session.rimIntensity.toFixed(2)}</span>
-            </span>
-            <input type="range" min="0" max="4" step="0.05" value={session.rimIntensity}
-              oninput={(e) => session.setRimIntensity(+(e.currentTarget as HTMLInputElement).value)}
-              class="w-full accent-accent" />
-          </label>
-        {/if}
-      </div>
-
-      <!-- Shadows / ground -->
-      <label class="mb-1 flex items-center justify-between text-fg-muted">
-        <span>Shadows</span>
-        <button
-          type="button"
-          onclick={() => session.toggleShadows()}
-          class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-          class:bg-accent={session.shadows}
-          class:bg-border={!session.shadows}
-          role="switch"
-          aria-checked={session.shadows}
-          aria-label="Shadows enabled"
-        >
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.shadows} class:translate-x-0.5={!session.shadows}></span>
-        </button>
-      </label>
-      {#if session.shadows}
-        <label class="mb-1 block">
-          <span class="mb-0.5 flex items-center justify-between text-fg-muted">
-            <span>Softness</span><span class="font-mono text-fg">{session.shadowSoftness.toFixed(2)}</span>
-          </span>
-          <input type="range" min="0" max="1" step="0.01" value={session.shadowSoftness}
-            oninput={(e) => session.setShadowSoftness(+(e.currentTarget as HTMLInputElement).value)}
-            class="w-full accent-accent" />
+        <label class="flex items-center justify-between text-fg-muted">
+          <span>Contact shadow</span>
+          <button
+            type="button"
+            onclick={() => session.toggleContactShadow()}
+            class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
+            class:bg-accent={session.contactShadow}
+            class:bg-border={!session.contactShadow}
+            role="switch"
+            aria-checked={session.contactShadow}
+            aria-label="Contact shadow visible"
+          >
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.contactShadow} class:translate-x-0.5={!session.contactShadow}></span>
+          </button>
         </label>
-      {/if}
-      <label class="mb-1 flex items-center justify-between text-fg-muted">
-        <span>Ground plane</span>
-        <button
-          type="button"
-          onclick={() => session.toggleGroundPlane()}
-          class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-          class:bg-accent={session.groundPlane}
-          class:bg-border={!session.groundPlane}
-          role="switch"
-          aria-checked={session.groundPlane}
-          aria-label="Ground plane visible"
-        >
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.groundPlane} class:translate-x-0.5={!session.groundPlane}></span>
-        </button>
-      </label>
-      <label class="flex items-center justify-between text-fg-muted">
-        <span>Contact shadow</span>
-        <button
-          type="button"
-          onclick={() => session.toggleContactShadow()}
-          class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
-          class:bg-accent={session.contactShadow}
-          class:bg-border={!session.contactShadow}
-          role="switch"
-          aria-checked={session.contactShadow}
-          aria-label="Contact shadow visible"
-        >
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.contactShadow} class:translate-x-0.5={!session.contactShadow}></span>
-        </button>
-      </label>
-    </section>
+      </div>
+    </details>
+
+    <!-- ── 3. Display ────────────────────────────────────────── -->
+    <details class={GROUP} open data-testid="model-tool-display">
+      <summary class={SUMMARY}><span>{t('model_tool.display')}</span><svg class="shrink-0 text-fg-muted transition-transform group-open:rotate-180" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg></summary>
+      <div class="px-3 pb-3">
+        <div class="mb-2">
+          <span class="mb-1 block text-fg-muted">Render mode</span>
+          <div class="grid grid-cols-3 gap-1">
+            {#each RENDER_MODES as m (m.id)}
+              <button
+                type="button"
+                onclick={() => session.setRenderMode(m.id)}
+                class={`rounded border px-1.5 py-1 text-[10px] ${session.renderMode === m.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
+                aria-pressed={session.renderMode === m.id}
+                title={m.label}
+              >{m.label}</button>
+            {/each}
+          </div>
+        </div>
+        <label class="mb-1 flex items-center justify-between text-fg-muted">
+          <span>Grid</span>
+          <button type="button" onclick={() => session.toggleGrid()} class="inline-flex h-5 w-9 items-center rounded-full transition-colors" class:bg-accent={session.showGrid} class:bg-border={!session.showGrid} role="switch" aria-checked={session.showGrid} aria-label="Grid visible">
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.showGrid} class:translate-x-0.5={!session.showGrid}></span>
+          </button>
+        </label>
+        <label class="mb-1 flex items-center justify-between text-fg-muted">
+          <span>Axes</span>
+          <button type="button" onclick={() => session.toggleAxes()} class="inline-flex h-5 w-9 items-center rounded-full transition-colors" class:bg-accent={session.showAxes} class:bg-border={!session.showAxes} role="switch" aria-checked={session.showAxes} aria-label="Axes visible">
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.showAxes} class:translate-x-0.5={!session.showAxes}></span>
+          </button>
+        </label>
+        <label class="flex items-center justify-between text-fg-muted">
+          <span>Bounding box</span>
+          <button type="button" onclick={() => session.toggleBoundingBox()} class="inline-flex h-5 w-9 items-center rounded-full transition-colors" class:bg-accent={session.showBoundingBox} class:bg-border={!session.showBoundingBox} role="switch" aria-checked={session.showBoundingBox} aria-label="Bounding box visible">
+            <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.showBoundingBox} class:translate-x-0.5={!session.showBoundingBox}></span>
+          </button>
+        </label>
+      </div>
+    </details>
     {/if}
 
-    {#if !isMarmoset}
-    <!-- ── 4. Display ────────────────────────────────────────── -->
-    <section class="border-b border-border p-3 text-xs">
-      <h3 class="mb-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">Display</h3>
-      <div class="mb-2">
-        <span class="mb-1 block text-fg-muted">Render mode</span>
-        <div class="grid grid-cols-3 gap-1">
-          {#each RENDER_MODES as m (m.id)}
-            <button
-              type="button"
-              onclick={() => session.setRenderMode(m.id)}
-              class={`rounded border px-1.5 py-1 text-[10px] ${session.renderMode === m.id ? 'border-accent bg-accent/20 text-fg' : 'border-border bg-surface text-fg hover:border-accent'}`}
-              title={m.label}
-            >{m.label}</button>
-          {/each}
-        </div>
-      </div>
-      <label class="mb-1 flex items-center justify-between text-fg-muted">
-        <span>Grid</span>
-        <button type="button" onclick={() => session.toggleGrid()} class="inline-flex h-5 w-9 items-center rounded-full transition-colors" class:bg-accent={session.showGrid} class:bg-border={!session.showGrid} role="switch" aria-checked={session.showGrid} aria-label="Grid visible">
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.showGrid} class:translate-x-0.5={!session.showGrid}></span>
-        </button>
-      </label>
-      <label class="mb-1 flex items-center justify-between text-fg-muted">
-        <span>Axes</span>
-        <button type="button" onclick={() => session.toggleAxes()} class="inline-flex h-5 w-9 items-center rounded-full transition-colors" class:bg-accent={session.showAxes} class:bg-border={!session.showAxes} role="switch" aria-checked={session.showAxes} aria-label="Axes visible">
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.showAxes} class:translate-x-0.5={!session.showAxes}></span>
-        </button>
-      </label>
-      <label class="flex items-center justify-between text-fg-muted">
-        <span>Bounding box</span>
-        <button type="button" onclick={() => session.toggleBoundingBox()} class="inline-flex h-5 w-9 items-center rounded-full transition-colors" class:bg-accent={session.showBoundingBox} class:bg-border={!session.showBoundingBox} role="switch" aria-checked={session.showBoundingBox} aria-label="Bounding box visible">
-          <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.showBoundingBox} class:translate-x-0.5={!session.showBoundingBox}></span>
-        </button>
-      </label>
-    </section>
-    {/if}
-
-    <!-- ── 5. Materials ──────────────────────────────────────── -->
+    <!-- ── 4. Materials ──────────────────────────────────────── -->
     {#if session.materials.length > 0}
-      <section class="border-b border-border p-3 text-xs">
-        <div class="mb-2 flex items-center justify-between">
-          <h3 class="text-[10px] font-medium uppercase tracking-wider text-fg-muted">Materials</h3>
-          <span class="font-mono text-[10px] text-fg-muted">{session.materials.length}</span>
-        </div>
+      <details class={GROUP} open data-testid="model-tool-materials">
+        <summary class={SUMMARY}>
+          <span>{t('model_tool.materials')}</span>
+          <span class="ml-auto font-mono text-[10px] font-normal text-fg-muted">{session.materials.length}</span><svg class="shrink-0 text-fg-muted transition-transform group-open:rotate-180" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+        </summary>
+        <div class="px-3 pb-3">
         <div class="max-h-72 space-y-1.5 overflow-y-auto pr-1">
           {#each session.materials as m (m.id)}
             {@const ov = session.materialOverrides[m.id] ?? {}}
@@ -631,16 +443,18 @@
             class="mt-2 w-full rounded border border-border bg-surface px-2 py-1 text-[10px] text-fg hover:border-accent"
           >Reset all materials</button>
         {/if}
-      </section>
+        </div>
+      </details>
     {/if}
 
-    <!-- ── 6. Animation ──────────────────────────────────────── -->
+    <!-- ── 5. Animation (only with clips) ────────────────────── -->
     {#if session.clips.length > 0}
-      <section class="border-b border-border p-3 text-xs">
-        <div class="mb-2 flex items-center justify-between">
-          <h3 class="text-[10px] font-medium uppercase tracking-wider text-fg-muted">Animation</h3>
-          <span class="font-mono text-[10px] text-fg-muted">{session.clips.length}</span>
-        </div>
+      <details class={GROUP} open data-testid="model-tool-animation">
+        <summary class={SUMMARY}>
+          <span>{t('model_tool.animation')}</span>
+          <span class="ml-auto font-mono text-[10px] font-normal text-fg-muted">{session.clips.length}</span><svg class="shrink-0 text-fg-muted transition-transform group-open:rotate-180" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+        </summary>
+        <div class="px-3 pb-3">
         <select
           value={session.currentClip}
           onchange={(e) => session.selectClip(+(e.currentTarget as HTMLSelectElement).value)}
@@ -701,49 +515,260 @@
             </button>
           </label>
         {/if}
-      </section>
+        </div>
+      </details>
     {/if}
 
-    <!-- ── 7. Stats ──────────────────────────────────────────── -->
-    {#if session.stats}
-      <section class="border-b border-border p-3 text-xs">
-        <h3 class="mb-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">Stats</h3>
-        <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-[10px]">
-          <dt class="text-fg-muted">Vertices</dt><dd class="font-mono text-fg">{fmtCount(session.stats.vertices)}</dd>
-          <dt class="text-fg-muted">Triangles</dt><dd class="font-mono text-fg">{fmtCount(session.stats.triangles)}</dd>
-          <dt class="text-fg-muted">Meshes</dt><dd class="font-mono text-fg">{session.stats.meshes}</dd>
-          <dt class="text-fg-muted">Materials</dt><dd class="font-mono text-fg">{session.stats.materials}</dd>
-          <dt class="text-fg-muted">Textures</dt><dd class="font-mono text-fg">{session.stats.textures}</dd>
-          <dt class="text-fg-muted">Draw calls</dt><dd class="font-mono text-fg">{session.stats.drawCalls}</dd>
-          <dt class="text-fg-muted">File size</dt><dd class="font-mono text-fg">{fmtBytes(session.stats.fileSize)}</dd>
-        </dl>
-      </section>
+    <!-- ── 6. Fine tuning and statistics (collapsed) ─────────── -->
+    {#if !isMarmoset || session.stats}
+    <details class={GROUP} data-testid="model-tool-advanced">
+      <summary class={SUMMARY}><span>{t('model_tool.advanced')}</span><svg class="shrink-0 text-fg-muted transition-transform group-open:rotate-180" xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg></summary>
+      <div class="space-y-3 px-3 pb-3">
+        {#if !isMarmoset}
+          <div>
+            <span class={SUB}>{t('model_tool.camera_settings')}</span>
+            <div class="mb-2 flex items-center justify-between">
+              <span class="text-fg-muted">Projection</span>
+              <div class="flex overflow-hidden rounded border border-border">
+                {#each ['perspective', 'orthographic'] as P (P)}
+                  <button
+                    type="button"
+                    onclick={() => session.setProjection(P as ProjectionId)}
+                    aria-pressed={session.projection === P}
+                    class={`px-2 py-1 text-[10px] capitalize ${session.projection === P ? 'bg-accent/20 text-fg' : 'bg-surface text-fg hover:bg-surface-elevated'}`}
+                  >{P === 'perspective' ? 'Persp' : 'Ortho'}</button>
+                {/each}
+              </div>
+            </div>
+            {#if session.projection === 'perspective'}
+              <label class="mb-2 block">
+                <span class="mb-1 flex items-center justify-between text-fg-muted">
+                  <span>FOV</span>
+                  <span class="font-mono text-fg">{session.fov}°</span>
+                </span>
+                <input
+                  type="range" min="15" max="90" step="1"
+                  value={session.fov}
+                  oninput={(e) => session.setFov(+(e.currentTarget as HTMLInputElement).value)}
+                  class="w-full accent-accent"
+                />
+              </label>
+            {/if}
+            <div class="mb-2 flex items-center justify-between">
+              <span class="text-fg-muted">Up axis</span>
+              <div class="flex overflow-hidden rounded border border-border">
+                {#each ['y', 'z'] as A (A)}
+                  <button
+                    type="button"
+                    onclick={() => session.setUpAxis(A as UpAxisId)}
+                    aria-pressed={session.upAxis === A}
+                    class={`px-2 py-1 text-[10px] uppercase ${session.upAxis === A ? 'bg-accent/20 text-fg' : 'bg-surface text-fg hover:bg-surface-elevated'}`}
+                    title={A === 'y' ? 'Y-up (glTF default)' : 'Z-up (DCC default)'}
+                  >{A}-up</button>
+                {/each}
+              </div>
+            </div>
+            <label class="mt-2 flex items-center justify-between text-fg-muted">
+              <span>Auto-rotate</span>
+              <button
+                type="button"
+                onclick={() => session.toggleAutoRotate()}
+                class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
+                class:bg-accent={session.autoRotate}
+                class:bg-border={!session.autoRotate}
+                role="switch"
+                aria-checked={session.autoRotate}
+                aria-label="Auto-rotate"
+              >
+                <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.autoRotate} class:translate-x-0.5={!session.autoRotate}></span>
+              </button>
+            </label>
+            {#if session.autoRotate}
+              <label class="mt-1 block">
+                <span class="mb-1 flex items-center justify-between text-fg-muted">
+                  <span>Spin</span>
+                  <span class="font-mono text-fg">{session.autoRotateSpeed.toFixed(1)}×</span>
+                </span>
+                <input
+                  type="range" min="0.1" max="8" step="0.1"
+                  value={session.autoRotateSpeed}
+                  oninput={(e) => session.setAutoRotateSpeed(+(e.currentTarget as HTMLInputElement).value)}
+                  class="w-full accent-accent"
+                />
+              </label>
+            {/if}
+          </div>
+          <div>
+            <span class={SUB}>{t('model_tool.lights')}</span>
+            <!-- Key light -->
+            <div class="mb-2 rounded border border-border/60 bg-surface/50 p-2">
+              <label class="mb-1 flex items-center justify-between text-fg-muted">
+                <span class="font-medium text-fg">Key</span>
+                <button
+                  type="button"
+                  onclick={() => session.setKeyEnabled(!session.keyEnabled)}
+                  class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
+                  class:bg-accent={session.keyEnabled}
+                  class:bg-border={!session.keyEnabled}
+                  role="switch"
+                  aria-checked={session.keyEnabled}
+                  aria-label="Key light enabled"
+                >
+                  <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.keyEnabled} class:translate-x-0.5={!session.keyEnabled}></span>
+                </button>
+              </label>
+              {#if session.keyEnabled}
+                <label class="mb-1 block">
+                  <span class="mb-0.5 flex items-center justify-between text-fg-muted">
+                    <span>Intensity</span><span class="font-mono text-fg">{session.keyIntensity.toFixed(2)}</span>
+                  </span>
+                  <input type="range" min="0" max="8" step="0.05" value={session.keyIntensity}
+                    oninput={(e) => session.setKeyIntensity(+(e.currentTarget as HTMLInputElement).value)}
+                    class="w-full accent-accent" />
+                </label>
+                <label class="mb-1 block">
+                  <span class="mb-0.5 flex items-center justify-between text-fg-muted">
+                    <span>Azimuth</span><span class="font-mono text-fg">{session.keyAzimuth}°</span>
+                  </span>
+                  <input type="range" min="0" max="359" step="1" value={session.keyAzimuth}
+                    oninput={(e) => session.setKeyAzimuth(+(e.currentTarget as HTMLInputElement).value)}
+                    class="w-full accent-accent" />
+                </label>
+                <label class="mb-1 block">
+                  <span class="mb-0.5 flex items-center justify-between text-fg-muted">
+                    <span>Elevation</span><span class="font-mono text-fg">{session.keyElevation}°</span>
+                  </span>
+                  <input type="range" min="-90" max="90" step="1" value={session.keyElevation}
+                    oninput={(e) => session.setKeyElevation(+(e.currentTarget as HTMLInputElement).value)}
+                    class="w-full accent-accent" />
+                </label>
+                <label class="flex items-center justify-between text-fg-muted">
+                  <span>Color</span>
+                  <input type="color" value={session.keyColor}
+                    oninput={(e) => session.setKeyColor((e.currentTarget as HTMLInputElement).value)}
+                    class="h-6 w-12 cursor-pointer rounded border border-border-strong bg-surface" />
+                </label>
+              {/if}
+            </div>
+
+            <!-- Fill light -->
+            <div class="mb-2 rounded border border-border/60 bg-surface/50 p-2">
+              <label class="mb-1 flex items-center justify-between text-fg-muted">
+                <span class="font-medium text-fg">Fill</span>
+                <button
+                  type="button"
+                  onclick={() => session.setFillEnabled(!session.fillEnabled)}
+                  class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
+                  class:bg-accent={session.fillEnabled}
+                  class:bg-border={!session.fillEnabled}
+                  role="switch"
+                  aria-checked={session.fillEnabled}
+                  aria-label="Fill light enabled"
+                >
+                  <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.fillEnabled} class:translate-x-0.5={!session.fillEnabled}></span>
+                </button>
+              </label>
+              {#if session.fillEnabled}
+                <label class="block">
+                  <span class="mb-0.5 flex items-center justify-between text-fg-muted">
+                    <span>Intensity</span><span class="font-mono text-fg">{session.fillIntensity.toFixed(2)}</span>
+                  </span>
+                  <input type="range" min="0" max="4" step="0.05" value={session.fillIntensity}
+                    oninput={(e) => session.setFillIntensity(+(e.currentTarget as HTMLInputElement).value)}
+                    class="w-full accent-accent" />
+                </label>
+              {/if}
+            </div>
+
+            <!-- Rim light -->
+            <div class="mb-2 rounded border border-border/60 bg-surface/50 p-2">
+              <label class="mb-1 flex items-center justify-between text-fg-muted">
+                <span class="font-medium text-fg">Rim</span>
+                <button
+                  type="button"
+                  onclick={() => session.setRimEnabled(!session.rimEnabled)}
+                  class="inline-flex h-5 w-9 items-center rounded-full transition-colors"
+                  class:bg-accent={session.rimEnabled}
+                  class:bg-border={!session.rimEnabled}
+                  role="switch"
+                  aria-checked={session.rimEnabled}
+                  aria-label="Rim light enabled"
+                >
+                  <span class="block h-4 w-4 transform rounded-full bg-white shadow transition-transform" class:translate-x-4={session.rimEnabled} class:translate-x-0.5={!session.rimEnabled}></span>
+                </button>
+              </label>
+              {#if session.rimEnabled}
+                <label class="block">
+                  <span class="mb-0.5 flex items-center justify-between text-fg-muted">
+                    <span>Intensity</span><span class="font-mono text-fg">{session.rimIntensity.toFixed(2)}</span>
+                  </span>
+                  <input type="range" min="0" max="4" step="0.05" value={session.rimIntensity}
+                    oninput={(e) => session.setRimIntensity(+(e.currentTarget as HTMLInputElement).value)}
+                    class="w-full accent-accent" />
+                </label>
+              {/if}
+            </div>
+          </div>
+          <div>
+            <span class={SUB}>{t('model_tool.tone_exposure')}</span>
+            <div class="mb-2">
+              <span class="mb-1 block text-fg-muted">Tone mapping</span>
+              <select
+                value={session.toneMapping}
+                onchange={(e) => session.setToneMapping((e.currentTarget as HTMLSelectElement).value as ToneMappingId)}
+                class="w-full rounded border border-border-strong bg-surface px-2 py-1 text-[11px] text-fg focus-visible:ring-2 focus-visible:ring-ring focus:outline-none"
+              >
+                {#each TONE_MAPS as t (t.id)}
+                  <option value={t.id}>{t.label}</option>
+                {/each}
+              </select>
+            </div>
+            <label class="block">
+              <span class="mb-1 flex items-center justify-between text-fg-muted">
+                <span>Exposure</span>
+                <span class="font-mono text-fg">{session.exposure.toFixed(2)}</span>
+              </span>
+              <input
+                type="range" min="0.1" max="3" step="0.01"
+                value={session.exposure}
+                oninput={(e) => session.setExposure(+(e.currentTarget as HTMLInputElement).value)}
+                class="w-full accent-accent"
+              />
+            </label>
+          </div>
+        {/if}
+        {#if session.stats}
+          <div>
+            <span class={SUB}>{t('model_tool.statistics')}</span>
+              <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-[10px]">
+                <dt class="text-fg-muted">Vertices</dt><dd class="font-mono text-fg">{fmtCount(session.stats.vertices)}</dd>
+                <dt class="text-fg-muted">Triangles</dt><dd class="font-mono text-fg">{fmtCount(session.stats.triangles)}</dd>
+                <dt class="text-fg-muted">Meshes</dt><dd class="font-mono text-fg">{session.stats.meshes}</dd>
+                <dt class="text-fg-muted">Materials</dt><dd class="font-mono text-fg">{session.stats.materials}</dd>
+                <dt class="text-fg-muted">Textures</dt><dd class="font-mono text-fg">{session.stats.textures}</dd>
+                <dt class="text-fg-muted">Draw calls</dt><dd class="font-mono text-fg">{session.stats.drawCalls}</dd>
+                <dt class="text-fg-muted">File size</dt><dd class="font-mono text-fg">{fmtBytes(session.stats.fileSize)}</dd>
+              </dl>
+          </div>
+        {/if}
+      </div>
+    </details>
     {/if}
 
     {#if !isMarmoset}
-    <!-- ── Reset to defaults ─────────────────────────────────── -->
-    <section class="border-b border-border p-3 text-xs">
+    <!-- ── 7. Reset to defaults: apart from Reset camera ─────── -->
+    <section class="mt-2 border-t border-border p-3">
       <button
         type="button"
         onclick={() => {
-          if (confirm('Reset every 3D Viewer preference back to factory defaults? Your saved view for this asset will also be cleared.')) {
+          if (confirm(t('model_tool.reset_defaults_confirm'))) {
             session.resetAll();
           }
         }}
-        class="w-full rounded border border-danger/40 bg-danger/10 px-2 py-1.5 text-[10px] font-medium text-fg hover:border-danger hover:bg-danger/20"
-        title="Snap camera, environment, lighting, display, and materials back to the out-of-the-box defaults"
-      >Reset to defaults</button>
+        class="min-h-9 w-full rounded border border-danger/40 bg-danger/10 px-2 text-[11px] font-medium text-fg hover:border-danger hover:bg-danger/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        title={t('model_tool.reset_defaults_hint')}
+      >{t('model_tool.reset_defaults')}</button>
     </section>
     {/if}
-
-    <!-- ── 8. Annotations (placeholder for surface pins) ────── -->
-    <section class="p-3 text-xs">
-      <h3 class="mb-2 text-[10px] font-medium uppercase tracking-wider text-fg-muted">Annotations · coming soon</h3>
-      <p class="text-[10px] leading-snug text-fg-muted">
-        Click a point on the model to drop a comment pin. Pins anchor to the surface
-        in object space, so they ride along when the camera orbits or the model
-        animates — same model in another asset's viewport, same pin location.
-      </p>
-    </section>
   </div>
 {/if}
