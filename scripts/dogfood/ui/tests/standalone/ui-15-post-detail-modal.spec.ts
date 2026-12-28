@@ -2334,7 +2334,13 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
             (kind === 'audio' || !!x.asset.preview_available) &&
             want.includes((x.asset.file_extension ?? '').toLowerCase()),
         );
-        if (m) return { postId: p.id, assetId: m.asset!.id, ext: (m.asset!.file_extension ?? '').toLowerCase() };
+        if (m)
+          return {
+            postId: p.id,
+            assetId: m.asset!.id,
+            ext: (m.asset!.file_extension ?? '').toLowerCase(),
+            hash: m.asset!.file_hash ?? '',
+          };
       }
     }
     throw new Error(`no post among the newest 50 ${kind} posts fits the ${kind} fixture predicate`);
@@ -2383,7 +2389,7 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     // A real exact-frame-eligible original (MP4/M4V) when the corpus has
     // one, so the offered Go to frame control is exercised against the
     // absent timing; any readable video otherwise.
-    const { postId, assetId, ext } = await pickPostWith(page, 'video', ['mp4', 'm4v']);
+    const { postId, assetId, ext, hash } = await pickPostWith(page, 'video', ['mp4', 'm4v']);
     // The absent-timing condition is controlled, not assumed from how the
     // corpus was rendered: this page's GET for this asset's timing
     // document answers 404. Nothing else is routed.
@@ -2406,11 +2412,37 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     const hud = dialog.getByTestId('viewer-transport-time');
     await expect(hud).toHaveText(ELAPSED);
     await expect(hud).not.toHaveText(/\bf\d|fps/i);
-    // Where the UI offers exact frames (an MP4/M4V original), a typed frame
-    // reads the timing document, meets the 404 and falls back: elapsed time
-    // only, a short unavailable status, never a frame index.
+    // Whether exact frames are OFFERED is decided from setup evidence, the
+    // same conditions the viewer applies, never from whether the control
+    // rendered: an unrestricted MP4/M4V original with a full source hash and
+    // a positive duration (the fixture, checked above), in a secure context
+    // with WebCodecs. CI serves this suite over plain HTTP
+    // (http://app.aa:8080), which is not a secure context, so there the
+    // capability is deliberately absent; on localhost it is present.
+    const env = await page.evaluate(() => ({
+      secure: window.isSecureContext,
+      decoder: typeof (window as unknown as { VideoDecoder?: unknown }).VideoDecoder === 'function',
+    }));
+    const eligibleFixture = ['mp4', 'm4v'].includes(ext) && /^[0-9a-f]{64}$/.test(hash) && duration > 0;
+    const offered = eligibleFixture && env.secure && env.decoder;
+    test.info().annotations.push({
+      type: 'frame-review',
+      description: offered
+        ? `offered: ${ext} original, secure context, WebCodecs`
+        : `withheld: ${[
+            !eligibleFixture && `${ext} original is not exact-frame eligible`,
+            !env.secure && 'not a secure context',
+            !env.decoder && 'no WebCodecs VideoDecoder',
+          ]
+            .filter(Boolean)
+            .join(', ')}`,
+    });
+    // Where the UI offers exact frames, a typed frame reads the timing
+    // document, meets the 404 and falls back: elapsed time only, a short
+    // unavailable status, never a frame index. Where it does not, there is
+    // no frame control, no frame readout and no timing read at all.
     const goto = dialog.getByTestId('viewer-frame-goto');
-    if (['mp4', 'm4v'].includes(ext)) {
+    if (offered) {
       await expect(goto, `Go to frame is offered for a ${ext} original`).toHaveText('Go to frame');
       await goto.click();
       await dialog.getByTestId('viewer-frame-input').fill('10');
@@ -2422,8 +2454,9 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
       await expect(hud).toHaveText(ELAPSED);
       await expect(hud).not.toHaveText(/\bf\d|fps|Frame \d/i);
     } else {
-      await expect(goto, `no exact-frame control for a ${ext} original`).toHaveCount(0);
-      expect(timingReads).toBe(0);
+      await expect(goto, `no exact-frame control for a ${ext} original here`).toHaveCount(0);
+      await expect(dialog.getByTestId('viewer-frame-readout')).toHaveCount(0);
+      expect(timingReads, 'no timing document is read where frames are not offered').toBe(0);
     }
     await dialog.getByTestId('viewer-more-trigger').click();
     const panel = dialog.getByTestId('viewer-more-panel');
@@ -2501,6 +2534,9 @@ test.describe('UI-15 #729 video time mode (no timing evidence)', () => {
     expect(looped, `playback left the 1 s – 2 s loop (at ${looped})`).toBeGreaterThanOrEqual(0.9);
     expect(looped).toBeLessThanOrEqual(2.4);
     await page.keyboard.press('k');
+    // Time navigation never touched frame timing: one read where a frame
+    // was typed, none where frames are not offered.
+    expect(timingReads, 'time navigation read the timing document').toBe(offered ? 1 : 0);
   });
 
   test('390px: the jump control stays on screen with the default pane, and seeks by time', async ({ browser }) => {
