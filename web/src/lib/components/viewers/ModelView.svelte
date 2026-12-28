@@ -139,10 +139,12 @@
     try { viewer.loadScene?.(); } catch { /* ignore */ }
     controller.hudExtra = 'MVIEW';
 
-    // Wire the only session command Marmoset gives us a path for.
+    // Marmoset's only camera action is its own resetCamera(); Frame all
+    // and Reset camera both use it (#1845).
     host = {
       kind: 'marmoset',
       frameAll: () => { try { viewer.resetCamera?.(); } catch { /* ignore */ } },
+      resetCamera: () => { try { viewer.resetCamera?.(); } catch { /* ignore */ } },
     };
     session.backend = 'marmoset';
 
@@ -641,7 +643,23 @@
 
     // ─── OrbitControls ─────────────────────────────────────────
     const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js');
+    // #1845: a direct orbit, pan or dolly by the user leaves the named
+    // view, so no preset stays presented as active. Only camera changes
+    // made between the controls' 'start' and 'end' (a user gesture)
+    // count: programmatic moves (load, presets, Reset camera, Fit
+    // model, a saved view) and auto-rotate never clear it, and setting
+    // 'custom' moves nothing (the preset effect skips 'custom').
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    function watchUserOrbit(c: any) {
+      let gesture = false;
+      c.addEventListener('start', () => { gesture = true; });
+      c.addEventListener('end', () => { gesture = false; });
+      c.addEventListener('change', () => {
+        if (gesture && session.cameraPreset !== 'custom') session.cameraPreset = 'custom';
+      });
+    }
     let controls = new OrbitControls(camera, renderer.domElement);
+    watchUserOrbit(controls);
     controls.enableDamping = true;
     controls.dampingFactor = 0.1;
     controls.target.copy(initialTarget);
@@ -656,6 +674,7 @@
       const enabled = controls.enabled;
       controls.dispose();
       controls = new OrbitControls(camera, renderer.domElement);
+      watchUserOrbit(controls);
       controls.enableDamping = true;
       controls.dampingFactor = 0.1;
       controls.target.copy(oldTarget);
@@ -712,10 +731,13 @@
       controls.target.copy(initialTarget);
       camera.lookAt(initialTarget);
       controls.update();
+      // Frame all returns to the initial pose, which is exactly the
+      // Isometric named view (same dist, same target), so the panel
+      // must show Isometric rather than the view chosen before (#1845).
+      session.cameraPreset = 'iso';
     }
     function doResetCamera() {
       doFrameAll();
-      session.cameraPreset = 'iso';
     }
     function restoreSavedView() {
       const sv = session.savedView;
@@ -733,6 +755,8 @@
       }
       camera.lookAt(controls.target);
       controls.update();
+      // A saved view is not one of the named views (#1845).
+      session.cameraPreset = 'custom';
     }
     function snapshotView(): import('$lib/3d/session.svelte').SavedView {
       return {
@@ -972,20 +996,24 @@
       host.applyCameraPreset(session.cameraPreset);
     }
   });
-  // Trigger-counter effects — react to "imperative" commands that
-  // can be repeated (Frame all twice in a row, etc.).
+  // Request-counter effects (#1845): each frameAll() / resetCamera()
+  // on the session is one request, so repeating a command moves the
+  // camera again without a remount. The counters are typed, reactive
+  // session fields. As before, each effect also runs once when the
+  // backend mounts.
   $effect(() => {
+    const requests = session.frameAllRequests;
     if (!host) return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    void (session as any)._frameAllTrigger;
+    void requests;
     if (host.kind === 'marmoset') host.frameAll?.();
     else host.doFrameAll?.();
   });
   $effect(() => {
-    if (!host || host.kind !== 'three') return;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    void (session as any)._resetCameraTrigger;
-    host.doResetCamera();
+    const requests = session.resetCameraRequests;
+    if (!host) return;
+    if (host.kind === 'three') host.doResetCamera();
+    // Marmoset only on an actual request, so its mount is unchanged.
+    else if (host.kind === 'marmoset' && requests > 0) host.resetCamera?.();
   });
   // Animation transport.
   $effect(() => {
