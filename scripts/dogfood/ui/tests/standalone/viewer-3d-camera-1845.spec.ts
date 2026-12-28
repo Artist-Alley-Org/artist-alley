@@ -22,6 +22,19 @@
 // tests per viewport and route (named views; pointer orbits), each a list
 // of named, timed steps, so a hosted run stays well inside its time limit.
 // Portable: any readable GLB member of a recent post. Nothing is written.
+//
+// #1849, viewport looks: the View group's Viewport look picker offers
+// Artist Alley, Unity, Maya and 3ds Max (and Custom once saved), shows
+// Modified after a manual edit, saves and restores one Custom look across
+// a reload, asks before replacing it, reports a failed save without
+// touching the old one, and returns to Artist Alley on Reset to defaults.
+// Each built-in is shown to change the rendered canvas and Artist Alley to
+// come back; that is evidence the look applies, not a claim of exact
+// vendor parity. Looks live in each test's own browser context (local
+// storage), so nothing on the instance is written. Framing (#1849 C1): with
+// the narrowest look on a portrait canvas, the starting view, Fit model,
+// Reset camera and Isometric show the whole model on the whole canvas, also
+// when the look is in effect at load and after the canvas changes shape.
 
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test';
 import zlib from 'node:zlib';
@@ -594,6 +607,425 @@ test.describe('#1845 3D camera reset', () => {
       await expect.poll(resets).toBe(before + 1);
       await page.keyboard.press('r');
       await expect.poll(resets).toBe(before + 2);
+      // #1849: no viewport look picker for a viewer it cannot drive.
+      await expect(page.getByRole('combobox', { name: 'Viewport look' })).toHaveCount(0);
+    } finally {
+      await closeOwned(ctx);
+    }
+  });
+});
+
+// ---- #1849 viewport looks ---------------------------------------------------
+const LOOK_OPTIONS = ['Artist Alley', 'Unity', 'Maya', '3ds Max'];
+const LOOK_IDS = ['artist-alley', 'unity', 'maya', '3dsmax'] as const;
+
+function lookPicker(page: Page): Locator {
+  return page.getByTestId('model-tool-look').first().getByRole('combobox', { name: 'Viewport look' });
+}
+function lookStatus(page: Page): Locator {
+  return page.getByTestId('model-tool-look-status').first();
+}
+async function optionLabels(picker: Locator): Promise<string[]> {
+  return picker.locator('option').evaluateAll((els) => els.map((e) => (e.textContent ?? '').trim()));
+}
+/** Choose a look from the panel; the panel is closed again on a phone. */
+async function chooseLook(page: Page, dialog: Locator, vp: Viewport, id: string) {
+  await openModelTool(page, dialog);
+  await lookPicker(page).selectOption(id);
+  await expect(lookPicker(page)).toHaveValue(id);
+  if (vp.phone) await closeSheet(page);
+}
+/** Share of the clip that is not the most common colour: the model is on
+ *  screen when this is well above zero. */
+function modelCoverage(buf: Buffer): number {
+  const img = decodePng(buf);
+  const n = img.width * img.height;
+  const counts = new Map<number, number>();
+  for (let i = 0; i < n; i++) {
+    const o = i * img.channels;
+    const key = ((img.data[o] >> 3) << 10) | ((img.data[o + 1] >> 3) << 5) | (img.data[o + 2] >> 3);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  let top = 0, bg = 0;
+  for (const [k, c] of counts) if (c > top) { top = c; bg = k; }
+  const br = (bg >> 10) << 3, bgG = ((bg >> 5) & 31) << 3, bb = (bg & 31) << 3;
+  let fg = 0;
+  for (let i = 0; i < n; i++) {
+    const o = i * img.channels;
+    if (Math.abs(img.data[o] - br) + Math.abs(img.data[o + 1] - bgG) + Math.abs(img.data[o + 2] - bb) > 48) fg++;
+  }
+  return fg / n;
+}
+/** Share of each canvas edge strip (3%) that is not background: a model cut
+ *  off by the frame fills a long run of its edge; the grid's thin lines do
+ *  not. */
+function edgeCoverage(buf: Buffer): { left: number; right: number; top: number; bottom: number } {
+  const img = decodePng(buf);
+  const { width: w, height: h, channels: ch, data } = img;
+  const counts = new Map<number, number>();
+  for (let i = 0; i < w * h; i++) {
+    const o = i * ch;
+    const key = ((data[o] >> 3) << 10) | ((data[o + 1] >> 3) << 5) | (data[o + 2] >> 3);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  let top = 0, bg = 0;
+  for (const [k, c] of counts) if (c > top) { top = c; bg = k; }
+  const br = (bg >> 10) << 3, bgG = ((bg >> 5) & 31) << 3, bb = (bg & 31) << 3;
+  const fg = (x: number, y: number) => {
+    const o = (y * w + x) * ch;
+    return Math.abs(data[o] - br) + Math.abs(data[o + 1] - bgG) + Math.abs(data[o + 2] - bb) > 48;
+  };
+  const strip = (x0: number, x1: number, y0: number, y1: number) => {
+    let n = 0, f = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { n++; if (fg(x, y)) f++; }
+    return Math.round((f / n) * 10000) / 10000;
+  };
+  const sx = Math.max(2, Math.floor(w * 0.03)), sy = Math.max(2, Math.floor(h * 0.03));
+  return { left: strip(0, sx, 0, h), right: strip(w - sx, w, 0, h), top: strip(0, w, 0, sy), bottom: strip(0, w, h - sy, h) };
+}
+/** A settled screenshot of the whole canvas. */
+async function wholeCanvas(page: Page, dialog: Locator): Promise<Buffer> {
+  const b = (await dialog.locator('canvas').first().boundingBox())!;
+  return settledView(page, { x: Math.ceil(b.x), y: Math.ceil(b.y), width: Math.floor(b.width) - 1, height: Math.floor(b.height) - 1 });
+}
+// A model cut off by the frame fills a long run of an edge strip; the grid's
+// thin lines stay far below this.
+const EDGE_MAX = 0.15;
+/** The whole canvas shows the whole model: no edge strip is crowded. */
+async function expectWholeCanvasFits(page: Page, dialog: Locator, name: string, label: string) {
+  const whole = await wholeCanvas(page, dialog);
+  await test.info().attach(name, { body: whole, contentType: 'image/png' });
+  const edges = edgeCoverage(whole);
+  expect(modelCoverage(whole), `${label}: the model is not on screen`).toBeGreaterThan(0.01);
+  for (const side of ['left', 'right', 'top', 'bottom'] as const) {
+    expect(edges[side], `${label}: the model is cut off at the ${side} edge (${JSON.stringify(edges)})`).toBeLessThan(EDGE_MAX);
+  }
+  return edges;
+}
+/** Poll the settled view until it matches a reference (software rendering
+ *  can take a few frames to load an environment). */
+async function expectViewNear(page: Page, clip: Clip, ref: Buffer, label: string, timeout = 30_000) {
+  let last = 1;
+  await expect
+    .poll(async () => (last = difference(ref, await settledView(page, clip))), { timeout, intervals: [500, 1000, 2000], message: `${label}: the view did not return` })
+    .toBeLessThan(SAME);
+  return last;
+}
+
+test.describe('#1849 3D viewport looks', () => {
+  for (const vp of [DESKTOP, PHONE]) {
+    test(`${vp.name}: each built-in changes the canvas, Artist Alley comes back, Fit model and camera commands still work`, async ({ browser }) => {
+      test.setTimeout(180_000);
+      const ctx = await newContext(browser, vp);
+      try {
+        const { page, dialog, report } = await openCamera(ctx, vp, 'asset');
+        const clip = await viewClip(dialog);
+        await openModelTool(page, dialog);
+        const picker = lookPicker(page);
+        await expect(picker).toHaveValue('artist-alley');
+        expect(await optionLabels(picker)).toEqual(LOOK_OPTIONS);
+        await expect(page.getByTestId('model-tool-look').first()).toContainText('approximations');
+        if (vp.phone) await closeSheet(page);
+
+        // Pairwise: every built-in renders differently from every other.
+        const views: Record<string, Buffer> = {};
+        views['artist-alley'] = await settledView(page, clip);
+        for (const id of LOOK_IDS.slice(1)) {
+          await chooseLook(page, dialog, vp, id);
+          views[id] = await settledView(page, clip);
+        }
+        for (let i = 0; i < LOOK_IDS.length; i++) {
+          for (let j = i + 1; j < LOOK_IDS.length; j++) {
+            const [a, b] = [LOOK_IDS[i], LOOK_IDS[j]];
+            const d = difference(views[a], views[b]);
+            report[`${a} vs ${b}`] = Math.round(d * 10000) / 10000;
+            expect(d, `${a} and ${b} render the same (${d.toFixed(4)} differs)`).toBeGreaterThan(MOVED);
+          }
+        }
+        for (const id of LOOK_IDS) await test.info().attach(`look-${vp.phone ? 'phone' : 'desktop'}-${id}.png`, { body: views[id], contentType: 'image/png' });
+
+        // Applying a look moves no camera: back on Artist Alley without any
+        // camera command, the view is the starting view again.
+        await chooseLook(page, dialog, vp, 'artist-alley');
+        report['looks keep the pose'] = await expectViewNear(page, clip, views['artist-alley'], 'Artist Alley after Unity, Maya and 3ds Max (no camera command)');
+
+        // 3ds Max is the narrowest field of view. Fit model frames the whole
+        // model on the whole canvas (#1849 C1): not cut off at any edge.
+        await chooseLook(page, dialog, vp, '3dsmax');
+        expect(modelCoverage(views['3dsmax']), 'the model is not on screen with the 3ds Max look').toBeGreaterThan(0.02);
+        await panelButton(page, dialog, 'Fit model', vp);
+        const fitted = await settledView(page, clip);
+        report['3dsmax fitted coverage'] = Math.round(modelCoverage(fitted) * 10000) / 10000;
+        expect(modelCoverage(fitted), 'Fit model at the 3ds Max field of view lost the model').toBeGreaterThan(0.02);
+        report['3dsmax Fit model edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, `look-${vp.phone ? 'phone' : 'desktop'}-3dsmax-fit-whole-canvas.png`, 'Fit model at the 3ds Max field of view'));
+        // Control: the same measure on the centre clip, which does crop the model.
+        report['control: 3dsmax centre clip edges'] = JSON.stringify(edgeCoverage(views['3dsmax']));
+        await chooseFront(page, dialog, vp);
+        const front = await settledView(page, clip);
+        expect(difference(fitted, front), 'Front did not move the camera under the 3ds Max look').toBeGreaterThan(MOVED);
+        await panelButton(page, dialog, 'Reset camera', vp);
+        report['3dsmax reset'] = await expectViewNear(page, clip, fitted, 'Reset camera under the 3ds Max look');
+        report['3dsmax Reset camera edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, `look-${vp.phone ? 'phone' : 'desktop'}-3dsmax-reset-whole-canvas.png`, 'Reset camera at the 3ds Max field of view'));
+
+        // Artist Alley round trip from the same camera pose: switch back,
+        // then Fit model again, and the view is the starting view.
+        await chooseLook(page, dialog, vp, 'artist-alley');
+        await panelButton(page, dialog, 'Fit model', vp);
+        report['artist-alley round trip'] = await expectViewNear(page, clip, views['artist-alley'], 'Artist Alley round trip after Fit model');
+
+        if (vp.phone) {
+          await openModelTool(page, dialog);
+          const sheet = page.getByTestId('viewer-details-sheet-body');
+          expect(await sheet.evaluate((el) => el.scrollWidth - el.clientWidth), 'the phone tool sheet scrolls sideways').toBeLessThanOrEqual(0);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(0);
+          const look = page.getByTestId('model-tool-look').first();
+          await look.scrollIntoViewIfNeeded();
+          for (const c of [picker, look.getByRole('button', { name: 'Save as Custom', exact: true })]) {
+            const box = (await c.boundingBox())!;
+            expect(box.x, 'a look control starts off screen').toBeGreaterThanOrEqual(0);
+            expect(box.x + box.width, 'a look control ends off screen').toBeLessThanOrEqual(vp.width);
+          }
+          expect((await picker.boundingBox())!.height, 'the look picker is smaller than a comfortable target').toBeGreaterThanOrEqual(36);
+          await page.screenshot({ path: test.info().outputPath('look-phone-sheet.png') });
+        } else {
+          await page.screenshot({ path: test.info().outputPath('look-desktop-panel.png') });
+        }
+        console.log('LOOKS-1849', vp.name, JSON.stringify(report));
+      } finally {
+        await closeOwned(ctx);
+      }
+    });
+
+    test(`${vp.name}: Modified after a manual edit, Save as Custom, restore after a reload, confirm before replacing, Reset to defaults keeps Custom`, async ({ browser }) => {
+      test.setTimeout(150_000);
+      const ctx = await newContext(browser, vp);
+      try {
+        const page = await ctx.newPage();
+        const pick = await pickMember(page, 'glb');
+        let dialog = await openViewer(page, 'asset', pick);
+        await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+        await openModelTool(page, dialog);
+        const picker = lookPicker(page);
+        const save = page.getByTestId('model-tool-look').first().getByRole('button', { name: 'Save as Custom', exact: true });
+        const env = (name: string) => page.locator(`button[title="${name} HDRI"]`).first();
+
+        if (vp.phone) {
+          await picker.selectOption('unity');
+        } else {
+          // Keyboard: the picker is reachable and changes with the arrow keys.
+          await picker.focus();
+          await page.keyboard.press('ArrowDown');
+          await expect(picker).toBeFocused();
+        }
+        await expect(picker).toHaveValue('unity');
+        await expect(lookStatus(page)).toHaveText('');
+
+        // A manual edit departs from Unity.
+        await env('City').click();
+        await expect(picker).toHaveValue('modified');
+        await expect(picker.locator('option:checked')).toHaveText('Modified');
+        await expect(lookStatus(page)).toHaveText('Changed from Unity');
+
+        // Save as Custom (none saved yet: no question).
+        await save.click();
+        await expect(picker).toHaveValue('custom');
+        await expect(lookStatus(page)).toHaveText('Saved as Custom.');
+        expect(await optionLabels(picker)).toEqual([...LOOK_OPTIONS, 'Custom']);
+
+        // A built-in, then Custom from the picker restores the saved look.
+        await picker.selectOption('maya');
+        await expect(env('Studio')).toHaveAttribute('aria-pressed', 'true');
+        await picker.selectOption('custom');
+        await expect(picker).toHaveValue('custom');
+        await expect(env('City')).toHaveAttribute('aria-pressed', 'true');
+
+        // Reload: the choice and the saved look come back.
+        await page.reload();
+        dialog = page.getByTestId('asset-playlist');
+        await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+        await openModelTool(page, dialog);
+        await expect(picker).toHaveValue('custom');
+        await expect(env('City')).toHaveAttribute('aria-pressed', 'true');
+
+        // Replacing a different saved look asks first; declining keeps it.
+        await env('Night').click();
+        await expect(picker).toHaveValue('modified');
+        await expect(lookStatus(page)).toHaveText('Changed from Custom');
+        let asked = '';
+        page.once('dialog', (d) => { asked = d.message(); void d.dismiss(); });
+        await save.click();
+        await expect.poll(() => asked).toBe('Replace your saved Custom look with the current settings?');
+        await expect(picker).toHaveValue('modified');
+        await picker.selectOption('custom');
+        await expect(env('City')).toHaveAttribute('aria-pressed', 'true');
+        await env('Night').click();
+        page.once('dialog', (d) => void d.accept());
+        await save.click();
+        await expect(picker).toHaveValue('custom');
+        await picker.selectOption('artist-alley');
+        await picker.selectOption('custom');
+        await expect(env('Night')).toHaveAttribute('aria-pressed', 'true');
+
+        // Reset to defaults: Artist Alley, with Custom still offered.
+        page.once('dialog', (d) => void d.accept());
+        await page.getByRole('button', { name: 'Reset to defaults', exact: true }).first().click();
+        await expect(picker).toHaveValue('artist-alley');
+        await expect(env('Studio')).toHaveAttribute('aria-pressed', 'true');
+        expect(await optionLabels(picker)).toEqual([...LOOK_OPTIONS, 'Custom']);
+        await picker.selectOption('custom');
+        await expect(env('Night')).toHaveAttribute('aria-pressed', 'true');
+
+        // The saved camera pose is a separate control and still works.
+        await expect(page.getByRole('group', { name: 'Saved view' }).first().getByRole('button', { name: 'Save view', exact: true })).toBeEnabled();
+        await page.screenshot({ path: test.info().outputPath(`look-${vp.phone ? 'phone' : 'desktop'}-custom.png`) });
+      } finally {
+        await closeOwned(ctx);
+      }
+    });
+  }
+
+  test('phone 390x844: a narrow look already chosen at load is framed, and Fit model, Reset camera and Isometric agree', async ({ browser }) => {
+    test.setTimeout(150_000);
+    const ctx = await newContext(browser, PHONE);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickMember(page, 'glb');
+      let dialog = await openViewer(page, 'asset', pick);
+      await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+      await expect(dialog.getByText(/^Loading GLB/)).toHaveCount(0, { timeout: 20_000 });
+      await closeSheet(page);
+      await chooseLook(page, dialog, PHONE, '3dsmax');
+      // Load again with 3ds Max already in effect.
+      await page.reload();
+      dialog = page.getByTestId('asset-playlist');
+      await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+      await expect(dialog.getByText(/^Loading GLB/)).toHaveCount(0, { timeout: 20_000 });
+      await closeSheet(page);
+      await openModelTool(page, dialog);
+      await expect(lookPicker(page)).toHaveValue('3dsmax');
+      await closeSheet(page);
+      const clip = await viewClip(dialog);
+      const report: Record<string, number | string> = {};
+      report['initial edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, 'look-phone-3dsmax-initial-whole-canvas.png', 'the starting view with 3ds Max at load'));
+      const start = await settledView(page, clip);
+      await orbit(page, dialog);
+      expect(difference(start, await settledView(page, clip)), 'the orbit did not move the camera').toBeGreaterThan(MOVED);
+      await panelButton(page, dialog, 'Fit model', PHONE);
+      report['Fit model'] = await expectViewNear(page, clip, start, 'Fit model with 3ds Max at load');
+      report['Fit model edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, 'look-phone-3dsmax-initial-fit-whole-canvas.png', 'Fit model with 3ds Max at load'));
+      await chooseFront(page, dialog, PHONE);
+      await panelButton(page, dialog, 'Reset camera', PHONE);
+      report['Reset camera'] = await expectViewNear(page, clip, start, 'Reset camera with 3ds Max at load');
+      await chooseFront(page, dialog, PHONE);
+      await openModelTool(page, dialog);
+      await page.locator('button[title="Isometric view"]').first().click();
+      expect(await selectedPreset(page)).toEqual(['Isometric']);
+      await closeSheet(page);
+      report['Isometric'] = await expectViewNear(page, clip, start, 'the Isometric named view with 3ds Max at load');
+      console.log('LOOKS-1849 initial narrow look', JSON.stringify(report));
+    } finally {
+      await closeOwned(ctx);
+    }
+  });
+
+  test('desktop then portrait: after the canvas changes shape, Reset camera and Fit model frame for the new size; the saved view still restores', async ({ browser }) => {
+    test.setTimeout(150_000);
+    const ctx = await newContext(browser, DESKTOP);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickMember(page, 'glb');
+      const dialog = await openViewer(page, 'asset', pick);
+      await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+      await expect(dialog.getByText(/^Loading GLB/)).toHaveCount(0, { timeout: 20_000 });
+      const report: Record<string, number | string> = {};
+
+      // The saved camera pose, under the default look: orbit, save, Fit
+      // model, restore.
+      await openModelTool(page, dialog);
+      const deskClip = await viewClip(dialog);
+      await orbit(page, dialog);
+      const orbited = await settledView(page, deskClip);
+      await page.getByRole('group', { name: 'Saved view' }).first().getByRole('button', { name: 'Save view', exact: true }).click();
+      await panelButton(page, dialog, 'Fit model', DESKTOP);
+      expect(difference(orbited, await settledView(page, deskClip)), 'Fit model did not move the camera from the orbit').toBeGreaterThan(MOVED);
+      await page.getByRole('group', { name: 'Saved view' }).first().getByRole('button', { name: 'Restore', exact: true }).click();
+      report['saved view restored'] = await expectViewNear(page, deskClip, orbited, 'restoring the saved view');
+      await panelButton(page, dialog, 'Fit model', DESKTOP);
+
+      // 3ds Max on the wide canvas, framed for it.
+      await chooseLook(page, dialog, DESKTOP, '3dsmax');
+      await panelButton(page, dialog, 'Fit model', DESKTOP);
+      report['wide Fit model edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, 'look-desktop-3dsmax-wide-fit-whole-canvas.png', 'Fit model on the wide canvas'));
+
+      // The window becomes a portrait phone-sized one. A resize alone keeps
+      // the pose; Reset camera (R) and Fit model must use the new shape.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await closeSheet(page);
+      // Wait for the new layout to settle (the canvas keeps one size over
+      // several reads) before the command, so it measures the final shape.
+      const canvasSize = async () => {
+        const b = await dialog.locator('canvas').first().boundingBox();
+        return b ? `${Math.round(b.width)}x${Math.round(b.height)}` : 'none';
+      };
+      let seen: string[] = [];
+      await expect.poll(async () => {
+        seen = [...seen.slice(-3), await canvasSize()];
+        const [w, h] = seen[seen.length - 1].split('x').map(Number);
+        return seen.length === 4 && seen.every((x) => x === seen[0]) && w / h < 0.8;
+      }, { message: 'the canvas did not settle into a portrait shape', intervals: [400], timeout: 20_000 }).toBe(true);
+      report['portrait canvas'] = seen[0];
+      const portraitClip = await viewClip(dialog);
+      await page.keyboard.press('r');
+      report['R after resize edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, 'look-portrait-3dsmax-reset-after-resize-whole-canvas.png', 'Reset camera (R) after the canvas became portrait'));
+      const afterReset = await settledView(page, portraitClip);
+      await orbit(page, dialog);
+      // Let the orbit's damping come to rest first, as the other camera checks do.
+      expect(difference(afterReset, await settledView(page, portraitClip)), 'the orbit did not move the camera').toBeGreaterThan(MOVED);
+      await panelButton(page, dialog, 'Fit model', PHONE);
+      report['Fit model after resize'] = await expectViewNear(page, portraitClip, afterReset, 'Fit model after the canvas became portrait');
+      report['Fit model after resize edges'] = JSON.stringify(await expectWholeCanvasFits(page, dialog, 'look-portrait-3dsmax-fit-after-resize-whole-canvas.png', 'Fit model after the canvas became portrait'));
+      console.log('LOOKS-1849 resize', JSON.stringify(report));
+    } finally {
+      await closeOwned(ctx);
+    }
+  });
+
+  test('desktop 1920x1080: a save the viewer cannot keep reports failure and leaves the saved Custom look unchanged', async ({ browser }) => {
+    test.setTimeout(90_000);
+    const ctx = await newContext(browser, DESKTOP);
+    try {
+      const page = await ctx.newPage();
+      const pick = await pickMember(page, 'glb');
+      let dialog = await openViewer(page, 'asset', pick);
+      await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+      await openModelTool(page, dialog);
+      const picker = lookPicker(page);
+      const save = page.getByTestId('model-tool-look').first().getByRole('button', { name: 'Save as Custom', exact: true });
+      await picker.selectOption('maya');
+      await save.click();
+      await expect(picker).toHaveValue('custom');
+      const stored = () => page.evaluate(() => localStorage.getItem('aa.model.viewport.custom'));
+      const before = await stored();
+      expect(before).toContain('"fov":38');
+
+      // An older stored preference the viewer cannot show (a 120 degree field of view).
+      await page.evaluate(() => localStorage.setItem('aa.model.fov', '120'));
+      await page.reload();
+      dialog = page.getByTestId('asset-playlist');
+      await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+      await openModelTool(page, dialog);
+      await expect(picker).toHaveValue('modified');
+      page.once('dialog', (d) => void d.accept());
+      await save.click();
+      await expect(page.getByRole('alert').filter({ hasText: "Couldn't save" })).toBeVisible();
+      await expect(picker).toHaveValue('modified');
+      expect(await stored(), 'a failed save overwrote the saved Custom look').toBe(before);
+
+      // The old Custom look still restores, and clears the notice.
+      await picker.selectOption('custom');
+      await expect(picker).toHaveValue('custom');
+      await expect(page.getByRole('alert').filter({ hasText: "Couldn't save" })).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath('look-desktop-save-failed-recovered.png') });
     } finally {
       await closeOwned(ctx);
     }
