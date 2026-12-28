@@ -398,6 +398,89 @@ test.describe('UI-15 post detail', () => {
     });
   }
 
+  // The row above must not depend on a few pixels of font metrics. The
+  // hosted runner's system sans set the actions about 6px wider than a
+  // local one, and at 320px with a classic scrollbar (289px for the row)
+  // that wrapped the header to two rows (UI run on PR #1838). These cases
+  // do not depend on the machine's font: one widens the header's text by a
+  // fixed amount, the other shows the viewer's AI label. Either way the
+  // header keeps one slim row, the controls keep their size, and the
+  // artwork title keeps at least its 3rem floor.
+  for (const vp of [
+    { w: 320, h: 740, mobile: false },
+    { w: 390, h: 844, mobile: true },
+  ]) {
+    for (const scenario of ['wider system text', 'an AI label'] as const) {
+      test(`#1828 header at ${vp.w}x${vp.h} with ${scenario}: still one row, the title keeps its floor`, async ({ browser }) => {
+        const ctx = await browser.newContext({
+          storageState: ADMIN_STATE_PATH,
+          viewport: { width: vp.w, height: vp.h },
+          hasTouch: true,
+          isMobile: vp.mobile,
+        });
+        try {
+          const page = await ctx.newPage();
+          const post = await pickIdentityPost(page);
+          const real = (await (await page.request.get(`/api/v1/posts/${post.id}`)).json()) as {
+            members: Array<{ asset?: { title?: string } }>;
+          };
+          const t0 = (real.members[0].asset?.title ?? '').trim();
+          if (scenario === 'wider system text') {
+            // About 9px more across Edit and Details, a little over the
+            // hosted runner's difference.
+            await page.addInitScript(() => {
+              const add = () => {
+                const s = document.createElement('style');
+                s.textContent = '[data-testid="viewer-header"] { letter-spacing: 0.06em; }';
+                document.head.appendChild(s);
+              };
+              if (document.head) add();
+              else document.addEventListener('DOMContentLoaded', add);
+            });
+            await routePost(page, post.id, () => undefined);
+          } else {
+            // Every member declared generated, in the post and in each
+            // asset's own record, so the label shows for the opening member.
+            await routePost(page, post.id, (body) => {
+              for (const m of body.members) if (m.asset) (m.asset as { ai_provenance?: string }).ai_provenance = 'generated';
+            });
+            await page.route(
+              (u) => /^\/api\/v1\/assets\/[0-9a-f-]{36}$/.test(u.pathname),
+              async (route) => {
+                if (route.request().method() !== 'GET') return route.continue();
+                const r = await route.fetch();
+                const body = await r.json();
+                body.ai_provenance = 'generated';
+                await route.fulfill({ response: r, json: body });
+              },
+            );
+          }
+          await page.goto(`/?post=${post.id}`);
+          const dialog = page.getByTestId('asset-playlist');
+          await expect(dialog).toHaveAttribute('open', '');
+          await page.waitForLoadState('networkidle');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+          if (scenario === 'an AI label') {
+            await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+            await expect(dialog.getByTestId('viewer-ai-provenance')).toHaveAttribute('data-ai', 'generated');
+          }
+          const g = await headerGeometry(dialog);
+          console.log('HEADER-METRICS', `${vp.w}x${vp.h} ${scenario}`, JSON.stringify(g));
+          expect(g.sameRow, `the header wrapped with ${scenario}`).toBe(true);
+          expect(g.height).toBeLessThanOrEqual(50);
+          expect(g.scrollWidth).toBeLessThanOrEqual(g.clientWidth);
+          expect(g.primaryText).toBe(t0);
+          expect(g.primaryWidth, 'the artwork title keeps its 3rem floor').toBeGreaterThanOrEqual(Math.min(48, g.primaryNatural));
+          expect(g.smallestTarget, 'a header control shrank below 36px').toBeGreaterThanOrEqual(36);
+          await expect(dialog.getByRole('button', { name: 'Close (Esc)' })).toBeVisible();
+          await expect(dialog.getByTestId('viewer-details-open')).toBeVisible();
+        } finally {
+          await closeOwnedContext(ctx);
+        }
+      });
+    }
+  }
+
   for (const vp of [
     { name: '1440x900', width: 1440, height: 900, touch: false },
     { name: '844x390 touch', width: 844, height: 390, touch: true },
@@ -662,10 +745,33 @@ test.describe('UI-15 post detail', () => {
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
+    // The clipboard API exists only in a secure context. CI serves this
+    // suite over plain HTTP (http://app.aa:8080), where navigator.clipboard
+    // is undefined; there, and only there, this case installs a page-local
+    // stand-in so Copy link's real activation is still observed. A secure
+    // origin (localhost, 127.0.0.1, https) keeps the native clipboard.
+    await page.addInitScript(() => {
+      if (window.isSecureContext) return;
+      let text = '';
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (t: string) => {
+            text = String(t);
+          },
+          readText: async () => text,
+        },
+      });
+    });
     const post = await pickLongTitledPost(page);
     await page.goto(`/?post=${post.id}`);
     const dialog = page.getByTestId('asset-playlist');
     await expect(dialog).toHaveAttribute('open', '');
+    const secure = await page.evaluate(() => window.isSecureContext);
+    test.info().annotations.push({
+      type: 'clipboard',
+      description: secure ? 'native (secure context)' : 'page-local stand-in (plain HTTP origin)',
+    });
     const header = dialog.getByTestId('viewer-header');
     await expect(header).toBeVisible();
     const g = await headerGeometry(dialog);

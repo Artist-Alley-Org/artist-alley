@@ -247,10 +247,14 @@
 </script>
 
 <!-- #1828 compact header: ONE slim row at every normal width. The title
-     area takes whatever the actions leave (`flex: 1 1 0` with a 6rem
-     floor, so a long title never claims its own line); the row wraps only
-     as a fallback when the actions plus that floor cannot fit, as at
-     extreme text scaling. -->
+     area takes whatever the actions leave (`flex: 1 1 0`, so a long title
+     never claims its own line); the row wraps only as a fallback when the
+     actions plus the title area's floor cannot fit, as at extreme text
+     scaling. The floor belongs to the TITLE (3rem) and the area's own
+     minimum is that floor plus the AI label when one shows, so the label
+     can never squeeze the title to nothing, and the floor is low enough
+     that a system font a few percent wider than ours (a 320px window
+     with a classic scrollbar leaves about 289px) does not wrap the row. -->
 <div
   data-testid="viewer-header"
   class="relative z-30 flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border bg-surface-elevated px-2 py-1 text-fg sm:gap-x-3 sm:px-3"
@@ -261,11 +265,15 @@
        secondary (current member, whiteboard, or type and dimensions) is
        muted and gives way first. Full text stays in the DOM and in
        `title`; only the paint ellipsizes. -->
-  <div class="flex min-w-[6rem] grow basis-0 items-center gap-2">
+  <!-- No explicit min-width here: the automatic minimum is the content's,
+       which is the title's fixed floor (`w-0` keeps its intrinsic
+       contribution at that floor, not its full unwrapped text) plus the
+       label. -->
+  <div class="flex grow basis-0 items-center gap-2">
     <div
       id="asset-playlist-title"
       data-testid="viewer-title"
-      class="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden whitespace-nowrap leading-tight"
+      class="flex w-0 min-w-[3rem] flex-1 items-baseline gap-1.5 overflow-hidden whitespace-nowrap leading-tight"
     >
       {#if titleSlot}
         {@render titleSlot()}
