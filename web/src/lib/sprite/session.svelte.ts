@@ -61,6 +61,40 @@ export interface SpriteSlice {
   pivot?: { x: number; y: number };
 }
 
+/** The lightbox's side-by-side gutter at zoom 1 and every whole zoom. */
+export const LIGHTBOX_GAP = 8;
+
+/** #1844: the side-by-side gutter at zoom `z`. Fixed at whole zooms, so
+ *  ordinary and preset comparisons look as they always have; below 1x it
+ *  shrinks with the frames, so a Fit of many pins in a narrow preview is
+ *  always possible. Fit's calculation and the renderer both use this. */
+export function lightboxGap(z: number): number {
+  return z >= 1 ? LIGHTBOX_GAP : LIGHTBOX_GAP * z;
+}
+
+/** #1844: the zoom that shows `content` whole inside `box`, in both
+ *  directions. When the content fits at 1x or more this is the largest
+ *  WHOLE zoom (pixel-perfect, capped at 32 like the presets), with any
+ *  gutters (`gapW`, the lightbox's at zoom 1) at their fixed size. Below
+ *  1x it is the exact ratio, with the gutters scaled like the frames
+ *  (lightboxGap), so the layout is (w + gapW) * z wide and always fits a
+ *  positive box. There is no lower clamp: a canvas side is never smaller
+ *  than 1 px when drawn, and a positive measured box is at least 1 px, so
+ *  the drawn canvas never exceeds the box. Null when either size is
+ *  unknown or empty. */
+export function fitZoomFor(
+  box: { w: number; h: number } | null,
+  content: { w: number; h: number; gapW?: number } | null,
+): number | null {
+  if (!box || !content) return null;
+  if (!(box.w > 0 && box.h > 0 && content.w > 0 && content.h > 0)) return null;
+  const gapW = Math.max(0, content.gapW ?? 0);
+  const whole = Math.min((box.w - gapW) / content.w, box.h / content.h);
+  if (whole >= 1) return Math.min(32, Math.floor(whole));
+  const s = Math.min(box.w / (content.w + gapW), box.h / content.h);
+  return s > 0 && Number.isFinite(s) ? s : null;
+}
+
 export interface SpriteCompanion {
   id: string;
   asset_id: string;
@@ -119,6 +153,19 @@ export interface SpriteSession {
 
   // ── Display ──────────────────────────────────────────────────
   zoom: number;
+  /** #1844: Fit is a MODE, not a one-shot zoom. While true the canvas
+   *  re-fits whenever the preview's available size or the displayed
+   *  content changes (a resize, the phone tool sheet opening or
+   *  closing, slicing). Any explicit zoom (a preset) turns it off, so
+   *  an intentional zoom is never overridden. */
+  fitMode: boolean;
+  /** The preview's available box, measured by SpriteCanvas (CSS px).
+   *  Null until the canvas has laid out. */
+  fitBox: { w: number; h: number } | null;
+  /** What the canvas shows at zoom 1: the sheet, or the largest frame
+   *  once sliced, or the lightbox layout. `gapW` is horizontal space
+   *  that does not scale with zoom (the lightbox's side gutters). */
+  fitContent: { w: number; h: number; gapW: number } | null;
   bg: BgMode;
   bgSolid: string;
   /** false = pixel-perfect (default), true = bilinear. */
@@ -188,7 +235,11 @@ export interface SpriteSessionMethods {
   loadCompanions(): Promise<void>;
   detachMetadata(): Promise<void>;
   uploadMetadataFile(file: File): Promise<void>;
+  /** Enter Fit mode and fit the displayed content to the measured
+   *  preview box now (#1844). */
   pickFitZoom(): void;
+  /** An explicit zoom (a preset): leaves Fit mode. */
+  setZoom(z: number): void;
   stepFrame(): void;
   /** Pick a sensible cell-size default for a fresh sheet load.
    *  Heuristic; caller writes the result into cellW / cellH. */
@@ -304,6 +355,9 @@ export function createSpriteSession(opts: SpriteSessionOpts): SpriteSessionInsta
     pingDir: 1,
 
     zoom: 2,
+    fitMode: false,
+    fitBox: null,
+    fitContent: null,
     bg: 'checker',
     bgSolid: '#1a1a1a',
     smoothing: false,
@@ -542,10 +596,23 @@ export function createSpriteSession(opts: SpriteSessionOpts): SpriteSessionInsta
   }
 
   function pickFitZoom() {
+    state.fitMode = true;
+    const z = fitZoomFor(state.fitBox, state.fitContent);
+    if (z !== null) {
+      state.zoom = z;
+      return;
+    }
+    // Not laid out yet: the old fixed budget, until SpriteCanvas
+    // measures the preview and re-fits (fitMode stays on).
     if (state.imgW <= 0 || state.imgH <= 0) return;
     const budget = 640;
-    const z = Math.max(1, Math.floor(Math.min(budget / state.imgW, budget / state.imgH)));
-    state.zoom = Math.max(1, Math.min(32, z));
+    const zz = Math.max(1, Math.floor(Math.min(budget / state.imgW, budget / state.imgH)));
+    state.zoom = Math.max(1, Math.min(32, zz));
+  }
+
+  function setZoom(z: number) {
+    state.fitMode = false;
+    state.zoom = z;
   }
 
   // ── Detect / analyze helpers ────────────────────────────────
@@ -1051,6 +1118,7 @@ export function createSpriteSession(opts: SpriteSessionOpts): SpriteSessionInsta
     detachMetadata,
     uploadMetadataFile,
     pickFitZoom,
+    setZoom,
     stepFrame,
     guessCellSize: autoCellSize,
     runDetect,
