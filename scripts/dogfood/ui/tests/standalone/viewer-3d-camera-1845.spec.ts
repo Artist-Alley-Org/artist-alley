@@ -16,11 +16,15 @@
 // targets and no sideways overflow; Marmoset keeps its limited
 // boundary (no panel, Reset camera only).
 //
-// The camera is read from what the canvas shows: the middle of the
-// rendered view is compared with the starting view, in the browser.
+// The camera is read from what the canvas shows: a screenshot of the
+// middle of the rendered view is compared with the starting view, pixel by
+// pixel, in the test process. The camera checks run as two independent
+// tests per viewport and route (named views; pointer orbits), each a list
+// of named, timed steps, so a hosted run stays well inside its time limit.
 // Portable: any readable GLB member of a recent post. Nothing is written.
 
 import type { Browser, BrowserContext, Locator, Page } from '@playwright/test';
+import zlib from 'node:zlib';
 import { test, expect } from '../../helpers/test';
 import { ADMIN_STATE_PATH } from '../../helpers/auth';
 
@@ -96,37 +100,77 @@ async function viewClip(dialog: Locator) {
 }
 type Clip = Awaited<ReturnType<typeof viewClip>>;
 
-/** Share of pixels that differ noticeably between two PNG screenshots. */
-async function difference(page: Page, a: Buffer, b: Buffer): Promise<number> {
-  return page.evaluate(async ({ a, b }) => {
-    const decode = async (s: string) => {
-      const bin = atob(s);
-      const u = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
-      const bmp = await createImageBitmap(new Blob([u], { type: 'image/png' }));
-      const c = new OffscreenCanvas(bmp.width, bmp.height);
-      const x = c.getContext('2d')!;
-      x.drawImage(bmp, 0, 0);
-      return x.getImageData(0, 0, bmp.width, bmp.height).data;
-    };
-    const A = await decode(a);
-    const B = await decode(b);
-    if (A.length !== B.length) return 1;
-    let n = 0;
-    for (let i = 0; i < A.length; i += 4) {
-      if (Math.abs(A[i] - B[i]) + Math.abs(A[i + 1] - B[i + 1]) + Math.abs(A[i + 2] - B[i + 2]) > 48) n++;
+/** An 8-bit RGB or RGBA PNG (what page.screenshot writes), decoded in the
+ *  test process (#1845 C2). Decoding in the page competed with the WebGL
+ *  canvas for the page's main thread, which made every comparison slow on a
+ *  GPU-less hosted runner. */
+function decodePng(buf: Buffer): { width: number; height: number; channels: number; data: Uint8Array } {
+  if (buf.readUInt32BE(0) !== 0x89504e47) throw new Error('not a PNG');
+  let off = 8;
+  let width = 0, height = 0, channels = 0;
+  const idat: Buffer[] = [];
+  while (off < buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const body = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+      const depth = body[8], colour = body[9], interlace = body[12];
+      if (depth !== 8 || interlace !== 0 || (colour !== 2 && colour !== 6)) throw new Error(`unsupported PNG (depth ${depth}, colour ${colour}, interlace ${interlace})`);
+      channels = colour === 6 ? 4 : 3;
+    } else if (type === 'IDAT') idat.push(body);
+    else if (type === 'IEND') break;
+    off += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const out = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const f = raw[y * (stride + 1)];
+    const src = y * (stride + 1) + 1;
+    const dst = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? out[dst + x - channels] : 0;
+      const b = y > 0 ? out[dst - stride + x] : 0;
+      const c = x >= channels && y > 0 ? out[dst - stride + x - channels] : 0;
+      let v = raw[src + x];
+      if (f === 1) v += a;
+      else if (f === 2) v += b;
+      else if (f === 3) v += (a + b) >> 1;
+      else if (f === 4) {
+        const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      out[dst + x] = v & 0xff;
     }
-    return n / (A.length / 4);
-  }, { a: a.toString('base64'), b: b.toString('base64') });
+  }
+  return { width, height, channels, data: out };
 }
 
-/** A screenshot of the view once the camera has stopped moving. */
+/** Share of pixels that differ noticeably between two PNG screenshots: the
+ *  same rule as before (summed RGB difference above 48), computed here. */
+function difference(a: Buffer, b: Buffer): number {
+  const A = decodePng(a);
+  const B = decodePng(b);
+  if (A.width !== B.width || A.height !== B.height) return 1;
+  const n = A.width * A.height;
+  let differing = 0;
+  for (let i = 0; i < n; i++) {
+    const ia = i * A.channels, ib = i * B.channels;
+    if (Math.abs(A.data[ia] - B.data[ib]) + Math.abs(A.data[ia + 1] - B.data[ib + 1]) + Math.abs(A.data[ia + 2] - B.data[ib + 2]) > 48) differing++;
+  }
+  return differing / n;
+}
+
+/** A screenshot of the view once the camera has stopped moving: two
+ *  consecutive captures 250 ms apart that agree. */
 async function settledView(page: Page, clip: Clip): Promise<Buffer> {
   let prev = await page.screenshot({ clip });
   for (let i = 0; i < 20; i++) {
     await page.waitForTimeout(250);
     const next = await page.screenshot({ clip });
-    if ((await difference(page, prev, next)) < 0.002) return next;
+    if (difference(prev, next) < 0.002) return next;
     prev = next;
   }
   return prev;
@@ -253,29 +297,50 @@ async function groupHeadings(page: Page): Promise<string[]> {
   );
 }
 
+/** Open the viewer on a GLB and return a camera check bound to its starting
+ *  view. Each check is a named step: it waits for the view to settle, then
+ *  compares it with the start (same, or moved), and records the difference
+ *  and the time it took. */
+async function openCamera(ctx: BrowserContext, vp: Viewport, entry: 'asset' | 'post') {
+  const page = await ctx.newPage();
+  const dialog = await test.step('open the viewer on a GLB', async () => {
+    const pick = await pickMember(page, 'glb');
+    const d = await openViewer(page, entry, pick);
+    await expect(d.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+    await expect(d.getByText(/^Loading GLB/)).toHaveCount(0, { timeout: 20_000 });
+    if (vp.phone) await closeSheet(page);
+    return d;
+  });
+  const clip = await viewClip(dialog);
+  const start = await test.step('starting view', () => settledView(page, clip));
+  const report: Record<string, number | string> = {};
+  const t0 = Date.now();
+  const check = (label: string, expectSame: boolean) =>
+    test.step(`camera: ${label} (${expectSame ? 'same as start' : 'moved'})`, async () => {
+      const began = Date.now();
+      const now = await settledView(page, clip);
+      const d = difference(start, now);
+      report[label] = Math.round(d * 10000) / 10000;
+      report[`${label} ms`] = Date.now() - began;
+      if (expectSame) expect(d, `${label}: the camera did not return to the starting view (${d.toFixed(4)} differs)`).toBeLessThan(SAME);
+      else expect(d, `${label}: the camera did not move (${d.toFixed(4)} differs)`).toBeGreaterThan(MOVED);
+    });
+  Object.defineProperty(report, 'total ms', { enumerable: true, get: () => Date.now() - t0 });
+  return { page, dialog, check, report };
+}
+
 test.describe('#1845 3D camera reset', () => {
   for (const vp of [DESKTOP, PHONE]) {
     for (const entry of ['asset', 'post'] as const) {
-      test(`${vp.name}, ${entry} route: Reset camera (header or More), R and the panel Reset camera return the camera from Front or an orbit; Fit model and repeats work`, async ({ browser }) => {
+      // #1845 C2: the camera checks are split in two independent tests (named
+      // views, then pointer orbits), each from a fresh viewer, so neither
+      // runs near the time limit on a GPU-less hosted runner. Every check is
+      // a named step with its time in the CAMERA-1845 line.
+      test(`${vp.name}, ${entry} route: named views: Reset camera (header or More), the panel Reset camera, R and Fit model return the camera from Front; repeats work`, async ({ browser }) => {
         test.setTimeout(150_000);
         const ctx = await newContext(browser, vp);
         try {
-          const page = await ctx.newPage();
-          const pick = await pickMember(page, 'glb');
-          const dialog = await openViewer(page, entry, pick);
-          await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
-          await expect(dialog.getByText(/^Loading GLB/)).toHaveCount(0, { timeout: 20_000 });
-          if (vp.phone) await closeSheet(page);
-          const clip = await viewClip(dialog);
-          const start = await settledView(page, clip);
-          const report: Record<string, number> = {};
-          const check = async (label: string, expectSame: boolean) => {
-            const now = await settledView(page, clip);
-            const d = await difference(page, start, now);
-            report[label] = Math.round(d * 10000) / 10000;
-            if (expectSame) expect(d, `${label}: the camera did not return to the starting view (${d.toFixed(4)} differs)`).toBeLessThan(SAME);
-            else expect(d, `${label}: the camera did not move (${d.toFixed(4)} differs)`).toBeGreaterThan(MOVED);
-          };
+          const { page, dialog, check, report } = await openCamera(ctx, vp, entry);
 
           // Front, then the shared Reset view.
           await chooseFront(page, dialog, vp);
@@ -317,6 +382,18 @@ test.describe('#1845 3D camera reset', () => {
           await panelButton(page, dialog, 'Reset camera', vp);
           await check('panel reset after the second front', true);
 
+          console.log('CAMERA-1845', vp.name, entry, 'named views', JSON.stringify(report));
+        } finally {
+          await closeOwned(ctx);
+        }
+      });
+
+      test(`${vp.name}, ${entry} route: pointer orbit: Reset camera (header or More) and R return the camera, no named view stays selected, Fit model frames twice`, async ({ browser }) => {
+        test.setTimeout(150_000);
+        const ctx = await newContext(browser, vp);
+        try {
+          const { page, dialog, check, report } = await openCamera(ctx, vp, entry);
+
           // A pointer orbit, reset by Reset camera; a second orbit, reset by R.
           await orbit(page, dialog);
           await check('orbit', false);
@@ -345,7 +422,7 @@ test.describe('#1845 3D camera reset', () => {
           await panelButton(page, dialog, 'Fit model', vp);
           await check('second Frame all', true);
 
-          console.log('CAMERA-1845', vp.name, entry, JSON.stringify(report));
+          console.log('CAMERA-1845', vp.name, entry, 'pointer orbit', JSON.stringify(report));
         } finally {
           await closeOwned(ctx);
         }
