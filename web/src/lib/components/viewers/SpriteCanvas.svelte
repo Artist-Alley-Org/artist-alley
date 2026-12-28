@@ -11,6 +11,7 @@
   import type { ViewController } from './controller';
   import { defaultController } from './controller';
   import type { SpriteSessionInstance } from '$lib/sprite/session.svelte';
+  import { fitZoomFor, lightboxGap, LIGHTBOX_GAP } from '$lib/sprite/session.svelte';
 
   type Asset = import('./controller').ViewAsset;
 
@@ -25,6 +26,8 @@
   let loadError = $state<string | null>(null);
   let canvasEl: HTMLCanvasElement | undefined = $state();
   let stripEl: HTMLDivElement | undefined = $state();
+  /** #1844: the preview's stage. Its box is what Fit fits into. */
+  let stageEl: HTMLDivElement | undefined = $state();
   // Drag-to-select range state. Pointer-down on a tile starts a
   // drag; subsequent pointer-enters on other tiles update the
   // range endpoint; pointer-up commits + leaves the range in
@@ -191,10 +194,12 @@
       return;
     }
     const f = frameRect(session.currentFrame);
-    const dw = f.sw * session.zoom;
-    const dh = f.sh * session.zoom;
-    canvasEl.width = Math.max(1, dw);
-    canvasEl.height = Math.max(1, dh);
+    // Whole canvas pixels at any zoom, including Fit's fractional
+    // zoom below 1; the slice overlay uses the same rounding (#1844).
+    const dw = scaled(f.sw);
+    const dh = scaled(f.sh);
+    canvasEl.width = dw;
+    canvasEl.height = dh;
     const ctx = canvasEl.getContext('2d');
     if (!ctx) return;
     ctx.imageSmoothingEnabled = session.smoothing;
@@ -281,11 +286,13 @@
     const maxH = Math.max(...rects.map((r) => r.sh));
     const z = session.zoom;
     if (session.lightboxMode === 'side') {
-      const gap = 8;
+      // Fixed at whole zooms; scaled with the frames below 1x, the same
+      // rule Fit uses (#1844).
+      const gap = lightboxGap(z);
       const cellW = maxW * z;
       const cellH = maxH * z;
-      canvasEl.width = Math.max(1, cellW * rects.length + gap * (rects.length - 1));
-      canvasEl.height = Math.max(1, cellH);
+      canvasEl.width = Math.max(1, Math.round(cellW * rects.length + gap * (rects.length - 1)));
+      canvasEl.height = Math.max(1, Math.round(cellH));
       const ctx = canvasEl.getContext('2d');
       if (!ctx) return;
       ctx.imageSmoothingEnabled = session.smoothing;
@@ -304,8 +311,8 @@
     } else {
       // stack + diff share the same canvas dimensions — every pin
       // composited into the same maxW × maxH slot.
-      canvasEl.width = Math.max(1, maxW * z);
-      canvasEl.height = Math.max(1, maxH * z);
+      canvasEl.width = Math.max(1, Math.round(maxW * z));
+      canvasEl.height = Math.max(1, Math.round(maxH * z));
       const ctx = canvasEl.getContext('2d');
       if (!ctx) return;
       ctx.imageSmoothingEnabled = session.smoothing;
@@ -357,6 +364,83 @@
       lastTick = 0;
       rafHandle = requestAnimationFrame(tick);
     }
+  });
+
+  /** A source length at the current zoom, in whole canvas pixels. */
+  function scaled(n: number): number {
+    return Math.max(1, Math.round(n * session.zoom));
+  }
+
+  // ── Fit (#1844) ─────────────────────────────────────────────────
+  // What the canvas shows at zoom 1. Unsliced: the whole sheet. Sliced:
+  // the largest frame in the play range, so the zoom stays steady while
+  // frames play. Lightbox: its side-by-side or stacked layout.
+  const fitContent = $derived.by((): { w: number; h: number; gapW: number } | null => {
+    if (!session.img) return null;
+    if (session.lightboxEnabled) {
+      const pins = session.lightboxPins;
+      if (pins.length === 0) return null;
+      const rects = pins.map(frameRectAbs);
+      const maxW = Math.max(...rects.map((r) => r.sw));
+      const maxH = Math.max(...rects.map((r) => r.sh));
+      return session.lightboxMode === 'side'
+        ? { w: maxW * rects.length, h: maxH, gapW: LIGHTBOX_GAP * (rects.length - 1) }
+        : { w: maxW, h: maxH, gapW: 0 };
+    }
+    let w = 0;
+    let h = 0;
+    for (let i = 0; i < frameCount; i++) {
+      const f = frameRect(i);
+      if (f.sw > w) w = f.sw;
+      if (f.sh > h) h = f.sh;
+    }
+    return w > 0 && h > 0 ? { w, h, gapW: 0 } : null;
+  });
+
+  $effect(() => {
+    const c = fitContent;
+    const cur = session.fitContent;
+    if (c?.w === cur?.w && c?.h === cur?.h && c?.gapW === cur?.gapW) return;
+    session.fitContent = c;
+  });
+
+  // The stage's available box. A ResizeObserver catches window resizes
+  // and the phone tool sheet opening or closing. The stage is min-w-0 /
+  // min-h-0, so its box is the space the layout gives it, never the
+  // canvas's own size.
+  $effect(() => {
+    const el = stageEl;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      const cur = session.fitBox;
+      if (cur && cur.w === w && cur.h === h) return;
+      session.fitBox = { w, h };
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  // While Fit is on, follow the box and the content. A preset turns
+  // Fit off (session.setZoom), so an intentional zoom is left alone.
+  $effect(() => {
+    if (!session.fitMode) return;
+    const z = fitZoomFor(session.fitBox, session.fitContent);
+    if (z !== null && z !== session.zoom) session.zoom = z;
+  });
+
+  // Whole zooms as "2×"; fractions down to 0.1 as "0.67×"; smaller ones,
+  // which only Fit produces, as a percentage ("1.5%", "<0.01%").
+  const trimZeros = (t: string) => (t.includes('.') ? t.replace(/0+$/, '').replace(/\.$/, '') : t);
+  const zoomLabel = $derived.by(() => {
+    const z = session.zoom;
+    if (Number.isInteger(z)) return `${z}×`;
+    if (z >= 0.1) return `${trimZeros(z.toFixed(2))}×`;
+    const pct = z * 100;
+    return pct >= 0.01 ? `${trimZeros(pct.toPrecision(2))}%` : '<0.01%';
   });
 
   // Re-render on any visual-affecting field change. Listed
@@ -529,9 +613,20 @@
   {:else if !session.img}
     <p class="m-auto text-sm text-white/40">Loading sprite…</p>
   {:else}
-    <div class="flex flex-1 items-center justify-center">
+    <!-- #1844: min-w-0 / min-h-0 keep the stage at the space the layout
+         gives it, which is what Fit measures. "safe" centering keeps a
+         canvas larger than the stage (an intentional preset zoom)
+         scrollable from its top-left edge instead of pushing it past
+         the left and top, where it could not be reached. -->
+    <div
+      bind:this={stageEl}
+      class="flex min-h-0 min-w-0 flex-1"
+      style:justify-content="safe center"
+      style:align-items="safe center"
+      data-testid="sprite-stage"
+    >
       <div
-        class="relative inline-block {canvasBgClass}"
+        class="relative inline-block shrink-0 {canvasBgClass}"
         style:background-color={session.bg === 'solid' ? session.bgSolid : undefined}
       >
         <!-- Main canvas always shows the current frame. The
@@ -553,8 +648,8 @@
           {@const f = frameRect(session.currentFrame)}
           <svg
             class="pointer-events-none absolute inset-0"
-            width={f.sw * session.zoom}
-            height={f.sh * session.zoom}
+            width={scaled(f.sw)}
+            height={scaled(f.sh)}
             viewBox={`0 0 ${f.sw} ${f.sh}`}
             preserveAspectRatio="none"
           >
@@ -591,7 +686,7 @@
     </div>
     <div class="mt-3 flex shrink-0 items-center gap-4 text-xs text-white/60">
       <span class="font-mono">{session.imgW}×{session.imgH}px</span>
-      <span class="font-mono">zoom {session.zoom}×</span>
+      <span class="font-mono" data-testid="sprite-zoom">zoom {zoomLabel}{session.fitMode ? ' · fit' : ''}</span>
       {#if frameCount > 1}
         <span class="font-mono">frame {session.currentFrame + 1} / {frameCount}</span>
       {:else}

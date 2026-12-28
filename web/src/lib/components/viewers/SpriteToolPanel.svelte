@@ -268,17 +268,24 @@
         <div>
           <span class="mb-1 block text-fg-muted">Zoom</span>
           <div class="flex flex-wrap gap-1">
+            <!-- #1844: a preset is an explicit zoom and leaves Fit; Fit
+                 stays on, following the preview's size, until one is
+                 chosen. -->
             {#each ZOOM_PRESETS as z (z)}
+              {@const on = !session.fitMode && session.zoom === z}
               <button
                 type="button"
-                onclick={() => (session.zoom = z)}
-                class={`rounded border px-2 py-0.5 text-[10px] ${session.zoom === z ? 'border-accent bg-accent/20 text-fg' : 'border-border text-fg-muted hover:border-fg-muted hover:text-fg'}`}
+                onclick={() => session.setZoom(z)}
+                aria-pressed={on}
+                class={`rounded border px-2 py-0.5 text-[10px] ${on ? 'border-accent bg-accent/20 text-fg' : 'border-border text-fg-muted hover:border-fg-muted hover:text-fg'}`}
               >{z}×</button>
             {/each}
             <button
               type="button"
               onclick={() => session.pickFitZoom()}
-              class="rounded border border-border px-2 py-0.5 text-[10px] text-fg-muted hover:border-fg-muted hover:text-fg"
+              aria-pressed={session.fitMode}
+              title="Fit what the preview shows (the sheet, the current frame, or the lightbox comparison) inside it"
+              class={`rounded border px-2 py-0.5 text-[10px] ${session.fitMode ? 'border-accent bg-accent/20 text-fg' : 'border-border text-fg-muted hover:border-fg-muted hover:text-fg'}`}
             >Fit</button>
           </div>
         </div>
