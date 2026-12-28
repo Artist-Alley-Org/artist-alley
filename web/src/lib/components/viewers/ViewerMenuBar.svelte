@@ -266,10 +266,11 @@
 >
   <!-- Title block, one line. `id` is what the playlist dialog's
        aria-labelledby has always pointed at, so the dialog is named by
-       its title. The primary text comes first and keeps its room; the
-       secondary (current member, whiteboard, or type and dimensions) is
-       muted and gives way first. Full text stays in the DOM and in
-       `title`; only the paint ellipsizes. -->
+       its title. The primary text comes first and is as wide as its
+       text, up to the whole area; the secondary (current member,
+       whiteboard, or type and dimensions) is muted, follows after the
+       normal gap, takes what is left and gives way first. Full text
+       stays in the DOM and in `title`; only the paint ellipsizes. -->
   <!-- No explicit min-width here: the automatic minimum is the content's,
        which is the title's fixed floor (`w-0` keeps its intrinsic
        contribution at that floor, not its full unwrapped text) plus the
@@ -285,14 +286,14 @@
       {:else}
         <span
           class="truncate text-sm font-medium text-fg"
-          style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+          style="flex: 0 0 auto; min-width: 0; max-width: 100%"
           title={filename()}
           data-testid="viewer-title-primary">{filename()}</span
         >
         {#if extLabel || dimensions}
           <span
             class="truncate text-xs text-fg-muted"
-            style="flex: 0 1000 auto; min-width: 0"
+            style="flex: 0 1 auto; min-width: 0"
             data-testid="viewer-title-secondary"
             ><span aria-hidden="true">· </span>{[extLabel, dimensions].filter(Boolean).join(' · ')}</span
           >

@@ -908,14 +908,17 @@
      distinct readable member title (none, the same as the post, withheld)
      the post title stands alone; an unnamed post leaves the asset alone.
      While the whiteboard is open the post title leads with "Whiteboard".
-     Each piece keeps its full text in the DOM and in `title`. The author
+     Each piece keeps its full text in the DOM and in `title`. The
+     primary is as wide as its text, up to the whole title area, so a short
+     name has its context right beside it; the context takes what is left
+     and ellipsizes first (the same allocation as ViewerMenuBar). The author
      is not repeated here: it leads the post Details identity block. -->
 {#snippet postTitleSlot()}
   {#if post}
     {#if whiteboardOpen || !headerAssetFirst}
       <span
         class="truncate text-sm font-medium text-fg sm:text-base"
-        style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+        style="flex: 0 0 auto; min-width: 0; max-width: 100%"
         title={headerPostTitle || t('viewer_menu.untitled')}
         data-testid="viewer-title-primary"
       >
@@ -924,7 +927,7 @@
       {#if whiteboardOpen}
         <span
           class="truncate text-xs text-fg-muted sm:text-sm"
-          style="flex: 0 1000 auto; min-width: 0"
+          style="flex: 0 1 auto; min-width: 0"
           data-testid="viewer-title-secondary"
           ><span aria-hidden="true">· </span>{t('whiteboard.title_slot_label')}</span
         >
@@ -932,7 +935,7 @@
     {:else}
       <span
         class="truncate text-sm font-medium text-fg sm:text-base"
-        style="flex: 0 1 auto; min-width: min(100%, 10rem)"
+        style="flex: 0 0 auto; min-width: 0; max-width: 100%"
         title={headerAssetTitle}
         data-testid="viewer-title-primary"
       >
@@ -941,7 +944,7 @@
       {#if headerPostTitle}
         <span
           class="truncate text-xs text-fg-muted sm:text-sm"
-          style="flex: 0 1000 auto; min-width: 0"
+          style="flex: 0 1 auto; min-width: 0"
           title={headerPostTitle}
           data-testid="viewer-title-secondary"
           >{' '}{t('viewer_menu.title_in_post', { post: headerPostTitle })}</span

@@ -741,6 +741,209 @@ test.describe('UI-15 post detail', () => {
     }
   });
 
+  // #1828 title spacing. The primary title used to keep a 10rem minimum
+  // width, so a name narrower than that left the rest of it blank before
+  // its context ("Moth" sat about 120px from "in {post}" on a desktop),
+  // and on a phone the blank squeezed the context down to "i…". These
+  // cases measure the painted glyphs, not the style: the primary is as
+  // wide as its text up to the whole title area, the context starts one
+  // normal gap after it, and the context gets whatever room is left.
+  const SPACING_VIEWPORTS = [
+    { name: '1440x900', width: 1440, height: 900, touch: false },
+    { name: '844x390 touch', width: 844, height: 390, touch: true },
+    { name: '390x844 touch', width: 390, height: 844, touch: true },
+    { name: '320x740 touch', width: 320, height: 740, touch: true },
+  ];
+  const LONG_TITLE =
+    'Harbor study at first light over still water, final colour pass for the opening sequence, revision twelve, approved for the reference board and the print set';
+
+  /** Where the title's text is really painted, from Range rectangles. */
+  async function titleSpacing(dialog: import('@playwright/test').Locator) {
+    return dialog.getByTestId('viewer-title').evaluate((area) => {
+      const primary = area.querySelector('[data-testid="viewer-title-primary"]')!;
+      const secondary = area.querySelector('[data-testid="viewer-title-secondary"]');
+      const glyphs = (el: Element) => {
+        const rects: DOMRect[] = [];
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+          const node = walk.currentNode as Text;
+          for (let i = 0; i < node.length; i += 1) {
+            if (/\s/.test(node.data[i])) continue;
+            const r = document.createRange();
+            r.setStart(node, i);
+            r.setEnd(node, i + 1);
+            rects.push(r.getBoundingClientRect());
+          }
+        }
+        return { left: rects[0].left, right: rects[rects.length - 1].right };
+      };
+      const p = primary.getBoundingClientRect();
+      const pg = glyphs(primary);
+      const s = secondary?.getBoundingClientRect() ?? null;
+      const sg = secondary ? glyphs(secondary) : null;
+      const label = document.querySelector('[data-testid="viewer-header"] [data-testid="viewer-ai-provenance"]');
+      return {
+        area: area.getBoundingClientRect().width,
+        areaRight: area.getBoundingClientRect().right,
+        gap: parseFloat(getComputedStyle(area).columnGap),
+        primaryWidth: p.width,
+        primaryText: pg.right - pg.left,
+        secondaryWidth: s?.width ?? null,
+        secondaryText: sg ? sg.right - sg.left : null,
+        // Last painted glyph of the title to the first of its context.
+        painted: sg ? sg.left - Math.min(pg.right, p.right) : null,
+        labelLeft: label?.getBoundingClientRect().left ?? null,
+        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+  }
+
+  /** The allocation every header shares, whatever its title and width. */
+  async function expectTitleSpacing(dialog: import('@playwright/test').Locator, what: string) {
+    const m = await titleSpacing(dialog);
+    const g = await headerGeometry(dialog);
+    console.log('TITLE-SPACING', what, JSON.stringify(m));
+    const near = (got: number, want: number, msg: string) =>
+      expect(Math.abs(got - want), `${what}: ${msg} (got ${got}, want ${want})`).toBeLessThanOrEqual(1.5);
+    near(m.primaryWidth, Math.min(m.primaryText, m.area), 'the title is as wide as its text, up to the title area');
+    if (m.secondaryWidth !== null) {
+      const left = Math.max(0, m.area - m.primaryWidth - m.gap);
+      near(m.secondaryWidth, Math.min(m.secondaryText!, left), 'the context gets the room the title leaves');
+      if (left > 0) near(m.painted!, m.gap, 'one normal gap between the title and its context');
+    }
+    if (m.labelLeft !== null) {
+      expect(m.labelLeft, `${what}: the AI label overlaps the title area`).toBeGreaterThanOrEqual(m.areaRight);
+    }
+    expect(g.sameRow, `${what}: the title and the actions are not on one row`).toBe(true);
+    expect(g.height, `${what}: the header is not a single slim row`).toBeLessThanOrEqual(50);
+    expect(g.scrollWidth, `${what}: the header overflows`).toBeLessThanOrEqual(g.clientWidth);
+    expect(m.pageOverflow, `${what}: the page overflows`).toBeLessThanOrEqual(0);
+    expect(g.smallestTarget, `${what}: a header control is smaller than 36px`).toBeGreaterThanOrEqual(36);
+    return { ...m, clipped: m.primaryText > m.primaryWidth + 0.5 };
+  }
+
+  for (const vp of SPACING_VIEWPORTS) {
+    test(`#1828 title spacing at ${vp.name}, post: a short name sits beside its context, a long one ellipsizes, and the whiteboard leads with the post`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        const page = await ctx.newPage();
+        // The viewer reopens the last side tool; start every load on Details
+        // so a whiteboard opened below does not come back with the next post.
+        await page.addInitScript(() => localStorage.setItem('aa.viewer.activeTool', 'details'));
+        const post = await pickIdentityPost(page);
+        // Titles only, in this browser only: every other field is served.
+        const served = { post: 'Evening set', first: 'Moth', second: 'Lantern', ai: false };
+        await routePost(page, post.id, (b) => {
+          b.title = served.post;
+          b.members[0].asset!.title = served.first;
+          b.members[1].asset!.title = served.second;
+          if (served.ai) for (const m of b.members) if (m.asset) (m.asset as { ai_provenance?: string }).ai_provenance = 'generated';
+        });
+        const dialog = page.getByTestId('asset-playlist');
+        const open = async (next: Partial<typeof served>) => {
+          Object.assign(served, next);
+          await page.goto(`/?post=${post.id}`);
+          await expect(dialog).toHaveAttribute('open', '');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(served.first.trim());
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        };
+
+        await open({});
+        const short = await expectTitleSpacing(dialog, `${vp.name} short`);
+        expect(short.clipped, 'a short name is painted whole').toBe(false);
+        expect(await titleTexts(dialog)).toMatchObject({ primary: 'Moth', secondary: 'in Evening set' });
+        await expect(dialog).toHaveAccessibleName('Moth in Evening set');
+
+        // Stepping to the next member keeps the spacing.
+        await page.keyboard.press('ArrowDown');
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe('Lantern');
+        await expectTitleSpacing(dialog, `${vp.name} next member`);
+
+        // Trailing whitespace, ordinary or non-breaking, changes nothing.
+        await open({ first: 'Moth \u00a0 ' });
+        const trailing = await expectTitleSpacing(dialog, `${vp.name} trailing whitespace`);
+        expect(Math.abs(trailing.painted! - short.painted!)).toBeLessThanOrEqual(0.5);
+
+        await open({ first: 'Moth', ai: true });
+        await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+        await expectTitleSpacing(dialog, `${vp.name} AI label`);
+
+        // A long name takes the area; the context gives way first, and the
+        // full text stays in the DOM, the tooltip and the dialog's name.
+        await open({ first: LONG_TITLE, ai: false });
+        const long = await expectTitleSpacing(dialog, `${vp.name} long`);
+        expect(long.clipped, 'the long name is wider than the title area').toBe(true);
+        expect(await titleTexts(dialog)).toMatchObject({ primary: LONG_TITLE, secondary: 'in Evening set' });
+        await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', LONG_TITLE);
+        await expect(dialog.getByTestId('viewer-title-secondary')).toHaveAttribute('title', 'Evening set');
+        await expect(dialog).toHaveAccessibleName(`${LONG_TITLE} in Evening set`);
+
+        // The whiteboard belongs to the post, so the post's title leads.
+        for (const title of ['Dusk', LONG_TITLE]) {
+          await open({ first: 'Moth', post: title });
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+          expect((await titleTexts(dialog)).secondary).toMatch(/^·\s*Whiteboard$/);
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', title);
+          const wb = await expectTitleSpacing(dialog, `${vp.name} whiteboard ${title === LONG_TITLE ? 'long' : 'short'}`);
+          expect(wb.clipped).toBe(title === LONG_TITLE);
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+
+    test(`#1828 title spacing at ${vp.name}, standalone: type and size follow a short file name, a long one ellipsizes`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        const page = await ctx.newPage();
+        const list = await page.request.get('/api/v1/posts?limit=20');
+        const a = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; file_extension?: string; preview_available?: boolean } }> }>)
+          .flatMap((p) => p.members ?? [])
+          .find((m) => !m.restricted && m.asset?.preview_available && ['jpg', 'jpeg', 'png'].includes((m.asset.file_extension ?? '').toLowerCase()))?.asset;
+        expect(a, 'no readable seeded raster among the newest 20 posts').toBeTruthy();
+        const ext = a!.file_extension!.toLowerCase();
+        const served = { title: '', ai: 'none' };
+        await page.route((u) => u.pathname === `/api/v1/assets/${a!.id}`, async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const r = await route.fetch();
+          await route.fulfill({ response: r, json: { ...(await r.json()), title: served.title, ai_provenance: served.ai } });
+        });
+        const dialog = page.getByTestId('asset-playlist');
+        for (const c of [
+          { what: 'short', title: 'Moth', ai: 'none', shown: `Moth.${ext}`, clipped: false },
+          { what: 'already named', title: `Moth.${ext}  `, ai: 'none', shown: `Moth.${ext}`, clipped: false },
+          { what: 'AI label', title: 'Moth', ai: 'generated', shown: `Moth.${ext}`, clipped: null },
+          { what: 'long', title: LONG_TITLE, ai: 'none', shown: `${LONG_TITLE}.${ext}`, clipped: true },
+        ]) {
+          Object.assign(served, { title: c.title, ai: c.ai });
+          await page.goto(`/assets/${a!.id}`);
+          await expect(dialog).toHaveAttribute('open', '');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(c.shown);
+          await expect(dialog.getByTestId('viewer-title-secondary')).toContainText(ext.toUpperCase());
+          if (c.ai === 'generated') await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+          const m = await expectTitleSpacing(dialog, `${vp.name} standalone ${c.what}`);
+          if (c.clipped !== null) expect(m.clipped, `${c.what}: painted whole or ellipsized`).toBe(c.clipped);
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', c.shown);
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+
   test('#1828 at 390px: member identity follows ↓, More stays on screen, and arrow and Escape keep their scope', async ({
     page,
   }) => {
