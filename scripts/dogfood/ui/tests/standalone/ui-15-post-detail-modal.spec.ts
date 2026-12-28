@@ -2278,6 +2278,161 @@ test.describe('UI-15 #994 delete from the standalone post page', () => {
     expect(await postStatus(request, second.post)).toBe(404);
   });
 
+  /** The focused element, described for the run log. */
+  async function focused(page: Page) {
+    return page.evaluate(() => {
+      const a = document.activeElement as HTMLElement | null;
+      if (!a || a === document.body) return 'body (focus dropped)';
+      const id = a.getAttribute('data-testid');
+      const name = a.getAttribute('aria-label') || (a.textContent ?? '').trim().slice(0, 30);
+      return `${a.tagName.toLowerCase()}${id ? `[data-testid=${id}]` : ''} "${name}"${a.isConnected ? '' : ' (detached)'}`;
+    });
+  }
+
+  test('while the destination post is still loading, nothing deletes the previous post: an open confirmation closes, Post actions stand down; then Delete reaches the destination', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'stale-src');
+    const second = await throwaway(request, 'stale-dst');
+    const titleOf = async (id: string) => String(((await (await request.get(`/api/v1/posts/${id}`)).json()) as { title: string }).title);
+    const firstTitle = await titleOf(first.post);
+    const secondTitle = await titleOf(second.post);
+    // Every DELETE the page sends, and what it got back.
+    const deletes: Array<{ path: string; status: number | null }> = [];
+    page.on('request', (r) => {
+      if (r.method() === 'DELETE') deletes.push({ path: new URL(r.url()).pathname, status: null });
+    });
+    page.on('response', (r) => {
+      if (r.request().method() !== 'DELETE') return;
+      const d = deletes.find((x) => x.path === new URL(r.url()).pathname && x.status === null);
+      if (d) d.status = r.status();
+    });
+    // The destination's own read is held until the test releases it, so
+    // the previous post stays on screen for as long as the case needs.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let heldReads = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${second.post}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        heldReads++;
+        await held;
+        await route.fallback();
+      },
+    );
+
+    await page.goto(`/posts/${first.post}?ui15=stale#ui15-994`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(dialog).toContainText(firstTitle);
+    // A confirmation is open for the first post when the move starts.
+    await dialog.getByRole('button', { name: 'Post actions' }).click();
+    await page.getByTestId('post-delete').click();
+    await expect(page.getByTestId('delete-confirm-submit')).toBeVisible();
+    // Keyboard focus is inside the confirmation when the move starts.
+    await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('[role="dialog"][aria-modal="true"]')), {
+      message: 'focus is not in the confirmation',
+    }).toBe(true);
+    console.log('FOCUS-994', 'in confirmation', await focused(page));
+
+    await followInApp(page, `/posts/${second.post}`);
+    await expect.poll(() => heldReads, { message: 'the destination read was not requested' }).toBeGreaterThan(0);
+    await expect(page.getByTestId('delete-confirm-submit'), 'the confirmation for the previous post stayed open after moving to another').toHaveCount(0);
+    // The previous post is still shown (continuity) but cannot be acted on.
+    await expect(dialog).toContainText(firstTitle);
+    const actions = dialog.getByRole('button', { name: 'Post actions' });
+    await expect(actions).toHaveAttribute('aria-disabled', 'true');
+    // Focus is not dropped with the confirmation: it lands on the pending
+    // Post actions, still in the viewer. Enter and Space there do nothing.
+    console.log('FOCUS-994', 'after the stale confirmation closed', await focused(page));
+    await expect(page.getByTestId('post-actions-pending'), 'focus was dropped when the stale confirmation closed').toBeFocused();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await expect(page.getByTestId('post-delete')).toHaveCount(0);
+    await actions.click({ force: true });
+    await expect(page.getByTestId('post-delete')).toHaveCount(0);
+    expect(deletes, 'a DELETE was sent while the destination was loading').toEqual([]);
+
+    // The destination arrives: its own actions, focus carried over, and its
+    // own Delete, opened from the keyboard.
+    release();
+    await expect(dialog).toContainText(secondTitle);
+    await expect(actions).not.toHaveAttribute('aria-disabled', 'true');
+    await expect(actions, 'focus did not move to the real Post actions').toBeFocused();
+    console.log('FOCUS-994', 'destination shown', await focused(page));
+    await page.keyboard.press('Enter');
+    await page.getByTestId('post-delete').click();
+    await page.getByTestId('delete-confirm-submit').click();
+    await page.waitForURL((u) => u.pathname === `/posts/${first.post}`);
+    const toast = await expectDeletedToast(page);
+    expect(deletes, 'Delete did not reach exactly the destination post').toEqual([{ path: `/api/v1/posts/${second.post}`, status: 204 }]);
+    expect(await postStatus(request, second.post)).toBe(404);
+    expect(await postStatus(request, first.post), 'the previous post was deleted').toBe(200);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, second.post), { message: 'Undo did not restore the post' }).toBe(200);
+  });
+
+  test('a Delete already sent finishes for its own post: moving to another post meanwhile keeps that post on screen; one toast, Undo restores the deleted one', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'inflight-del');
+    const second = await throwaway(request, 'inflight-next');
+    const titleOf = async (id: string) => String(((await (await request.get(`/api/v1/posts/${id}`)).json()) as { title: string }).title);
+    const secondTitle = await titleOf(second.post);
+    const deletes: Array<{ method: string; path: string; status: number | null }> = [];
+    page.on('request', (r) => {
+      if (r.method() === 'DELETE') deletes.push({ method: r.method(), path: new URL(r.url()).pathname, status: null });
+    });
+    page.on('response', (r) => {
+      if (r.request().method() !== 'DELETE') return;
+      const d = deletes.find((x) => x.path === new URL(r.url()).pathname && x.status === null);
+      if (d) d.status = r.status();
+    });
+    // The first post's DELETE, once sent, is held until the test releases it.
+    let release!: () => void;
+    const barrier = new Promise<void>((r) => (release = r));
+    let heldDeletes = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${first.post}`,
+      async (route) => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        heldDeletes++;
+        await barrier;
+        await route.fallback();
+      },
+    );
+    try {
+      await page.goto(`/posts/${first.post}?ui15=inflight#ui15-994`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await deleteThroughUi(page);
+      await expect.poll(() => heldDeletes, { message: 'the DELETE was not sent' }).toBe(1);
+
+      // While it is in flight, the user moves on to another post.
+      await followInApp(page, `/posts/${second.post}`);
+      await expect(dialog).toContainText(secondTitle);
+
+      // The DELETE resolves: acknowledged once, for the post it was sent for,
+      // and the newer post stays on screen with no exit navigation.
+      release();
+      const toast = await expectDeletedToast(page);
+      await expect(dialog).toHaveAttribute('open', '');
+      expect(new URL(page.url()).pathname, 'the newer post was routed away').toBe(`/posts/${second.post}`);
+      await expect(dialog).toContainText(secondTitle);
+      expect(deletes).toEqual([{ method: 'DELETE', path: `/api/v1/posts/${first.post}`, status: 204 }]);
+      expect(await postStatus(request, first.post)).toBe(404);
+      expect(await postStatus(request, second.post), 'the newer post was deleted').toBe(200);
+      await toast.getByTestId('toast-action').click();
+      await expect.poll(() => postStatus(request, first.post), { message: 'Undo did not restore the deleted post' }).toBe(200);
+      expect(new URL(page.url()).pathname).toBe(`/posts/${second.post}`);
+    } finally {
+      release();
+    }
+  });
+
   test('an origin whose overlay post became unreadable returns to the page without that overlay', async ({
     page,
     request,
