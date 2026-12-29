@@ -295,17 +295,39 @@
     // Normal Play leaves Frame review and resumes from the same element,
     // at the last confirmed frame's elapsed time.
     if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
+    if (tailSeek) {
+      // Starts at the requested time, not at the last picture (#1857).
+      tailSeek.resume = true;
+      controller.playing = true;
+      return;
+    }
     mediaEl?.play().catch(() => { /* autoplay policy gate; user can recover via play btn */ });
   }
   function pause() {
     // A pause while a typed frame opens is the user's: a refusal of that
     // frame must not resume playback over it.
     if (reviewMine()?.state === 'opening') openTouched = true;
+    if (tailSeek) {
+      tailSeek.resume = false;
+      restoringPlay = false;
+    }
     mediaEl?.pause();
+    // Now, not when the event arrives: a scrub started in between would
+    // take the video for playing and start it again on release.
+    controller.playing = false;
+  }
+  /** Playing, or about to play once a seek past the last picture ends. */
+  function playIntended(): boolean {
+    return tailSeek ? tailSeek.resume : !!mediaEl && !mediaEl.paused;
+  }
+  /** The element's position, or the time a seek past the last picture is
+   *  on its way to. */
+  function clockSeconds(): number {
+    return tailSeek ? tailSeek.target : (mediaEl?.currentTime ?? 0);
   }
   function togglePlay() {
     if (!mediaEl) return;
-    if (mediaEl.paused) play(); else pause();
+    if (playIntended()) pause(); else play();
   }
   function seekToFrame(frame: number) {
     if (!mediaEl) return;
@@ -313,8 +335,127 @@
     // through the ordinary time path.
     if (reviewMine() && reviewMine()!.state !== 'off') exitReview(false);
     const f = Math.max(0, Math.min(controller.totalFrames, frame));
-    mediaEl.currentTime = f / detectedFps;
+    seekSeconds(f / detectedFps);
     controller.currentFrame = f;
+  }
+
+  // ── Time seeks past the last picture (#1857) ─────────────────────
+  // Sound can outlast the picture, and the 1 ms timeline can round up to
+  // the exact end. Chromium draws nothing for a seek at or past the end of
+  // the VIDEO track, so the previous picture stayed up. Such a seek goes to
+  // the last picture first, waits until that is on screen, then goes on to
+  // the requested time. The element stays paused in between, so no sound
+  // plays from the wrong place.
+  //
+  // Only hls.js says where the video track ends. Native HLS, the original
+  // file and an end that is not known yet seek directly, as before.
+  let videoEnd: number | null = null;
+  /** The seek on its way: the newest requested time, and whether playback
+   *  continues there. `after` and `seen` are for onPicturePresented. */
+  let tailSeek: { target: number; resume: boolean; startedAt: number; after: number; seen: boolean } | null = null;
+  let tailTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The last picture was seen on screen and nothing has replaced it since.
+   *  Never set by a wait that ran out. */
+  let tailShown = false;
+  /** Longest wait for that picture once the element has finished seeking. */
+  const TAIL_PICTURE_WAIT_MS = 250;
+
+  function seekSeconds(t: number) {
+    if (!mediaEl) return;
+    if (videoEnd !== null && t >= videoEnd) {
+      if (tailSeek) {
+        tailSeek.target = t; // already on its way: only the time is new
+        return;
+      }
+      if (!tailShown || mediaEl.currentTime < lastPictureSeconds(videoEnd)) {
+        tailSeek = { target: t, resume: !mediaEl.paused, startedAt: 0, after: 0, seen: false };
+        mediaEl.pause();
+        seekLastPicture(videoEnd);
+        return;
+      }
+      mediaEl.currentTime = t;
+      return;
+    }
+    tailShown = false;
+    const resume = dropTailSeek()?.resume;
+    mediaEl.currentTime = t;
+    if (resume) play();
+  }
+
+  /** One timeline unit inside the video track. */
+  function lastPictureSeconds(end: number): number {
+    return end - 1 / detectedFps;
+  }
+
+  function seekLastPicture(end: number) {
+    if (!mediaEl || !tailSeek) return;
+    clearTailTimer();
+    tailSeek.startedAt = performance.now();
+    // Coming from inside the picture track, only a later picture counts.
+    // From past its end nothing was drawn, once that seek is over.
+    tailSeek.after = mediaEl.seeking || mediaEl.currentTime < end ? mediaEl.currentTime : -1;
+    tailSeek.seen = false;
+    mediaEl.currentTime = lastPictureSeconds(end);
+  }
+
+  function clearTailTimer() {
+    if (tailTimer !== null) clearTimeout(tailTimer);
+    tailTimer = null;
+  }
+
+  /** Forget the seek on its way; the caller decides what happens next. */
+  function dropTailSeek() {
+    clearTailTimer();
+    const dropped = tailSeek;
+    tailSeek = null;
+    return dropped;
+  }
+
+  /** Second step: go to the requested time. `seen` says whether the last
+   *  picture was presented; if not, the next such seek tries again. */
+  function finishTailSeek(seen: boolean) {
+    const done = dropTailSeek();
+    if (!done || !mediaEl) return;
+    tailShown = seen;
+    mediaEl.currentTime = done.target;
+    controller.currentFrame = toUnits(done.target);
+    if (done.resume) play();
+  }
+
+  /** A picture reached the screen. It is the last one only if it was put
+   *  there after our seek began and is not the picture of the position we
+   *  came from, which can still arrive then. Chromium mostly reports the
+   *  last one just BEFORE the element has finished seeking. */
+  function onPicturePresented(presentedAt: number, mediaTime: number) {
+    if (!mediaEl) return;
+    if (tailSeek) {
+      if (presentedAt < tailSeek.startedAt || mediaTime <= tailSeek.after) return;
+      if (mediaEl.seeking) tailSeek.seen = true;
+      else finishTailSeek(true);
+    } else if (videoEnd !== null && mediaEl.currentTime < lastPictureSeconds(videoEnd)) {
+      tailShown = false;
+    }
+  }
+
+  /** The browser may show no new picture (it was already up): do not wait
+   *  for one forever. */
+  function onSeeked() {
+    if (!tailSeek || !mediaEl || mediaEl.seeking) return;
+    if (tailSeek.seen) return finishTailSeek(true);
+    clearTailTimer();
+    tailTimer = setTimeout(() => finishTailSeek(false), TAIL_PICTURE_WAIT_MS);
+  }
+
+  /** The video track's end, once hls.js has unpacked the last segment. It
+   *  is kept when another rendition has not loaded its own yet. */
+  function learnVideoEnd(end: unknown) {
+    if (typeof end !== 'number' || !Number.isFinite(end) || end <= 0 || end === videoEnd) return;
+    const first = videoEnd === null;
+    videoEnd = end;
+    tailShown = false;
+    if (tailSeek) seekLastPicture(end);
+    // Already past it: a seek got there before the end was known.
+    else if (first && mediaEl && mediaEl.currentTime >= end) seekSeconds(mediaEl.currentTime);
   }
   function stepFrames(n: number) {
     pause();
@@ -323,7 +464,7 @@
     // AFTER a seek with the previous frame's time and drag a quick second
     // step back to where the first one started. currentTime reflects a
     // seek as soon as it is set.
-    const base = mediaEl ? Math.round(mediaEl.currentTime * detectedFps) : controller.currentFrame;
+    const base = mediaEl ? Math.round(clockSeconds() * detectedFps) : controller.currentFrame;
     seekToFrame(base + n);
   }
   // Mute (#1830): flips the element's own `muted`. The volume is left as
@@ -554,7 +695,7 @@
     if (rv.state === 'active' || (rv.state === 'opening' && !typed)) return { kind: 'superseded' };
     // A restarted open carries the effective play state: the one the first
     // open found, unless the user paused since (that pause wins).
-    const resume = typed && (rv.state === 'opening' ? openResume && !openTouched : !mediaEl.paused);
+    const resume = typed && (rv.state === 'opening' ? openResume && !openTouched : playIntended());
     endReviewSession();
     const gen = reviewGen;
     const identity = fileIdentity;
@@ -567,8 +708,10 @@
     rv.state = 'opening';
     rv.ordinal = null;
     rv.session = gen;
+    // A seek past the last picture may finish while this opens, paused.
+    if (tailSeek) tailSeek.resume = false;
     mediaEl.pause();
-    const startSeconds = mediaEl.currentTime;
+    const startSeconds = clockSeconds();
     const live = () => gen === reviewGen && !destroyed && fileIdentity === identity && reviewMine() !== null;
     /** A refused typed frame: ordinary playback continues as it was before
      *  the attempt (playing again only if it was playing, nobody paused
@@ -576,6 +719,10 @@
     const restore = () => {
       if (!resume || openTouched || destroyed || fileIdentity !== identity || !mediaEl || !mediaEl.paused) return;
       restoringPlay = true;
+      if (tailSeek) {
+        tailSeek.resume = true;
+        return;
+      }
       mediaEl.play().catch(() => { restoringPlay = false; });
     };
     try {
@@ -685,6 +832,7 @@
     // Keep elapsed time on the confirmed frame (ordinary media bounds).
     // During a pointer scrub only the logical playhead moves; the media
     // clock is synced once on release or Play, not per pointer frame.
+    dropTailSeek(); // the exact frame owns the clock now
     if (mediaEl && reviewRate) {
       const t = confirmedElapsed(k, reviewRate);
       controller.currentFrame = toUnits(t);
@@ -850,6 +998,12 @@
 
     mediaEl.addEventListener('play', () => {
       controller.playing = true;
+      if (tailSeek && mediaEl && !mediaEl.paused) {
+        // Played from outside the transport (a media key): same rule.
+        tailSeek.resume = true;
+        mediaEl.pause();
+        return;
+      }
       // Playback from anywhere leaves Frame review, except our own restore
       // after a refused typed frame: its unavailable status stays.
       if (restoringPlay) {
@@ -858,7 +1012,8 @@
       }
       if (reviewMine() && reviewMine()!.state !== 'off') exitReview();
     });
-    mediaEl.addEventListener('pause', () => (controller.playing = false));
+    mediaEl.addEventListener('pause', () => (controller.playing = tailSeek?.resume ?? false));
+    mediaEl.addEventListener('seeked', onSeeked);
     mediaEl.addEventListener('volumechange', () => {
       if (!mediaEl) return;
       if (controller.mute) {
@@ -909,10 +1064,19 @@
             hls.loadSource(masterUrl);
             hls.attachMedia(mediaEl);
             hls.on(Hls.Events.MANIFEST_PARSED, () => play());
+            hls.on(Hls.Events.FRAG_BUFFERED, (_e: unknown, { frag }: any) => {
+              const details = hls?.levels[frag.level]?.details;
+              if (frag.type !== 'main' || !details || details.live || frag.sn !== details.endSN) return;
+              learnVideoEnd(frag.elementaryStreams?.video?.endPTS);
+            });
             hls.on(Hls.Events.ERROR, (_e: unknown, data: any) => {
               if (data?.fatal) {
                 try { hls?.destroy(); } catch { /* ignore */ }
                 hls = null;
+                // The original file has its own timeline.
+                dropTailSeek();
+                videoEnd = null;
+                tailShown = false;
                 if (mediaEl) {
                   mediaEl.src = fallbackUrl;
                   mediaEl.addEventListener('loadedmetadata', () => play(), { once: true });
@@ -947,18 +1111,19 @@
       const el = mediaEl;
       const cb = (_now: number, meta: any) => {
         if (destroyed || mediaEl !== el) return;
+        onPicturePresented(typeof meta?.presentationTime === 'number' ? meta.presentationTime : _now, meta?.mediaTime ?? -1);
         if (reviewHoldsClock()) {
           // Exact review owns the shown position (#1836).
           (el as any).requestVideoFrameCallback(cb);
           return;
         }
-        if (addressing === 'time') {
+        if (addressing === 'time' || tailSeek) {
           // Time-addressed video (#1836): progress is the element's live
           // position. A presented-frame callback can arrive late, carrying
           // the time of a frame from BEFORE the latest seek (a held drag,
           // a release); writing that would jump the playhead, HUD and
           // slider backwards while the media is already at the target.
-          controller.currentFrame = toUnits(el.currentTime);
+          controller.currentFrame = toUnits(clockSeconds());
         } else if (typeof meta?.mediaTime === 'number') {
           // Frame-addressed: the presented frame's own time is the truth.
           controller.currentFrame = toUnits(meta.mediaTime);
@@ -1176,6 +1341,7 @@
     endReviewSession();
     if (reviewMine()) controller.frameReview = null;
     teardownCaptions();
+    dropTailSeek();
     if (hls) {
       try { hls.destroy(); } catch { /* ignore */ }
       hls = null;
@@ -1204,7 +1370,7 @@
     const rv = reviewMine();
     controller.currentFrame = reviewHoldsClock() && rv && rv.ordinal !== null && reviewRate
       ? toUnits(confirmedElapsed(rv.ordinal, reviewRate))
-      : toUnits(mediaEl.currentTime);
+      : toUnits(clockSeconds());
     syncReviewOffer();
   }
 
