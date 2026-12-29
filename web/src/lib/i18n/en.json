@@ -4178,6 +4178,8 @@
     "tile_on": "Tile preview on (press T to turn off)",
     "tile_off": "Tile preview off (press T to turn on)",
     "details": "Details",
+    "open_3d_controls": "3D controls",
+    "open_sprite_tools": "Sprite tools",
     "zoom": "Zoom",
     "zoom_fit": "Fit",
     "about_duration": "Duration",
@@ -4607,6 +4609,7 @@
     "post_count": "{n} posts"
   },
   "viewer_playlist": {
+    "assets": "Assets",
     "prev_asset": "Previous asset",
     "next_asset": "Next asset",
     "resize_strip": "Resize playlist strip",

@@ -450,3 +450,119 @@ test.describe('#1844 Sprite Viewer Fit', () => {
     }
   });
 });
+
+// #513: an asset typed as a sprite sheet gets a "Sprite tools" pill over the
+// artwork; a plain PNG does not, also while it is opened as a sprite from
+// More. Fit (above) is unchanged by the pill.
+test.describe('#513 Sprite tools pill', () => {
+  /** Type this asset as a sprite sheet, in this browser only. */
+  async function typeAsSprite(page: Page, assetId: string) {
+    await page.route(
+      (u) => u.pathname === `/api/v1/assets/${assetId}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.continue();
+        const r = await route.fetch();
+        await route.fulfill({ response: r, json: { ...(await r.json()), asset_type: 13 } });
+      },
+    );
+  }
+
+  for (const vp of [DESKTOP, PHONE, LANDSCAPE]) {
+    test(`${vp.name}: the pill opens Sprite Viewer by press and by Space, and goes while it shows`, async ({ browser }) => {
+      const ctx = await newPhoneOrDesktop(browser, vp);
+      try {
+        const page = await ctx.newPage();
+        const pick = await pickRaster(page);
+        await serveSheet(page, pick.assetId, REPORTED);
+        await typeAsSprite(page, pick.assetId);
+        const dialog = await openViewer(page, 'asset', pick);
+        await expect(dialog.locator(MAIN_CANVAS)).toBeVisible();
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        const docked = dialog.locator('aside[aria-label="Asset tools"]');
+        const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+        await expect(pill, 'a sprite sheet has no Sprite tools pill').toHaveText('Sprite tools');
+        const tool = vp.mobile ? sheet : docked;
+        const shows = async () => {
+          if (vp.mobile) await expect(sheet).toHaveAttribute('aria-label', 'Sprite Viewer');
+          else await expect(docked.locator(':scope > header')).toContainText('Sprite Viewer');
+          await expect(fitButton(page)).toBeVisible();
+          await expect(pill, 'the pill still shows while its tool does').toBeHidden();
+          expect(await tool.evaluate((el) => el.contains(document.activeElement)), 'focus is not in the tool the pill opened').toBe(true);
+        };
+        const close = async () => {
+          if (vp.mobile) await page.keyboard.press('Escape');
+          else await dialog.getByTestId('viewer-actions').getByRole('button', { name: /^Hide panel/ }).click();
+          await expect(tool).toHaveCount(0);
+          await expect(pill).toBeVisible();
+        };
+        await pill.click();
+        await shows();
+        await close();
+        if (vp.mobile) await expect(pill, 'focus did not return to the pill').toBeFocused();
+        // Space is the sprite canvas's play / pause; on the pill it presses it.
+        await pill.focus();
+        await page.keyboard.press('Space');
+        await shows();
+        await close();
+      } finally {
+        await closeOwned(ctx);
+      }
+    });
+  }
+
+  for (const vp of [DESKTOP, PHONE]) {
+    test(`${vp.name}: a plain PNG has no pill, also while it is opened as a sprite from More`, async ({ browser }) => {
+      const ctx = await newPhoneOrDesktop(browser, vp);
+      try {
+        const page = await ctx.newPage();
+        const pick = await pickRaster(page);
+        await serveSheet(page, pick.assetId, REPORTED);
+        const dialog = await openViewer(page, 'asset', pick);
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        await expect(dialog.getByTestId('viewer-more-trigger')).toBeVisible();
+        await expect(pill).toHaveCount(0);
+        await openSpriteViewer(page, dialog, REPORTED);
+        await expect(pill).toHaveCount(0);
+        if (vp.mobile) await page.keyboard.press('Escape');
+        else await dialog.getByTestId('viewer-actions').getByRole('button', { name: /^Hide panel/ }).click();
+        await expect(dialog.locator(MAIN_CANVAS)).toBeVisible();
+        await expect(pill).toHaveCount(0);
+      } finally {
+        await closeOwned(ctx);
+      }
+    });
+  }
+
+  for (const [lang, text] of [['es', 'Herramientas de sprites'], ['fr', 'Outils de sprites']] as const) {
+    test(`phone 390x844, ${lang}: the pill is translated and fits beside the canvas edge`, async ({ browser }) => {
+      const ctx = await newPhoneOrDesktop(browser, PHONE);
+      try {
+        const page = await ctx.newPage();
+        // The account language, for this browser context only.
+        await page.route(
+          (u) => u.pathname === '/api/v1/auth/me',
+          async (route) => {
+            const r = await route.fetch();
+            await route.fulfill({ response: r, json: { ...(await r.json()), language: lang } });
+          },
+        );
+        await page.route(
+          (u) => /^\/api\/v1\/users\/[^/]+$/.test(u.pathname),
+          (route) => (route.request().method() === 'PATCH' ? route.fulfill({ status: 200, json: {} }) : route.continue()),
+        );
+        const pick = await pickRaster(page);
+        await serveSheet(page, pick.assetId, REPORTED);
+        await typeAsSprite(page, pick.assetId);
+        const dialog = await openViewer(page, 'asset', pick);
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        await expect(pill).toHaveText(text);
+        const b = (await pill.boundingBox())!;
+        expect(b.x, 'the pill runs off the left').toBeGreaterThanOrEqual(12);
+        expect(PHONE.width - (b.x + b.width), 'the pill is not at the right edge').toBeCloseTo(12, 0);
+        expect(b.height, 'the label wraps').toBeLessThanOrEqual(37);
+      } finally {
+        await closeOwned(ctx);
+      }
+    });
+  }
+});

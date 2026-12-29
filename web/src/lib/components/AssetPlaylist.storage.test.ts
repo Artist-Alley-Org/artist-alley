@@ -113,6 +113,11 @@ const stripToggle = (c: HTMLElement) =>
   [...c.querySelectorAll<HTMLElement>('button[aria-expanded]')].at(-1) ?? null;
 /** The wrapper the strip height is written onto — the chevron's parent. */
 const stripBox = (c: HTMLElement) => stripToggle(c)?.parentElement ?? null;
+/** The docked side panel, and the header toggle that says whether it is
+ *  open: what `paneCollapsed` drives. */
+const panel = (c: HTMLElement) => c.querySelector<HTMLElement>('aside[aria-label="Asset tools"]');
+const panelToggle = (c: HTMLElement) =>
+  c.querySelector<HTMLElement>('[data-testid="viewer-actions"] button[aria-expanded][aria-label*="panel"]');
 
 describe('AssetPlaylist — storage that throws', () => {
   it('⭐ RENDERS THE SHELL, with the strip at its default height', () => {
@@ -126,8 +131,9 @@ describe('AssetPlaylist — storage that throws', () => {
     expect(stripToggle(c)!.getAttribute('aria-expanded')).toBe('true');
     expect(stripBox(c)!.getAttribute('style')).toContain('height: 96px');
     // The right pane is open, which is what `paneCollapsed = false`
-    // renders — the nav arrows sit clear of it.
-    expect(c.querySelector('.right-\\[25rem\\]')).toBeTruthy();
+    // renders.
+    expect(panel(c)).toBeTruthy();
+    expect(panelToggle(c)!.getAttribute('aria-expanded')).toBe('true');
   });
 
   it('⭐ RENDERS THE SHELL when reads work and WRITES throw', () => {
@@ -155,7 +161,8 @@ describe('AssetPlaylist — storage that throws', () => {
     expect(stripToggle(c)!.getAttribute('aria-expanded')).toBe('false');
     // A collapsed strip carries no inline height, and the pane is shut.
     expect(stripBox(c)!.getAttribute('style') ?? '').not.toContain('height:');
-    expect(c.querySelector('.right-3')).toBeTruthy();
+    expect(panel(c)).toBeNull();
+    expect(panelToggle(c)!.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('a blocked store FORGETS rather than persisting — the control still works', async () => {

@@ -3,7 +3,7 @@
 <script lang="ts">
   // The viewer's header (#1828): the artwork comes first.
   //
-  //   [ title / member · author   AI label ] [ Edit · view toggles · More · window ]
+  //   [ title / member · author   AI label ] [ Assets ‹ › ] [ Edit · view toggles · More · window ]
   //
   // The title block is the primary text: the post title, or the asset's
   // own name on the standalone route, with the current member, the
@@ -44,6 +44,10 @@
         member and the author. Render a primary line and an optional
         secondary line: the block stacks them. */
     titleSlot?: Snippet;
+    /** #513: the playlist's previous / next asset group, only when there
+     *  is more than one asset. On the title's row; the playlist leaves
+     *  it out on a narrow phone, where it is a bar under this header. */
+    assetNav?: Snippet;
     /** Window-chrome state — drives the maximize / restore icon. The
         shell owns the actual dialog mode; the bar just fires the
         toggle callback. */
@@ -141,6 +145,7 @@
     paneEnabled,
     isFullscreen,
     titleSlot,
+    assetNav,
     maximized = false,
     onToggleMaximize,
     onResetView,
@@ -308,12 +313,22 @@
     <AiProvenanceBadge value={asset.ai_provenance} variant="label" />
   </div>
 
+  {@render assetNav?.()}
+
   <!-- One controlled group of actions, on the title's row. On a phone
        layout the least-used view and window controls (tile, reset view,
        fullscreen, maximize/restore) move into More's View section
        instead, so the title keeps a readable width and nothing is
-       duplicated; Edit, Details, More and Close stay here at full size. -->
-  <div class="ml-auto flex shrink-0 items-center justify-end gap-0.5" data-testid="viewer-actions">
+       duplicated; Edit, Details, More and Close stay here at full size.
+       Beside an Assets group on desktop, the actions keep at least the
+       docked panel's width (w-96, at most 40vw, less this header's own
+       padding): the group then ends where the artwork does, right above
+       the viewport's tool pill, and stays put from one asset to the next
+       although each kind has its own set of actions. -->
+  <div
+    class={`ml-auto flex shrink-0 items-center justify-end gap-0.5 ${assetNav && !phoneLayout ? 'min-w-[min(23.25rem,calc(40vw-0.75rem))]' : ''}`}
+    data-testid="viewer-actions"
+  >
     {#if hasEditActions}
       <Menu align="left" panelClass="max-w-[calc(100vw-1rem)]" triggerClass={MENU_TRIGGER_BOX}>
         {#snippet trigger({ open })}
@@ -424,13 +439,16 @@
         {t('viewer_menu.details')}
       </button>
     {:else if paneEnabled}
+      <!-- #513: the one way back to a collapsed panel outside the panel's
+           own edge, so it says whether the panel is open (a disclosure,
+           like the phone's Details), not just that it is pressed. -->
       <button
         type="button"
         onclick={onTogglePane}
         class={control(!paneCollapsed)}
         title={paneLabel()}
         aria-label={paneLabel()}
-        aria-pressed={!paneCollapsed}
+        aria-expanded={!paneCollapsed}
       >
         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="3" y="3" width="18" height="18" rx="2" />
