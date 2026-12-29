@@ -9,6 +9,7 @@ You can upload and organize artwork, make posts and collections, browse and sear
 In [v0.12.0](https://github.com/Artist-Alley-Org/artist-alley/releases/tag/v0.12.0), two Artist Alley studios can work together through ArchivePub. Pairing still shares nothing by itself: a studio decides what to share and with whom, and can take it back.
 
 A partner studio receives:
+
 - shared assets intact, with their versions, checksums and formats;
 - four descriptive fields: title, description, rights URI and required statement;
 - the origin's record of each transfer;
@@ -25,17 +26,29 @@ For the story of a release, use the [release notes](https://github.com/Artist-Al
 
 ## Up next
 
-### Reviewing together
+### Asset viewer, playback, and UI polish
 
-The next large product arc, [v0.13.0](https://github.com/Artist-Alley-Org/artist-alley/milestone/69), is shared review: presenter sessions, a collaborative canvas, and closer inspection of creative work. The goal is to make feedback feel attached to the image, frame, or moment that prompted it, while keeping the review useful later.
+The next feature release, [v0.13.0](https://github.com/Artist-Alley-Org/artist-alley/milestone/69), improves the existing asset viewer, media controls, menus, keyboard focus, and document reading. Optional live review, a collaborative canvas, and frame annotations are tracked separately in [Viewer plugins](https://github.com/Artist-Alley-Org/artist-alley/milestone/82), building on the [plugin platform planned for v0.18.0](https://github.com/Artist-Alley-Org/artist-alley/milestone/58).
 
 ### Optional update notice and install count
 
 Two optional pieces are planned for [v0.23.0](https://github.com/Artist-Alley-Org/artist-alley/milestone/63). An optional update notice ([#1518](https://github.com/Artist-Alley-Org/artist-alley/issues/1518)) tells operators when a newer release is out, and a separate optional install count ([#1519](https://github.com/Artist-Alley-Org/artist-alley/issues/1519)) adds an instance to public totals. They are two distinct settings, and a fresh install sends neither request until an operator turns one on. Groundwork for the update notice is already in the app and stays off unless an operator turns it on.
 
+## Ongoing work
+
+Named milestones such as [3D assets and animation](https://github.com/Artist-Alley-Org/artist-alley/milestone/83), [Storage and maintenance jobs](https://github.com/Artist-Alley-Org/artist-alley/milestone/88), and Viewer plugins group related work without assigning it all to one release. Their tasks can become candidates for a release individually.
+
+### Shared media processing (v1 candidate)
+
+The planned [shared-compute epic #1860](https://github.com/Artist-Alley-Org/artist-alley/issues/1860) belongs to Storage and maintenance jobs. Operators would be able to send expensive video and 3D processing to a dedicated compute server, or let explicitly approved federation peers offer spare capacity through the same worker protocol.
+
+Quick preview images, basic file information, collections, permissions, and normal application operations stay local and get priority. Heavy media processing finishes asynchronously, with the UI distinguishing a preview image from fully processed media. Peer identity would reuse federation authentication, with separate compute permissions for the jobs and inputs a helper may receive; pairing alone grants no compute access. Helpers prioritize their own urgent work and accept remote jobs only within their configured resource limits.
+
+**Eligible for v1; the earlier render-farm deferral does not govern this work.** This is a release candidate feature, not a promise that every delivery slice must block v1. Dedicated workers and peer helpers are designed together and can ship in separate slices. The work does not wait for an external render-farm adapter or unrelated federation phase-2 features.
+
 ## Further out
 
-The longer path includes articles and 3D animation, safer ways to share work outside a studio, community and moderation tools, stronger privacy and audit controls, optional creative tools, and easier ways to install and run the app. Later federation work, such as live sessions across studios, automatic sync, and discovery by the wider fediverse, will connect more independent libraries without making one studio give up control of its own.
+The longer path includes articles, safer ways to share work outside a studio, community and moderation tools, stronger privacy and audit controls, optional creative tools, and easier ways to install and run the app. Later federation work, such as live sessions across studios and discovery by the wider fediverse, will connect more independent libraries without making one studio give up control of its own.
 
 These are themes, not a promise that every item lands in one release. The [open milestones](https://github.com/Artist-Alley-Org/artist-alley/milestones) and [issue tracker](https://github.com/Artist-Alley-Org/artist-alley/issues) hold the current work. Older, phase-numbered [planning notes](roadmap-planning-notes.md) are kept for contributors who need the design trail; they may not describe today's priorities.
 
