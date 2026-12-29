@@ -884,12 +884,25 @@
       } catch {
         useHLS = false;
       }
-      if (useHLS && (mediaEl as HTMLVideoElement).canPlayType('application/vnd.apple.mpegurl')) {
+      let nativeHLS = useHLS && !!mediaEl?.canPlayType('application/vnd.apple.mpegurl');
+      // Chromium's own HLS player never loads the last frames of our MPEG-TS
+      // previews, and a seek into them never finishes (#1857), so there
+      // hls.js goes first. `navigator.vendor` is a fixed string in Chromium's
+      // engine and, unlike client hints, is present on plain HTTP; WebKit
+      // (Safari, every iOS browser) and Gecko report other values. Without
+      // MSE, or if the chunk does not load, native HLS is still used.
+      if (nativeHLS && navigator.vendor === 'Google Inc.') {
+        nativeHLS = !(await import('hls.js').then((m) => m.default.isSupported(), () => false));
+      }
+      // The view may have gone while the preview or the player was loading.
+      if (destroyed || !mediaEl) return;
+      if (nativeHLS) {
         mediaEl.src = masterUrl;
         mediaEl.addEventListener('loadedmetadata', () => play(), { once: true });
       } else if (useHLS) {
         try {
           const mod = await import('hls.js');
+          if (destroyed) return;
           const Hls = mod.default;
           if (Hls.isSupported()) {
             hls = new Hls({ enableWorker: true, lowLatencyMode: false });
