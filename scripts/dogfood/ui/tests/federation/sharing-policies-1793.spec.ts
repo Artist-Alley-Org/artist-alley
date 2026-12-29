@@ -112,9 +112,17 @@ async function smallestState(request: APIRequestContext, peerId: string): Promis
 async function openSharesForPeer(page: Page, peer: Peer): Promise<void> {
   await page.goto('/admin/federation/shares');
   await expect(page.getByTestId('sharing-policies')).toBeVisible();
-  const option = page.getByRole('option', { name: `${peer.display_name} — ${peer.instance_url}` });
+  // The Shares list's own peer filter (#1852), not the grant dialog's peer
+  // picker. Its options are localized ("{name} ({url})" in English), so the
+  // peer is chosen by id, and its option must still name this peer.
+  const filter = page.getByTestId('share-filter-peer');
+  await expect(filter).toBeVisible();
+  const option = filter.locator(`option[value="${peer.id}"]`);
   await expect(option).toHaveCount(1);
-  await option.locator('xpath=ancestor::select[1]').selectOption(peer.id);
+  await expect(option).toContainText(peer.display_name);
+  await expect(option).toContainText(peer.instance_url);
+  await filter.selectOption(peer.id);
+  await expect(filter).toHaveValue(peer.id);
   await page.getByRole('button', { name: 'Load shares' }).click();
 }
 

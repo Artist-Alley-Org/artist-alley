@@ -364,7 +364,10 @@ func TestTwoStack_ConversationFirstSlice(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.runWorkers(c.b)
-		eventually(t, "B applies the grant, the snapshot, the comment and the reply", func() bool {
+		eventually(t, "B applies the grant, the snapshot, the comment and the reply, and marks both processed", func() bool {
+			if !processedOnB(t, c, create1) || !processedOnB(t, c, create2) {
+				return false
+			}
 			n := c.countRows(c.b, `SELECT count(*) FROM federation_received_post_comments WHERE peer_id = $1`, peerAonB)
 			return n == 2
 		})
@@ -660,6 +663,23 @@ func inboxRowOnB(t *testing.T, c *cluster, activity string) (status, reason stri
 	return status, reason, attempts, note
 }
 
+// processedOnB reports whether B has finished dispatching activity. B
+// commits what an activity applies before it marks the inbox row
+// processed, so a stored comment does not mean its row is settled yet.
+// Until then the row is pending with no attempt counted; any other state
+// (a refusal, a counted failure, a second dispatch) fails t at once.
+func processedOnB(t *testing.T, c *cluster, activity string) bool {
+	t.Helper()
+	st, reason, attempts, note := inboxRowOnB(t, c, activity)
+	if st == "pending" && attempts == 0 {
+		return false
+	}
+	if st != "processed" || attempts != 1 {
+		t.Fatalf("%s: %s %q after %d attempts (%q), want processed after 1", activity, st, reason, attempts, note)
+	}
+	return true
+}
+
 func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 	// The reference capability set as it is: the normal handshake
 	// negotiates conversation-1 and share-lifecycle-1 on both sides.
@@ -717,12 +737,20 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 		return id, create
 	}
 	// waitingReply replies on A and waits until B has admitted the reply
-	// and parked it for its parent.
-	waitingReply := func(parent uuid.UUID, parentCreate, text string) string {
+	// and parked it for its parent. B records the wait and then, in a
+	// separate write, the inbox row's note, so both are waited for. The
+	// parent is held throughout: a reply that leaves pending, counts an
+	// attempt or notes anything else fails at once. t is the running
+	// test's or subtest's own.
+	waitingReply := func(t *testing.T, parent uuid.UUID, parentCreate, text string) string {
 		_, create := commentOnA(t, c, post, &parent, text)
 		outboxOnA(t, c, create, "sent")
-		eventually(t, "B parks the reply for its parent", func() bool {
-			return c.countRows(c.b, `SELECT count(*) FROM federation_conversation_waits w JOIN federation_inbox i ON i.id = w.inbox_id
+		eventually(t, "B parks the reply for its parent, with its wait and its note", func() bool {
+			st, reason, attempts, note := inboxRowOnB(t, c, create)
+			if st != "pending" || attempts != 0 || (note != "" && !strings.HasPrefix(note, "awaiting_parent: "+parentCreate)) {
+				t.Fatalf("the reply while its parent is held: %s %q, %d attempts, %q", st, reason, attempts, note)
+			}
+			return note != "" && c.countRows(c.b, `SELECT count(*) FROM federation_conversation_waits w JOIN federation_inbox i ON i.id = w.inbox_id
 				 WHERE i.activity_uri = $1 AND w.reason = 'awaiting_parent' AND w.waiting_for = $2 AND w.grant_activity_uri = $3`,
 				create, parentCreate, shareActivity) == 1
 		})
@@ -736,7 +764,7 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 	t.Run("a reply received before its parent waits durably and applies on the parent's arrival", func(t *testing.T) {
 		text := "Parent held " + uuid.NewString()
 		parentID, parentCreate := heldParent(text)
-		reply := waitingReply(parentID, parentCreate, "Reply sent first.")
+		reply := waitingReply(t, parentID, parentCreate, "Reply sent first.")
 		if n := c.countRows(c.b, `SELECT count(*) FROM federation_inbox WHERE activity_uri = $1`, parentCreate); n != 0 {
 			t.Fatal("B received the parent before the reply")
 		}
@@ -757,7 +785,10 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 		if code := front.release(t, c.b, text); code != http.StatusAccepted {
 			t.Fatalf("the parent's late delivery: %d, want 202", code)
 		}
-		eventually(t, "the parent and then the reply apply", func() bool {
+		eventually(t, "the parent and then the reply apply, and B marks both processed", func() bool {
+			if !processedOnB(t, c, parentCreate) || !processedOnB(t, c, reply) {
+				return false
+			}
 			_, d := detailOnB(t, c, received)
 			return len(d.Comments) == 2
 		})
@@ -783,7 +814,7 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 	{
 		text := "Parent across a restart " + uuid.NewString()
 		parentID, parentCreate := heldParent(text)
-		reply := waitingReply(parentID, parentCreate, "Reply parked across a restart.")
+		reply := waitingReply(t, parentID, parentCreate, "Reply parked across a restart.")
 		bw.stop()
 		c.rebuild(c.b)
 		if code := front.release(t, c.b, text); code != http.StatusAccepted {
@@ -800,9 +831,10 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 			t.Fatalf("the reply's wait did not survive the restart (%d rows)", n)
 		}
 		bw = c.start(c.b)
-		eventually(t, "the restarted B applies the parent, then the reply", func() bool {
-			return c.countRows(c.b, `SELECT count(*) FROM federation_received_post_comments WHERE peer_id = $1 AND activity_uri = $2`,
-				peerAonB, reply) == 1
+		eventually(t, "the restarted B applies the parent, then the reply, and marks both processed", func() bool {
+			return processedOnB(t, c, parentCreate) && processedOnB(t, c, reply) &&
+				c.countRows(c.b, `SELECT count(*) FROM federation_received_post_comments WHERE peer_id = $1 AND activity_uri = $2`,
+					peerAonB, reply) == 1
 		})
 		var parent *string
 		var grant string
@@ -826,7 +858,7 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 
 	t.Run("a wait past 24 hours from receipt is refused", func(t *testing.T) {
 		parentID, parentCreate := heldParent("Parent never sent " + uuid.NewString())
-		reply := waitingReply(parentID, parentCreate, "Reply whose parent never comes.")
+		reply := waitingReply(t, parentID, parentCreate, "Reply whose parent never comes.")
 		// TEST-ONLY clock: the reply was received 25 hours ago; its wait is
 		// looked at again now.
 		if _, err := c.b.pool.Exec(ctx, `UPDATE federation_inbox SET received_at = now() - interval '25 hours' WHERE activity_uri = $1`, reply); err != nil {
@@ -854,7 +886,7 @@ func TestTwoStack_ConversationReplyWaitsForParent(t *testing.T) {
 	t.Run("a revoke refuses a waiting reply, and the parent arriving afterwards", func(t *testing.T) {
 		text := "Parent after revoke " + uuid.NewString()
 		parentID, parentCreate := heldParent(text)
-		reply := waitingReply(parentID, parentCreate, "Reply waiting at the revoke.")
+		reply := waitingReply(t, parentID, parentCreate, "Reply waiting at the revoke.")
 		if st := c.api(c.a, http.MethodDelete, "/admin/federation/shares/"+shareID.String(), nil, nil); st != http.StatusNoContent {
 			t.Fatalf("revoke: %d", st)
 		}
