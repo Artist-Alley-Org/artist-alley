@@ -2,6 +2,8 @@
 
 > This is the phase-numbered planning record as it stood at the v0.11.1 closeout. It preserves earlier design work and decisions; some dates, statuses, and proposed scopes below are superseded. For current priorities, read the [roadmap](roadmap.md) and [GitHub milestones](https://github.com/Artist-Alley-Org/artist-alley/milestones).
 
+> **2026-12-29 update:** [Shared media processing #1860](https://github.com/Artist-Alley-Org/artist-alley/issues/1860) is tracked in [Storage and maintenance jobs](https://github.com/Artist-Alley-Org/artist-alley/milestone/88). **Eligible for v1; the earlier render-farm deferral does not govern this work.** Dedicated compute workers and approved peers offering spare capacity share one execution protocol, while quick previews and normal application operations stay local. Earlier release assignments and deferrals below remain a historical record; the current roadmap and milestone scope take precedence.
+
 ---
 
 # Roadmap
