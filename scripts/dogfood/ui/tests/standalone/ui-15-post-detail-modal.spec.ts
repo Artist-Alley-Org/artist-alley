@@ -45,6 +45,18 @@ async function closeOwnedContext(ctx: BrowserContext) {
   if (failure) throw failure;
 }
 
+// The header cases that wait for the network to go idle or for
+// document.fonts.ready also waited on Google's font hosts, which the app
+// asks for its brand face; one stalled font file ran a case into its
+// timeout. The header's own text uses the system stack, so for those cases
+// an empty stylesheet stands in: no web face is declared and none is
+// fetched. Call it before the context's first navigation.
+async function stubGoogleFonts(ctx: BrowserContext) {
+  await ctx.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+    route.fulfill({ contentType: 'text/css', body: '' }),
+  );
+}
+
 test.describe('UI-15 post detail', () => {
   test.beforeEach(async ({ page }) => {
     await loginAsAdminViaUI(page);
@@ -360,6 +372,7 @@ test.describe('UI-15 post detail', () => {
     test(`#1828 header at ${vp.w}x${vp.h} (${vp.lang}): the artwork title keeps usable room before its context, one row, no overflow`, async ({ browser }) => {
       const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.touch, isMobile: vp.mobile });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         if (vp.lang !== 'en') {
           // This browser only: the account reports Spanish.
@@ -419,6 +432,7 @@ test.describe('UI-15 post detail', () => {
           isMobile: vp.mobile,
         });
         try {
+          await stubGoogleFonts(ctx);
           const page = await ctx.newPage();
           const post = await pickIdentityPost(page);
           const real = (await (await page.request.get(`/api/v1/posts/${post.id}`)).json()) as {
@@ -494,6 +508,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const post = await pickLongTitledPost(page);
         // The member the viewer opens on (the cover, else the first) leads
@@ -560,6 +575,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: true,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
         if (lang === 'es') {
@@ -715,6 +731,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const list = await page.request.get('/api/v1/posts?limit=20');
         const members = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string; file_extension?: string; preview_available?: boolean } }> }>)
@@ -740,6 +757,211 @@ test.describe('UI-15 post detail', () => {
       }
     }
   });
+
+  // #1828 title spacing. The primary title used to keep a 10rem minimum
+  // width, so a name narrower than that left the rest of it blank before
+  // its context ("Moth" sat about 120px from "in {post}" on a desktop),
+  // and on a phone the blank squeezed the context down to "i…". These
+  // cases measure the painted glyphs, not the style: the primary is as
+  // wide as its text up to the whole title area, the context starts one
+  // normal gap after it, and the context gets whatever room is left.
+  const SPACING_VIEWPORTS = [
+    { name: '1440x900', width: 1440, height: 900, touch: false },
+    { name: '844x390 touch', width: 844, height: 390, touch: true },
+    { name: '390x844 touch', width: 390, height: 844, touch: true },
+    { name: '320x740 touch', width: 320, height: 740, touch: true },
+  ];
+  const LONG_TITLE =
+    'Harbor study at first light over still water, final colour pass for the opening sequence, revision twelve, approved for the reference board and the print set';
+
+  /** Where the title's text is really painted, from Range rectangles. */
+  async function titleSpacing(dialog: import('@playwright/test').Locator) {
+    return dialog.getByTestId('viewer-title').evaluate((area) => {
+      const primary = area.querySelector('[data-testid="viewer-title-primary"]')!;
+      const secondary = area.querySelector('[data-testid="viewer-title-secondary"]');
+      const glyphs = (el: Element) => {
+        const rects: DOMRect[] = [];
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+          const node = walk.currentNode as Text;
+          for (let i = 0; i < node.length; i += 1) {
+            if (/\s/.test(node.data[i])) continue;
+            const r = document.createRange();
+            r.setStart(node, i);
+            r.setEnd(node, i + 1);
+            rects.push(r.getBoundingClientRect());
+          }
+        }
+        return { left: rects[0].left, right: rects[rects.length - 1].right };
+      };
+      const p = primary.getBoundingClientRect();
+      const pg = glyphs(primary);
+      const s = secondary?.getBoundingClientRect() ?? null;
+      const sg = secondary ? glyphs(secondary) : null;
+      const label = document.querySelector('[data-testid="viewer-header"] [data-testid="viewer-ai-provenance"]');
+      return {
+        area: area.getBoundingClientRect().width,
+        areaRight: area.getBoundingClientRect().right,
+        gap: parseFloat(getComputedStyle(area).columnGap),
+        primaryWidth: p.width,
+        primaryText: pg.right - pg.left,
+        secondaryWidth: s?.width ?? null,
+        secondaryText: sg ? sg.right - sg.left : null,
+        // Last painted glyph of the title to the first of its context.
+        painted: sg ? sg.left - Math.min(pg.right, p.right) : null,
+        labelLeft: label?.getBoundingClientRect().left ?? null,
+        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+  }
+
+  /** The allocation every header shares, whatever its title and width. */
+  async function expectTitleSpacing(dialog: import('@playwright/test').Locator, what: string) {
+    const m = await titleSpacing(dialog);
+    const g = await headerGeometry(dialog);
+    console.log('TITLE-SPACING', what, JSON.stringify(m));
+    const near = (got: number, want: number, msg: string) =>
+      expect(Math.abs(got - want), `${what}: ${msg} (got ${got}, want ${want})`).toBeLessThanOrEqual(1.5);
+    near(m.primaryWidth, Math.min(m.primaryText, m.area), 'the title is as wide as its text, up to the title area');
+    if (m.secondaryWidth !== null) {
+      const left = Math.max(0, m.area - m.primaryWidth - m.gap);
+      near(m.secondaryWidth, Math.min(m.secondaryText!, left), 'the context gets the room the title leaves');
+      if (left > 0) near(m.painted!, m.gap, 'one normal gap between the title and its context');
+    }
+    if (m.labelLeft !== null) {
+      expect(m.labelLeft, `${what}: the AI label overlaps the title area`).toBeGreaterThanOrEqual(m.areaRight);
+    }
+    expect(g.sameRow, `${what}: the title and the actions are not on one row`).toBe(true);
+    expect(g.height, `${what}: the header is not a single slim row`).toBeLessThanOrEqual(50);
+    expect(g.scrollWidth, `${what}: the header overflows`).toBeLessThanOrEqual(g.clientWidth);
+    expect(m.pageOverflow, `${what}: the page overflows`).toBeLessThanOrEqual(0);
+    expect(g.smallestTarget, `${what}: a header control is smaller than 36px`).toBeGreaterThanOrEqual(36);
+    return { ...m, clipped: m.primaryText > m.primaryWidth + 0.5 };
+  }
+
+  for (const vp of SPACING_VIEWPORTS) {
+    test(`#1828 title spacing at ${vp.name}, post: a short name sits beside its context, a long one ellipsizes, and the whiteboard leads with the post`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        // The viewer reopens the last side tool; start every load on Details
+        // so a whiteboard opened below does not come back with the next post.
+        await page.addInitScript(() => localStorage.setItem('aa.viewer.activeTool', 'details'));
+        const post = await pickIdentityPost(page);
+        // Titles only, in this browser only: every other field is served.
+        const served = { post: 'Evening set', first: 'Moth', second: 'Lantern', ai: false };
+        await routePost(page, post.id, (b) => {
+          b.title = served.post;
+          b.members[0].asset!.title = served.first;
+          b.members[1].asset!.title = served.second;
+          if (served.ai) for (const m of b.members) if (m.asset) (m.asset as { ai_provenance?: string }).ai_provenance = 'generated';
+        });
+        const dialog = page.getByTestId('asset-playlist');
+        const open = async (next: Partial<typeof served>) => {
+          Object.assign(served, next);
+          await page.goto(`/?post=${post.id}`);
+          await expect(dialog).toHaveAttribute('open', '');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(served.first.trim());
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        };
+
+        await open({});
+        const short = await expectTitleSpacing(dialog, `${vp.name} short`);
+        expect(short.clipped, 'a short name is painted whole').toBe(false);
+        expect(await titleTexts(dialog)).toMatchObject({ primary: 'Moth', secondary: 'in Evening set' });
+        await expect(dialog).toHaveAccessibleName('Moth in Evening set');
+
+        // Stepping to the next member keeps the spacing.
+        await page.keyboard.press('ArrowDown');
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe('Lantern');
+        await expectTitleSpacing(dialog, `${vp.name} next member`);
+
+        // Trailing whitespace, ordinary or non-breaking, changes nothing.
+        await open({ first: 'Moth \u00a0 ' });
+        const trailing = await expectTitleSpacing(dialog, `${vp.name} trailing whitespace`);
+        expect(Math.abs(trailing.painted! - short.painted!)).toBeLessThanOrEqual(0.5);
+
+        await open({ first: 'Moth', ai: true });
+        await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+        await expectTitleSpacing(dialog, `${vp.name} AI label`);
+
+        // A long name takes the area; the context gives way first, and the
+        // full text stays in the DOM, the tooltip and the dialog's name.
+        await open({ first: LONG_TITLE, ai: false });
+        const long = await expectTitleSpacing(dialog, `${vp.name} long`);
+        expect(long.clipped, 'the long name is wider than the title area').toBe(true);
+        expect(await titleTexts(dialog)).toMatchObject({ primary: LONG_TITLE, secondary: 'in Evening set' });
+        await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', LONG_TITLE);
+        await expect(dialog.getByTestId('viewer-title-secondary')).toHaveAttribute('title', 'Evening set');
+        await expect(dialog).toHaveAccessibleName(`${LONG_TITLE} in Evening set`);
+
+        // The whiteboard belongs to the post, so the post's title leads.
+        for (const title of ['Dusk', LONG_TITLE]) {
+          await open({ first: 'Moth', post: title });
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+          expect((await titleTexts(dialog)).secondary).toMatch(/^·\s*Whiteboard$/);
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', title);
+          const wb = await expectTitleSpacing(dialog, `${vp.name} whiteboard ${title === LONG_TITLE ? 'long' : 'short'}`);
+          expect(wb.clipped).toBe(title === LONG_TITLE);
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+
+    test(`#1828 title spacing at ${vp.name}, standalone: type and size follow a short file name, a long one ellipsizes`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const list = await page.request.get('/api/v1/posts?limit=20');
+        const a = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; file_extension?: string; preview_available?: boolean } }> }>)
+          .flatMap((p) => p.members ?? [])
+          .find((m) => !m.restricted && m.asset?.preview_available && ['jpg', 'jpeg', 'png'].includes((m.asset.file_extension ?? '').toLowerCase()))?.asset;
+        expect(a, 'no readable seeded raster among the newest 20 posts').toBeTruthy();
+        const ext = a!.file_extension!.toLowerCase();
+        const served = { title: '', ai: 'none' };
+        await page.route((u) => u.pathname === `/api/v1/assets/${a!.id}`, async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const r = await route.fetch();
+          await route.fulfill({ response: r, json: { ...(await r.json()), title: served.title, ai_provenance: served.ai } });
+        });
+        const dialog = page.getByTestId('asset-playlist');
+        for (const c of [
+          { what: 'short', title: 'Moth', ai: 'none', shown: `Moth.${ext}`, clipped: false },
+          { what: 'already named', title: `Moth.${ext}  `, ai: 'none', shown: `Moth.${ext}`, clipped: false },
+          { what: 'AI label', title: 'Moth', ai: 'generated', shown: `Moth.${ext}`, clipped: null },
+          { what: 'long', title: LONG_TITLE, ai: 'none', shown: `${LONG_TITLE}.${ext}`, clipped: true },
+        ]) {
+          Object.assign(served, { title: c.title, ai: c.ai });
+          await page.goto(`/assets/${a!.id}`);
+          await expect(dialog).toHaveAttribute('open', '');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(c.shown);
+          await expect(dialog.getByTestId('viewer-title-secondary')).toContainText(ext.toUpperCase());
+          if (c.ai === 'generated') await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+          const m = await expectTitleSpacing(dialog, `${vp.name} standalone ${c.what}`);
+          if (c.clipped !== null) expect(m.clipped, `${c.what}: painted whole or ellipsized`).toBe(c.clipped);
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', c.shown);
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
 
   test('#1828 at 390px: member identity follows ↓, More stays on screen, and arrow and Escape keep their scope', async ({
     page,
@@ -1109,6 +1331,198 @@ test.describe('UI-15 #1828 viewer preview states (standalone)', () => {
     await expect(page.getByTestId('asset-playlist')).not.toContainText(title);
     expect(bytes).toEqual([]);
   });
+});
+
+// #1828: the whiteboard on a plain http address. Browsers offer
+// crypto.randomUUID only on https and localhost, so on http://host the
+// first Whiteboard click threw, the page became "500 Internal Error", and
+// the saved choice broke every post opened after it. A run against
+// 127.0.0.1 has the function and cannot see that, so these contexts drop
+// that one function before the app loads and keep getRandomValues.
+//
+// Each case draws on its own throwaway post, through the real controls and
+// the real save. Seeded posts are only opened.
+test.describe('UI-15 #1828 whiteboard ids', () => {
+  const V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  type MapNode = { id: string; label: string; children: MapNode[] };
+  type Doc = { layers: Array<{ id: string; items: Array<{ kind: string; root?: MapNode }> }> };
+  const mapNodes = (n: MapNode): MapNode[] => [n, ...n.children.flatMap(mapNodes)];
+  const drawn = (doc: Doc) => doc.layers.flatMap((l) => l.items);
+
+  for (const c of [
+    { name: '1440x900, no randomUUID', width: 1440, height: 900, touch: false, native: false },
+    { name: '390x844 touch, no randomUUID', width: 390, height: 844, touch: true, native: false },
+    { name: "1440x900, the browser's own randomUUID", width: 1440, height: 900, touch: false, native: true },
+  ]) {
+    test(`${c.name}: opens, comes back with later posts, and draws, comments, maps and saves`, async ({ browser, request }) => {
+      let postId = '';
+      let assetId = '';
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: c.width, height: c.height },
+        hasTouch: c.touch,
+        isMobile: c.touch,
+      });
+      try {
+        // ---- Fixtures: this case's own post, and two seeded ones ----
+        const title = `ui15-1828 ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        const up = await request.post('/api/v1/storage/objects', {
+          data: Buffer.from(`ui15-1828 bytes for "${title}"`),
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Content-Type': 'text/plain' },
+        });
+        expect(up.status()).toBe(201);
+        const a = await request.post('/api/v1/assets', {
+          data: { title: `${title} file`, asset_type: 2, file_extension: 'txt', file_hash: (await up.json()).hash, original_filename: 'ui15-1828.txt' },
+        });
+        expect(a.status()).toBe(201);
+        assetId = String((await a.json()).id);
+        const p = await request.post('/api/v1/posts', {
+          data: { title, description: 'ui15-1828', visibility: 'org-only', members: [{ asset_id: assetId }] },
+        });
+        expect(p.status()).toBe(201);
+        postId = String((await p.json()).id);
+        const seeded = (((await (await request.get('/api/v1/posts?limit=50')).json()).items ?? []) as Array<{ id: string; title?: string; members?: Array<{ restricted?: boolean; asset?: unknown }> }>)
+          .filter((x) => (x.title ?? '').trim() !== '' && !(x.title ?? '').startsWith('ui15-') && (x.members ?? []).length > 0 && x.members!.every((m) => !m.restricted && !!m.asset))
+          .slice(0, 2);
+        expect(seeded.length, 'two titled, readable posts are needed; seed the instance').toBe(2);
+
+        // ---- The browser under test ----
+        const page = await ctx.newPage();
+        const failures: string[] = [];
+        page.on('pageerror', (e) => failures.push(String(e)));
+        page.on('console', (m) => {
+          if (m.type() === 'error' && /TypeError|randomUUID/.test(m.text())) failures.push(m.text());
+        });
+        await page.addInitScript((native) => {
+          let n = 0;
+          if (native) {
+            // Stands in for the browser's function, on http and https alike,
+            // with ids the save can be checked against.
+            Object.defineProperty(Crypto.prototype, 'randomUUID', {
+              configurable: true,
+              value: () => `00000000-0000-4000-8000-${(n += 1).toString(16).padStart(12, '0')}`,
+            });
+          } else {
+            delete (Crypto.prototype as { randomUUID?: unknown }).randomUUID;
+          }
+        }, c.native);
+        const dialog = page.getByTestId('asset-playlist');
+        const surface = page.locator('#aa-whiteboard-surface');
+        const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+        // The tool panel: a sheet on a phone, the side pane on a desktop.
+        const panel = c.touch ? sheet : dialog;
+        const showPanel = async () => {
+          if (!c.touch) return;
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+          await expect(sheet).toBeVisible();
+        };
+        const hidePanel = async () => {
+          if (!c.touch) return;
+          await sheet.getByRole('button', { name: 'Close' }).click();
+          await expect(sheet).toHaveCount(0);
+        };
+        const pickCanvasTool = async (name: string | RegExp) => {
+          await showPanel();
+          const tool = panel.getByRole('button', { name, exact: true });
+          await tool.click();
+          await expect(tool).toHaveAttribute('aria-pressed', 'true');
+          await hidePanel();
+        };
+
+        // ---- One pick opens it, and it comes back with the next posts ----
+        await page.goto(`/?post=${postId}`);
+        await expect(dialog.getByTestId('viewer-title-primary')).toBeVisible();
+        expect(await page.evaluate(() => [typeof crypto.randomUUID, typeof crypto.getRandomValues])).toEqual([
+          c.native ? 'function' : 'undefined',
+          'function',
+        ]);
+        await dialog.getByTestId('viewer-more-trigger').click();
+        await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+        await expect(surface).toBeVisible();
+        for (const next of [...seeded.map((x) => ({ id: x.id, title: x.title!.trim() })), { id: postId, title }]) {
+          await page.goto(`/?post=${next.id}`);
+          await expect(surface, `the whiteboard did not come back with "${next.title}"`).toBeVisible();
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveText(next.title);
+        }
+        expect(await page.evaluate(() => localStorage.getItem('aa.viewer.activeTool'))).toBe('whiteboard');
+        if (await sheet.count()) await hidePanel();
+
+        // ---- Draw a stroke, then pick it up again ----
+        const box = (await surface.boundingBox())!;
+        const at = (fx: number, fy: number) => ({ x: Math.round(box.x + box.width * fx), y: Math.round(box.y + box.height * fy) });
+        const from = at(0.2, 0.45);
+        const to = at(0.45, 0.45);
+        if (c.touch) {
+          const cdp = await ctx.newCDPSession(page);
+          const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', pt?: { x: number; y: number }) =>
+            cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pt ? [{ ...pt, id: 1 }] : [] });
+          await touch('touchStart', from);
+          for (let i = 1; i <= 8; i += 1) await touch('touchMove', { x: Math.round(from.x + ((to.x - from.x) * i) / 8), y: from.y });
+          await touch('touchEnd');
+        } else {
+          await page.mouse.move(from.x, from.y);
+          await page.mouse.down();
+          await page.mouse.move(to.x, to.y, { steps: 8 });
+          await page.mouse.up();
+        }
+        const press = (pt: { x: number; y: number }) => (c.touch ? page.touchscreen.tap(pt.x, pt.y) : page.mouse.click(pt.x, pt.y));
+        await pickCanvasTool('Select (V)');
+        await press({ x: Math.round((from.x + to.x) / 2), y: from.y });
+
+        // ---- Comments on it: separate messages, deleted one at a time ----
+        await showPanel();
+        const draft = panel.getByPlaceholder(/^Add a comment/);
+        for (const text of ['Warmer light here', 'Softer edge']) {
+          await draft.fill(text);
+          await panel.getByRole('button', { name: 'Post', exact: true }).click();
+          await expect(panel.getByText(text, { exact: true })).toBeVisible();
+        }
+        await panel.getByRole('button', { name: 'Delete message' }).first().click();
+        await expect(panel.getByText('Warmer light here', { exact: true })).toHaveCount(0);
+        await expect(panel.getByText('Softer edge', { exact: true })).toBeVisible();
+        await hidePanel();
+
+        // ---- A mindmap: one more branch, and one branch renamed ----
+        await pickCanvasTool('Mindmap');
+        await press(at(0.2, 0.65));
+        await showPanel();
+        const branches = panel.locator('li').filter({ has: page.getByRole('button', { name: 'Add child node' }) });
+        await expect(branches).toHaveCount(4);
+        await branches.first().getByRole('button', { name: 'Add child node' }).click();
+        await expect(branches).toHaveCount(5);
+        await branches.nth(2).getByRole('textbox').fill('Colour');
+        await branches.nth(2).getByRole('textbox').press('Tab');
+        const labels = () => branches.getByRole('textbox').evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value));
+        await expect.poll(labels).toEqual(['Central idea', 'Idea 1', 'Colour', 'Idea 3', 'Idea']);
+        await panel.getByRole('button', { name: 'Add layer' }).click();
+
+        // ---- Save: the ids sent, and the layers and items kept ----
+        const saved = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/posts/${postId}/whiteboards`);
+        await panel.getByRole('button', { name: 'Save', exact: true }).click();
+        const reply = await saved;
+        expect(reply.ok(), `saving the whiteboard answered ${reply.status()}`).toBe(true);
+        const sent = (reply.request().postDataJSON() as { content: Doc }).content;
+        expect(sent.layers.length).toBe(2);
+        expect(drawn(sent).map((i) => i.kind)).toEqual(['stroke', 'mindmap']);
+        const ids = [...sent.layers.map((l) => l.id), ...drawn(sent).flatMap((i) => (i.root ? mapNodes(i.root).map((n) => n.id) : []))];
+        expect(ids.length).toBe(7);
+        for (const id of ids) expect(id).toMatch(V4);
+        expect(new Set(ids).size, 'every id is distinct').toBe(7);
+        expect(ids.every((id) => id.startsWith('00000000-0000-4000-8000-')), "the browser's own function is used when there is one").toBe(c.native);
+        const kept = (await (await request.get(`/api/v1/posts/${postId}/whiteboards`)).json()) as Array<{ annotation_data: Doc }>;
+        expect(kept.length).toBe(1);
+        expect(kept[0].annotation_data.layers.map((l) => l.id)).toEqual(sent.layers.map((l) => l.id));
+        expect(drawn(kept[0].annotation_data).map((i) => i.kind)).toEqual(['stroke', 'mindmap']);
+
+        expect(failures).toEqual([]);
+      } finally {
+        await closeOwnedContext(ctx);
+        if (postId) await request.delete(`/api/v1/posts/${postId}`).catch(() => undefined);
+        if (assetId) await request.delete(`/api/v1/assets/${assetId}`).catch(() => undefined);
+      }
+    });
+  }
 });
 
 // #1828 — Generate variation (AI) moved off the image canvas into More.

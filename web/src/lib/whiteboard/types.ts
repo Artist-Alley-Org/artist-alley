@@ -467,6 +467,19 @@ export interface BrushContent {
   layers: Layer[];
 }
 
+/** A random id (UUID v4) for layers, mindmap nodes and comments.
+ *  Browsers offer crypto.randomUUID only on https and localhost. On a
+ *  plain http address calling it threw, which took the whole post viewer
+ *  down (#1828). getRandomValues works on both and is as random. */
+export function newId(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; // version 4
+  b[8] = (b[8] & 0x3f) | 0x80; // RFC 9562 variant
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
 /** Helper — make an empty document with one starter layer. */
 export function emptyDoc(w: number, h: number): BrushContent {
   return {
@@ -474,7 +487,7 @@ export function emptyDoc(w: number, h: number): BrushContent {
     source_h: h,
     layers: [
       {
-        id: crypto.randomUUID(),
+        id: newId(),
         name: 'Layer 1',
         visible: true,
         opacity: 1,
@@ -488,7 +501,7 @@ export function emptyDoc(w: number, h: number): BrushContent {
  *  panel). Names auto-increment from the existing count. */
 export function newLayer(name?: string): Layer {
   return {
-    id: crypto.randomUUID(),
+    id: newId(),
     name,
     visible: true,
     opacity: 1,
@@ -851,7 +864,7 @@ export function walkMindmap(node: MindmapNode, fn: (n: MindmapNode, depth: numbe
  *  reactivity). `parentId` of null targets the root. */
 export function addMindmapChild(item: MindmapItem, parentId: string | null, label = 'Idea'): MindmapItem {
   const newNode: MindmapNode = {
-    id: crypto.randomUUID(),
+    id: newId(),
     label,
     children: [],
   };
