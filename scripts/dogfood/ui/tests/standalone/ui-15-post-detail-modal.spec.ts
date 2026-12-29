@@ -45,6 +45,18 @@ async function closeOwnedContext(ctx: BrowserContext) {
   if (failure) throw failure;
 }
 
+// The header cases that wait for the network to go idle or for
+// document.fonts.ready also waited on Google's font hosts, which the app
+// asks for its brand face; one stalled font file ran a case into its
+// timeout. The header's own text uses the system stack, so for those cases
+// an empty stylesheet stands in: no web face is declared and none is
+// fetched. Call it before the context's first navigation.
+async function stubGoogleFonts(ctx: BrowserContext) {
+  await ctx.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+    route.fulfill({ contentType: 'text/css', body: '' }),
+  );
+}
+
 test.describe('UI-15 post detail', () => {
   test.beforeEach(async ({ page }) => {
     await loginAsAdminViaUI(page);
@@ -360,6 +372,7 @@ test.describe('UI-15 post detail', () => {
     test(`#1828 header at ${vp.w}x${vp.h} (${vp.lang}): the artwork title keeps usable room before its context, one row, no overflow`, async ({ browser }) => {
       const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.touch, isMobile: vp.mobile });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         if (vp.lang !== 'en') {
           // This browser only: the account reports Spanish.
@@ -419,6 +432,7 @@ test.describe('UI-15 post detail', () => {
           isMobile: vp.mobile,
         });
         try {
+          await stubGoogleFonts(ctx);
           const page = await ctx.newPage();
           const post = await pickIdentityPost(page);
           const real = (await (await page.request.get(`/api/v1/posts/${post.id}`)).json()) as {
@@ -494,6 +508,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const post = await pickLongTitledPost(page);
         // The member the viewer opens on (the cover, else the first) leads
@@ -560,6 +575,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: true,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
         if (lang === 'es') {
@@ -715,6 +731,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const list = await page.request.get('/api/v1/posts?limit=20');
         const members = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string; file_extension?: string; preview_available?: boolean } }> }>)
@@ -831,6 +848,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         // The viewer reopens the last side tool; start every load on Details
         // so a whiteboard opened below does not come back with the next post.
@@ -907,6 +925,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const list = await page.request.get('/api/v1/posts?limit=20');
         const a = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; file_extension?: string; preview_available?: boolean } }> }>)
@@ -2673,6 +2692,161 @@ test.describe('UI-15 #994 delete from the standalone post page', () => {
     expect(await postStatus(request, second.post)).toBe(404);
   });
 
+  /** The focused element, described for the run log. */
+  async function focused(page: Page) {
+    return page.evaluate(() => {
+      const a = document.activeElement as HTMLElement | null;
+      if (!a || a === document.body) return 'body (focus dropped)';
+      const id = a.getAttribute('data-testid');
+      const name = a.getAttribute('aria-label') || (a.textContent ?? '').trim().slice(0, 30);
+      return `${a.tagName.toLowerCase()}${id ? `[data-testid=${id}]` : ''} "${name}"${a.isConnected ? '' : ' (detached)'}`;
+    });
+  }
+
+  test('while the destination post is still loading, nothing deletes the previous post: an open confirmation closes, Post actions stand down; then Delete reaches the destination', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'stale-src');
+    const second = await throwaway(request, 'stale-dst');
+    const titleOf = async (id: string) => String(((await (await request.get(`/api/v1/posts/${id}`)).json()) as { title: string }).title);
+    const firstTitle = await titleOf(first.post);
+    const secondTitle = await titleOf(second.post);
+    // Every DELETE the page sends, and what it got back.
+    const deletes: Array<{ path: string; status: number | null }> = [];
+    page.on('request', (r) => {
+      if (r.method() === 'DELETE') deletes.push({ path: new URL(r.url()).pathname, status: null });
+    });
+    page.on('response', (r) => {
+      if (r.request().method() !== 'DELETE') return;
+      const d = deletes.find((x) => x.path === new URL(r.url()).pathname && x.status === null);
+      if (d) d.status = r.status();
+    });
+    // The destination's own read is held until the test releases it, so
+    // the previous post stays on screen for as long as the case needs.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let heldReads = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${second.post}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        heldReads++;
+        await held;
+        await route.fallback();
+      },
+    );
+
+    await page.goto(`/posts/${first.post}?ui15=stale#ui15-994`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(dialog).toContainText(firstTitle);
+    // A confirmation is open for the first post when the move starts.
+    await dialog.getByRole('button', { name: 'Post actions' }).click();
+    await page.getByTestId('post-delete').click();
+    await expect(page.getByTestId('delete-confirm-submit')).toBeVisible();
+    // Keyboard focus is inside the confirmation when the move starts.
+    await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('[role="dialog"][aria-modal="true"]')), {
+      message: 'focus is not in the confirmation',
+    }).toBe(true);
+    console.log('FOCUS-994', 'in confirmation', await focused(page));
+
+    await followInApp(page, `/posts/${second.post}`);
+    await expect.poll(() => heldReads, { message: 'the destination read was not requested' }).toBeGreaterThan(0);
+    await expect(page.getByTestId('delete-confirm-submit'), 'the confirmation for the previous post stayed open after moving to another').toHaveCount(0);
+    // The previous post is still shown (continuity) but cannot be acted on.
+    await expect(dialog).toContainText(firstTitle);
+    const actions = dialog.getByRole('button', { name: 'Post actions' });
+    await expect(actions).toHaveAttribute('aria-disabled', 'true');
+    // Focus is not dropped with the confirmation: it lands on the pending
+    // Post actions, still in the viewer. Enter and Space there do nothing.
+    console.log('FOCUS-994', 'after the stale confirmation closed', await focused(page));
+    await expect(page.getByTestId('post-actions-pending'), 'focus was dropped when the stale confirmation closed').toBeFocused();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await expect(page.getByTestId('post-delete')).toHaveCount(0);
+    await actions.click({ force: true });
+    await expect(page.getByTestId('post-delete')).toHaveCount(0);
+    expect(deletes, 'a DELETE was sent while the destination was loading').toEqual([]);
+
+    // The destination arrives: its own actions, focus carried over, and its
+    // own Delete, opened from the keyboard.
+    release();
+    await expect(dialog).toContainText(secondTitle);
+    await expect(actions).not.toHaveAttribute('aria-disabled', 'true');
+    await expect(actions, 'focus did not move to the real Post actions').toBeFocused();
+    console.log('FOCUS-994', 'destination shown', await focused(page));
+    await page.keyboard.press('Enter');
+    await page.getByTestId('post-delete').click();
+    await page.getByTestId('delete-confirm-submit').click();
+    await page.waitForURL((u) => u.pathname === `/posts/${first.post}`);
+    const toast = await expectDeletedToast(page);
+    expect(deletes, 'Delete did not reach exactly the destination post').toEqual([{ path: `/api/v1/posts/${second.post}`, status: 204 }]);
+    expect(await postStatus(request, second.post)).toBe(404);
+    expect(await postStatus(request, first.post), 'the previous post was deleted').toBe(200);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, second.post), { message: 'Undo did not restore the post' }).toBe(200);
+  });
+
+  test('a Delete already sent finishes for its own post: moving to another post meanwhile keeps that post on screen; one toast, Undo restores the deleted one', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'inflight-del');
+    const second = await throwaway(request, 'inflight-next');
+    const titleOf = async (id: string) => String(((await (await request.get(`/api/v1/posts/${id}`)).json()) as { title: string }).title);
+    const secondTitle = await titleOf(second.post);
+    const deletes: Array<{ method: string; path: string; status: number | null }> = [];
+    page.on('request', (r) => {
+      if (r.method() === 'DELETE') deletes.push({ method: r.method(), path: new URL(r.url()).pathname, status: null });
+    });
+    page.on('response', (r) => {
+      if (r.request().method() !== 'DELETE') return;
+      const d = deletes.find((x) => x.path === new URL(r.url()).pathname && x.status === null);
+      if (d) d.status = r.status();
+    });
+    // The first post's DELETE, once sent, is held until the test releases it.
+    let release!: () => void;
+    const barrier = new Promise<void>((r) => (release = r));
+    let heldDeletes = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${first.post}`,
+      async (route) => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        heldDeletes++;
+        await barrier;
+        await route.fallback();
+      },
+    );
+    try {
+      await page.goto(`/posts/${first.post}?ui15=inflight#ui15-994`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await deleteThroughUi(page);
+      await expect.poll(() => heldDeletes, { message: 'the DELETE was not sent' }).toBe(1);
+
+      // While it is in flight, the user moves on to another post.
+      await followInApp(page, `/posts/${second.post}`);
+      await expect(dialog).toContainText(secondTitle);
+
+      // The DELETE resolves: acknowledged once, for the post it was sent for,
+      // and the newer post stays on screen with no exit navigation.
+      release();
+      const toast = await expectDeletedToast(page);
+      await expect(dialog).toHaveAttribute('open', '');
+      expect(new URL(page.url()).pathname, 'the newer post was routed away').toBe(`/posts/${second.post}`);
+      await expect(dialog).toContainText(secondTitle);
+      expect(deletes).toEqual([{ method: 'DELETE', path: `/api/v1/posts/${first.post}`, status: 204 }]);
+      expect(await postStatus(request, first.post)).toBe(404);
+      expect(await postStatus(request, second.post), 'the newer post was deleted').toBe(200);
+      await toast.getByTestId('toast-action').click();
+      await expect.poll(() => postStatus(request, first.post), { message: 'Undo did not restore the deleted post' }).toBe(200);
+      expect(new URL(page.url()).pathname).toBe(`/posts/${second.post}`);
+    } finally {
+      release();
+    }
+  });
+
   test('an origin whose overlay post became unreadable returns to the page without that overlay', async ({
     page,
     request,
@@ -3310,6 +3484,480 @@ test.describe('UI-15 #1836 video pointer scrub', () => {
       expect(await paused(video)).toBe(true);
     } finally {
       await closeOwnedContext(ctx);
+    }
+  });
+
+  // ---- hover preview placement, end cue and timestamp ----
+  // The cue file and sheet are generated here, cut to the open clip's own
+  // duration, so every case knows which cell belongs to which time and none
+  // depends on what the corpus's worker has rendered.
+  const COLS = 5;
+  const CUES = 20;
+  type Shape = { name: string; w: number; h: number };
+  const LANDSCAPE: Shape = { name: 'landscape', w: 240, h: 134 };
+  const PORTRAIT: Shape = { name: 'portrait', w: 134, h: 240 };
+
+  /** `CUES` equal cues over [0, end]. `padding` appends the zero-length cue older sheets carry. */
+  function cueFile(shape: Shape, end: number, padding = false) {
+    const stamp = (s: number) => new Date(Math.round(s * 1000)).toISOString().slice(11, 23);
+    const row = (a: number, b: number, i: number) =>
+      `${stamp(a)} --> ${stamp(b)}\nsprites.jpg#xywh=${(i % COLS) * shape.w},${Math.floor(i / COLS) * shape.h},${shape.w},${shape.h}\n`;
+    const rows = Array.from({ length: CUES }, (_, i) => row((end * i) / CUES, (end * (i + 1)) / CUES, i));
+    if (padding) rows.push(row(end, end, CUES));
+    return `WEBVTT\n\n${rows.join('\n')}`;
+  }
+  /** One flat colour per cell. SVG, so no binary fixture is needed. */
+  function sheetSvg(shape: Shape) {
+    const cell = (_: unknown, i: number) =>
+      `<rect x="${(i % COLS) * shape.w}" y="${Math.floor(i / COLS) * shape.h}" width="${shape.w}" height="${shape.h}" fill="hsl(${i * 17} 70% 50%)"/>`;
+    const w = COLS * shape.w;
+    const h = (CUES / COLS + 1) * shape.h;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${Array.from({ length: CUES }, cell).join('')}</svg>`;
+  }
+  type Sprites = { vtt: string | null; sheet: string | null; hold?: Promise<void> };
+  async function serveSprites(page: Page, s: Sprites) {
+    await page.route(/\/variants\/sprites\.vtt$/, (r) =>
+      s.vtt === null ? r.fulfill({ status: 404, body: '' }) : r.fulfill({ status: 200, contentType: 'text/vtt', body: s.vtt }));
+    await page.route(/\/variants\/sprites\.jpg$/, async (r) => {
+      if (s.hold) await s.hold;
+      if (s.sheet === null) return r.fulfill({ status: 404, body: '' });
+      return r.fulfill({ status: 200, contentType: 'image/svg+xml', body: s.sheet });
+    });
+  }
+
+  /** The preview as drawn: its box, the cell it shows and its timestamp. The
+   *  thumbnail is found by its sheet, the box around it is its parent. */
+  async function readPreview(page: Page) {
+    return page.evaluate(() => {
+      const thumb = document.querySelector<HTMLElement>('div[style*="variants/sprites.jpg"]');
+      const box = thumb?.parentElement ?? document.querySelector<HTMLElement>('[data-testid="viewer-scrub-preview"]');
+      const rect = (e: Element) => {
+        const b = e.getBoundingClientRect();
+        return { left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height };
+      };
+      const m = /(\d+):(\d{2})\.(\d{3})/.exec(box?.textContent ?? '');
+      const pos = thumb ? getComputedStyle(thumb).backgroundPosition.split(' ').map(parseFloat) : null;
+      return {
+        box: box ? rect(box) : null,
+        thumb: thumb ? rect(thumb) : null,
+        pos,
+        seconds: m ? +m[1] * 60 + +m[2] + +m[3] / 1000 : null,
+        view: { w: document.documentElement.clientWidth, h: document.documentElement.clientHeight },
+      };
+    });
+  }
+  /** Settled: the thumbnail's sheet has loaded, or there is none to wait for. */
+  async function preview(page: Page, withThumb: boolean) {
+    await expect.poll(async () => {
+      const p = await readPreview(page);
+      return { shown: p.box !== null, thumb: p.thumb !== null };
+    }, { message: withThumb ? 'the preview shows its thumbnail and time' : 'the time shows without a thumbnail' })
+      .toEqual({ shown: true, thumb: withThumb });
+    return readPreview(page);
+  }
+  type Preview = Awaited<ReturnType<typeof preview>>;
+  function expectWhole(p: Preview, where: string) {
+    const b = p.box!;
+    expect(b.left, `${where}: cut off on the left`).toBeGreaterThanOrEqual(0);
+    expect(b.right, `${where}: cut off on the right`).toBeLessThanOrEqual(p.view.w);
+    expect(b.top, `${where}: cut off at the top`).toBeGreaterThanOrEqual(0);
+    expect(b.bottom, `${where}: cut off at the bottom`).toBeLessThanOrEqual(p.view.h);
+  }
+  /** Which cue the thumbnail shows, from its position on the sheet. */
+  function shownCue(p: Preview, shape: Shape) {
+    const scale = p.thumb!.width / shape.w;
+    return Math.round(Math.abs(p.pos![0]) / (shape.w * scale)) + COLS * Math.round(Math.abs(p.pos![1]) / (shape.h * scale));
+  }
+
+  type Pointer = { to: (pct: number) => Promise<number>; press: () => Promise<void>; end: () => Promise<void> };
+  /** A held drag with real mouse or real touch input; `to` returns the x it used. */
+  async function pointer(page: Page, rail: import('@playwright/test').Locator, touch: boolean): Promise<Pointer> {
+    const cdp = touch ? await page.context().newCDPSession(page) : null;
+    const send = (type: 'touchStart' | 'touchMove' | 'touchEnd', x = 0, y = 0) =>
+      cdp!.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y, id: 1 }] });
+    const at = async (pct: number) => {
+      const b = (await rail.locator('xpath=..').boundingBox())!;
+      return { x: b.x + b.width * pct, y: b.y + b.height / 2 };
+    };
+    return {
+      press: async () => {
+        const p = await at(0.5);
+        if (touch) return void (await send('touchStart', p.x, p.y));
+        await page.mouse.move(p.x, p.y);
+        await page.mouse.down();
+      },
+      to: async (pct) => {
+        const p = await at(pct);
+        if (touch) await send('touchMove', p.x, p.y);
+        else await page.mouse.move(p.x, p.y, { steps: 3 });
+        return p.x;
+      },
+      end: async () => void (touch ? await send('touchEnd') : await page.mouse.up()),
+    };
+  }
+  async function openPaused(page: Page) {
+    const v = await openVideo(page);
+    await v.video.evaluate((e) => (e as HTMLVideoElement).pause());
+    await expect.poll(() => paused(v.video)).toBe(true);
+    return v;
+  }
+  /** Open once to learn the clip's duration, then again over sprites cut to it. */
+  async function openWithSprites(page: Page, sprites: (duration: number) => Sprites) {
+    const first = await openPaused(page);
+    await serveSprites(page, sprites(first.duration));
+    return openPaused(page);
+  }
+
+  for (const device of [
+    { name: 'desktop mouse', touch: false, viewport: { width: 1440, height: 900 } },
+    { name: '390px touch', touch: true, viewport: { width: 390, height: 844 } },
+  ]) {
+    for (const shape of [LANDSCAPE, PORTRAIT]) {
+      test(`${device.name}, ${shape.name}: the preview stays whole at both ends, windowed and fullscreen, and the end keeps the last cue`, async ({ browser }) => {
+        const ctx = await browser.newContext({
+          storageState: ADMIN_STATE_PATH, viewport: device.viewport, hasTouch: device.touch, isMobile: device.touch,
+        });
+        try {
+          const page = await ctx.newPage();
+          // The last cue stops just short of the end, as it does when the
+          // stream's clock runs past the source's; 99.9 % and 100 % lie past it.
+          const covered = 0.995;
+          const { dialog, video, rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(shape, covered * d, true), sheet: sheetSvg(shape) }));
+          for (const layout of ['windowed', 'fullscreen']) {
+            if (layout === 'fullscreen') {
+              const button = dialog.getByTestId('viewer-transport-fullscreen');
+              await (device.touch ? button.tap() : button.click());
+              await expect.poll(() => rail.evaluate((r) => !!document.fullscreenElement?.contains(r))).toBe(true);
+            }
+            const p = await pointer(page, rail, device.touch);
+            await p.press();
+            const seen: Record<string, unknown> = {};
+            for (const pct of [0.52, 0.02, 0, 0.98, 0.999, 1]) {
+              const where = `${layout} ${pct * 100}%`;
+              const x = await p.to(pct);
+              // Moves are delivered per frame: let this one arrive.
+              await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+              const want = pct * duration;
+              await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - want), { message: `${where}: the time follows the pointer` })
+                .toBeLessThan(0.003 * duration);
+              const got = await preview(page, true);
+              seen[String(pct)] = { left: +got.box!.left.toFixed(1), right: +got.box!.right.toFixed(1), seconds: got.seconds, cue: shownCue(got, shape) };
+              expect.soft(got.thumb!.width / got.thumb!.height, `${where}: the crop keeps its shape`).toBeCloseTo(shape.w / shape.h, 2);
+              expect.soft(shownCue(got, shape), `${where}: the thumbnail of this time`).toBe(Math.min(CUES - 1, Math.floor((pct / covered) * CUES)));
+              expectWhole(got, where);
+              if (pct === 0.52) expect(Math.abs((got.box!.left + got.box!.right) / 2 - x), `${where}: centred when there is room`).toBeLessThanOrEqual(1);
+              // Only the box moves: the seek still lands under the pointer.
+              await expect.poll(async () => Math.abs((await t(video)) - want)).toBeLessThan(near(duration));
+            }
+            await p.end();
+            console.log('PREVIEW-BOUNDS', device.name, shape.name, layout, JSON.stringify(seen));
+          }
+        } finally {
+          await closeOwnedContext(ctx);
+        }
+      });
+    }
+  }
+
+  test('zoomed and scrolled rail: the preview is whole at both visible ends and shows the zoomed time', async ({ page }) => {
+    const { rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d), sheet: sheetSvg(LANDSCAPE) }));
+    const outer = rail.locator('xpath=..');
+    const ob = (await outer.boundingBox())!;
+    const y = ob.y + ob.height / 2;
+    await page.mouse.move(ob.x + ob.width * 0.6, y);
+    await page.keyboard.down('Control');
+    for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -100);
+    await page.keyboard.up('Control');
+    await expect.poll(async () => (await rail.boundingBox())!.width).toBeGreaterThan(ob.width * 2);
+    await expect.poll(() => outer.evaluate((e) => e.scrollLeft)).toBeGreaterThan(100);
+    for (const pct of [0.002, 0.5, 0.998]) {
+      const x = ob.x + ob.width * pct;
+      await page.mouse.move(x, y, { steps: 3 });
+      const inner = (await rail.boundingBox())!;
+      const want = ((x - inner.x) / inner.width) * duration;
+      expect(Math.abs(want / duration - pct), 'the zoomed map must differ from the plain one').toBeGreaterThan(pct === 0.5 ? 0.001 : 0.05);
+      await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - want)).toBeLessThan(0.01 * duration);
+      const got = await preview(page, true);
+      console.log('PREVIEW-ZOOMED', JSON.stringify({ pct, want, ...got }));
+      expectWhole(got, `zoomed ${pct}`);
+      expect(shownCue(got, LANDSCAPE)).toBe(Math.floor((want / duration) * CUES));
+    }
+  });
+
+  test('a phone on its side: a tall thumbnail shrinks evenly and stays whole', async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    const { rail } = await openWithSprites(page, (d) => ({ vtt: cueFile(PORTRAIT, d), sheet: sheetSvg(PORTRAIT) }));
+    for (const pct of [0.001, 0.52, 0.998]) {
+      const b = (await rail.locator('xpath=..').boundingBox())!;
+      await page.mouse.move(b.x + b.width * pct, b.y + b.height / 2, { steps: 3 });
+      const want = Math.floor(pct * CUES);
+      await expect.poll(async () => {
+        const p = await readPreview(page);
+        return p.thumb ? shownCue(p, PORTRAIT) : null;
+      }).toBe(want);
+      const got = await preview(page, true);
+      console.log('PREVIEW-SHORT', JSON.stringify({ pct, ...got }));
+      expectWhole(got, `phone on its side ${pct}`);
+      expect(got.thumb!.height, 'fixture: there must be no room for the full cell').toBeLessThan(PORTRAIT.h);
+      expect(got.thumb!.height).toBeGreaterThan(100);
+      expect(got.thumb!.width / got.thumb!.height).toBeCloseTo(PORTRAIT.w / PORTRAIT.h, 2);
+    }
+  });
+
+  for (const missing of ['cue file', 'sheet'] as const) {
+    test(`no ${missing}: hovering and dragging still show the time, without an empty box`, async ({ page }) => {
+      const { video, rail, duration } = await openWithSprites(page, (d) => ({
+        vtt: missing === 'cue file' ? null : cueFile(LANDSCAPE, d),
+        sheet: null,
+      }));
+      const b = (await rail.boundingBox())!;
+      const y = b.y + b.height / 2;
+      const check = async (pct: number, how: string) => {
+        await page.mouse.move(b.x + b.width * pct, y, { steps: 3 });
+        const time = page.getByTestId('viewer-scrub-preview-time');
+        await expect(time, `${how} ${pct}: a timestamp`).toBeInViewport({ ratio: 0.99 });
+        await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - pct * duration)).toBeLessThan(0.01 * duration);
+        const got = await preview(page, false);
+        expectWhole(got, `${how} ${pct}`);
+        expect(got.box!.height, 'only the time, no thumbnail-sized box').toBeLessThan(40);
+        console.log('PREVIEW-TIME-ONLY', missing, how, JSON.stringify({ pct, ...got }));
+      };
+      const before = await t(video);
+      for (const pct of [0.001, 0.4, 0.999]) await check(pct, 'hover');
+      expect(await t(video), 'hovering must not seek').toBe(before);
+      await page.mouse.down();
+      for (const pct of [0.3, 1]) await check(pct, 'drag');
+      await expect.poll(async () => Math.abs((await t(video)) - duration)).toBeLessThan(near(duration));
+      await page.mouse.up();
+    });
+  }
+
+  test('a sheet still loading shows the time, then the thumbnail under the resting pointer', async ({ page }) => {
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    try {
+      const { rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d), sheet: sheetSvg(LANDSCAPE), hold }));
+      const b = (await rail.boundingBox())!;
+      const asked = page.waitForRequest(/\/variants\/sprites\.jpg$/);
+      await page.mouse.move(b.x + b.width * 0.52, b.y + b.height / 2, { steps: 3 });
+      await asked;
+      const waiting = await preview(page, false);
+      expect(Math.abs(waiting.seconds! - 0.52 * duration)).toBeLessThan(0.01 * duration);
+      release();
+      const got = await preview(page, true);
+      expect(shownCue(got, LANDSCAPE)).toBe(10);
+      expectWhole(got, 'after the sheet arrived');
+    } finally {
+      release();
+    }
+  });
+
+  test('cues that stop early: past them the time shows and no thumbnail is made up, not even at the end', async ({ page }) => {
+    const { rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d / 2), sheet: sheetSvg(LANDSCAPE) }));
+    const b = (await rail.boundingBox())!;
+    const at = async (pct: number, thumb: boolean) => {
+      await page.mouse.move(b.x + b.width * pct, b.y + b.height / 2, { steps: 3 });
+      const got = await preview(page, thumb);
+      expect(Math.abs(got.seconds! - pct * duration)).toBeLessThan(0.01 * duration);
+    };
+    await at(0.4, true);
+    await at(0.75, false);
+    await at(0.999, false);
+  });
+
+  // ---- the rail moves, or the file changes, under a pointer that stays ----
+
+  /** The time under window position `x`, by the rail's own geometry. */
+  async function timeAt(rail: import('@playwright/test').Locator, x: number, duration: number) {
+    const b = (await rail.boundingBox())!;
+    return Math.max(0, Math.min(1, (x - b.x) / b.width)) * duration;
+  }
+
+  test('the window narrows under a still pointer: the preview stays whole and on its time, goes when the rail does, and nothing seeks until release', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const { video, rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d), sheet: sheetSvg(LANDSCAPE) }));
+    const x = 550;
+    const settled = async (where: string) => {
+      await expect.poll(async () => {
+        const p = await readPreview(page);
+        return p.box !== null && p.box.right <= p.view.w && Math.abs((p.seconds ?? NaN) - (await timeAt(rail, x, duration))) < 0.01 * duration;
+      }, { message: `${where}: whole, and showing the time now under the pointer` }).toBe(true);
+      const got = await preview(page, true);
+      expectWhole(got, where);
+      console.log('PREVIEW-RESIZE', where, JSON.stringify(got));
+      return got;
+    };
+    const y = (await railPoint(rail, 0.5)).y;
+    await page.mouse.move(x - 5, y);
+    await page.mouse.move(x, y);
+    const wide = await settled('resting, 1280 wide');
+    const before = await t(video);
+    await page.setViewportSize({ width: 600, height: 720 });
+    const narrow = await settled('resting, 600 wide');
+    expect(wide.box!.right, 'fixture: the old place must not fit the new window').toBeGreaterThan(600);
+    expect(narrow.seconds!, 'the same x is a later time on a shorter rail').toBeGreaterThan(wide.seconds! + 0.2 * duration);
+    await page.setViewportSize({ width: 500, height: 720 });
+    await expect(page.getByTestId('viewer-scrub-preview'), 'the rail no longer reaches the pointer').toHaveCount(0);
+    expect(await t(video), 'a resize must not seek').toBe(before);
+
+    // A held drag keeps its preview, and release seeks to the time shown.
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await expect.poll(async () => (await rail.boundingBox())!.width).toBeGreaterThan(1000);
+    const y2 = (await railPoint(rail, 0.5)).y;
+    await page.mouse.move(x - 5, y2);
+    await page.mouse.down();
+    await page.mouse.move(x, y2);
+    await expect.poll(async () => Math.abs((await t(video)) - (await timeAt(rail, x, duration)))).toBeLessThan(near(duration));
+    const held = await t(video);
+    await page.setViewportSize({ width: 600, height: 720 });
+    const dragged = await settled('held, 600 wide');
+    expect(await t(video), 'a resize during a drag must not seek').toBe(held);
+    await page.mouse.up();
+    await expect.poll(async () => Math.abs((await t(video)) - dragged.seconds!)).toBeLessThan(near(duration));
+  });
+
+  test('the window gets shorter under a held drag: a tall thumbnail shrinks, then gives way to the time alone', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const { rail } = await openWithSprites(page, (d) => ({ vtt: cueFile(PORTRAIT, d), sheet: sheetSvg(PORTRAIT) }));
+    const p = await pointer(page, rail, false);
+    await p.press();
+    await p.to(0.52);
+    const full = await preview(page, true);
+    expect(full.thumb!.height).toBeCloseTo(PORTRAIT.h, 0);
+    await page.setViewportSize({ width: 1280, height: 400 });
+    await expect.poll(async () => (await readPreview(page)).box?.top ?? -1, { message: 'moved down into the shorter window' }).toBeGreaterThanOrEqual(0);
+    const small = await preview(page, true);
+    expectWhole(small, '400 high');
+    expect(small.thumb!.height).toBeLessThan(PORTRAIT.h - 5);
+    expect(small.thumb!.width / small.thumb!.height).toBeCloseTo(PORTRAIT.w / PORTRAIT.h, 2);
+    // Shorter still. How low it can go depends on what else the post shows,
+    // so step down until the thumbnail gives way; it must do so while it is
+    // still readable, and the time must stay whole all the way.
+    let bare: Preview | null = null;
+    for (let height = 380; height >= 180 && !bare; height -= 20) {
+      await page.setViewportSize({ width: 1280, height });
+      await expect.poll(async () => {
+        const q = await readPreview(page);
+        const r = (await rail.boundingBox())!;
+        return q.box !== null && q.view.h === height && q.box.bottom <= r.y + 1;
+      }, { message: `${height} high: the preview sits above the rail` }).toBe(true);
+      await expect(page.getByTestId('viewer-scrub-preview-time'), `${height} high: the time`).toBeInViewport({ ratio: 0.99 });
+      const q = await readPreview(page);
+      expectWhole(q, `${height} high`);
+      expect(q.seconds).not.toBeNull();
+      if (q.thumb) expect(q.thumb.width, `${height} high: a thumbnail this small is left out`).toBeGreaterThanOrEqual(39.5);
+      else bare = q;
+    }
+    expect(bare, 'the thumbnail never gave way').not.toBeNull();
+    console.log('PREVIEW-HEIGHT', JSON.stringify({ full: full.box, small, bare }));
+    await p.end();
+  });
+
+  test('straight to another video under a resting pointer: never the previous video\'s time or thumbnail, even when its cues arrive late', async ({ page }) => {
+    type Post = { id: string; members?: SMember[] };
+    const list = async (kind: string) => ((await (await page.request.get(`/api/v1/posts?kind=${kind}&limit=50`)).json()).items ?? []) as Post[];
+    const usable = (posts: Post[], exts: string[]) =>
+      posts.flatMap((p) => (p.members ?? []).map((m) => ({ post: p.id, m })))
+        .filter(({ m }) => !m.restricted && !!m.asset?.file_hash && !!m.asset.preview_available && exts.includes((m.asset.file_extension ?? '').toLowerCase()));
+    const videos = usable(await list('video'), ['mp4', 'webm', 'mov', 'mkv', 'm4v']);
+    // The rendered cue file ends at the video's length.
+    const seconds = async (id: string) => {
+      const vtt = await (await page.request.get(`/api/v1/assets/${id}/variants/sprites.vtt`)).text();
+      const end = [...vtt.matchAll(/--> (\d+):(\d+):([\d.]+)/g)].at(-1);
+      return end ? +end[1] * 3600 + +end[2] * 60 + +end[3] : 0;
+    };
+    const first = videos[0];
+    const firstLength = first ? await seconds(first.m.asset!.id) : 0;
+    let second: (typeof videos)[number] | undefined;
+    for (const v of videos) {
+      const s = await seconds(v.m.asset!.id);
+      if (firstLength > 0 && s > 0 && Math.abs(s - firstLength) > 0.2 * firstLength) {
+        second = v;
+        break;
+      }
+    }
+    const still = usable(await list('image'), ['jpg', 'jpeg', 'png'])[0];
+    expect(first && second && still, 'fixture: two seeded videos of different lengths and an image').toBeTruthy();
+    const [a, b] = [first.m.asset!.id, second!.m.asset!.id];
+
+    let releaseCues!: () => void;
+    let releaseMedia!: () => void;
+    const cuesHeld = new Promise<void>((r) => (releaseCues = r));
+    const mediaHeld = new Promise<void>((r) => (releaseMedia = r));
+    try {
+      await page.route((u) => u.pathname === `/api/v1/posts/${first.post}`, async (r) => {
+        if (r.request().method() !== 'GET') return r.continue();
+        const res = await r.fetch();
+        const body = await res.json();
+        body.cover_asset_id = a;
+        body.members = [first.m, second!.m, still.m];
+        await r.fulfill({ response: res, json: body });
+      });
+      // Only the shape tells the two sheets apart; one long cue file serves both.
+      await page.route(/\/variants\/sprites\.(vtt|jpg)$/, async (r) => {
+        const url = r.request().url();
+        const shape = url.includes(a) ? LANDSCAPE : PORTRAIT;
+        if (url.endsWith('.jpg')) return r.fulfill({ contentType: 'image/svg+xml', body: sheetSvg(shape) });
+        if (shape === LANDSCAPE) await cuesHeld;
+        await r.fulfill({ contentType: 'text/vtt', body: cueFile(shape, 7200) }).catch(() => undefined);
+      });
+      await page.route((u) => u.pathname.includes(b) && /\/hls\/|\/file$/.test(u.pathname), async (r) => {
+        await mediaHeld;
+        await r.continue().catch(() => undefined);
+      });
+
+      await page.goto(`/?post=${first.post}`);
+      const dialog = page.getByTestId('asset-playlist');
+      const video = dialog.locator('video').first();
+      const rail = dialog.getByTestId('viewer-scrubber');
+      const length = () => video.evaluate((v) => ((v as HTMLVideoElement).readyState >= 1 ? (v as HTMLVideoElement).duration : 0));
+      await expect.poll(length, { timeout: 30_000 }).toBeGreaterThan(0);
+      const lengthA = await length();
+      const p = await railPoint(rail, 0.7);
+      await page.mouse.move(p.x - 5, p.y);
+      await page.mouse.move(p.x, p.y);
+      const onA = await preview(page, false);
+      expect(Math.abs(onA.seconds! - (await timeAt(rail, p.x, lengthA)))).toBeLessThan(0.01 * lengthA);
+
+      await page.keyboard.press('ArrowDown');
+      const tip = page.getByTestId('viewer-scrub-preview');
+      await expect(tip, 'the second video has no known length yet').toHaveCount(0);
+      await page.mouse.move(p.x + 5, p.y);
+      await page.mouse.move(p.x, p.y);
+      await expect(tip, 'a move must not bring back the first video\'s time').toHaveCount(0);
+
+      releaseMedia();
+      await expect.poll(length, { timeout: 30_000 }).toBeGreaterThan(0);
+      const belongsToB = async (where: string) => {
+        const lengthB = await length();
+        expect(Math.abs(lengthB - lengthA), 'fixture: the lengths must differ').toBeGreaterThan(0.05 * lengthA);
+        const want = await timeAt(rail, p.x, lengthB);
+        await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - want), { message: `${where}: the second video's time` }).toBeLessThan(0.01 * lengthB);
+        const got = await preview(page, true);
+        console.log('PREVIEW-SWITCH', where, JSON.stringify({ lengthA, lengthB, onA: onA.seconds, want, ...got }));
+        expect(got.thumb!.width / got.thumb!.height, `${where}: the second video's thumbnail`).toBeCloseTo(PORTRAIT.w / PORTRAIT.h, 2);
+        await expect(page.locator(`div[style*="${b}/variants/sprites.jpg"]`)).toHaveCount(1);
+      };
+      await belongsToB('switched');
+      const late = page.waitForResponse((r) => r.url().includes(`${a}/variants/sprites.vtt`), { timeout: 3_000 }).catch(() => null);
+      releaseCues();
+      await late;
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await belongsToB('after the first video\'s cues arrived');
+
+      // By way of an image, which has no rail for the pointer to leave.
+      await page.keyboard.press('ArrowDown');
+      await expect(rail).toHaveCount(0);
+      const box = (await dialog.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 3, { steps: 3 });
+      await page.keyboard.press('ArrowUp');
+      await expect(rail).toBeVisible();
+      await expect.poll(length, { timeout: 30_000 }).toBeGreaterThan(0);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await expect(tip, 'the pointer is not on the rail').toHaveCount(0);
+    } finally {
+      releaseCues();
+      releaseMedia();
     }
   });
 });
