@@ -54,7 +54,7 @@ To see what the containers are doing, run `docker compose logs -f`. Stop them wi
 
 ## What comes next
 
-The next release focuses on reviewing together: shared sessions, a collaborative canvas, and better inspectors for creative work. The [roadmap](docs/roadmap.md) gives the direction without treating every planned feature as a date promise. [GitHub milestones](https://github.com/Artist-Alley-Org/artist-alley/milestones) track the current release scope.
+The next release focuses on the asset viewer, media playback, and everyday UI polish. Optional viewer plugins, 3D tools, and shared media-processing workers have their own ongoing workstreams. The [roadmap](docs/roadmap.md) gives the direction without treating every planned feature as a date promise. [GitHub milestones](https://github.com/Artist-Alley-Org/artist-alley/milestones) track the current release scope.
 
 ## For contributors
 
