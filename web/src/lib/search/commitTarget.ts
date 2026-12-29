@@ -95,6 +95,18 @@ export function consumesGlobalQuery(pathname: string): boolean {
  * Existing `filter=` tokens on /search are KEPT and the new one is
  * appended without duplicating, because a tag picked on top of a
  * selection is a refinement, exactly like ticking another bucket.
+ *
+ * # A search closes the post it was typed over
+ *
+ * `?post=<id>` is the open viewer (PostParamHost), drawn over this same
+ * feed. A query or a picked tag asks for the results, so its target drops
+ * the parameter and the viewer goes with it. It is one ordinary
+ * navigation: the browser's Back returns to the post.
+ *
+ * An EMPTY commit (the clear button, or Escape in the box) asks for no
+ * results, so it resets `q` and leaves the open post alone. With no
+ * global `q` to reset, it is a draft being thrown away, and the target is
+ * the current address.
  */
 export function commitTarget(current: URL, q: string, term?: CommitTerm): URL {
   const trimmed = q.trim();
@@ -104,6 +116,7 @@ export function commitTarget(current: URL, q: string, term?: CommitTerm): URL {
     if (current.pathname === '/search') {
       const url = new URL(current);
       url.searchParams.delete('q');
+      url.searchParams.delete('post');
       const token = `tag:${term.value}`;
       if (!url.searchParams.getAll('filter').includes(token)) {
         url.searchParams.append('filter', token);
@@ -115,13 +128,54 @@ export function commitTarget(current: URL, q: string, term?: CommitTerm): URL {
     return url;
   }
 
-  const url = inPlace ? new URL(current) : new URL('/', current);
   if (trimmed === '') {
-    url.searchParams.delete('q');
-  } else {
-    url.searchParams.set('q', trimmed);
+    const url = new URL(current);
+    if (inPlace && url.searchParams.get('q')) url.searchParams.delete('q');
+    return url;
   }
+
+  const url = inPlace ? new URL(current) : new URL('/', current);
+  url.searchParams.set('q', trimmed);
+  url.searchParams.delete('post');
   return url;
+}
+
+/** Whether `target` is the address `current` already shows, so that
+ *  committing it would only add a duplicate history entry. Parameters are
+ *  compared decoded: `%20` and `+` are the same query. */
+export function commitIsCurrent(current: URL, target: URL): boolean {
+  return (
+    current.pathname === target.pathname &&
+    current.searchParams.toString() === target.searchParams.toString()
+  );
+}
+
+/**
+ * What a commit does to the address: where it goes, and whether it
+ * replaces the entry on screen. Null when there is nothing to do.
+ *
+ * `shown` is the page on screen. `searching` is where an earlier commit is
+ * still on its way to, if one is; it is never some other navigation (a
+ * link, Back, a card being opened), which a commit that changes nothing
+ * leaves alone.
+ *
+ *   - A search builds on the one still loading, so a second Enter adds
+ *     nothing and a tag picked straight after another keeps both.
+ *   - An empty commit resets what is SHOWN. The search still loading has
+ *     already dropped `post`, so building on it would close a viewer that
+ *     is still open. With no query shown there is nothing to reset either,
+ *     and going to the shown address again is what cancels the search.
+ */
+export function commitStep(
+  shown: URL,
+  searching: URL | null,
+  q: string,
+  term?: CommitTerm,
+): { target: URL; replace: boolean } | null {
+  const heading = searching ?? shown;
+  const target = commitTarget(q.trim() === '' && !term ? shown : heading, q, term);
+  if (commitIsCurrent(heading, target)) return null;
+  return { target, replace: commitIsCurrent(shown, target) };
 }
 
 /** Whether a commit to `target` from `current` should keep focus and
