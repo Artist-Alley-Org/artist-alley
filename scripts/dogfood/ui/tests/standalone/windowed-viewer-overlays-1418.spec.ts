@@ -30,6 +30,11 @@
 //   - the full-screen overlays that cover the navbar (the phone nav
 //     drawer, the search slide-over) still cover it, now that the
 //     chrome layer sits higher.
+//
+// The navbar being usable over the viewer raised the next question
+// (#513): a search SUBMITTED there used to run behind the open post. The
+// last group pins that a submitted search closes the viewer, and that
+// typing, suggestions and clearing the box do not.
 
 import type { Locator, Page } from '@playwright/test';
 import { test, expect } from '../../helpers/test';
@@ -320,3 +325,463 @@ test.describe('#1418 navbar overlays over the windowed viewer: phone', () => {
     expect(hit.inChrome, 'the navbar paints over the open nav drawer').toBe(false);
   });
 });
+
+/** A browse post whose title has a word that finds it, and two tags. */
+async function searchablePost(page: Page) {
+  const res = await page.request.get('/api/v1/posts?limit=50');
+  expect(res.status()).toBe(200);
+  const items = ((await res.json()).items ?? []) as Array<{ id: string; title?: string | null; tags?: string[] }>;
+  for (const p of items) {
+    const word = (p.title ?? '').match(/[A-Za-z]{5,}/g)?.sort((a, b) => b.length - a.length)[0]?.toLowerCase();
+    if (!word || (p.tags?.length ?? 0) < 2) continue;
+    const found = await page.request.get(`/api/v1/posts?limit=50&q=${encodeURIComponent(word)}`);
+    if (found.ok() && ((await found.json()).items ?? []).some((x: { id: string }) => x.id === p.id)) {
+      return { id: p.id, word, tags: p.tags! };
+    }
+  }
+  throw new Error('none of the newest 50 posts has two tags and a searchable title word; seed the instance');
+}
+
+for (const vp of [
+  { name: 'desktop', use: { viewport: DESKTOP } },
+  { name: 'phone', use: { viewport: PHONE, hasTouch: true } },
+]) {
+  test.describe(`#513 a submitted search closes the windowed viewer: ${vp.name}`, () => {
+    test.use(vp.use);
+
+    const query = (page: Page) => new URL(page.url()).searchParams;
+
+    /** The post open over `path`, windowed. Opened by its address, so the
+     *  navbar is in view however far down the feed the post is. */
+    async function openOver(page: Page, path: string, id: string, history: string[] = HISTORY): Promise<Locator> {
+      await page.addInitScript(
+        ([hist]) => {
+          localStorage.setItem('assetPlaylist.maximized', '0');
+          localStorage.setItem('search_history', hist);
+        },
+        [JSON.stringify(history)] as const,
+      );
+      const url = new URL(path, 'http://x');
+      url.searchParams.set('post', id);
+      await page.goto(url.pathname + url.search);
+      const dialog = await expectViewerMode(page, 'windowed');
+      await expect(dialog).toBeFocused();
+      return dialog;
+    }
+
+    /** Where the browser is: the address and how many entries led here. */
+    const place = (page: Page) => page.evaluate(() => ({ url: location.href, entries: history.length }));
+
+    /** Nothing navigated. A navigation reads the setup status before
+     *  it lands, so this gives one time to show up. */
+    async function staysAt(page: Page, at: { url: string; entries: number }) {
+      await page.waitForTimeout(1_000);
+      expect(await place(page)).toEqual(at);
+    }
+
+    /** No viewer, and a result card is what a press on it reaches. */
+    async function expectResults(page: Page, dialog: Locator, id: string) {
+      await expect(dialog, 'the viewer still covers the results').toHaveCount(0);
+      const card = page.locator(`main a[href="/posts/${id}"]`).first();
+      await expect(card).toBeVisible();
+      await card.scrollIntoViewIfNeeded();
+      const reached = await card.evaluate((el) => {
+        const b = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + Math.min(b.height / 2, 60));
+        return !!hit && (el.contains(hit) || hit.contains(el) || !!hit.closest('article, li')?.contains(el));
+      });
+      expect(reached, 'something covers the result card').toBe(true);
+    }
+
+    test('Browse: typing and dismissing suggestions keep it open, Enter shows the results, Back returns to the post', async ({ page }) => {
+      const post = await searchablePost(page);
+      const tag = post.tags[0];
+      const dialog = await openOver(page, `/?tag=${encodeURIComponent(tag)}`, post.id);
+      const box = page.getByTestId('nav-search');
+
+      // Before a commit nothing moves: not on focus, typing or Escape.
+      await box.click();
+      await expect(page.getByTestId('search-history')).toBeVisible();
+      await box.pressSequentially(post.word);
+      await expect(page.getByTestId('search-history')).toBeVisible();
+      await expect(dialog).toHaveAttribute('open', '');
+      expect(query(page).get('post')).toBe(post.id);
+      expect(query(page).has('q')).toBe(false);
+      await page.keyboard.press('Tab');
+      await expect(page.getByTestId('search-history')).toHaveCount(0);
+      await expect(dialog, 'dismissing the suggestions closed the viewer').toHaveAttribute('open', '');
+      expect(query(page).get('post')).toBe(post.id);
+
+      await box.click();
+      await expect(box).toHaveValue(post.word);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).get('q')).toBe(post.word);
+      expect(query(page).has('post'), 'the post is still in the address').toBe(false);
+      expect(query(page).get('tag'), 'the tag filter was lost').toBe(tag);
+      await expectResults(page, dialog, post.id);
+      await expect(page.getByText(`Results for ${post.word}`)).toBeVisible();
+      await expect(box, 'the search box lost focus').toBeFocused();
+
+      await page.goBack();
+      await expectViewerMode(page, 'windowed');
+      expect(query(page).get('post')).toBe(post.id);
+      expect(query(page).has('q')).toBe(false);
+
+      // Throwing away a draft is not a search: Escape empties the box and
+      // the address, the history and the post stay as they are.
+      await expect(dialog).toBeFocused();
+      const before = await place(page);
+      await box.fill('draft');
+      await page.keyboard.press('Tab');
+      await expect(page.getByTestId('search-history')).toHaveCount(0);
+      await expect(box).toHaveValue('draft');
+      await box.focus();
+      await page.keyboard.press('Escape');
+      await expect(box).toHaveValue('');
+      await staysAt(page, before);
+      await expect(dialog, 'clearing a draft closed the viewer').toHaveAttribute('open', '');
+    });
+
+    test('Browse: picking a recent search closes it', async ({ page }) => {
+      const post = await searchablePost(page);
+      const dialog = await openOver(page, '/', post.id, [post.word]);
+      await page.getByTestId('nav-search').click();
+      await page.getByTestId('search-history-item').first().click();
+      await expect.poll(() => query(page).get('q')).toBe(post.word);
+      expect(query(page).has('post')).toBe(false);
+      await expectResults(page, dialog, post.id);
+    });
+
+    test('/search: a query closes it and keeps the filter', async ({ page }) => {
+      const post = await searchablePost(page);
+      const filter = `tag:${post.tags[0]}`;
+      const dialog = await openOver(page, `/search?filter=${encodeURIComponent(filter)}`, post.id);
+      const box = page.getByTestId('nav-search');
+      await box.click();
+      await box.fill(post.word);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).get('q')).toBe(post.word);
+      expect(query(page).has('post')).toBe(false);
+      expect(query(page).getAll('filter')).toEqual([filter]);
+      await expectResults(page, dialog, post.id);
+      await expect(page.getByTestId('search-total-count')).toBeVisible();
+    });
+
+    test('/search: picking a suggested tag closes it and adds to the filter', async ({ page }) => {
+      const post = await searchablePost(page);
+      const [first, second] = post.tags;
+      // One fixed suggestion, so the pick does not depend on the corpus.
+      await page.route('**/api/v1/search/suggest?*', (r) =>
+        r.fulfill({ json: { suggestions: [{ value: second, kind: 'tag', similarity: 1 }] } }));
+      const dialog = await openOver(page, `/search?filter=${encodeURIComponent(`tag:${first}`)}`, post.id);
+      const box = page.getByTestId('nav-search');
+      await box.click();
+      await box.fill(second.slice(0, 3));
+      const row = page.getByTestId('search-suggestion').first();
+      await expect(row).toBeVisible();
+      await expect(dialog, 'opening suggestions closed the viewer').toHaveAttribute('open', '');
+      await row.click();
+      await expect.poll(() => query(page).getAll('filter')).toEqual([`tag:${first}`, `tag:${second}`]);
+      expect(query(page).has('post')).toBe(false);
+      expect(query(page).has('q')).toBe(false);
+      await expectResults(page, dialog, post.id);
+    });
+
+    test('Browse: Enter on the same query again closes a result opened from it, and adds nothing once it is showing', async ({ page }) => {
+      const post = await searchablePost(page);
+      await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+      await page.goto('/');
+      const box = page.getByTestId('nav-search');
+      await box.fill(post.word);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).get('q')).toBe(post.word);
+
+      await page.locator('main a[href^="/posts/"]').first().click();
+      const dialog = await expectViewerMode(page, 'windowed');
+      await expect(dialog).toBeFocused();
+      const opened = query(page).get('post')!;
+      expect(opened).toBeTruthy();
+      await expect(box).toHaveValue(post.word);
+      await box.click();
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).has('post'), 'the repeated query left the post open').toBe(false);
+      expect(query(page).get('q')).toBe(post.word);
+      await expectResults(page, dialog, opened);
+
+      // The same query once more, with nothing left to close.
+      const before = await place(page);
+      await box.click();
+      await page.keyboard.press('Enter');
+      await staysAt(page, before);
+
+      await page.goBack();
+      await expectViewerMode(page, 'windowed');
+      expect(query(page).get('post')).toBe(opened);
+    });
+
+    test('Browse: the same query runs again after Back has undone it', async ({ page }) => {
+      const post = await searchablePost(page);
+      await page.goto('/');
+      const box = page.getByTestId('nav-search');
+      await box.fill(post.word);
+      await page.keyboard.press('Enter');
+      await expect(page.getByText(`Results for ${post.word}`)).toBeVisible();
+      await page.goBack();
+      await expect.poll(() => query(page).has('q')).toBe(false);
+      await expect(box).toHaveValue('');
+
+      await box.fill(post.word);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).get('q'), 'the repeated query did not run').toBe(post.word);
+      await expect(page.getByText(`Results for ${post.word}`)).toBeVisible();
+    });
+
+    test('Browse: Clear resets a query that came from the address and keeps the post open', async ({ page }) => {
+      const post = await searchablePost(page);
+      const dialog = await openOver(page, `/?q=${encodeURIComponent(post.word)}`, post.id);
+      const box = page.getByTestId('nav-search');
+      const clear = page.getByRole('button', { name: 'Clear search', exact: true });
+      await expect(box).toHaveValue(post.word);
+      await clear.click();
+      await expect.poll(() => query(page).has('q'), 'the query is still in the address').toBe(false);
+      await expect(box).toHaveValue('');
+      await expect(page.getByText(`Results for ${post.word}`)).toHaveCount(0);
+      await expect(dialog, 'clearing the query closed the viewer').toHaveAttribute('open', '');
+      expect(query(page).get('post')).toBe(post.id);
+
+      // Now there is no query, so Clear only empties the box.
+      const before = await place(page);
+      await box.fill('draft');
+      await clear.click();
+      await expect(box).toHaveValue('');
+      await staysAt(page, before);
+      await expect(dialog).toHaveAttribute('open', '');
+    });
+
+    test('Browse: Enter on a picked tag repeats the tag, not a text search for the word', async ({ page }) => {
+      const post = await searchablePost(page);
+      const tag = post.tags[0];
+      await page.route('**/api/v1/search/suggest?*', (r) =>
+        r.fulfill({ json: { suggestions: [{ value: tag, kind: 'tag', similarity: 1 }] } }));
+      const dialog = await openOver(page, '/', post.id);
+      const box = page.getByTestId('nav-search');
+      await box.fill(tag.slice(0, 3));
+      await expect(page.getByTestId('search-suggestion').first()).toBeVisible();
+      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).get('tag')).toBe(tag);
+      expect(query(page).has('post')).toBe(false);
+      await expectResults(page, dialog, post.id);
+      await expect(box).toHaveValue(tag);
+
+      const before = await place(page);
+      await page.keyboard.press('Enter');
+      await staysAt(page, before);
+    });
+
+    test('Browse: a second Enter or a Clear while the search is still loading acts on that search', async ({ page }) => {
+      const post = await searchablePost(page);
+      await page.goto('/');
+      const box = page.getByTestId('nav-search');
+      await expect(page.locator('main a[href^="/posts/"]').first()).toBeVisible();
+      const start = await place(page);
+
+      // Every navigation reads the setup status first; hold that answer.
+      let held = 0;
+      await page.route('**/api/v1/setup/status', async (r) => {
+        held += 1;
+        await new Promise((done) => setTimeout(done, 1_500));
+        await r.continue().catch(() => {});
+      });
+      await box.fill(post.word);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => held, 'the search did not wait for the setup status').toBeGreaterThan(0);
+      await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+      await page.waitForTimeout(4_000);
+      expect(await place(page), 'clearing a search still loading left a trace').toEqual(start);
+      await expect(box).toHaveValue('');
+
+      held = 0;
+      await box.fill(post.word);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => held).toBeGreaterThan(0);
+      await page.keyboard.press('Enter');
+      await expect.poll(() => query(page).get('q')).toBe(post.word);
+      await page.waitForTimeout(2_500);
+      expect((await place(page)).entries, 'one search added more than one entry').toBe(start.entries + 1);
+    });
+
+    /** Hold every navigation at the setup status it reads first. */
+    async function holdNavigation(page: Page) {
+      let open!: () => void;
+      const gate = new Promise<void>((done) => (open = done));
+      const seen = { held: 0 };
+      await page.route('**/api/v1/setup/status', async (r) => {
+        seen.held += 1;
+        await gate;
+        await r.continue().catch(() => {});
+      });
+      return { seen, release: () => open() };
+    }
+
+    // `keeps` is the address Clear must end on. A query on screen is reset,
+    // which is a new entry; with none, the entry on screen is kept.
+    for (const c of [
+      { name: 'Browse', path: () => '/', keeps: () => '/', added: 0 },
+      {
+        name: 'Browse with a tag and a query showing',
+        path: (tag: string, word: string) => `/?tag=${encodeURIComponent(tag)}&q=${encodeURIComponent(word)}`,
+        keeps: (tag: string) => `/?tag=${encodeURIComponent(tag)}`,
+        added: 1,
+      },
+      {
+        name: '/search with a filter',
+        path: (tag: string) => `/search?filter=${encodeURIComponent(`tag:${tag}`)}`,
+        keeps: (tag: string) => `/search?filter=${encodeURIComponent(`tag:${tag}`)}`,
+        added: 0,
+      },
+    ]) {
+      test(`${c.name}: Clear while a search is loading cancels it and keeps the post open`, async ({ page }) => {
+        const post = await searchablePost(page);
+        const tag = post.tags[0];
+        const dialog = await openOver(page, c.path(tag, post.word), post.id);
+        const box = page.getByTestId('nav-search');
+        const start = await place(page);
+        // Marks this very element: a viewer that closed and came back
+        // would be a new one without it.
+        await dialog.evaluate((el) => el.setAttribute('data-still-open', ''));
+
+        const nav = await holdNavigation(page);
+        await box.fill('somethingelse');
+        await page.keyboard.press('Enter');
+        await expect.poll(() => nav.seen.held, 'the search did not start loading').toBe(1);
+        await expect(dialog).toHaveAttribute('open', '');
+        await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+        await expect(box).toHaveValue('');
+        nav.release();
+        if (c.added) await expect.poll(() => query(page).has('q')).toBe(false);
+        await page.waitForTimeout(1_000);
+
+        const want = new URL(c.keeps(tag), page.url());
+        want.searchParams.set('post', post.id);
+        const now = new URL(page.url());
+        expect(now.pathname).toBe(want.pathname);
+        expect([...now.searchParams].sort()).toEqual([...want.searchParams].sort());
+        expect((await place(page)).entries).toBe(start.entries + c.added);
+        await expect(box).toHaveValue('');
+        await expect(dialog, 'the viewer closed').toHaveAttribute('data-still-open', '');
+        await expect(dialog).toHaveAttribute('open', '');
+      });
+    }
+
+    test('Browse: a post still being opened is not a search, so a repeated query or a cleared draft leaves it alone', async ({ page }) => {
+      const post = await searchablePost(page);
+      const card = page.locator(`main a[href="/posts/${post.id}"]`).first();
+      const box = page.getByTestId('nav-search');
+      await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
+      for (const commit of ['repeat', 'clear'] as const) {
+        const path = commit === 'repeat' ? `/?q=${encodeURIComponent(post.word)}` : `/?tag=${encodeURIComponent(post.tags[0])}`;
+        await page.goto(path);
+        await expect(card).toBeVisible();
+        const nav = await holdNavigation(page);
+        await card.click();
+        // More than one: pointing at a card preloads its own page as well.
+        await expect.poll(() => nav.seen.held, 'the post did not start opening').toBeGreaterThan(0);
+        expect(query(page).has('post')).toBe(false);
+        if (commit === 'repeat') {
+          await box.focus();
+          await page.keyboard.press('Enter');
+        } else {
+          await box.fill('draft');
+          await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+          await expect(box).toHaveValue('');
+        }
+        await page.waitForTimeout(500);
+        nav.release();
+        await expect.poll(() => query(page).get('post'), `${commit}: the post did not open`).toBe(post.id);
+        await expectViewerMode(page, 'windowed');
+        await page.unroute('**/api/v1/setup/status');
+      }
+    });
+
+    // A viewer on its own page closes to the page it was reached from, or
+    // to Browse when there is none (closeToOrigin). Cancelling a search
+    // navigates to the address already showing, and that must not count
+    // as having come from inside the app: Close would go Back out of it.
+    for (const kind of ['posts', 'assets'] as const) {
+      /** The page to open: a post, or the first asset in it. */
+      async function standalonePath(page: Page) {
+        const post = await searchablePost(page);
+        if (kind === 'posts') return { path: `/posts/${post.id}`, tag: post.tags[0] };
+        const res = await page.request.get(`/api/v1/posts/${post.id}`);
+        expect(res.status()).toBe(200);
+        const asset = ((await res.json()).members as Array<{ asset_id: string }>)[0].asset_id;
+        return { path: `/assets/${asset}`, tag: post.tags[0] };
+      }
+
+      /** Restore to windowed, start a search, cancel it, then Close. */
+      async function cancelSearchThenClose(page: Page, path: string) {
+        const dialog = await expectViewerMode(page, 'maximized');
+        // On a phone Restore is a row in the header's More menu.
+        if (vp.name === 'phone') {
+          await page.getByTestId('viewer-header').getByRole('button', { name: /more/i }).first().click();
+          await page.getByRole('menuitem', { name: 'Restore', exact: true }).click();
+        } else {
+          await dialog.getByRole('button', { name: 'Restore' }).click();
+        }
+        await expectViewerMode(page, 'windowed');
+        const box = page.getByTestId('nav-search');
+        const before = await place(page);
+        const nav = await holdNavigation(page);
+        await box.fill('somethingelse');
+        await page.keyboard.press('Enter');
+        await expect.poll(() => nav.seen.held, 'the search did not start loading').toBeGreaterThan(0);
+        await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+        await expect(box).toHaveValue('');
+        nav.release();
+        await staysAt(page, before);
+        expect(new URL(page.url()).pathname).toBe(path);
+        await expect(dialog).toHaveAttribute('open', '');
+        await dialog.getByRole('button', { name: 'Close (Esc)' }).click();
+      }
+
+      test(`/${kind}/{id} opened by its address: Close goes to Browse after a cancelled search`, async ({ page }) => {
+        const { path } = await standalonePath(page);
+        await page.goto(path);
+        await cancelSearchThenClose(page, path);
+        await expect
+          .poll(() => page.evaluate(() => location.pathname + location.search), 'Close did not go to Browse')
+          .toBe('/');
+        await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+        await expect(page.locator('main a[href^="/posts/"]').first()).toBeVisible();
+      });
+
+      test(`/${kind}/{id} reached from a page in the app: Close returns to that page after a cancelled search`, async ({ page }) => {
+        const { path, tag } = await standalonePath(page);
+        const origin = `/?tag=${encodeURIComponent(tag)}`;
+        await page.goto(origin);
+        await expect(page.locator('main a[href^="/posts/"]').first()).toBeVisible();
+        // A link the router follows. Back and Forward reach it again by
+        // history, which counts as coming from the app just the same.
+        await page.evaluate((href) => {
+          const a = Object.assign(document.createElement('a'), { href });
+          document.body.append(a);
+          a.click();
+          a.remove();
+        }, path);
+        await page.waitForURL((u) => u.pathname === path);
+        await expectViewerMode(page, 'maximized');
+        await page.goBack();
+        await page.waitForURL((u) => u.pathname === '/');
+        await page.goForward();
+        await page.waitForURL((u) => u.pathname === path);
+
+        await cancelSearchThenClose(page, path);
+        await page.waitForURL((u) => u.pathname === '/');
+        const url = new URL(page.url());
+        expect(url.pathname + url.search).toBe(new URL(origin, url).pathname + new URL(origin, url).search);
+        await expect(page.getByTestId('asset-playlist')).toHaveCount(0);
+      });
+    }
+  });
+}

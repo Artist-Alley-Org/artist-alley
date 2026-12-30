@@ -328,6 +328,114 @@ test.describe('UI-15 post detail', () => {
     }
   });
 
+  // #513: with the side panel closed, the viewer drew its own "Show panel"
+  // tab on the canvas edge, on top of the playlist's next-asset arrow, so
+  // most of the arrow opened the panel instead of moving on. The header's
+  // panel toggle is the way back now, and the arrows have since left the
+  // canvas edges for the header; nothing may cover them there either.
+  /** A post that starts with two images: the viewer opens the panel by
+   *  itself for an ebook, a document or a 3D model, never for an image. */
+  async function pickImagePair(page: import('@playwright/test').Page) {
+    const list = await page.request.get('/api/v1/posts?limit=50');
+    expect(list.status()).toBe(200);
+    const items = ((await list.json()).items ?? []) as Array<{ id: string; members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string; file_hash?: string; file_extension?: string } }> }>;
+    const image = (m?: NonNullable<(typeof items)[number]['members']>[number]) =>
+      !!m && !m.restricted && !!m.asset?.file_hash && (m.asset.title ?? '').trim() !== '' && /^(png|jpe?g|webp)$/i.test(m.asset.file_extension ?? '');
+    const pick = items.find((p) => {
+      const [a, b] = p.members ?? [];
+      return image(a) && image(b) && a.asset!.title!.trim() !== b.asset!.title!.trim();
+    });
+    expect(pick, 'none of the newest 50 posts starts with two titled images; seed the instance').toBeTruthy();
+    return { id: pick!.id, titles: pick!.members!.slice(0, 2).map((m) => m.asset!.title!.trim()) };
+  }
+  for (const vp of [
+    { w: 1024, h: 768 },
+    { w: 1440, h: 900 },
+    { w: 2560, h: 1440 },
+  ]) {
+    test(`#513 multi-asset post at ${vp.w}x${vp.h}, panel closed: nothing covers the asset buttons, and the header toggle closes and reopens the panel`, async ({ browser }) => {
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h } });
+      try {
+        const page = await ctx.newPage();
+        const { id, titles: [t0, t1] } = await pickImagePair(page);
+        await routePost(page, id, () => {}); // open on the first member
+        await page.goto(`/?post=${id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        const docked = dialog.locator('aside[aria-label="Asset tools"]');
+        const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+        const next = dialog.getByRole('button', { name: 'Next asset' });
+        const previous = dialog.getByRole('button', { name: 'Previous asset' });
+        await expect(docked, 'a fresh browser starts with the panel open').toBeVisible();
+
+        await toggle.click();
+        await expect(docked).toHaveCount(0);
+        await expect(toggle).toHaveAccessibleName(/^Show panel/);
+        for (const button of [next, previous]) {
+          const g = await button.evaluate((el) => {
+            const n = el.getBoundingClientRect();
+            const name = (x: Element) => x.getAttribute('aria-label') || (x.textContent ?? '').trim().slice(0, 40);
+            const overlapping = Array.from(el.closest('dialog')!.querySelectorAll('button')).filter((b) => {
+              const r = b.getBoundingClientRect();
+              return b !== el && r.width > 0 && r.height > 0 && r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top;
+            }).map(name);
+            // Every 4px across the button (a round one has no corners):
+            // who gets the press?
+            const round = parseFloat(getComputedStyle(el).borderTopLeftRadius) >= n.width / 2;
+            let points = 0;
+            let covered = 0;
+            for (let x = 2; x < n.width - 1; x += 4) {
+              for (let y = 2; y < n.height - 1; y += 4) {
+                if (round && Math.hypot(x - n.width / 2, y - n.height / 2) > n.width / 2 - 1) continue;
+                points += 1;
+                const hit = document.elementFromPoint(n.left + x, n.top + y);
+                if (!hit || !el.contains(hit)) covered += 1;
+              }
+            }
+            return { box: { x: n.left, y: n.top, w: n.width, h: n.height }, overlapping, points, covered };
+          });
+          console.log('PANEL-NEXT-513', `${vp.w}x${vp.h}`, JSON.stringify(g));
+          expect(g.overlapping, 'another control overlaps an asset button').toEqual([]);
+          expect(g.points).toBeGreaterThan(50);
+          expect(g.covered, 'part of an asset button does not receive the press').toBe(0);
+        }
+
+        // A press near the button's lower left corner, not its middle.
+        const at = (await next.boundingBox())!;
+        await page.mouse.click(at.x + 6, at.y + at.height - 6);
+        await expect.poll(async () => (await titleTexts(dialog)).primary, { message: 'next did not move on' }).toBe(t1);
+        await expect(docked, 'the press opened the panel').toHaveCount(0);
+        await previous.click();
+        await expect.poll(async () => (await titleTexts(dialog)).primary, { message: 'previous did not go back' }).toBe(t0);
+        await expect(docked).toHaveCount(0);
+
+        // From the keyboard: the state is announced, the ring shows, and
+        // focus stays on the toggle both ways.
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await dialog.getByTestId('viewer-more-trigger').focus();
+        await page.keyboard.press('Shift+Tab');
+        await expect(toggle).toBeFocused();
+        expect(await toggle.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none'), 'no visible focus ring').toBe(true);
+        await page.keyboard.press('Enter');
+        await expect(docked).toBeVisible();
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+        await expect(toggle).toHaveAccessibleName(/^Hide panel/);
+        await expect(toggle).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(docked).toHaveCount(0);
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await expect(toggle).toBeFocused();
+        // The I shortcut still does the same.
+        await page.keyboard.press('i');
+        await expect(docked).toBeVisible();
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+
   test('#1828 headerless states name the dialog: a readable member with no file uses the post title, an unnamed post the generic "Asset viewer"; a member with a file restores the header name', async ({ browser }) => {
     const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
     try {
@@ -755,6 +863,592 @@ test.describe('UI-15 post detail', () => {
       } finally {
         await ctx.close();
       }
+    }
+  });
+
+  // #513: a pill over the artwork names the asset's own tool and opens it.
+  // One post holds a model, an asset typed as a sprite sheet and a plain
+  // image (made in this browser from readable members of recent posts).
+  type PillAsset = { id: string; title?: string; file_hash?: string; file_extension?: string; asset_type?: number; preview_available?: boolean };
+  async function pickAssetsByExtension(page: import('@playwright/test').Page, wanted: RegExp[]): Promise<PillAsset[]> {
+    const list = await page.request.get('/api/v1/posts?limit=50');
+    expect(list.status()).toBe(200);
+    const items = ((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: PillAsset }> }>;
+    const all = items.flatMap((p) => p.members ?? []).filter((m) => !m.restricted && !!m.asset?.file_hash).map((m) => m.asset!);
+    const taken = new Set<string>();
+    return wanted.map((re) => {
+      const a = all.find((x) => re.test(x.file_extension ?? '') && !taken.has(x.id));
+      expect(a, `none of the newest 50 posts has a readable ${re} member; seed the instance`).toBeTruthy();
+      taken.add(a!.id);
+      return a!;
+    });
+  }
+  /** Where the pill is, what else is there, and who receives a press on it. */
+  const pillFacts = (pill: import('@playwright/test').Locator) => pill.evaluate((el) => {
+    const p = el.getBoundingClientRect();
+    const overlapping = Array.from(el.closest('dialog')!.querySelectorAll('button, input, select, a'))
+      .filter((b) => {
+        const r = b.getBoundingClientRect();
+        return b !== el && r.width > 0 && r.height > 0 && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top;
+      })
+      .map((b) => b.getAttribute('aria-label') || (b.textContent ?? '').trim().slice(0, 40));
+    let covered = 0;
+    for (let x = 3; x < p.width - 2; x += 4) {
+      for (let y = 3; y < p.height - 2; y += 4) {
+        const hit = document.elementFromPoint(p.left + x, p.top + y);
+        if (!hit || !el.contains(hit)) covered += 1;
+      }
+    }
+    return { box: { x: p.left, y: p.top, w: p.width, h: p.height }, overlapping, covered, vw: innerWidth };
+  });
+  /** Presses on an asset button that something else would take. */
+  const arrowCovered = (arrow: import('@playwright/test').Locator) => arrow.evaluate((el) => {
+    const n = el.getBoundingClientRect();
+    const round = parseFloat(getComputedStyle(el).borderTopLeftRadius) >= n.width / 2;
+    let covered = 0;
+    for (let x = 2; x < n.width - 1; x += 4) {
+      for (let y = 2; y < n.height - 1; y += 4) {
+        if (round && Math.hypot(x - n.width / 2, y - n.height / 2) > n.width / 2 - 1) continue;
+        const hit = document.elementFromPoint(n.left + x, n.top + y);
+        if (!hit || !el.contains(hit)) covered += 1;
+      }
+    }
+    return covered;
+  });
+  // Two cases per size, so neither runs long where the 3D canvas is drawn
+  // without a GPU: the model, then the sprite sheet and the image.
+  for (const vp of [
+    { w: 1024, h: 768 },
+    { w: 1440, h: 900 },
+    { w: 2560, h: 1440 },
+  ]) for (const part of ['model', 'sprite sheet and image'] as const) {
+    test(`#513 viewport tool pills at ${vp.w}x${vp.h}, ${part}: the pill names and opens the asset's own tool, an image has none, and nothing overlaps`, async ({ browser }) => {
+      test.setTimeout(60_000);
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h } });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const post = await pickIdentityPost(page);
+        const [model, sheet, image] = await pickAssetsByExtension(page, [/^glb$/i, /^png$/i, /^(png|jpe?g|webp)$/i]);
+        await routePost(page, post.id, (b) => {
+          b.members = b.members.slice(0, 3);
+          const use = [
+            { ...model, title: 'Pill model' },
+            { ...sheet, title: 'Pill sheet', asset_type: 13 },
+            { ...image, title: 'Pill image' },
+          ];
+          b.members.forEach((m, i) => { m.asset = use[i]; m.asset_id = use[i].id; });
+          b.cover_asset_id = part === 'model' ? model.id : sheet.id;
+        });
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const shown = (title: string) => expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        const docked = dialog.locator('aside[aria-label="Asset tools"]');
+        const heading = docked.locator(':scope > header');
+        const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+        const next = dialog.getByRole('button', { name: 'Next asset' });
+        const previous = dialog.getByRole('button', { name: 'Previous asset' });
+        const pickTool = async (name: RegExp) => {
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name }).first().click();
+        };
+        const free = async (where: string) => {
+          const f = await pillFacts(pill);
+          console.log('PILL-513', `${vp.w}x${vp.h}`, where, JSON.stringify(f));
+          expect(f.overlapping, `${where}: another control overlaps the pill`).toEqual([]);
+          expect(f.covered, `${where}: part of the pill does not receive the press`).toBe(0);
+          expect(await arrowCovered(next), `${where}: part of the next button is covered`).toBe(0);
+          expect(await arrowCovered(previous), `${where}: part of the previous button is covered`).toBe(0);
+          // Top right of the canvas, below the asset buttons.
+          const n = (await next.boundingBox())!;
+          expect(n.y + n.height, `${where}: the pill is not below the asset buttons`).toBeLessThanOrEqual(f.box.y);
+          const edge = await pill.evaluate((el) => el.offsetParent!.getBoundingClientRect().right);
+          expect(edge - (f.box.x + f.box.w), `${where}: the pill is not at the right edge`).toBeCloseTo(12, 0);
+        };
+
+        if (part === 'model') {
+          // The model: the panel is open on Details, another tool.
+          await shown('Pill model');
+          await expect(docked).toBeVisible();
+          await expect(heading).not.toContainText('3D Viewer');
+          await expect(pill, 'a model has no 3D controls pill').toHaveText('3D controls');
+          await free('model, panel on Details');
+          await pill.click();
+          await expect(heading).toContainText('3D Viewer');
+          await expect(pill, 'the pill stayed although its tool shows').toHaveCount(0);
+          expect(await docked.evaluate((el) => el.contains(document.activeElement)), 'focus is not in the panel the pill opened').toBe(true);
+
+          // Closed with the tool still selected: the pill is back.
+          await toggle.click();
+          await expect(docked).toHaveCount(0);
+          await expect(pill).toHaveText('3D controls');
+          await free('model, panel closed');
+          // By keyboard, with a visible ring; focus follows into the panel.
+          await dialog.getByTestId('viewer-more-trigger').focus();
+          for (let i = 0; i < 12 && !(await pill.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+          await expect(pill, 'Tab from the header does not reach the pill').toBeFocused();
+          expect(await pill.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none'), 'no visible focus ring').toBe(true);
+          await page.keyboard.press('Enter');
+          await expect(heading).toContainText('3D Viewer');
+          await expect(pill).toHaveCount(0);
+          expect(await docked.evaluate((el) => el.contains(document.activeElement)), 'focus was dropped by Enter on the pill').toBe(true);
+
+          // Another tool chosen in More brings it back.
+          await pickTool(/Details/);
+          await expect(heading).not.toContainText('3D Viewer');
+          await expect(pill).toHaveText('3D controls');
+
+          // Never while the whiteboard is open.
+          await pickTool(/^Whiteboard/);
+          await expect.poll(async () => (await titleTexts(dialog)).secondary).toMatch(/Whiteboard$/);
+          await expect(pill, 'the pill shows over the whiteboard').toHaveCount(0);
+          return;
+        }
+
+        // The sprite sheet, panel closed.
+        await shown('Pill sheet');
+        await expect(docked).toBeVisible();
+        await toggle.click();
+        await expect(docked).toHaveCount(0);
+        await expect(dialog.locator('div.relative.inline-block > canvas.block')).toBeVisible();
+        await expect(pill, 'a sprite sheet has no Sprite tools pill').toHaveText('Sprite tools');
+        await free('sprite sheet');
+        await pill.click();
+        await expect(heading).toContainText('Sprite Viewer');
+        await expect(pill).toHaveCount(0);
+
+        // The image: no pill, panel open or closed.
+        await next.click();
+        await shown('Pill image');
+        await expect(pill).toHaveCount(0);
+        await toggle.click();
+        await expect(docked).toHaveCount(0);
+        await expect(pill).toHaveCount(0);
+
+        // Back through the post: each asset offers its own tool again.
+        await previous.click();
+        await shown('Pill sheet');
+        await expect(pill).toHaveText('Sprite tools');
+        await previous.click();
+        await shown('Pill model');
+        await expect(pill).toHaveText('3D controls');
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  // #513, the owner's revision: arrows at the two edges of the artwork read
+  // as page turns, most of all over an ebook. The previous / next asset
+  // buttons are one named group at the upper right, above the tool pill,
+  // and page, chapter and playback controls stay in the artwork's own area.
+  /** Where the two asset buttons are. Only their names are used, so the
+   *  same measurement runs on a layout without the group. */
+  const navFacts = (dialog: import('@playwright/test').Locator) => dialog.evaluate((dlg) => {
+    const named = (name: string) => Array.from(dlg.querySelectorAll<HTMLButtonElement>(`button[aria-label="${name}"]`)).filter((b) => b.getClientRects().length > 0);
+    const [p, n] = [named('Previous asset'), named('Next asset')];
+    const box = (el?: Element | null) => { if (!el) return null; const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height }; };
+    const more = dlg.querySelector('[data-testid="viewer-more-trigger"]');
+    const group = p[0]?.closest('[role="group"]');
+    return {
+      counts: [p.length, n.length], prev: box(p[0])!, next: box(n[0])!, disabled: [p[0]?.disabled, n[0]?.disabled],
+      sameGroup: !!group && group.contains(n[0] ?? null), groupName: group?.getAttribute('aria-label') ?? null,
+      title: box(dlg.querySelector('[data-testid="viewer-title"]')), more: box(more),
+      pill: box(dlg.querySelector('[data-testid="viewer-tool-pill"]')), vw: innerWidth,
+      positions: Array.from(dlg.querySelectorAll('[data-testid="playlist-position"]')).map((x) => (x.textContent ?? '').trim()),
+    };
+  });
+  for (const vp of [
+    { w: 1440, h: 900, phone: false },
+    { w: 1024, h: 768, phone: false },
+    { w: 390, h: 844, phone: true },
+    { w: 320, h: 568, phone: true },
+    { w: 844, h: 390, phone: true },
+    { w: 844, h: 320, phone: true },
+  ]) {
+    test(`#513 asset navigation at ${vp.w}x${vp.h}: one Assets group at the upper right moves through the post, apart from an ebook's chapters, and stays for members without a viewer`, async ({ browser }) => {
+      test.setTimeout(60_000);
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.phone, isMobile: vp.phone });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const post = await pickIdentityPost(page);
+        const [image, sheet, book] = await pickAssetsByExtension(page, [/^(jpe?g|webp)$/i, /^png$/i, /^epub$/i]);
+        await routePost(page, post.id, (b) => {
+          b.members = b.members.slice(0, 5);
+          const use = [{ ...image, title: 'Nav image' }, { ...sheet, title: 'Nav sheet', asset_type: 13 }, { ...book, title: 'Nav book' }];
+          use.forEach((a, i) => { b.members[i].asset = a; b.members[i].asset_id = a.id; });
+          b.members[3] = { asset_id: b.members[3].asset_id, restricted: true }; // withheld, as served
+          (b.members[4].asset as Record<string, unknown>).file_hash = null; // readable, no file
+          b.cover_asset_id = image.id;
+        });
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const shown = (title: string) => expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+        const next = dialog.getByRole('button', { name: 'Next asset' });
+        const previous = dialog.getByRole('button', { name: 'Previous asset' });
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        const press = (b: import('@playwright/test').Locator) => (vp.phone ? b.tap() : b.click());
+        /** The group's place, whatever the member; returns the facts. */
+        const placed = async (where: string, at: number) => {
+          const f = await navFacts(dialog);
+          console.log('NAV-513', `${vp.w}x${vp.h}`, where, JSON.stringify(f));
+          expect(f.counts, `${where}: not exactly one of each button`).toEqual([1, 1]);
+          expect(Math.abs(f.prev.t - f.next.t), `${where}: the buttons are not on one row`).toBeLessThan(1);
+          expect(f.next.l - f.prev.r, `${where}: the buttons are not side by side`).toBeLessThan(8);
+          expect(f.next.l, `${where}: the buttons overlap`).toBeGreaterThanOrEqual(f.prev.r - 1);
+          expect(f.prev.l, `${where}: the group is not on the right`).toBeGreaterThan(vp.w / 2);
+          expect(f.next.r, `${where}: the group is off screen`).toBeLessThanOrEqual(f.vw);
+          expect([f.sameGroup, f.groupName], `${where}: no named group`).toEqual([true, 'Assets']);
+          for (const b of [f.prev, f.next]) expect(Math.min(b.w, b.h), `${where}: a small target`).toBeGreaterThanOrEqual(32);
+          expect(await arrowCovered(next), `${where}: next is covered`).toBe(0);
+          expect(await arrowCovered(previous), `${where}: previous is covered`).toBe(0);
+          expect(f.disabled, `${where}: first / last state`).toEqual([at === 1, at === 5]);
+          expect(f.positions, `${where}: one position count`).toEqual([`${at} / 5`]);
+          return f;
+        };
+
+        // First member, an image. The title and the actions keep their room.
+        await shown('Nav image');
+        const first = await placed('image', 1);
+        expect(first.title!.w, 'the title is squeezed').toBeGreaterThan(vp.w < 360 ? 60 : 110);
+        if (vp.w < 480) {
+          expect(first.prev.t, 'the group is not on its own row').toBeGreaterThanOrEqual(first.more!.b);
+          const alone = await dialog.evaluate((dlg) => {
+            const g = dlg.querySelector<HTMLElement>('[data-testid="viewer-asset-nav"]')!;
+            g.style.display = 'none';
+            const w = dlg.querySelector('[data-testid="viewer-title"]')!.getBoundingClientRect().width;
+            g.style.display = '';
+            return w;
+          });
+          expect(first.title!.w, 'the group takes width from the title').toBeCloseTo(alone, 0);
+        } else {
+          expect(Math.abs(first.prev.t - first.more!.t), 'the group is not on the header row').toBeLessThan(4);
+        }
+
+        // The sprite sheet: its pill is right below the group.
+        await press(next);
+        await shown('Nav sheet');
+        await expect(pill).toHaveText('Sprite tools');
+        const second = await placed('sprite sheet', 2);
+        expect(second.pill!.t, 'the pill is not below the group').toBeGreaterThanOrEqual(second.next.b);
+        expect((await pillFacts(pill)).covered).toBe(0);
+        if (!vp.phone) {
+          expect(second.next.l, 'the group moved between assets').toBeCloseTo(first.next.l, 0);
+          expect(Math.abs(second.pill!.r - second.next.r), 'the group is not right above the pill').toBeLessThanOrEqual(2);
+          const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+          await toggle.click();
+          await expect(dialog.locator('aside[aria-label="Asset tools"]')).toHaveCount(0);
+          const closed = await placed('sprite sheet, panel closed', 2);
+          expect(closed.next.l, 'the group moved with the panel').toBeCloseTo(first.next.l, 0);
+          expect(closed.pill!.t).toBeGreaterThanOrEqual(closed.next.b);
+          expect((await pillFacts(pill)).overlapping).toEqual([]);
+          await toggle.click();
+        }
+
+        // The ebook: its chapter buttons turn the book, never the post.
+        await press(next);
+        await shown('Nav book');
+        const chapter = dialog.getByRole('button', { name: 'Next chapter' });
+        await expect(chapter).toBeEnabled({ timeout: 20_000 });
+        const third = await placed('ebook', 3);
+        const count = dialog.locator('button[title="Chapter picker"] span.font-mono');
+        const from = (await count.innerText()).trim();
+        const c = (await chapter.boundingBox())!;
+        expect(c.y, 'a chapter control shares the group\'s row').toBeGreaterThanOrEqual(third.next.b);
+        await press(chapter);
+        await expect(count).not.toHaveText(from);
+        const turned = (await count.innerText()).trim();
+        await shown('Nav book');
+        await placed('ebook, next chapter', 3);
+
+        // By keyboard onto a withheld member, then one with no file: no
+        // viewer header there, and the group, its place and focus stay.
+        await previous.focus();
+        await page.keyboard.press('Tab');
+        await expect(next, 'Tab does not go from previous to next').toBeFocused();
+        expect(await next.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none'), 'no visible focus ring').toBe(true);
+        await page.keyboard.press('Enter');
+        await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+        await expect(dialog.getByTestId('viewer-header')).toHaveCount(0);
+        await expect(dialog.getByTestId('request-access-open'), 'the request is cut off').toBeInViewport({ ratio: 1 });
+        const fourth = await placed('withheld', 4);
+        await expect(next, 'focus was dropped').toBeFocused();
+        if (!vp.phone) expect(fourth.next.l, 'the group moved for a withheld member').toBeCloseTo(first.next.l, 0);
+        await page.keyboard.press('Enter');
+        await expect(dialog.getByTestId('request-access-open')).toHaveCount(0);
+        const fifth = await placed('no file', 5);
+        expect(fifth.next.l).toBeCloseTo(fourth.next.l, 0);
+        await expect(previous, 'focus stayed on a disabled button').toBeFocused();
+
+        // Back by press and by the shell's own keys.
+        await press(previous);
+        await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+        await press(previous);
+        await shown('Nav book');
+        await placed('ebook again', 3);
+        await page.keyboard.press('ArrowUp');
+        await shown('Nav sheet');
+        await page.keyboard.press('ArrowDown');
+        await shown('Nav book');
+        console.log('NAV-513 chapters', `${vp.w}x${vp.h}`, from, '->', turned);
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  // The ebook reader owns its page: one centred column, and ordinary
+  // paragraphs that look the same in every chapter. A book's own styles
+  // load after the reader's, and most set off-centre side margins,
+  // justified text and paragraph indents. Chapters here are served by the
+  // test, each with its own conflicting styles; the book and the reader
+  // are real.
+  const LONG = ['a', 'some', 'twenty', 'very few', 'a hundred and one', 'extraordinarily many'].map((n) => `The brown fox jumps over ${n} lazy dogs while ${n} quiet wizards mix a jug of liquid.`).join(' ');
+  const bookPage = (n: number, o: { css: string; meta?: string }) => `<!DOCTYPE html><html lang="en"><head>${o.meta ?? ''}<title>t</title><style>${o.css}
+    h2 { text-align: center; font-size: 150%; } .center { text-align: center; text-indent: 0; } .right { text-align: right; } .titles p { text-align: center; }
+    .poem { margin-left: 10%; font-size: 90%; } .p2 { margin-top: 2em; } blockquote { margin: 1em 12%; } td { padding: 4px; } .stars { margin-left: 25%; }
+    h1 { text-align: center; font-size: 300%; font-weight: normal; letter-spacing: 0.12em; }</style></head>
+    <body class="book"><h2 id="head">Chapter ${n}</h2><p class="center" id="centred">A centred line</p><p class="right" id="right">A signature</p>
+    <a id="mark${n}"><p class="pfirst">${LONG}</p><p id="prose">${LONG}</p><p>${LONG.slice(0, 40)}<em id="em">stressed</em> <a href="#head" id="link">a link</a></p></a>
+    <div class="titles"><p id="incentred">A title line</p></div><p class="poem" id="poem">A line of verse<br/>and another</p>
+    <blockquote><p id="quoted">${LONG}</p></blockquote><p class="p2" id="gap">${LONG}</p><table><tr><td><p id="cell">One</p></td></tr></table><h1 id="title">Frankenstein; or, the Wonderland Adventures</h1><p class="stars" id="stars">${Array(9).fill('*').join('&nbsp;'.repeat(6))}</p><p dir="rtl" id="rtl">${LONG}</p></body></html>`;
+  const BOOK_PAGES = [
+    bookPage(1, { css: 'body.book { margin: 0 20% 0 5%; padding: 0; max-width: none; line-height: 2.4; text-align: justify } p { text-indent: 1em; margin: .25em 0 } .pfirst { text-indent: 0 }' }),
+    bookPage(2, { css: 'body.book { margin: 0 0 0 15%; padding: 3px; width: 70%; text-indent: 2em; line-height: 1.1 } p { text-align: justify; text-indent: 3em; margin: 0; font-size: 80%; line-height: 1.2 }' }),
+    // A fixed-layout page: it says how large it is and places things itself.
+    bookPage(3, { css: 'body.book { margin: 0; width: 600px; height: 800px; max-width: none; padding: 0 } p { text-indent: 1em; margin: .25em 0 }', meta: '<meta name="viewport" content="width=600, height=800"/>' }),
+  ];
+  for (const vp of [{ w: 1440, h: 900, phone: false }, { w: 390, h: 844, phone: true }]) {
+    test(`ebook reader at ${vp.w}x${vp.h}: the text column is centred and plain paragraphs match across chapters, whatever the book's styles say`, async ({ browser }) => {
+      test.setTimeout(60_000);
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.phone, isMobile: vp.phone });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const post = await pickIdentityPost(page);
+        const [book] = await pickAssetsByExtension(page, [/^epub$/i]);
+        await routePost(page, post.id, (b) => {
+          b.members = b.members.slice(0, 1);
+          b.members[0].asset = { ...book, title: 'Page book' };
+          b.members[0].asset_id = book.id;
+          b.cover_asset_id = book.id;
+        });
+        await page.route((u) => u.pathname.startsWith(`/api/v1/assets/${book.id}/epub/chapters/`), (r) => {
+          const n = Number(new URL(r.request().url()).pathname.split('/').pop());
+          return r.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: BOOK_PAGES[Math.min(n, 2)] });
+        });
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const frame = dialog.frameLocator('iframe[sandbox="allow-same-origin"]');
+        const measure = async (n: number, where: string) => {
+          await expect(frame.locator('#head')).toHaveText(`Chapter ${n}`, { timeout: 20_000 });
+          const f = await frame.locator('body').evaluate((body) => {
+            const pane = document.documentElement.clientWidth;
+            const css = (el: Element) => getComputedStyle(el);
+            const at = (id: string) => document.getElementById(id)!;
+            /** Left and right edges of each full line of a paragraph. */
+            const lines = (el: Element) => {
+              const r = document.createRange();
+              r.selectNodeContents(el);
+              return Array.from(r.getClientRects()).slice(0, -1).map((x) => [x.left, x.right]);
+            };
+            const text = (el: Element) => { const r = document.createRange(); r.selectNodeContents(el); const b = r.getBoundingClientRect(); return [b.left, pane - b.right]; };
+            const b = css(body);
+            const box = body.getBoundingClientRect();
+            const column = body.clientWidth - parseFloat(b.paddingLeft) - parseFloat(b.paddingRight);
+            const plain = [document.querySelector('.pfirst')!, at('prose')];
+            const style = (el: Element) => { const s = css(el); return [s.fontFamily, s.fontSize, s.lineHeight, s.textIndent, s.marginTop, s.marginRight, s.marginBottom, s.marginLeft].join(' | '); };
+            /** How many of a heading's words are split over two lines. */
+            const splitWords = (el: Element) => {
+              const t = el.firstChild as Text;
+              return Array.from(t.data.matchAll(/\S+/g)).filter((m) => {
+                const r = document.createRange();
+                r.setStart(t, m.index);
+                r.setEnd(t, m.index + m[0].length);
+                return new Set(Array.from(r.getClientRects()).map((x) => Math.round(x.top))).size > 1;
+              }).length;
+            };
+            const title = css(at('title'));
+            const ends = plain.flatMap((el) => lines(el).map((l) => Math.round(l[1])));
+            return {
+              pane, column, sideways: document.documentElement.scrollWidth - pane,
+              gutters: [box.left + parseFloat(b.paddingLeft), pane - box.right + parseFloat(b.paddingRight)],
+              plain: plain.map(style), starts: Array.from(new Set(plain.flatMap((el) => lines(el).map((l) => Math.round(l[0]))))),
+              ragged: new Set(ends).size, body: [b.fontFamily, b.fontSize],
+              centred: text(at('centred')), incentred: text(at('incentred')), headSize: css(at('head')).fontSize,
+              title: { split: splitWords(at('title')), px: parseFloat(title.fontSize) * parseFloat(title.zoom || '1'), spacing: title.letterSpacing }, head: css(at('head')).textAlign,
+              right: css(at('right')).textAlign, em: css(at('em')).fontStyle, poem: [parseFloat(css(at('poem')).marginLeft), css(at('poem')).fontSize],
+              quoted: at('quoted').getBoundingClientRect().left, gap: css(at('gap')).marginTop, cell: css(at('cell')).marginBottom,
+              rtl: css(at('rtl')).direction, stars: [parseFloat(css(at('stars')).marginLeft), at('stars').getBoundingClientRect().height / parseFloat(css(at('stars')).lineHeight), pane - text(at('stars'))[1]], prose: css(at('prose')).color, text: b.color, link: css(at('link')).color,
+            };
+          });
+          console.log('EBOOK-PAGE', `${vp.w}x${vp.h}`, where, JSON.stringify(f));
+          return f;
+        };
+        type Facts = Awaited<ReturnType<typeof measure>>;
+        const check = (f: Facts, where: string, want: { size: number; rem: number }) => {
+          expect(Math.abs(f.gutters[0] - f.gutters[1]), `${where}: the column is off centre`).toBeLessThanOrEqual(1);
+          expect(f.gutters[0], `${where}: no gutter`).toBeGreaterThanOrEqual(16);
+          expect(f.column, `${where}: not the chosen reading width`).toBeCloseTo(Math.min(want.rem * 16, f.pane - 48), 0);
+          expect(f.sideways, `${where}: the page scrolls sideways`).toBeLessThanOrEqual(0);
+          // Ordinary paragraphs: one look, the reader's font and size.
+          expect(new Set(f.plain).size, `${where}: plain paragraphs differ`).toBe(1);
+          expect(f.plain[0], where).toBe([f.body[0], `${want.size}px`, `${Math.round(want.size * 17) / 10}px`, '0px', '0px', '0px', `${want.size}px`, '0px'].join(' | '));
+          expect(f.starts, `${where}: lines start in different places`).toHaveLength(1);
+          expect(f.ragged, `${where}: text is still stretched to both edges`).toBeGreaterThan(1);
+          // What the book means by its styles stays.
+          for (const [what, g] of [['a centred line', f.centred], ['a centred block', f.incentred]] as const) {
+            expect(Math.abs(g[0] - g[1]), `${where}: ${what} is off centre`).toBeLessThanOrEqual(2);
+          }
+          expect([f.head, f.right, f.em, f.rtl], where).toEqual(['center', 'right', 'italic', 'rtl']);
+          expect(parseFloat(f.headSize), `${where}: the heading lost its size`).toBeCloseTo(want.size * 1.5, 0);
+          // A large spaced-out book title: as the book has it where there is
+          // room, smaller on a phone so its words stay whole.
+          expect(f.title.split, `${where}: a title word is split over two lines`).toBe(0);
+          expect(f.title.px, `${where}: the title is no larger than the chapter heading`).toBeGreaterThan(parseFloat(f.headSize));
+          if (!vp.phone) expect([f.title.px, f.title.spacing], `${where}: the title changed on a wide page`).toEqual([want.size * 3, `${Math.round(want.size * 36) / 100}px`]);
+          expect(f.poem[0], `${where}: verse lost its margin`).toBeGreaterThan(20);
+          expect(f.poem[1], `${where}: verse lost its size`).toBe(`${Math.round(want.size * 9) / 10}px`);
+          expect(f.quoted, `${where}: the quotation lost its margin`).toBeGreaterThan(f.gutters[0] + 20);
+          expect(parseFloat(f.gap), `${where}: the section break closed up`).toBeCloseTo(want.size * 2, 0);
+          // A scene break of asterisks held together by non-breaking spaces:
+          // one row where it fits, wrapped (not cut off) where it does not.
+          expect(f.stars[0], `${where}: the scene break lost its margin`).toBeCloseTo(f.column / 4, 0);
+          expect(f.stars[1], `${where}: the scene break's rows`).toBeCloseTo(vp.phone ? 2 : 1, 1);
+          expect(f.stars[2], `${where}: the scene break runs past the column`).toBeLessThanOrEqual(f.pane - f.gutters[1] + 1);
+          expect(f.prose, `${where}: a bookmark anchor paints its paragraphs as links`).toBe(f.text);
+          expect(f.link, `${where}: links lost their colour`).not.toBe(f.text);
+        };
+        const next = dialog.getByRole('button', { name: 'Next chapter' });
+        const previous = dialog.getByRole('button', { name: 'Previous chapter' });
+        const press = (b: import('@playwright/test').Locator) => (vp.phone ? b.tap() : b.click());
+
+        const one = await measure(1, 'chapter 1');
+        check(one, 'chapter 1', { size: 18, rem: 56 });
+        await press(next);
+        const two = await measure(2, 'chapter 2');
+        check(two, 'chapter 2', { size: 18, rem: 56 });
+        expect(two.plain[0], 'the two chapters set prose differently').toBe(one.plain[0]);
+        expect(two.gutters).toEqual(one.gutters);
+
+        // The fixed-layout page keeps its own geometry.
+        await press(next);
+        const fixed = await measure(3, 'fixed layout');
+        expect(fixed.gutters[0], 'a fixed-layout page was moved').toBeCloseTo(0, 0);
+        expect(fixed.column, 'a fixed-layout page was resized').toBeCloseTo(600, 0);
+        expect([fixed.title.px, fixed.title.spacing], 'a fixed-layout title was restyled').toEqual([54, '6.48px']);
+        await press(previous);
+        await measure(2, 'chapter 2 again');
+
+        if (vp.phone) {
+          await page.setViewportSize({ width: 320, height: 740 });
+          await expect.poll(() => frame.locator('body').evaluate(() => innerWidth)).toBe(320);
+          check(await measure(2, 'at 320px'), 'at 320px', { size: 18, rem: 56 });
+        } else {
+          // More room with the panel closed, and still centred.
+          const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+          await toggle.click();
+          await expect(dialog.locator('aside[aria-label="Asset tools"]')).toHaveCount(0);
+          const wide = await measure(2, 'panel closed');
+          expect(wide.pane, 'the reader did not grow').toBeGreaterThan(two.pane + 100);
+          check(wide, 'panel closed', { size: 18, rem: 56 });
+          await toggle.click();
+
+          // The reader's own settings win over the book, in both chapters.
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Reader' }).click();
+          await dialog.getByLabel('Column width').fill('40');
+          await dialog.getByLabel('Font size').fill('24');
+          await dialog.getByRole('button', { name: 'Serif' }).click();
+          await expect(frame.locator('body')).toHaveCSS('font-size', '24px');
+          await expect(frame.locator('body')).toHaveCSS('font-family', /Palatino/);
+          const set = await measure(2, 'settings');
+          check(set, 'settings', { size: 24, rem: 40 });
+          await press(previous);
+          check(await measure(1, 'settings, chapter 1'), 'settings, chapter 1', { size: 24, rem: 40 });
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  for (const [lang, name, prev, next] of [
+    ['es', 'Recursos', 'Recurso anterior', 'Recurso siguiente'],
+    ['fr', 'Ressources', 'Ressource précédente', 'Ressource suivante'],
+  ] as const) {
+    test(`#513 asset navigation in ${lang} at 320x568: the group and its buttons are translated, fit and work`, async ({ browser }) => {
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        // The account language, for this browser context only.
+        await page.route((u) => u.pathname === '/api/v1/auth/me', async (route) => {
+          const r = await route.fetch();
+          await route.fulfill({ response: r, json: { ...(await r.json()), language: lang } });
+        });
+        await page.route((u) => /^\/api\/v1\/users\/[^/]+$/.test(u.pathname), (route) => (route.request().method() === 'PATCH' ? route.fulfill({ status: 200, json: {} }) : route.continue()));
+        const { id, titles: [t0, t1] } = await pickImagePair(page);
+        await routePost(page, id, () => {});
+        await page.goto(`/?post=${id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        const group = dialog.getByRole('group', { name, exact: true });
+        await expect(group).toBeVisible();
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        const b = (await group.boundingBox())!;
+        expect(b.x).toBeGreaterThanOrEqual(0);
+        expect(b.x + b.width).toBeLessThanOrEqual(320);
+        expect(b.height, 'the label wraps').toBeLessThanOrEqual(37);
+        await group.getByRole('button', { name: next }).tap();
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t1);
+        await group.getByRole('button', { name: prev }).tap();
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        await expect(group.getByRole('button', { name: prev })).toBeDisabled();
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  test('#513 a post with one asset has no Assets group', async ({ browser }) => {
+    const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
+    try {
+      const page = await ctx.newPage();
+      const { id, titles: [t0] } = await pickImagePair(page);
+      await routePost(page, id, (b) => { b.members = b.members.slice(0, 1); });
+      await page.goto(`/?post=${id}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+      await expect(dialog.getByRole('button', { name: /^(Previous|Next) asset$/ })).toHaveCount(0);
+      await expect(dialog.getByTestId('viewer-asset-nav')).toHaveCount(0);
+    } finally {
+      await closeOwnedContext(ctx);
+    }
+  });
+
+  test('#513 viewport tool pills: video, audio and image assets have none, panel open or closed', async ({ browser }) => {
+    test.setTimeout(60_000);
+    const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
+    try {
+      await stubGoogleFonts(ctx);
+      const page = await ctx.newPage();
+      const assets = await pickAssetsByExtension(page, [/^(mp4|webm|mov)$/i, /^(mp3|wav|ogg|flac|m4a)$/i, /^(jpe?g|webp)$/i]);
+      for (const a of assets) {
+        await page.goto(`/assets/${a.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect(dialog.getByTestId('viewer-title')).toBeVisible();
+        const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+        await expect(toggle).toBeVisible();
+        for (let i = 0; i < 2; i++) {
+          await expect(dialog.getByTestId('viewer-tool-pill'), `${a.file_extension}: a pill without a tool`).toHaveCount(0);
+          await toggle.click();
+          await page.waitForTimeout(300);
+        }
+      }
+    } finally {
+      await closeOwnedContext(ctx);
     }
   });
 
@@ -6306,11 +7000,11 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
         if (!vp.touch) {
           // The Details pane remembers its state; drive it to the one this
-          // case wants (desktop: the pane toggle, pressed = shown).
+          // case wants (desktop: the pane toggle, expanded = shown).
           const toggle = dialog.getByRole('button', { name: /^(Show|Hide) panel \(I\)/ });
           const want = vp.details ? 'true' : 'false';
-          if ((await toggle.getAttribute('aria-pressed', { timeout: 10_000 })) !== want) await toggle.click({ timeout: 10_000 });
-          await expect(toggle).toHaveAttribute('aria-pressed', want);
+          if ((await toggle.getAttribute('aria-expanded', { timeout: 10_000 })) !== want) await toggle.click({ timeout: 10_000 });
+          await expect(toggle).toHaveAttribute('aria-expanded', want);
           await page.evaluate(() => new Promise((r) => setTimeout(r, 400))); // the pane's width transition
         }
         const g = await audioGeometry(dialog);

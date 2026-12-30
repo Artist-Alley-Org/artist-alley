@@ -33,6 +33,9 @@
   export const phoneViewer = new ViewerMatch(PHONE_VIEWER_QUERY);
   /** Reactive: read `shortViewer.matches` inside markup or an effect. */
   export const shortViewer = new ViewerMatch(SHORT_VIEWER_QUERY);
+  /** Reactive: no room on the header's one slim row (#1828) for the
+   *  playlist's Assets group (#513) beside the title and the actions. */
+  export const narrowViewer = new ViewerMatch('(max-width: 479px)');
 </script>
 
 <script lang="ts">
@@ -105,6 +108,13 @@
         replace the default filename strip in the title bar (post
         hosts use this for "title — by author"). */
     titleSlot?: Snippet;
+    /** The host's previous / next asset group (#513), threaded to the
+        header. Set only when there is more than one asset. */
+    assetNav?: Snippet;
+    /** The same group as a bar of its own right under the header, for a
+        screen too narrow for it on the header's row. The host sets one
+        or the other. */
+    assetNavBar?: Snippet;
     /** Extra Tips rows rendered below the active tool's Tips in
         the shell footer. Hosts use this for nav shortcuts (A/D
         within-playlist, ←/→ sibling-nav) that aren't owned by any
@@ -183,6 +193,8 @@
     asset,
     active = true,
     titleSlot,
+    assetNav,
+    assetNavBar,
     extraTips,
     customTools = [],
     whiteboardSession,
@@ -251,6 +263,10 @@
   // Auto-expand once when a sprite or 3D kind comes into view so
   // the user sees the dedicated tool immediately. Only force-open
   // on the transition INTO a tools kind; the user can re-collapse.
+  // A 3D file ModelView can draw; the rest show the placeholder.
+  const modelSupported = $derived(
+    detectedKind === '3d' && SUPPORTED_3D.has((asset.file_extension || '').toLowerCase().replace(/^\./, '')),
+  );
   const kindHasRichTools = $derived(kind === 'sprite' || kind === '3d' || kind === 'doc' || kind === 'ebook' || kind === 'audiobook' || kind === 'archive');
   let hadRichToolsKind = false;
   $effect(() => {
@@ -834,6 +850,46 @@
       sheetToolId = id;
       detailsSheetOpen = true;
     }
+  }
+  // ── #513: the viewport's tool pill ──────────────────────────────────
+  // A 3D model and an asset typed as a sprite sheet each have a dedicated
+  // tool in the side panel, which often opens on Details, so nothing over
+  // the artwork said the tool existed. The pill names it and opens it.
+  // It follows the asset's own type (`detectedKind`), never the "treat
+  // this image as a sprite" override: a plain PNG keeps its Sprite Viewer
+  // entry in More and gets no pill. `availableTools` stays the authority
+  // on whether the tool applies (an .mview scene has no 3D tool).
+  const discoverableTool = $derived.by(() => {
+    const id = detectedKind === 'sprite' ? 'sprite' : modelSupported ? 'model' : null;
+    return (id && availableTools.find((x) => x.id === id)) || null;
+  });
+  const discoverableToolShown = $derived(
+    !!discoverableTool &&
+      (phone
+        ? detailsSheetOpen && sheetToolId === discoverableTool.id
+        : paneOpen && activeToolId === discoverableTool.id),
+  );
+  let dockedPaneEl: HTMLElement | undefined = $state();
+  async function openDiscoverableTool() {
+    if (!discoverableTool) return;
+    if (phone) {
+      // Only the sheet: the saved tool and panel state are the desktop's,
+      // and the model or sprite canvas is already showing.
+      sheetToolId = discoverableTool.id;
+      detailsSheetOpen = true;
+      return;
+    }
+    activeToolId = discoverableTool.id;
+    paneCollapsed = false;
+    // The pill goes away now that its tool shows, so focus moves into the
+    // panel it opened, ahead of the tool's own controls.
+    await tick();
+    dockedPaneEl?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+  }
+  /** The keys that press the pill go no further: the sprite canvas takes
+   *  Space for play / pause and would cancel the press. */
+  function onToolPillKey(e: KeyboardEvent) {
+    if (e.key === ' ' || e.key === 'Enter') e.stopPropagation();
   }
   // Resolved label for the active tool — labelFn overrides label
   // when present so the menubar trigger ("Tools • Details" / "Tools
@@ -1791,6 +1847,7 @@
     {isFullscreen}
     fullscreenInTransport={mediaTransport}
     {titleSlot}
+    {assetNav}
     {maximized}
     {onToggleMaximize}
     onResetView={resetViewAction}
@@ -1816,6 +1873,7 @@
     {tileMode}
     onToggleTileMode={toggleTileMode}
   />
+  {@render assetNavBar?.()}
 
   <!-- Canvas + pane row. The pane is a flex sibling so it pushes the
        canvas's width rather than overlaying part of it — otherwise the
@@ -1922,7 +1980,7 @@
           <ImageView {asset} bind:controller {tileMode} bind:surfaceReady={imageSurfaceReady} />
         {:else if kind === 'pdf'}
           <PDFView {asset} bind:controller />
-        {:else if kind === '3d' && SUPPORTED_3D.has((asset.file_extension || '').toLowerCase().replace(/^\./, '')) && modelSession}
+        {:else if modelSupported && modelSession}
           <ModelView {asset} bind:controller bind:session={modelSession} />
         {:else}
           <PlaceholderView {asset} bind:controller />
@@ -2039,6 +2097,29 @@
       </div>
     {/if}
 
+    <!-- #513: the pill that opens the asset's own tool, top right, on the
+         side its panel opens from. A model or sprite sheet has no other
+         control in that corner. Below the host overlay, and gone while
+         the whiteboard is open. On a phone it is only hidden while its
+         sheet is up, so closing the sheet can give it focus back. The
+         playlist's previous / next asset buttons are in the header
+         above it, never on the canvas. -->
+    {#if discoverableTool && !whiteboardOpen && (phone || !discoverableToolShown)}
+      {@const PillIcon = discoverableTool.Icon}
+      <button
+        type="button"
+        onclick={openDiscoverableTool}
+        onkeydown={onToolPillKey}
+        class="absolute right-3 top-3 z-10 inline-flex h-9 items-center gap-1.5 rounded-md border border-white/35 bg-black/50 px-3 text-sm text-white backdrop-blur-sm hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        class:invisible={discoverableToolShown}
+        aria-haspopup={phone ? 'dialog' : undefined}
+        data-testid="viewer-tool-pill"
+      >
+        <PillIcon ctx={toolCtx} />
+        {discoverableTool.id === 'sprite' ? t('viewer_menu.open_sprite_tools') : t('viewer_menu.open_3d_controls')}
+      </button>
+    {/if}
+
     <!-- Annotation overlay layer (placeholder for Phase 1.18.B-6).
          Sized to the viewport for now; B-6 will narrow it to the
          asset's rendered rect (image bounds, video frame, etc.) so
@@ -2046,31 +2127,14 @@
     <div class="pointer-events-none absolute inset-0 z-20" data-role="annotation-layer"></div>
 
     <!-- Host-provided canvas overlay (whiteboard, annotations).
-         Renders OVER the asset but BELOW the pane-re-open tab, so
-         the sidebar's tool panel stays reachable. The host is
-         responsible for the overlay's own positioning + pointer-
-         event handling. -->
+         Renders OVER the asset. The side panel is reopened from the
+         header, never from the canvas edge (#513). The host is
+         responsible for the overlay's own positioning + pointer-event
+         handling. -->
     {#if canvasOverlay}
       <div class="absolute inset-0 z-25">
         {@render canvasOverlay()}
       </div>
-    {/if}
-
-    {#if paneEnabled && paneCollapsed && !phone}
-      <!-- Re-open tab on the right edge so the user can recover the
-           pane after collapsing it. Lives inside the canvas (not the
-           aside) because the aside collapses to width=0. -->
-      <button
-        type="button"
-        onclick={togglePane}
-        class="absolute right-0 top-1/2 z-30 -translate-y-1/2 rounded-l-md bg-black/60 px-2 py-3 text-white backdrop-blur-sm transition-colors hover:bg-black/80"
-        aria-label="Show panel"
-        title="Show panel (i)"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m15 18-6-6 6-6" />
-        </svg>
-      </button>
     {/if}
   </div><!-- /canvas -->
 
@@ -2080,15 +2144,17 @@
          w-96 (open) and w-0 (collapsed) for the same smooth slide the
          old translate-based overlay gave us. -->
     {#if paneEnabled && !phone}
-      <ToolPanelShell
-        ctx={toolCtx}
-        tools={mergedTools}
-        bind:activeToolId
-        bind:paneCollapsed
-        bind:paneCompact
-        onTogglePane={togglePane}
-        {extraTips}
-      />
+      <div bind:this={dockedPaneEl} class="contents">
+        <ToolPanelShell
+          ctx={toolCtx}
+          tools={mergedTools}
+          bind:activeToolId
+          bind:paneCollapsed
+          bind:paneCompact
+          onTogglePane={togglePane}
+          {extraTips}
+        />
+      </div>
     {/if}
   </div><!-- /canvas+pane row -->
 

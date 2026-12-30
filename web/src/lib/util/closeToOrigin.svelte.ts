@@ -130,14 +130,17 @@ export function createCloseToOrigin(): {
     // 'enter' is the cold document load; anything else reached this route
     // from inside the app. The `from.url` check is the corroborating
     // signal — a real in-app navigation always names where it came from.
-    cameFromInApp = nav.type !== 'enter' && !!nav.from?.url;
     if (nav.type === 'enter' || !nav.from?.url) {
+      cameFromInApp = false;
       origin = null;
       return;
     }
-    // A navigation that stays on this pathname (a hash or query change
-    // on the viewer itself) keeps the page the user actually came from.
+    // A navigation that stays on this pathname (a hash or query change on
+    // the viewer itself, or a search cancelled over it) is not how the
+    // viewer was reached: a cold entry stays cold, and a warm one keeps
+    // the page the user actually came from.
     if (nav.to?.url && nav.to.url.pathname === nav.from.url.pathname) return;
+    cameFromInApp = true;
     origin = new URL(nav.from.url);
   });
 

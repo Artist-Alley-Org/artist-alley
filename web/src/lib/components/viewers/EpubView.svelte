@@ -234,9 +234,46 @@
   // EPUB's own stylesheet often hardcodes font-family on body
   // (Calibre exports do this) so our overrides need to win
   // without nuking the EPUB's structural CSS.
+  //
+  // This block lands before the book's own stylesheets, so anything the
+  // reader owns has to be !important or the book wins: the page column
+  // (centred, equal gutters, the Reading width setting) and the rhythm
+  // of ordinary paragraphs. A fixed-layout page places everything
+  // itself, so it keeps the book's own geometry.
+  const PLAIN_PROSE = `p:where(:not([class], [style], [align]), .pfirst, .noindent, .p2):not(:where(
+    blockquote, figure, table, li, dd, pre, [class*="poem" i], [class*="poetry" i],
+    [class*="verse" i], [class*="stanza" i], [class*="fig" i], [class*="caption" i]) p)`;
+  function isFixedLayout(raw: string): boolean {
+    const meta = (raw.match(/<meta\b[^>]*>/gi) ?? []).find((m) => /\bname\s*=\s*["']?viewport\b/i.test(m)) ?? '';
+    return /\bwidth\s*=\s*\d/i.test(meta) && /\bheight\s*=\s*\d/i.test(meta);
+  }
   function wrapForIframe(raw: string): string {
     const t = themeTokens(session.theme);
     const ff = fontFamilyStack(session.fontFamily);
+    const own = isFixedLayout(raw) ? '' : ' !important';
+    // text-justify, not text-align: it evens out justified text and
+    // leaves every centred or right-aligned line where the book put it.
+    const prose = own && `
+  body { width: auto !important; text-indent: 0 !important; text-justify: none !important; }
+  /* A run with no place to break (a row of asterisks joined by
+     non-breaking spaces, one long title word) wraps only when it would
+     otherwise push the whole page sideways. */
+  body { overflow-wrap: break-word !important; }
+  /* A book title is often three times the text size and letter-spaced,
+     so on a narrow page its long words split. Drop the spacing first,
+     then take a quarter off the book's own size, and a little more on the
+     smallest phones, where a wide system font still split a long word.
+     Widths follow the chosen font size. */
+  @media (max-width: ${session.fontSize * 28}px) { h1 { letter-spacing: normal !important; } }
+  @media (max-width: ${session.fontSize * 22}px) { h1 { zoom: 0.75; } }
+  @media (max-width: ${session.fontSize * 18}px) { h1 { zoom: 0.7; } }
+  ${PLAIN_PROSE} {
+    margin: 0 0 1em !important;
+    text-indent: 0 !important;
+    font-size: inherit !important;
+    line-height: inherit !important;
+  }
+  p.p2 { margin-top: 2em !important; }`;
     const override = `
 <style>
   :root { color-scheme: ${session.theme === 'dark' ? 'dark' : 'light'}; }
@@ -244,11 +281,11 @@
   body {
     font-family: ${ff} !important;
     font-size: ${session.fontSize}px !important;
-    line-height: 1.7;
-    max-width: ${session.maxWidth}rem;
-    margin: 0 auto;
-    padding: 2rem 1.5rem 4rem;
-  }
+    line-height: 1.7${own};
+    max-width: ${session.maxWidth}rem${own};
+    margin: 0 auto${own};
+    padding: 2rem 1.5rem 4rem${own};
+  }${prose}
   /* Inherit the body font down into headings + lists + tables
      so a Calibre export's "font-family: serif" on <h1> doesn't
      fight the user's choice. */
@@ -257,7 +294,9 @@
   img { max-width: 100%; height: auto; }
   p { margin: 0 0 1em; }
   h1, h2, h3 { line-height: 1.25; }
-  a { color: ${t.link}; }
+  /* Only real links: a book's bare <a id> anchor often ends up wrapped
+     around whole paragraphs. */
+  a[href] { color: ${t.link}; }
   ::selection { background: ${t.selection}; }
 </style>`;
     const headRe = /<head[^>]*>/i;

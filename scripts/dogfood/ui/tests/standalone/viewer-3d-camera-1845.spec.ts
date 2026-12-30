@@ -607,12 +607,82 @@ test.describe('#1845 3D camera reset', () => {
       await expect.poll(resets).toBe(before + 1);
       await page.keyboard.press('r');
       await expect.poll(resets).toBe(before + 2);
+      // #513: and no pill offering 3D controls it does not have.
+      await expect(dialog.getByTestId('viewer-tool-pill')).toHaveCount(0);
       // #1849: no viewport look picker for a viewer it cannot drive.
       await expect(page.getByRole('combobox', { name: 'Viewport look' })).toHaveCount(0);
     } finally {
       await closeOwned(ctx);
     }
   });
+});
+
+// ---- #513 viewport pill, phone ----------------------------------------------
+test.describe('#513 3D controls pill on a phone', () => {
+  for (const vp of [
+    PHONE,
+    { name: 'short landscape 844x390', width: 844, height: 390, phone: true },
+    // The browser's own bars showing: the shortest preview. The asset
+    // buttons are in the header, so the pill keeps its corner here too.
+    { name: 'shorter landscape 844x320', width: 844, height: 320, phone: true },
+  ]) {
+    for (const entry of ['asset', 'post'] as const) {
+      test(`${vp.name}, ${entry} route: the pill opens the 3D sheet, Escape returns to the pill, and the desktop tool and panel choices are untouched`, async ({ browser }) => {
+        test.setTimeout(60_000);
+        const ctx = await newContext(browser, vp);
+        try {
+          const page = await ctx.newPage();
+          await page.addInitScript(() => {
+            localStorage.setItem('aa.viewer.activeTool', 'details');
+            localStorage.setItem('assetPlaylist.paneCollapsed', '1');
+          });
+          const prefs = () => page.evaluate(() => ({ tool: localStorage.getItem('aa.viewer.activeTool'), collapsed: localStorage.getItem('assetPlaylist.paneCollapsed') }));
+          const dialog = await openViewer(page, entry, await pickMember(page, 'glb'));
+          await expect(dialog.locator('canvas').first()).toBeVisible({ timeout: 20_000 });
+          const pill = dialog.getByTestId('viewer-tool-pill');
+          const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+          await expect(pill, 'a model has no 3D controls pill').toHaveText('3D controls');
+          const facts = await pill.evaluate((el) => {
+            const p = el.getBoundingClientRect();
+            const others = [...el.closest('dialog')!.querySelectorAll('button')].filter((b) => {
+              const r = b.getBoundingClientRect();
+              return b !== el && r.width > 0 && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top;
+            });
+            const mid = document.elementFromPoint(p.left + p.width / 2, p.top + p.height / 2);
+            return { box: [p.left, p.top, p.width, p.height], overlaps: others.length, pressable: !!mid && el.contains(mid), right: p.right, vw: innerWidth, inset: el.offsetParent!.getBoundingClientRect().right - p.right, nav: [...el.closest('dialog')!.querySelectorAll('[data-testid="viewer-asset-nav"]')].map((n) => n.getBoundingClientRect().bottom) };
+          });
+          console.log('PILL-513 phone', vp.name, entry, JSON.stringify(facts));
+          expect(facts.overlaps, 'the pill overlaps another control').toBe(0);
+          expect(facts.pressable).toBe(true);
+          expect(facts.right).toBeLessThan(facts.vw);
+          expect(facts.inset, 'the pill is not in the top right corner').toBeCloseTo(12, 0);
+          for (const bottom of facts.nav) expect(bottom, 'the pill is not below the asset buttons').toBeLessThanOrEqual(facts.box[1]);
+
+          for (const how of ['tap', 'Enter'] as const) {
+            if (how === 'tap') await pill.tap();
+            else await page.keyboard.press('Enter'); // focus came back to the pill
+            await expect(sheet).toHaveAttribute('aria-label', '3D Viewer');
+            await expect(sheet.locator('button[title="Front view"]')).toBeVisible();
+            await expect(pill, `${how}: the pill still shows while its tool does`).toBeHidden();
+            await page.keyboard.press('Escape');
+            await expect(sheet).toHaveCount(0);
+            await expect(dialog, 'Escape closed the viewer too').toHaveAttribute('open', '');
+            await expect(pill).toBeVisible();
+            await expect(pill, `${how}: focus did not return to the pill`).toBeFocused();
+          }
+          // Details stays Details, and the pill is offered again after it.
+          await dialog.getByTestId('viewer-details-open').click();
+          await expect(sheet).toHaveAttribute('aria-label', /Details$/); // on a post, led by its title
+          await sheet.getByRole('button', { name: 'Close' }).click();
+          await expect(sheet).toHaveCount(0);
+          await expect(pill).toBeVisible();
+          expect(await prefs(), 'the phone pill changed a desktop choice').toEqual({ tool: 'details', collapsed: '1' });
+        } finally {
+          await closeOwned(ctx);
+        }
+      });
+    }
+  }
 });
 
 // ---- #1849 viewport looks ---------------------------------------------------

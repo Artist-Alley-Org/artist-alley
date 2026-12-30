@@ -828,6 +828,8 @@
     "tile_on": "Vista en mosaico activada (pulsa T para desactivarla)",
     "tile_off": "Vista en mosaico desactivada (pulsa T para activarla)",
     "details": "Detalles",
+    "open_3d_controls": "Controles 3D",
+    "open_sprite_tools": "Herramientas de sprites",
     "zoom": "Zoom",
     "zoom_fit": "Ajustar",
     "about_duration": "Duración",
@@ -870,6 +872,11 @@
     "transport_arrows_time": "← → desplazarse {short} s (Mayús: {long} s)",
     "transport_arrows_time_split": "← atrás {back} s, → adelante {forward} s (Mayús: {long} s)",
     "transport_arrows_frames": "← → paso a paso (Mayús: ×10)"
+  },
+  "viewer_playlist": {
+    "assets": "Recursos",
+    "prev_asset": "Recurso anterior",
+    "next_asset": "Recurso siguiente"
   },
   "viewer_hotkeys": {
     "seek_back_forward": "Retroceder / avanzar {seconds} s",
