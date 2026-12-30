@@ -25,9 +25,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/assets"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/cache"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/cue"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/jobs"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/nfo"
+	"github.com/Artist-Alley-Org/artist-alley/app/internal/posts"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/preview/dispatch"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/storage"
 	"github.com/Artist-Alley-Org/artist-alley/app/internal/sysconfig"
@@ -61,6 +63,11 @@ type AudioMetadata struct {
 	// /assets/{id}/variants/cover. False (omitted) means no embedded
 	// art — the frontend falls back to the waveform-only display.
 	HasCover bool `json:"has_cover,omitempty"`
+
+	// coverStream is the input index of the first attached picture, as
+	// ffprobe numbers it. Set together with HasCover, only for the cover
+	// extraction of the same job; unexported, so it is never published.
+	coverStream int
 
 	// Chapters extracted from the container — m4b's chpl atom,
 	// MP4 nero-chap track, ID3v2 CHAP frames, Vorbis CHAPTER tags.
@@ -201,6 +208,11 @@ type AudioHandler struct {
 	// alpha-preserving encoder lets the card backdrop show through.
 	WaveformColor      string // e.g. "0x4f46e5"
 	WaveformBackground string // "0x00000000" = transparent
+
+	// Caches is the process's cache registry, set where the server wires
+	// its workers. The job uses it to drop cached posts that hold the
+	// asset once new metadata is stored (#1834). nil drops nothing.
+	Caches *cache.Registry
 }
 
 // NewAudioHandler — recommended constructor with sensible defaults.
@@ -312,7 +324,7 @@ func (h *AudioHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	// Skip when the variant already exists (re-queue idempotency
 	// matches the raster ladder above).
 	if meta.HasCover && !variantDone(jobCtx, h.Storage, p.FileHash, "cover", p.Force) {
-		if err := h.extractCover(jobCtx, src, p.FileHash); err != nil {
+		if err := h.extractCover(jobCtx, src, p.FileHash, meta.coverStream); err != nil {
 			h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.cover_failed",
 				slog.String("asset_id", p.AssetID.String()),
 				slog.String("err", err.Error()))
@@ -329,6 +341,14 @@ func (h *AudioHandler) Handle(ctx context.Context, job *jobs.Claim) (json.RawMes
 	// show duration / artist / title without re-probing.
 	if err := h.persistMetadata(jobCtx, p.AssetID, p.FileHash, meta); err != nil {
 		h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.persist_meta_failed",
+			slog.String("err", err.Error()))
+	} else if err := posts.InvalidateForAsset(jobCtx, h.Caches, h.Pool, p.AssetID); err != nil {
+		// A post made while this job was pending is already cached with
+		// the asset as it was then (#1834). Dropped before markReady, so
+		// a reader that sees "ready" does not get the old copy. Best
+		// effort: the metadata is stored, so the job still succeeds.
+		h.Logger.LogAttrs(jobCtx, slog.LevelWarn, "preview.audio.posts_cache_invalidate_failed",
+			slog.String("asset_id", p.AssetID.String()),
 			slog.String("err", err.Error()))
 	}
 
@@ -472,8 +492,9 @@ func (h *AudioHandler) probeMetadata(ctx context.Context, src string) (AudioMeta
 			// In audio containers a video stream is almost always the
 			// attached album picture (APIC/METADATA_BLOCK_PICTURE/covr).
 			// Disposition.attached_pic is ffprobe's canonical signal.
-			if s.Disposition.AttachedPic == 1 {
+			if s.Disposition.AttachedPic == 1 && !meta.HasCover {
 				meta.HasCover = true
+				meta.coverStream = s.Index
 			}
 		case "subtitle":
 			meta.SubtitleTracks = append(meta.SubtitleTracks, SubtitleTrack{
@@ -569,16 +590,23 @@ func (h *AudioHandler) renderWaveform(ctx context.Context, src, outPath string) 
 //
 //	-an: drop audio streams from the output (we only want the picture)
 //	-vn implicit-off: we DO want the video stream (the cover)
+//	-map 0:<stream>: exactly the attached picture the probe found. A file
+//	  can also carry an ordinary video stream ahead of it, or several
+//	  pictures (front, back), and image2pipe may write every mapped one
+//	  into the output
 //	-frames:v 1: cap at one frame so multi-page TIFF-style covers
 //	  don't bloat the output
 //	-c copy: pass the embedded picture through without re-encoding —
 //	  the embedded format is already JPEG or PNG in 99% of cases and
 //	  re-encoding loses quality for no gain. The "cover" variant's
-//	  content-type is set from the codec we read out of ffprobe.
+//	  content-type is sniffed from the extracted bytes.
+//	-f image2pipe: write the picture's bytes as they are. The output has
+//	  no image extension, so ffmpeg cannot pick a format by itself and
+//	  would fail before writing anything (#1834)
 //
 // Output sits in the same temp dir as the waveform render so the
 // existing cleanup defers it cleanly.
-func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error {
+func (h *AudioHandler) extractCover(ctx context.Context, src, hash string, stream int) error {
 	dir := filepath.Dir(src)
 	// We don't yet know whether the embedded picture is JPEG or PNG;
 	// ffmpeg's -c copy preserves the original encoding. Write to a
@@ -588,9 +616,10 @@ func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error
 		"-hide_banner", "-loglevel", "error",
 		"-i", src,
 		"-an",
-		"-map", "0:v?",
+		"-map", "0:"+strconv.Itoa(stream),
 		"-frames:v", "1",
 		"-c", "copy",
+		"-f", "image2pipe",
 		"-y", outPath,
 	)
 	var stderr bytes.Buffer
@@ -612,7 +641,7 @@ func (h *AudioHandler) extractCover(ctx context.Context, src, hash string) error
 	}
 	ctype := http.DetectContentType(data)
 	if !strings.HasPrefix(ctype, "image/") {
-		// Defensive: -map 0:v? matches non-image attached pics too
+		// Defensive: an attached picture need not be an image
 		// (rare, but possible — e.g. video clips embedded as cover).
 		// Skip rather than serve them as cover art.
 		return fmt.Errorf("cover bytes not an image: %s", ctype)
