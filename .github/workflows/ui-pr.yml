@@ -113,7 +113,13 @@ jobs:
     # subset fetch, the seed and the Playwright install; the render
     # drain below is now capped at 25 min; the suite and teardown get the
     # rest. The step timings say where it goes.
-    timeout-minutes: 75
+    #
+    # 90, up from 75: run 52629590387 was cut off at 75 min with 909 of
+    # its 948 tests run and nothing stuck. The same suite takes about half
+    # as long again on a slow hosted runner as on a fast one. The slowest
+    # setup (11 min) and drain (20 min) seen so far, plus about 52 min for
+    # these 948 tests, come to about 83 min.
+    timeout-minutes: 90
     env:
       # One project per run. On a fresh VM nothing else shares the
       # daemon, but the name keeps compose-cleanup's scoping intact.

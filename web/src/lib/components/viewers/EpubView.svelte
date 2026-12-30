@@ -261,10 +261,12 @@
   body { overflow-wrap: break-word !important; }
   /* A book title is often three times the text size and letter-spaced,
      so on a narrow page its long words split. Drop the spacing first,
-     then take a quarter off the book's own size. Widths follow the chosen
-     font size. */
+     then take a quarter off the book's own size, and a little more on the
+     smallest phones, where a wide system font still split a long word.
+     Widths follow the chosen font size. */
   @media (max-width: ${session.fontSize * 28}px) { h1 { letter-spacing: normal !important; } }
   @media (max-width: ${session.fontSize * 22}px) { h1 { zoom: 0.75; } }
+  @media (max-width: ${session.fontSize * 18}px) { h1 { zoom: 0.7; } }
   ${PLAIN_PROSE} {
     margin: 0 0 1em !important;
     text-indent: 0 !important;
