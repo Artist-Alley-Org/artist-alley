@@ -33,6 +33,9 @@
   export const phoneViewer = new ViewerMatch(PHONE_VIEWER_QUERY);
   /** Reactive: read `shortViewer.matches` inside markup or an effect. */
   export const shortViewer = new ViewerMatch(SHORT_VIEWER_QUERY);
+  /** Reactive: no room on the header's one slim row (#1828) for the
+   *  playlist's Assets group (#513) beside the title and the actions. */
+  export const narrowViewer = new ViewerMatch('(max-width: 479px)');
 </script>
 
 <script lang="ts">
@@ -105,6 +108,13 @@
         replace the default filename strip in the title bar (post
         hosts use this for "title — by author"). */
     titleSlot?: Snippet;
+    /** The host's previous / next asset group (#513), threaded to the
+        header. Set only when there is more than one asset. */
+    assetNav?: Snippet;
+    /** The same group as a bar of its own right under the header, for a
+        screen too narrow for it on the header's row. The host sets one
+        or the other. */
+    assetNavBar?: Snippet;
     /** Extra Tips rows rendered below the active tool's Tips in
         the shell footer. Hosts use this for nav shortcuts (A/D
         within-playlist, ←/→ sibling-nav) that aren't owned by any
@@ -183,6 +193,8 @@
     asset,
     active = true,
     titleSlot,
+    assetNav,
+    assetNavBar,
     extraTips,
     customTools = [],
     whiteboardSession,
@@ -251,6 +263,10 @@
   // Auto-expand once when a sprite or 3D kind comes into view so
   // the user sees the dedicated tool immediately. Only force-open
   // on the transition INTO a tools kind; the user can re-collapse.
+  // A 3D file ModelView can draw; the rest show the placeholder.
+  const modelSupported = $derived(
+    detectedKind === '3d' && SUPPORTED_3D.has((asset.file_extension || '').toLowerCase().replace(/^\./, '')),
+  );
   const kindHasRichTools = $derived(kind === 'sprite' || kind === '3d' || kind === 'doc' || kind === 'ebook' || kind === 'audiobook' || kind === 'archive');
   let hadRichToolsKind = false;
   $effect(() => {
@@ -835,6 +851,46 @@
       detailsSheetOpen = true;
     }
   }
+  // ── #513: the viewport's tool pill ──────────────────────────────────
+  // A 3D model and an asset typed as a sprite sheet each have a dedicated
+  // tool in the side panel, which often opens on Details, so nothing over
+  // the artwork said the tool existed. The pill names it and opens it.
+  // It follows the asset's own type (`detectedKind`), never the "treat
+  // this image as a sprite" override: a plain PNG keeps its Sprite Viewer
+  // entry in More and gets no pill. `availableTools` stays the authority
+  // on whether the tool applies (an .mview scene has no 3D tool).
+  const discoverableTool = $derived.by(() => {
+    const id = detectedKind === 'sprite' ? 'sprite' : modelSupported ? 'model' : null;
+    return (id && availableTools.find((x) => x.id === id)) || null;
+  });
+  const discoverableToolShown = $derived(
+    !!discoverableTool &&
+      (phone
+        ? detailsSheetOpen && sheetToolId === discoverableTool.id
+        : paneOpen && activeToolId === discoverableTool.id),
+  );
+  let dockedPaneEl: HTMLElement | undefined = $state();
+  async function openDiscoverableTool() {
+    if (!discoverableTool) return;
+    if (phone) {
+      // Only the sheet: the saved tool and panel state are the desktop's,
+      // and the model or sprite canvas is already showing.
+      sheetToolId = discoverableTool.id;
+      detailsSheetOpen = true;
+      return;
+    }
+    activeToolId = discoverableTool.id;
+    paneCollapsed = false;
+    // The pill goes away now that its tool shows, so focus moves into the
+    // panel it opened, ahead of the tool's own controls.
+    await tick();
+    dockedPaneEl?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+  }
+  /** The keys that press the pill go no further: the sprite canvas takes
+   *  Space for play / pause and would cancel the press. */
+  function onToolPillKey(e: KeyboardEvent) {
+    if (e.key === ' ' || e.key === 'Enter') e.stopPropagation();
+  }
   // Resolved label for the active tool — labelFn overrides label
   // when present so the menubar trigger ("Tools • Details" / "Tools
   // • Sprite Viewer" / etc.) reflects what the panel header shows.
@@ -915,29 +971,146 @@
 
   interface SpriteCue { start: number; end: number; src: string; x: number; y: number; w: number; h: number; }
   let sprites = $state<SpriteCue[]>([]);
-  let hoverSprite = $state<SpriteCue | null>(null);
   let hoverLeftPx = $state(0);
-  let hoverTime = $state(0);
+  /** Media time under the pointer, or null when there is nothing to show. */
+  let hoverTime = $state<number | null>(null);
   let scrubberHovering = $state(false);
+  /** The pointer's last place over the rail, in window coordinates. */
+  let hoverAt: { clientX: number; clientY: number } | null = null;
   let scrubberEl: HTMLDivElement | undefined = $state();
+  // Derived, so cues that arrive while the pointer rests on the rail show.
+  const hoverSprite = $derived(hoverTime === null ? null : cueAt(hoverTime));
 
   $effect(() => {
-    if (controller.spritesVttUrl) {
-      void loadSprites(controller.spritesVttUrl, controller.spritesUrl ?? '');
-    } else {
-      sprites = [];
-    }
+    const vttUrl = controller.spritesVttUrl;
+    const baseHref = controller.spritesUrl ?? '';
+    // The previous file's cues must not describe this one while it loads.
+    sprites = [];
+    if (!vttUrl) return;
+    let current = true;
+    void loadSprites(vttUrl, baseHref).then((cues) => {
+      if (current) sprites = cues;
+    });
+    return () => { current = false; };
   });
 
-  async function loadSprites(vttUrl: string, baseHref: string) {
+  async function loadSprites(vttUrl: string, baseHref: string): Promise<SpriteCue[]> {
     try {
       const r = await fetch(vttUrl, { credentials: 'include' });
-      if (!r.ok) { sprites = []; return; }
-      sprites = parseVTTSprites(await r.text(), baseHref);
+      return r.ok ? parseVTTSprites(await r.text(), baseHref) : [];
     } catch {
-      sprites = [];
+      return [];
     }
   }
+
+  /** The cue that covers `time`. Cue ends are exclusive and the player's
+   *  duration can run slightly past the last one (a stream's clock is not
+   *  the source's), so the very end of the media belongs to the last cue,
+   *  but only when that cue really is the end: a remainder longer than one
+   *  cue is missing coverage, and gets no thumbnail (#1836). The last cue is
+   *  cut to the source's duration, so the one before it can be the measure. */
+  function cueAt(time: number): SpriteCue | null {
+    const hit = sprites.find((c) => time >= c.start && time < c.end);
+    if (hit) return hit;
+    const last = sprites.at(-1);
+    if (!last || time < last.end) return null;
+    const length = Math.max(...sprites.slice(-2).map((c) => c.end - c.start));
+    return controller.duration - last.end <= length ? last : null;
+  }
+
+  // ---- hover preview (#1836) --------------------------------------------
+  // The timestamp shows whenever the pointer is on a seekable video rail.
+  // The thumbnail joins it once its sheet has actually loaded, so a slow or
+  // missing sheet never shows as an empty box.
+  let previewEl: HTMLDivElement | undefined = $state();
+  let previewTimeEl: HTMLSpanElement | undefined = $state();
+  let previewLeft = $state(0);
+  let previewScale = $state(1);
+  /** The sheet last asked for; w and h stay 0 until it has loaded. */
+  let sheet = $state<{ src: string; w: number; h: number } | null>(null);
+  const previewOpen = $derived(
+    scrubberHovering && hoverTime !== null && !reviewing && (kind === 'video' || hoverSprite !== null),
+  );
+  const wantedSheet = $derived(previewOpen ? (hoverSprite?.src ?? null) : null);
+  const previewCell = $derived(hoverSprite && sheet?.src === hoverSprite.src && sheet.w > 0 ? hoverSprite : null);
+
+  $effect(() => {
+    const src = wantedSheet;
+    if (!src || untrack(() => sheet?.src === src)) return;
+    const img = new Image();
+    sheet = { src, w: 0, h: 0 };
+    img.onload = () => {
+      if (sheet?.src === src) sheet = { src, w: img.naturalWidth, h: img.naturalHeight };
+    };
+    // Forgotten, so the next visit to the rail tries again.
+    img.onerror = () => {
+      if (sheet?.src === src) sheet = null;
+    };
+    img.src = src;
+  });
+
+  // Centre the preview on the pointer, then keep all of it inside the part
+  // of the rail that is on screen. Only the box moves: the time under the
+  // pointer is untouched. A picture larger than the room is scaled down
+  // evenly, or left out (scale 0) once it would be too small to read. Runs
+  // before paint, from the box's own measurements.
+  const PREVIEW_MARGIN = 4;
+  const PREVIEW_MIN_SIDE = 40;
+  /** Bumped when the layout moved: a height change alone alters no time. */
+  let previewLayout = $state(0);
+  $effect(() => {
+    const cell = previewCell;
+    const x = hoverLeftPx;
+    void hoverTime;
+    void previewLayout;
+    if (!previewEl || !previewTimeEl || !scrubberScrollEl) return;
+    const rail = scrubberScrollEl.getBoundingClientRect();
+    const lo = Math.max(rail.left, 0) + PREVIEW_MARGIN - rail.left;
+    const hi = Math.min(rail.right, document.documentElement.clientWidth) - PREVIEW_MARGIN - rail.left;
+    const css = getComputedStyle(previewEl);
+    const px = (...v: string[]) => v.reduce((sum, n) => sum + (parseFloat(n) || 0), 0);
+    const frameW = px(css.paddingLeft, css.paddingRight, css.borderLeftWidth, css.borderRightWidth);
+    const frameH = px(css.paddingTop, css.paddingBottom, css.borderTopWidth, css.borderBottomWidth);
+    const label = previewTimeEl.getBoundingClientRect();
+    const top = Math.max(containerEl?.getBoundingClientRect().top ?? 0, 0) + PREVIEW_MARGIN;
+    const roomH = previewEl.getBoundingClientRect().bottom - top - frameH - label.height;
+    const fit = cell ? Math.min(1, (hi - lo - frameW) / cell.w, roomH / cell.h) : 1;
+    const scale = cell && fit < 1 && Math.min(cell.w, cell.h) * fit < PREVIEW_MIN_SIDE ? 0 : fit;
+    const width = Math.max(cell ? cell.w * scale : 0, label.width) + frameW;
+    previewScale = scale;
+    previewLeft = Math.max(lo, Math.min(x - width / 2, hi - width));
+  });
+
+  // The rail can move under a pointer that stays still (window, phone
+  // turned, fullscreen, Details panel), and no pointer event says so. The
+  // transport is watched too: when it wraps, the rail moves up.
+  $effect(() => {
+    if (!previewOpen) return;
+    const ro = new ResizeObserver(refreshScrubHover);
+    for (const el of [scrubberScrollEl, containerEl, transportEl]) if (el) ro.observe(el);
+    window.addEventListener('resize', refreshScrubHover);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', refreshScrubHover);
+    };
+  });
+
+  // Another file under a resting pointer: its time replaces the previous
+  // file's as soon as its length is known, also when the lengths match. A
+  // file without a rail ends the hover, since no leave event will come.
+  $effect(() => {
+    void asset.id;
+    void controller.duration;
+    if (!scrubberEl) {
+      untrack(onScrubberLeave);
+      return;
+    }
+    untrack(refreshScrubHover);
+    const media = containerEl?.querySelector('video');
+    if (!media || videoLengthKnown()) return;
+    media.addEventListener('loadedmetadata', refreshScrubHover, { once: true });
+    return () => media.removeEventListener('loadedmetadata', refreshScrubHover);
+  });
 
   function parseVTTSprites(vtt: string, baseHref: string): SpriteCue[] {
     const out: SpriteCue[] = [];
@@ -950,6 +1123,9 @@
       const end = parseVTTTime(m[2]);
       const xy = (lines[i + 1] || '').match(/#xywh=(\d+),(\d+),(\d+),(\d+)/);
       if (!xy) continue;
+      // Sheets from before #832 end with a zero-length cue on a blank
+      // padding cell. It covers no time, so it must not stand for the end.
+      if (!(end > start)) continue;
       out.push({ start, end, src: baseHref, x: +xy[1], y: +xy[2], w: +xy[3], h: +xy[4] });
     }
     return out;
@@ -968,10 +1144,18 @@
     const rect = scrubberEl.getBoundingClientRect();
     return rect.width > 0 ? clamp((clientX - rect.left) / rect.width, 0, 1) : 0;
   }
-  function updateScrubHover(clientX: number) {
+  /** The controller keeps the previous video's duration until the open one
+   *  reports its own; a time worked out from it would be the wrong file's. */
+  function videoLengthKnown(): boolean {
+    const media = containerEl?.querySelector('video');
+    return !!media && media.readyState >= HTMLMediaElement.HAVE_METADATA;
+  }
+  function updateScrubHover(at: { clientX: number; clientY: number }) {
     if (!scrubberEl) return;
-    if (!seekAvailable) {
-      hoverSprite = null;
+    const { clientX, clientY } = at;
+    hoverAt = { clientX, clientY };
+    if (!seekAvailable || (kind === 'video' && !videoLengthKnown())) {
+      hoverTime = null;
       return;
     }
     const pct = scrubPct(clientX);
@@ -980,17 +1164,31 @@
     // container (it has to — see the markup), so a percentage would drift
     // from the pointer as soon as the rail is zoomed and scrolled.
     hoverLeftPx = clientX - (scrubberScrollEl?.getBoundingClientRect().left ?? scrubberEl.getBoundingClientRect().left);
-    hoverTime = pct * controller.duration;
-    hoverSprite = sprites.find((c) => hoverTime >= c.start && hoverTime < c.end) ?? null;
+    const time = pct * controller.duration;
+    hoverTime = Number.isFinite(time) ? time : null;
+  }
+  /** Work the hover out again for a pointer that has not moved. A pointer
+   *  the rail moved away from is no longer hovering; a held drag still is.
+   *  Never seeks. */
+  function refreshScrubHover() {
+    if (!scrubberHovering || !hoverAt || !scrubberScrollEl) return;
+    const { clientX: x, clientY: y } = hoverAt;
+    const rail = scrubberScrollEl.getBoundingClientRect();
+    if (!scrubDrag && (x < rail.left || x >= rail.right || y < rail.top || y >= rail.bottom)) {
+      onScrubberLeave();
+      return;
+    }
+    updateScrubHover(hoverAt);
+    previewLayout++;
   }
   function onScrubberMove(e: MouseEvent) {
-    updateScrubHover(e.clientX);
+    updateScrubHover(e);
   }
   function onScrubberLeave() {
     // Captured drags keep their preview until release.
     if (scrubDrag) return;
     scrubberHovering = false;
-    hoverSprite = null;
+    hoverTime = null;
   }
   function seekToPct(pct: number) {
     if (!seekAvailable) return;
@@ -1076,7 +1274,7 @@
     scrubbing = true;
     if (wasPlaying) controller.pause();
     scrubberHovering = true;
-    updateScrubHover(e.clientX);
+    updateScrubHover(e);
     scrubPoint(scrubDrag, scrubPct(e.clientX));
   }
 
@@ -1094,11 +1292,11 @@
     const d = scrubDrag;
     if (!d || e.pointerId !== d.pointerId) {
       if (e.pointerType !== 'mouse') return;
-      updateScrubHover(e.clientX);
+      updateScrubHover(e);
       return;
     }
     scrubberHovering = true;
-    updateScrubHover(e.clientX);
+    updateScrubHover(e);
     d.pendingPct = scrubPct(e.clientX);
     if (d.raf === null) d.raf = requestAnimationFrame(flushScrub);
   }
@@ -1134,7 +1332,7 @@
     setTimeout(() => (suppressScrubClick = false), 0);
     if (e.pointerType !== 'mouse') {
       scrubberHovering = false;
-      hoverSprite = null;
+      hoverTime = null;
     }
     endScrub(true, true);
   }
@@ -1142,7 +1340,7 @@
   function onScrubberPointerCancel(e: PointerEvent) {
     if (!scrubDrag || e.pointerId !== scrubDrag.pointerId) return;
     scrubberHovering = false;
-    hoverSprite = null;
+    hoverTime = null;
     endScrub(true);
   }
 
@@ -1649,6 +1847,7 @@
     {isFullscreen}
     fullscreenInTransport={mediaTransport}
     {titleSlot}
+    {assetNav}
     {maximized}
     {onToggleMaximize}
     onResetView={resetViewAction}
@@ -1674,6 +1873,7 @@
     {tileMode}
     onToggleTileMode={toggleTileMode}
   />
+  {@render assetNavBar?.()}
 
   <!-- Canvas + pane row. The pane is a flex sibling so it pushes the
        canvas's width rather than overlaying part of it — otherwise the
@@ -1780,7 +1980,7 @@
           <ImageView {asset} bind:controller {tileMode} bind:surfaceReady={imageSurfaceReady} />
         {:else if kind === 'pdf'}
           <PDFView {asset} bind:controller />
-        {:else if kind === '3d' && SUPPORTED_3D.has((asset.file_extension || '').toLowerCase().replace(/^\./, '')) && modelSession}
+        {:else if modelSupported && modelSession}
           <ModelView {asset} bind:controller bind:session={modelSession} />
         {:else}
           <PlaceholderView {asset} bind:controller />
@@ -1897,6 +2097,29 @@
       </div>
     {/if}
 
+    <!-- #513: the pill that opens the asset's own tool, top right, on the
+         side its panel opens from. A model or sprite sheet has no other
+         control in that corner. Below the host overlay, and gone while
+         the whiteboard is open. On a phone it is only hidden while its
+         sheet is up, so closing the sheet can give it focus back. The
+         playlist's previous / next asset buttons are in the header
+         above it, never on the canvas. -->
+    {#if discoverableTool && !whiteboardOpen && (phone || !discoverableToolShown)}
+      {@const PillIcon = discoverableTool.Icon}
+      <button
+        type="button"
+        onclick={openDiscoverableTool}
+        onkeydown={onToolPillKey}
+        class="absolute right-3 top-3 z-10 inline-flex h-9 items-center gap-1.5 rounded-md border border-white/35 bg-black/50 px-3 text-sm text-white backdrop-blur-sm hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        class:invisible={discoverableToolShown}
+        aria-haspopup={phone ? 'dialog' : undefined}
+        data-testid="viewer-tool-pill"
+      >
+        <PillIcon ctx={toolCtx} />
+        {discoverableTool.id === 'sprite' ? t('viewer_menu.open_sprite_tools') : t('viewer_menu.open_3d_controls')}
+      </button>
+    {/if}
+
     <!-- Annotation overlay layer (placeholder for Phase 1.18.B-6).
          Sized to the viewport for now; B-6 will narrow it to the
          asset's rendered rect (image bounds, video frame, etc.) so
@@ -1904,31 +2127,14 @@
     <div class="pointer-events-none absolute inset-0 z-20" data-role="annotation-layer"></div>
 
     <!-- Host-provided canvas overlay (whiteboard, annotations).
-         Renders OVER the asset but BELOW the pane-re-open tab, so
-         the sidebar's tool panel stays reachable. The host is
-         responsible for the overlay's own positioning + pointer-
-         event handling. -->
+         Renders OVER the asset. The side panel is reopened from the
+         header, never from the canvas edge (#513). The host is
+         responsible for the overlay's own positioning + pointer-event
+         handling. -->
     {#if canvasOverlay}
       <div class="absolute inset-0 z-25">
         {@render canvasOverlay()}
       </div>
-    {/if}
-
-    {#if paneEnabled && paneCollapsed && !phone}
-      <!-- Re-open tab on the right edge so the user can recover the
-           pane after collapsing it. Lives inside the canvas (not the
-           aside) because the aside collapses to width=0. -->
-      <button
-        type="button"
-        onclick={togglePane}
-        class="absolute right-0 top-1/2 z-30 -translate-y-1/2 rounded-l-md bg-black/60 px-2 py-3 text-white backdrop-blur-sm transition-colors hover:bg-black/80"
-        aria-label="Show panel"
-        title="Show panel (i)"
-      >
-        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="m15 18-6-6 6-6" />
-        </svg>
-      </button>
     {/if}
   </div><!-- /canvas -->
 
@@ -1938,15 +2144,17 @@
          w-96 (open) and w-0 (collapsed) for the same smooth slide the
          old translate-based overlay gave us. -->
     {#if paneEnabled && !phone}
-      <ToolPanelShell
-        ctx={toolCtx}
-        tools={mergedTools}
-        bind:activeToolId
-        bind:paneCollapsed
-        bind:paneCompact
-        onTogglePane={togglePane}
-        {extraTips}
-      />
+      <div bind:this={dockedPaneEl} class="contents">
+        <ToolPanelShell
+          ctx={toolCtx}
+          tools={mergedTools}
+          bind:activeToolId
+          bind:paneCollapsed
+          bind:paneCompact
+          onTogglePane={togglePane}
+          {extraTips}
+        />
+      </div>
     {/if}
   </div><!-- /canvas+pane row -->
 
@@ -2103,15 +2311,24 @@
     </div>
     <!-- In Frame review the full-size canvas is the preview; the sampled
          sprite (cells at least 0.2 s apart) would disagree with it. -->
-    {#if scrubberHovering && hoverSprite && !reviewing}
+    {#if previewOpen && hoverTime !== null}
       <!-- Sized from the VTT's own `#xywh` rectangle, never from a
            hardcoded cell size — the sheet's cells take the source's
            aspect ratio (#761), so a portrait clip's preview is a
            portrait box, and the cell's pixel size is free to move (it
            went 160 -> 240 in #811 with no change here). -->
-      <div class={`pointer-events-none absolute z-30 -translate-x-1/2 rounded border border-zinc-700 bg-black p-1 shadow-xl ${mediaTransport ? 'bottom-7' : 'bottom-4'}`} style="left: {hoverLeftPx}px">
-        <div class="bg-zinc-950" style="width: {hoverSprite.w}px; height: {hoverSprite.h}px; background-image: url({hoverSprite.src}); background-position: -{hoverSprite.x}px -{hoverSprite.y}px;"></div>
-        <div class="mt-1 text-center font-mono text-[10px]">{controller.formatAnchor(Math.round(hoverTime * controller.fps))}</div>
+      <div
+        bind:this={previewEl}
+        class={`pointer-events-none absolute z-30 whitespace-nowrap rounded border border-zinc-700 bg-black p-1 shadow-xl ${mediaTransport ? 'bottom-7' : 'bottom-4'}`}
+        style="left: {previewLeft}px"
+        data-testid="viewer-scrub-preview"
+      >
+        {#if previewCell && sheet && previewScale > 0}
+          <div class="mx-auto bg-zinc-950" style="width: {previewCell.w * previewScale}px; height: {previewCell.h * previewScale}px; background-image: url({previewCell.src}); background-position: -{previewCell.x * previewScale}px -{previewCell.y * previewScale}px; background-size: {sheet.w * previewScale}px {sheet.h * previewScale}px;"></div>
+        {/if}
+        <div class="flex justify-center font-mono text-[10px]">
+          <span bind:this={previewTimeEl} class={previewCell ? 'pt-1' : ''} data-testid="viewer-scrub-preview-time">{controller.formatAnchor(Math.round(hoverTime * controller.fps))}</span>
+        </div>
       </div>
     {/if}
     </div>

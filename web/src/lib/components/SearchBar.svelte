@@ -22,6 +22,10 @@
   // Escape with the dropdown OPEN closes it and commits nothing — closing
   // an overlay is not a search.
   //
+  // Every one of these is reported, a repeat of the last one included. The
+  // box cannot tell whether a repeat changes anything (a post may be open,
+  // or Back may have undone the search); the parent compares the address.
+  //
   // The suggest fetch keeps its own 150ms debounce. It is a read of a
   // typeahead endpoint, not a feed query, and #1156's measured bar is
   // specifically ZERO feed queries while typing.
@@ -80,7 +84,13 @@
   type Suggestion = { value: string; kind: string; similarity: number };
 
   let suggestTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastCommitted = value;
+  /** The structured term behind the text in the box, while that text is
+   *  still the one that was picked. Enter then repeats the pick: sent as
+   *  free text, a tag word can match nothing (#1077). */
+  let picked: CommitTerm | undefined;
+  $effect(() => {
+    if (value !== picked?.value) picked = undefined;
+  });
   let history = $state<string[]>(loadHistory());
   let dropdownOpen = $state(false);
   let highlight = $state<number>(-1);
@@ -129,8 +139,9 @@
   }
 
   function commitNow() {
-    if (value !== lastCommitted) {
-      lastCommitted = value;
+    if (picked && picked.value === value) {
+      onsearch?.(value, picked);
+    } else {
       onsearch?.(value);
       pushHistory(value);
     }
@@ -247,7 +258,7 @@
   function pick(row: { value: string; kind?: string }) {
     const term = termOf(row);
     value = row.value;
-    lastCommitted = row.value;
+    picked = term;
     onsearch?.(row.value, term);
     // ⚠️ A STRUCTURED PICK IS NOT PUSHED INTO HISTORY, and the omission
     // is the point rather than an oversight. Every history row commits

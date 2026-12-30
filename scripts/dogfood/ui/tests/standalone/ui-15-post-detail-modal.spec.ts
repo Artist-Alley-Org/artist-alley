@@ -45,6 +45,18 @@ async function closeOwnedContext(ctx: BrowserContext) {
   if (failure) throw failure;
 }
 
+// The header cases that wait for the network to go idle or for
+// document.fonts.ready also waited on Google's font hosts, which the app
+// asks for its brand face; one stalled font file ran a case into its
+// timeout. The header's own text uses the system stack, so for those cases
+// an empty stylesheet stands in: no web face is declared and none is
+// fetched. Call it before the context's first navigation.
+async function stubGoogleFonts(ctx: BrowserContext) {
+  await ctx.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+    route.fulfill({ contentType: 'text/css', body: '' }),
+  );
+}
+
 test.describe('UI-15 post detail', () => {
   test.beforeEach(async ({ page }) => {
     await loginAsAdminViaUI(page);
@@ -316,6 +328,114 @@ test.describe('UI-15 post detail', () => {
     }
   });
 
+  // #513: with the side panel closed, the viewer drew its own "Show panel"
+  // tab on the canvas edge, on top of the playlist's next-asset arrow, so
+  // most of the arrow opened the panel instead of moving on. The header's
+  // panel toggle is the way back now, and the arrows have since left the
+  // canvas edges for the header; nothing may cover them there either.
+  /** A post that starts with two images: the viewer opens the panel by
+   *  itself for an ebook, a document or a 3D model, never for an image. */
+  async function pickImagePair(page: import('@playwright/test').Page) {
+    const list = await page.request.get('/api/v1/posts?limit=50');
+    expect(list.status()).toBe(200);
+    const items = ((await list.json()).items ?? []) as Array<{ id: string; members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string; file_hash?: string; file_extension?: string } }> }>;
+    const image = (m?: NonNullable<(typeof items)[number]['members']>[number]) =>
+      !!m && !m.restricted && !!m.asset?.file_hash && (m.asset.title ?? '').trim() !== '' && /^(png|jpe?g|webp)$/i.test(m.asset.file_extension ?? '');
+    const pick = items.find((p) => {
+      const [a, b] = p.members ?? [];
+      return image(a) && image(b) && a.asset!.title!.trim() !== b.asset!.title!.trim();
+    });
+    expect(pick, 'none of the newest 50 posts starts with two titled images; seed the instance').toBeTruthy();
+    return { id: pick!.id, titles: pick!.members!.slice(0, 2).map((m) => m.asset!.title!.trim()) };
+  }
+  for (const vp of [
+    { w: 1024, h: 768 },
+    { w: 1440, h: 900 },
+    { w: 2560, h: 1440 },
+  ]) {
+    test(`#513 multi-asset post at ${vp.w}x${vp.h}, panel closed: nothing covers the asset buttons, and the header toggle closes and reopens the panel`, async ({ browser }) => {
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h } });
+      try {
+        const page = await ctx.newPage();
+        const { id, titles: [t0, t1] } = await pickImagePair(page);
+        await routePost(page, id, () => {}); // open on the first member
+        await page.goto(`/?post=${id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        const docked = dialog.locator('aside[aria-label="Asset tools"]');
+        const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+        const next = dialog.getByRole('button', { name: 'Next asset' });
+        const previous = dialog.getByRole('button', { name: 'Previous asset' });
+        await expect(docked, 'a fresh browser starts with the panel open').toBeVisible();
+
+        await toggle.click();
+        await expect(docked).toHaveCount(0);
+        await expect(toggle).toHaveAccessibleName(/^Show panel/);
+        for (const button of [next, previous]) {
+          const g = await button.evaluate((el) => {
+            const n = el.getBoundingClientRect();
+            const name = (x: Element) => x.getAttribute('aria-label') || (x.textContent ?? '').trim().slice(0, 40);
+            const overlapping = Array.from(el.closest('dialog')!.querySelectorAll('button')).filter((b) => {
+              const r = b.getBoundingClientRect();
+              return b !== el && r.width > 0 && r.height > 0 && r.left < n.right && r.right > n.left && r.top < n.bottom && r.bottom > n.top;
+            }).map(name);
+            // Every 4px across the button (a round one has no corners):
+            // who gets the press?
+            const round = parseFloat(getComputedStyle(el).borderTopLeftRadius) >= n.width / 2;
+            let points = 0;
+            let covered = 0;
+            for (let x = 2; x < n.width - 1; x += 4) {
+              for (let y = 2; y < n.height - 1; y += 4) {
+                if (round && Math.hypot(x - n.width / 2, y - n.height / 2) > n.width / 2 - 1) continue;
+                points += 1;
+                const hit = document.elementFromPoint(n.left + x, n.top + y);
+                if (!hit || !el.contains(hit)) covered += 1;
+              }
+            }
+            return { box: { x: n.left, y: n.top, w: n.width, h: n.height }, overlapping, points, covered };
+          });
+          console.log('PANEL-NEXT-513', `${vp.w}x${vp.h}`, JSON.stringify(g));
+          expect(g.overlapping, 'another control overlaps an asset button').toEqual([]);
+          expect(g.points).toBeGreaterThan(50);
+          expect(g.covered, 'part of an asset button does not receive the press').toBe(0);
+        }
+
+        // A press near the button's lower left corner, not its middle.
+        const at = (await next.boundingBox())!;
+        await page.mouse.click(at.x + 6, at.y + at.height - 6);
+        await expect.poll(async () => (await titleTexts(dialog)).primary, { message: 'next did not move on' }).toBe(t1);
+        await expect(docked, 'the press opened the panel').toHaveCount(0);
+        await previous.click();
+        await expect.poll(async () => (await titleTexts(dialog)).primary, { message: 'previous did not go back' }).toBe(t0);
+        await expect(docked).toHaveCount(0);
+
+        // From the keyboard: the state is announced, the ring shows, and
+        // focus stays on the toggle both ways.
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await dialog.getByTestId('viewer-more-trigger').focus();
+        await page.keyboard.press('Shift+Tab');
+        await expect(toggle).toBeFocused();
+        expect(await toggle.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none'), 'no visible focus ring').toBe(true);
+        await page.keyboard.press('Enter');
+        await expect(docked).toBeVisible();
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+        await expect(toggle).toHaveAccessibleName(/^Hide panel/);
+        await expect(toggle).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(docked).toHaveCount(0);
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await expect(toggle).toBeFocused();
+        // The I shortcut still does the same.
+        await page.keyboard.press('i');
+        await expect(docked).toBeVisible();
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+
   test('#1828 headerless states name the dialog: a readable member with no file uses the post title, an unnamed post the generic "Asset viewer"; a member with a file restores the header name', async ({ browser }) => {
     const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
     try {
@@ -360,6 +480,7 @@ test.describe('UI-15 post detail', () => {
     test(`#1828 header at ${vp.w}x${vp.h} (${vp.lang}): the artwork title keeps usable room before its context, one row, no overflow`, async ({ browser }) => {
       const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.touch, isMobile: vp.mobile });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         if (vp.lang !== 'en') {
           // This browser only: the account reports Spanish.
@@ -419,6 +540,7 @@ test.describe('UI-15 post detail', () => {
           isMobile: vp.mobile,
         });
         try {
+          await stubGoogleFonts(ctx);
           const page = await ctx.newPage();
           const post = await pickIdentityPost(page);
           const real = (await (await page.request.get(`/api/v1/posts/${post.id}`)).json()) as {
@@ -494,6 +616,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const post = await pickLongTitledPost(page);
         // The member the viewer opens on (the cover, else the first) leads
@@ -560,6 +683,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: true,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         await page.addInitScript(() => localStorage.setItem('assetPlaylist.maximized', '0'));
         if (lang === 'es') {
@@ -715,6 +839,7 @@ test.describe('UI-15 post detail', () => {
         isMobile: vp.touch,
       });
       try {
+        await stubGoogleFonts(ctx);
         const page = await ctx.newPage();
         const list = await page.request.get('/api/v1/posts?limit=20');
         const members = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; title?: string; file_extension?: string; preview_available?: boolean } }> }>)
@@ -740,6 +865,797 @@ test.describe('UI-15 post detail', () => {
       }
     }
   });
+
+  // #513: a pill over the artwork names the asset's own tool and opens it.
+  // One post holds a model, an asset typed as a sprite sheet and a plain
+  // image (made in this browser from readable members of recent posts).
+  type PillAsset = { id: string; title?: string; file_hash?: string; file_extension?: string; asset_type?: number; preview_available?: boolean };
+  async function pickAssetsByExtension(page: import('@playwright/test').Page, wanted: RegExp[]): Promise<PillAsset[]> {
+    const list = await page.request.get('/api/v1/posts?limit=50');
+    expect(list.status()).toBe(200);
+    const items = ((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: PillAsset }> }>;
+    const all = items.flatMap((p) => p.members ?? []).filter((m) => !m.restricted && !!m.asset?.file_hash).map((m) => m.asset!);
+    const taken = new Set<string>();
+    return wanted.map((re) => {
+      const a = all.find((x) => re.test(x.file_extension ?? '') && !taken.has(x.id));
+      expect(a, `none of the newest 50 posts has a readable ${re} member; seed the instance`).toBeTruthy();
+      taken.add(a!.id);
+      return a!;
+    });
+  }
+  /** Where the pill is, what else is there, and who receives a press on it. */
+  const pillFacts = (pill: import('@playwright/test').Locator) => pill.evaluate((el) => {
+    const p = el.getBoundingClientRect();
+    const overlapping = Array.from(el.closest('dialog')!.querySelectorAll('button, input, select, a'))
+      .filter((b) => {
+        const r = b.getBoundingClientRect();
+        return b !== el && r.width > 0 && r.height > 0 && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top;
+      })
+      .map((b) => b.getAttribute('aria-label') || (b.textContent ?? '').trim().slice(0, 40));
+    let covered = 0;
+    for (let x = 3; x < p.width - 2; x += 4) {
+      for (let y = 3; y < p.height - 2; y += 4) {
+        const hit = document.elementFromPoint(p.left + x, p.top + y);
+        if (!hit || !el.contains(hit)) covered += 1;
+      }
+    }
+    return { box: { x: p.left, y: p.top, w: p.width, h: p.height }, overlapping, covered, vw: innerWidth };
+  });
+  /** Presses on an asset button that something else would take. */
+  const arrowCovered = (arrow: import('@playwright/test').Locator) => arrow.evaluate((el) => {
+    const n = el.getBoundingClientRect();
+    const round = parseFloat(getComputedStyle(el).borderTopLeftRadius) >= n.width / 2;
+    let covered = 0;
+    for (let x = 2; x < n.width - 1; x += 4) {
+      for (let y = 2; y < n.height - 1; y += 4) {
+        if (round && Math.hypot(x - n.width / 2, y - n.height / 2) > n.width / 2 - 1) continue;
+        const hit = document.elementFromPoint(n.left + x, n.top + y);
+        if (!hit || !el.contains(hit)) covered += 1;
+      }
+    }
+    return covered;
+  });
+  // Two cases per size, so neither runs long where the 3D canvas is drawn
+  // without a GPU: the model, then the sprite sheet and the image.
+  for (const vp of [
+    { w: 1024, h: 768 },
+    { w: 1440, h: 900 },
+    { w: 2560, h: 1440 },
+  ]) for (const part of ['model', 'sprite sheet and image'] as const) {
+    test(`#513 viewport tool pills at ${vp.w}x${vp.h}, ${part}: the pill names and opens the asset's own tool, an image has none, and nothing overlaps`, async ({ browser }) => {
+      test.setTimeout(60_000);
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h } });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const post = await pickIdentityPost(page);
+        const [model, sheet, image] = await pickAssetsByExtension(page, [/^glb$/i, /^png$/i, /^(png|jpe?g|webp)$/i]);
+        await routePost(page, post.id, (b) => {
+          b.members = b.members.slice(0, 3);
+          const use = [
+            { ...model, title: 'Pill model' },
+            { ...sheet, title: 'Pill sheet', asset_type: 13 },
+            { ...image, title: 'Pill image' },
+          ];
+          b.members.forEach((m, i) => { m.asset = use[i]; m.asset_id = use[i].id; });
+          b.cover_asset_id = part === 'model' ? model.id : sheet.id;
+        });
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const shown = (title: string) => expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        const docked = dialog.locator('aside[aria-label="Asset tools"]');
+        const heading = docked.locator(':scope > header');
+        const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+        const next = dialog.getByRole('button', { name: 'Next asset' });
+        const previous = dialog.getByRole('button', { name: 'Previous asset' });
+        const pickTool = async (name: RegExp) => {
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name }).first().click();
+        };
+        const free = async (where: string) => {
+          const f = await pillFacts(pill);
+          console.log('PILL-513', `${vp.w}x${vp.h}`, where, JSON.stringify(f));
+          expect(f.overlapping, `${where}: another control overlaps the pill`).toEqual([]);
+          expect(f.covered, `${where}: part of the pill does not receive the press`).toBe(0);
+          expect(await arrowCovered(next), `${where}: part of the next button is covered`).toBe(0);
+          expect(await arrowCovered(previous), `${where}: part of the previous button is covered`).toBe(0);
+          // Top right of the canvas, below the asset buttons.
+          const n = (await next.boundingBox())!;
+          expect(n.y + n.height, `${where}: the pill is not below the asset buttons`).toBeLessThanOrEqual(f.box.y);
+          const edge = await pill.evaluate((el) => el.offsetParent!.getBoundingClientRect().right);
+          expect(edge - (f.box.x + f.box.w), `${where}: the pill is not at the right edge`).toBeCloseTo(12, 0);
+        };
+
+        if (part === 'model') {
+          // The model: the panel is open on Details, another tool.
+          await shown('Pill model');
+          await expect(docked).toBeVisible();
+          await expect(heading).not.toContainText('3D Viewer');
+          await expect(pill, 'a model has no 3D controls pill').toHaveText('3D controls');
+          await free('model, panel on Details');
+          await pill.click();
+          await expect(heading).toContainText('3D Viewer');
+          await expect(pill, 'the pill stayed although its tool shows').toHaveCount(0);
+          expect(await docked.evaluate((el) => el.contains(document.activeElement)), 'focus is not in the panel the pill opened').toBe(true);
+
+          // Closed with the tool still selected: the pill is back.
+          await toggle.click();
+          await expect(docked).toHaveCount(0);
+          await expect(pill).toHaveText('3D controls');
+          await free('model, panel closed');
+          // By keyboard, with a visible ring; focus follows into the panel.
+          await dialog.getByTestId('viewer-more-trigger').focus();
+          for (let i = 0; i < 12 && !(await pill.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab');
+          await expect(pill, 'Tab from the header does not reach the pill').toBeFocused();
+          expect(await pill.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none'), 'no visible focus ring').toBe(true);
+          await page.keyboard.press('Enter');
+          await expect(heading).toContainText('3D Viewer');
+          await expect(pill).toHaveCount(0);
+          expect(await docked.evaluate((el) => el.contains(document.activeElement)), 'focus was dropped by Enter on the pill').toBe(true);
+
+          // Another tool chosen in More brings it back.
+          await pickTool(/Details/);
+          await expect(heading).not.toContainText('3D Viewer');
+          await expect(pill).toHaveText('3D controls');
+
+          // Never while the whiteboard is open.
+          await pickTool(/^Whiteboard/);
+          await expect.poll(async () => (await titleTexts(dialog)).secondary).toMatch(/Whiteboard$/);
+          await expect(pill, 'the pill shows over the whiteboard').toHaveCount(0);
+          return;
+        }
+
+        // The sprite sheet, panel closed.
+        await shown('Pill sheet');
+        await expect(docked).toBeVisible();
+        await toggle.click();
+        await expect(docked).toHaveCount(0);
+        await expect(dialog.locator('div.relative.inline-block > canvas.block')).toBeVisible();
+        await expect(pill, 'a sprite sheet has no Sprite tools pill').toHaveText('Sprite tools');
+        await free('sprite sheet');
+        await pill.click();
+        await expect(heading).toContainText('Sprite Viewer');
+        await expect(pill).toHaveCount(0);
+
+        // The image: no pill, panel open or closed.
+        await next.click();
+        await shown('Pill image');
+        await expect(pill).toHaveCount(0);
+        await toggle.click();
+        await expect(docked).toHaveCount(0);
+        await expect(pill).toHaveCount(0);
+
+        // Back through the post: each asset offers its own tool again.
+        await previous.click();
+        await shown('Pill sheet');
+        await expect(pill).toHaveText('Sprite tools');
+        await previous.click();
+        await shown('Pill model');
+        await expect(pill).toHaveText('3D controls');
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  // #513, the owner's revision: arrows at the two edges of the artwork read
+  // as page turns, most of all over an ebook. The previous / next asset
+  // buttons are one named group at the upper right, above the tool pill,
+  // and page, chapter and playback controls stay in the artwork's own area.
+  /** Where the two asset buttons are. Only their names are used, so the
+   *  same measurement runs on a layout without the group. */
+  const navFacts = (dialog: import('@playwright/test').Locator) => dialog.evaluate((dlg) => {
+    const named = (name: string) => Array.from(dlg.querySelectorAll<HTMLButtonElement>(`button[aria-label="${name}"]`)).filter((b) => b.getClientRects().length > 0);
+    const [p, n] = [named('Previous asset'), named('Next asset')];
+    const box = (el?: Element | null) => { if (!el) return null; const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom, w: r.width, h: r.height }; };
+    const more = dlg.querySelector('[data-testid="viewer-more-trigger"]');
+    const group = p[0]?.closest('[role="group"]');
+    return {
+      counts: [p.length, n.length], prev: box(p[0])!, next: box(n[0])!, disabled: [p[0]?.disabled, n[0]?.disabled],
+      sameGroup: !!group && group.contains(n[0] ?? null), groupName: group?.getAttribute('aria-label') ?? null,
+      title: box(dlg.querySelector('[data-testid="viewer-title"]')), more: box(more),
+      pill: box(dlg.querySelector('[data-testid="viewer-tool-pill"]')), vw: innerWidth,
+      positions: Array.from(dlg.querySelectorAll('[data-testid="playlist-position"]')).map((x) => (x.textContent ?? '').trim()),
+    };
+  });
+  for (const vp of [
+    { w: 1440, h: 900, phone: false },
+    { w: 1024, h: 768, phone: false },
+    { w: 390, h: 844, phone: true },
+    { w: 320, h: 568, phone: true },
+    { w: 844, h: 390, phone: true },
+    { w: 844, h: 320, phone: true },
+  ]) {
+    test(`#513 asset navigation at ${vp.w}x${vp.h}: one Assets group at the upper right moves through the post, apart from an ebook's chapters, and stays for members without a viewer`, async ({ browser }) => {
+      test.setTimeout(60_000);
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.phone, isMobile: vp.phone });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const post = await pickIdentityPost(page);
+        const [image, sheet, book] = await pickAssetsByExtension(page, [/^(jpe?g|webp)$/i, /^png$/i, /^epub$/i]);
+        await routePost(page, post.id, (b) => {
+          b.members = b.members.slice(0, 5);
+          const use = [{ ...image, title: 'Nav image' }, { ...sheet, title: 'Nav sheet', asset_type: 13 }, { ...book, title: 'Nav book' }];
+          use.forEach((a, i) => { b.members[i].asset = a; b.members[i].asset_id = a.id; });
+          b.members[3] = { asset_id: b.members[3].asset_id, restricted: true }; // withheld, as served
+          (b.members[4].asset as Record<string, unknown>).file_hash = null; // readable, no file
+          b.cover_asset_id = image.id;
+        });
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const shown = (title: string) => expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+        const next = dialog.getByRole('button', { name: 'Next asset' });
+        const previous = dialog.getByRole('button', { name: 'Previous asset' });
+        const pill = dialog.getByTestId('viewer-tool-pill');
+        const press = (b: import('@playwright/test').Locator) => (vp.phone ? b.tap() : b.click());
+        /** The group's place, whatever the member; returns the facts. */
+        const placed = async (where: string, at: number) => {
+          const f = await navFacts(dialog);
+          console.log('NAV-513', `${vp.w}x${vp.h}`, where, JSON.stringify(f));
+          expect(f.counts, `${where}: not exactly one of each button`).toEqual([1, 1]);
+          expect(Math.abs(f.prev.t - f.next.t), `${where}: the buttons are not on one row`).toBeLessThan(1);
+          expect(f.next.l - f.prev.r, `${where}: the buttons are not side by side`).toBeLessThan(8);
+          expect(f.next.l, `${where}: the buttons overlap`).toBeGreaterThanOrEqual(f.prev.r - 1);
+          expect(f.prev.l, `${where}: the group is not on the right`).toBeGreaterThan(vp.w / 2);
+          expect(f.next.r, `${where}: the group is off screen`).toBeLessThanOrEqual(f.vw);
+          expect([f.sameGroup, f.groupName], `${where}: no named group`).toEqual([true, 'Assets']);
+          for (const b of [f.prev, f.next]) expect(Math.min(b.w, b.h), `${where}: a small target`).toBeGreaterThanOrEqual(32);
+          expect(await arrowCovered(next), `${where}: next is covered`).toBe(0);
+          expect(await arrowCovered(previous), `${where}: previous is covered`).toBe(0);
+          expect(f.disabled, `${where}: first / last state`).toEqual([at === 1, at === 5]);
+          expect(f.positions, `${where}: one position count`).toEqual([`${at} / 5`]);
+          return f;
+        };
+
+        // First member, an image. The title and the actions keep their room.
+        await shown('Nav image');
+        const first = await placed('image', 1);
+        expect(first.title!.w, 'the title is squeezed').toBeGreaterThan(vp.w < 360 ? 60 : 110);
+        if (vp.w < 480) {
+          expect(first.prev.t, 'the group is not on its own row').toBeGreaterThanOrEqual(first.more!.b);
+          const alone = await dialog.evaluate((dlg) => {
+            const g = dlg.querySelector<HTMLElement>('[data-testid="viewer-asset-nav"]')!;
+            g.style.display = 'none';
+            const w = dlg.querySelector('[data-testid="viewer-title"]')!.getBoundingClientRect().width;
+            g.style.display = '';
+            return w;
+          });
+          expect(first.title!.w, 'the group takes width from the title').toBeCloseTo(alone, 0);
+        } else {
+          expect(Math.abs(first.prev.t - first.more!.t), 'the group is not on the header row').toBeLessThan(4);
+        }
+
+        // The sprite sheet: its pill is right below the group.
+        await press(next);
+        await shown('Nav sheet');
+        await expect(pill).toHaveText('Sprite tools');
+        const second = await placed('sprite sheet', 2);
+        expect(second.pill!.t, 'the pill is not below the group').toBeGreaterThanOrEqual(second.next.b);
+        expect((await pillFacts(pill)).covered).toBe(0);
+        if (!vp.phone) {
+          expect(second.next.l, 'the group moved between assets').toBeCloseTo(first.next.l, 0);
+          expect(Math.abs(second.pill!.r - second.next.r), 'the group is not right above the pill').toBeLessThanOrEqual(2);
+          const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+          await toggle.click();
+          await expect(dialog.locator('aside[aria-label="Asset tools"]')).toHaveCount(0);
+          const closed = await placed('sprite sheet, panel closed', 2);
+          expect(closed.next.l, 'the group moved with the panel').toBeCloseTo(first.next.l, 0);
+          expect(closed.pill!.t).toBeGreaterThanOrEqual(closed.next.b);
+          expect((await pillFacts(pill)).overlapping).toEqual([]);
+          await toggle.click();
+        }
+
+        // The ebook: its chapter buttons turn the book, never the post.
+        await press(next);
+        await shown('Nav book');
+        const chapter = dialog.getByRole('button', { name: 'Next chapter' });
+        await expect(chapter).toBeEnabled({ timeout: 20_000 });
+        const third = await placed('ebook', 3);
+        const count = dialog.locator('button[title="Chapter picker"] span.font-mono');
+        const from = (await count.innerText()).trim();
+        const c = (await chapter.boundingBox())!;
+        expect(c.y, 'a chapter control shares the group\'s row').toBeGreaterThanOrEqual(third.next.b);
+        await press(chapter);
+        await expect(count).not.toHaveText(from);
+        const turned = (await count.innerText()).trim();
+        await shown('Nav book');
+        await placed('ebook, next chapter', 3);
+
+        // By keyboard onto a withheld member, then one with no file: no
+        // viewer header there, and the group, its place and focus stay.
+        await previous.focus();
+        await page.keyboard.press('Tab');
+        await expect(next, 'Tab does not go from previous to next').toBeFocused();
+        expect(await next.evaluate((el) => el.matches(':focus-visible') && getComputedStyle(el).boxShadow !== 'none'), 'no visible focus ring').toBe(true);
+        await page.keyboard.press('Enter');
+        await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+        await expect(dialog.getByTestId('viewer-header')).toHaveCount(0);
+        await expect(dialog.getByTestId('request-access-open'), 'the request is cut off').toBeInViewport({ ratio: 1 });
+        const fourth = await placed('withheld', 4);
+        await expect(next, 'focus was dropped').toBeFocused();
+        if (!vp.phone) expect(fourth.next.l, 'the group moved for a withheld member').toBeCloseTo(first.next.l, 0);
+        await page.keyboard.press('Enter');
+        await expect(dialog.getByTestId('request-access-open')).toHaveCount(0);
+        const fifth = await placed('no file', 5);
+        expect(fifth.next.l).toBeCloseTo(fourth.next.l, 0);
+        await expect(previous, 'focus stayed on a disabled button').toBeFocused();
+
+        // Back by press and by the shell's own keys.
+        await press(previous);
+        await expect(dialog.getByTestId('request-access-open')).toBeVisible();
+        await press(previous);
+        await shown('Nav book');
+        await placed('ebook again', 3);
+        await page.keyboard.press('ArrowUp');
+        await shown('Nav sheet');
+        await page.keyboard.press('ArrowDown');
+        await shown('Nav book');
+        console.log('NAV-513 chapters', `${vp.w}x${vp.h}`, from, '->', turned);
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  // The ebook reader owns its page: one centred column, and ordinary
+  // paragraphs that look the same in every chapter. A book's own styles
+  // load after the reader's, and most set off-centre side margins,
+  // justified text and paragraph indents. Chapters here are served by the
+  // test, each with its own conflicting styles; the book and the reader
+  // are real.
+  const LONG = ['a', 'some', 'twenty', 'very few', 'a hundred and one', 'extraordinarily many'].map((n) => `The brown fox jumps over ${n} lazy dogs while ${n} quiet wizards mix a jug of liquid.`).join(' ');
+  const bookPage = (n: number, o: { css: string; meta?: string }) => `<!DOCTYPE html><html lang="en"><head>${o.meta ?? ''}<title>t</title><style>${o.css}
+    h2 { text-align: center; font-size: 150%; } .center { text-align: center; text-indent: 0; } .right { text-align: right; } .titles p { text-align: center; }
+    .poem { margin-left: 10%; font-size: 90%; } .p2 { margin-top: 2em; } blockquote { margin: 1em 12%; } td { padding: 4px; } .stars { margin-left: 25%; }
+    h1 { text-align: center; font-size: 300%; font-weight: normal; letter-spacing: 0.12em; }</style></head>
+    <body class="book"><h2 id="head">Chapter ${n}</h2><p class="center" id="centred">A centred line</p><p class="right" id="right">A signature</p>
+    <a id="mark${n}"><p class="pfirst">${LONG}</p><p id="prose">${LONG}</p><p>${LONG.slice(0, 40)}<em id="em">stressed</em> <a href="#head" id="link">a link</a></p></a>
+    <div class="titles"><p id="incentred">A title line</p></div><p class="poem" id="poem">A line of verse<br/>and another</p>
+    <blockquote><p id="quoted">${LONG}</p></blockquote><p class="p2" id="gap">${LONG}</p><table><tr><td><p id="cell">One</p></td></tr></table><h1 id="title">Frankenstein; or, the Wonderland Adventures</h1><p class="stars" id="stars">${Array(9).fill('*').join('&nbsp;'.repeat(6))}</p><p dir="rtl" id="rtl">${LONG}</p></body></html>`;
+  const BOOK_PAGES = [
+    bookPage(1, { css: 'body.book { margin: 0 20% 0 5%; padding: 0; max-width: none; line-height: 2.4; text-align: justify } p { text-indent: 1em; margin: .25em 0 } .pfirst { text-indent: 0 }' }),
+    bookPage(2, { css: 'body.book { margin: 0 0 0 15%; padding: 3px; width: 70%; text-indent: 2em; line-height: 1.1 } p { text-align: justify; text-indent: 3em; margin: 0; font-size: 80%; line-height: 1.2 }' }),
+    // A fixed-layout page: it says how large it is and places things itself.
+    bookPage(3, { css: 'body.book { margin: 0; width: 600px; height: 800px; max-width: none; padding: 0 } p { text-indent: 1em; margin: .25em 0 }', meta: '<meta name="viewport" content="width=600, height=800"/>' }),
+  ];
+  for (const vp of [{ w: 1440, h: 900, phone: false }, { w: 390, h: 844, phone: true }]) {
+    test(`ebook reader at ${vp.w}x${vp.h}: the text column is centred and plain paragraphs match across chapters, whatever the book's styles say`, async ({ browser }) => {
+      test.setTimeout(60_000);
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: vp.w, height: vp.h }, hasTouch: vp.phone, isMobile: vp.phone });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const post = await pickIdentityPost(page);
+        const [book] = await pickAssetsByExtension(page, [/^epub$/i]);
+        await routePost(page, post.id, (b) => {
+          b.members = b.members.slice(0, 1);
+          b.members[0].asset = { ...book, title: 'Page book' };
+          b.members[0].asset_id = book.id;
+          b.cover_asset_id = book.id;
+        });
+        await page.route((u) => u.pathname.startsWith(`/api/v1/assets/${book.id}/epub/chapters/`), (r) => {
+          const n = Number(new URL(r.request().url()).pathname.split('/').pop());
+          return r.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: BOOK_PAGES[Math.min(n, 2)] });
+        });
+        await page.goto(`/?post=${post.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        const frame = dialog.frameLocator('iframe[sandbox="allow-same-origin"]');
+        const measure = async (n: number, where: string) => {
+          await expect(frame.locator('#head')).toHaveText(`Chapter ${n}`, { timeout: 20_000 });
+          const f = await frame.locator('body').evaluate((body) => {
+            const pane = document.documentElement.clientWidth;
+            const css = (el: Element) => getComputedStyle(el);
+            const at = (id: string) => document.getElementById(id)!;
+            /** Left and right edges of each full line of a paragraph. */
+            const lines = (el: Element) => {
+              const r = document.createRange();
+              r.selectNodeContents(el);
+              return Array.from(r.getClientRects()).slice(0, -1).map((x) => [x.left, x.right]);
+            };
+            const text = (el: Element) => { const r = document.createRange(); r.selectNodeContents(el); const b = r.getBoundingClientRect(); return [b.left, pane - b.right]; };
+            const b = css(body);
+            const box = body.getBoundingClientRect();
+            const column = body.clientWidth - parseFloat(b.paddingLeft) - parseFloat(b.paddingRight);
+            const plain = [document.querySelector('.pfirst')!, at('prose')];
+            const style = (el: Element) => { const s = css(el); return [s.fontFamily, s.fontSize, s.lineHeight, s.textIndent, s.marginTop, s.marginRight, s.marginBottom, s.marginLeft].join(' | '); };
+            /** How many of a heading's words are split over two lines. */
+            const splitWords = (el: Element) => {
+              const t = el.firstChild as Text;
+              return Array.from(t.data.matchAll(/\S+/g)).filter((m) => {
+                const r = document.createRange();
+                r.setStart(t, m.index);
+                r.setEnd(t, m.index + m[0].length);
+                return new Set(Array.from(r.getClientRects()).map((x) => Math.round(x.top))).size > 1;
+              }).length;
+            };
+            const title = css(at('title'));
+            const ends = plain.flatMap((el) => lines(el).map((l) => Math.round(l[1])));
+            return {
+              pane, column, sideways: document.documentElement.scrollWidth - pane,
+              gutters: [box.left + parseFloat(b.paddingLeft), pane - box.right + parseFloat(b.paddingRight)],
+              plain: plain.map(style), starts: Array.from(new Set(plain.flatMap((el) => lines(el).map((l) => Math.round(l[0]))))),
+              ragged: new Set(ends).size, body: [b.fontFamily, b.fontSize],
+              centred: text(at('centred')), incentred: text(at('incentred')), headSize: css(at('head')).fontSize,
+              title: { split: splitWords(at('title')), px: parseFloat(title.fontSize) * parseFloat(title.zoom || '1'), spacing: title.letterSpacing }, head: css(at('head')).textAlign,
+              right: css(at('right')).textAlign, em: css(at('em')).fontStyle, poem: [parseFloat(css(at('poem')).marginLeft), css(at('poem')).fontSize],
+              quoted: at('quoted').getBoundingClientRect().left, gap: css(at('gap')).marginTop, cell: css(at('cell')).marginBottom,
+              rtl: css(at('rtl')).direction, stars: [parseFloat(css(at('stars')).marginLeft), at('stars').getBoundingClientRect().height / parseFloat(css(at('stars')).lineHeight), pane - text(at('stars'))[1]], prose: css(at('prose')).color, text: b.color, link: css(at('link')).color,
+            };
+          });
+          console.log('EBOOK-PAGE', `${vp.w}x${vp.h}`, where, JSON.stringify(f));
+          return f;
+        };
+        type Facts = Awaited<ReturnType<typeof measure>>;
+        const check = (f: Facts, where: string, want: { size: number; rem: number }) => {
+          expect(Math.abs(f.gutters[0] - f.gutters[1]), `${where}: the column is off centre`).toBeLessThanOrEqual(1);
+          expect(f.gutters[0], `${where}: no gutter`).toBeGreaterThanOrEqual(16);
+          expect(f.column, `${where}: not the chosen reading width`).toBeCloseTo(Math.min(want.rem * 16, f.pane - 48), 0);
+          expect(f.sideways, `${where}: the page scrolls sideways`).toBeLessThanOrEqual(0);
+          // Ordinary paragraphs: one look, the reader's font and size.
+          expect(new Set(f.plain).size, `${where}: plain paragraphs differ`).toBe(1);
+          expect(f.plain[0], where).toBe([f.body[0], `${want.size}px`, `${Math.round(want.size * 17) / 10}px`, '0px', '0px', '0px', `${want.size}px`, '0px'].join(' | '));
+          expect(f.starts, `${where}: lines start in different places`).toHaveLength(1);
+          expect(f.ragged, `${where}: text is still stretched to both edges`).toBeGreaterThan(1);
+          // What the book means by its styles stays.
+          for (const [what, g] of [['a centred line', f.centred], ['a centred block', f.incentred]] as const) {
+            expect(Math.abs(g[0] - g[1]), `${where}: ${what} is off centre`).toBeLessThanOrEqual(2);
+          }
+          expect([f.head, f.right, f.em, f.rtl], where).toEqual(['center', 'right', 'italic', 'rtl']);
+          expect(parseFloat(f.headSize), `${where}: the heading lost its size`).toBeCloseTo(want.size * 1.5, 0);
+          // A large spaced-out book title: as the book has it where there is
+          // room, smaller on a phone so its words stay whole.
+          expect(f.title.split, `${where}: a title word is split over two lines`).toBe(0);
+          expect(f.title.px, `${where}: the title is no larger than the chapter heading`).toBeGreaterThan(parseFloat(f.headSize));
+          if (!vp.phone) expect([f.title.px, f.title.spacing], `${where}: the title changed on a wide page`).toEqual([want.size * 3, `${Math.round(want.size * 36) / 100}px`]);
+          expect(f.poem[0], `${where}: verse lost its margin`).toBeGreaterThan(20);
+          expect(f.poem[1], `${where}: verse lost its size`).toBe(`${Math.round(want.size * 9) / 10}px`);
+          expect(f.quoted, `${where}: the quotation lost its margin`).toBeGreaterThan(f.gutters[0] + 20);
+          expect(parseFloat(f.gap), `${where}: the section break closed up`).toBeCloseTo(want.size * 2, 0);
+          // A scene break of asterisks held together by non-breaking spaces:
+          // one row where it fits, wrapped (not cut off) where it does not.
+          expect(f.stars[0], `${where}: the scene break lost its margin`).toBeCloseTo(f.column / 4, 0);
+          expect(f.stars[1], `${where}: the scene break's rows`).toBeCloseTo(vp.phone ? 2 : 1, 1);
+          expect(f.stars[2], `${where}: the scene break runs past the column`).toBeLessThanOrEqual(f.pane - f.gutters[1] + 1);
+          expect(f.prose, `${where}: a bookmark anchor paints its paragraphs as links`).toBe(f.text);
+          expect(f.link, `${where}: links lost their colour`).not.toBe(f.text);
+        };
+        const next = dialog.getByRole('button', { name: 'Next chapter' });
+        const previous = dialog.getByRole('button', { name: 'Previous chapter' });
+        const press = (b: import('@playwright/test').Locator) => (vp.phone ? b.tap() : b.click());
+
+        const one = await measure(1, 'chapter 1');
+        check(one, 'chapter 1', { size: 18, rem: 56 });
+        await press(next);
+        const two = await measure(2, 'chapter 2');
+        check(two, 'chapter 2', { size: 18, rem: 56 });
+        expect(two.plain[0], 'the two chapters set prose differently').toBe(one.plain[0]);
+        expect(two.gutters).toEqual(one.gutters);
+
+        // The fixed-layout page keeps its own geometry.
+        await press(next);
+        const fixed = await measure(3, 'fixed layout');
+        expect(fixed.gutters[0], 'a fixed-layout page was moved').toBeCloseTo(0, 0);
+        expect(fixed.column, 'a fixed-layout page was resized').toBeCloseTo(600, 0);
+        expect([fixed.title.px, fixed.title.spacing], 'a fixed-layout title was restyled').toEqual([54, '6.48px']);
+        await press(previous);
+        await measure(2, 'chapter 2 again');
+
+        if (vp.phone) {
+          await page.setViewportSize({ width: 320, height: 740 });
+          await expect.poll(() => frame.locator('body').evaluate(() => innerWidth)).toBe(320);
+          check(await measure(2, 'at 320px'), 'at 320px', { size: 18, rem: 56 });
+        } else {
+          // More room with the panel closed, and still centred.
+          const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+          await toggle.click();
+          await expect(dialog.locator('aside[aria-label="Asset tools"]')).toHaveCount(0);
+          const wide = await measure(2, 'panel closed');
+          expect(wide.pane, 'the reader did not grow').toBeGreaterThan(two.pane + 100);
+          check(wide, 'panel closed', { size: 18, rem: 56 });
+          await toggle.click();
+
+          // The reader's own settings win over the book, in both chapters.
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Reader' }).click();
+          await dialog.getByLabel('Column width').fill('40');
+          await dialog.getByLabel('Font size').fill('24');
+          await dialog.getByRole('button', { name: 'Serif' }).click();
+          await expect(frame.locator('body')).toHaveCSS('font-size', '24px');
+          await expect(frame.locator('body')).toHaveCSS('font-family', /Palatino/);
+          const set = await measure(2, 'settings');
+          check(set, 'settings', { size: 24, rem: 40 });
+          await press(previous);
+          check(await measure(1, 'settings, chapter 1'), 'settings, chapter 1', { size: 24, rem: 40 });
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  for (const [lang, name, prev, next] of [
+    ['es', 'Recursos', 'Recurso anterior', 'Recurso siguiente'],
+    ['fr', 'Ressources', 'Ressource précédente', 'Ressource suivante'],
+  ] as const) {
+    test(`#513 asset navigation in ${lang} at 320x568: the group and its buttons are translated, fit and work`, async ({ browser }) => {
+      const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        // The account language, for this browser context only.
+        await page.route((u) => u.pathname === '/api/v1/auth/me', async (route) => {
+          const r = await route.fetch();
+          await route.fulfill({ response: r, json: { ...(await r.json()), language: lang } });
+        });
+        await page.route((u) => /^\/api\/v1\/users\/[^/]+$/.test(u.pathname), (route) => (route.request().method() === 'PATCH' ? route.fulfill({ status: 200, json: {} }) : route.continue()));
+        const { id, titles: [t0, t1] } = await pickImagePair(page);
+        await routePost(page, id, () => {});
+        await page.goto(`/?post=${id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        const group = dialog.getByRole('group', { name, exact: true });
+        await expect(group).toBeVisible();
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        const b = (await group.boundingBox())!;
+        expect(b.x).toBeGreaterThanOrEqual(0);
+        expect(b.x + b.width).toBeLessThanOrEqual(320);
+        expect(b.height, 'the label wraps').toBeLessThanOrEqual(37);
+        await group.getByRole('button', { name: next }).tap();
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t1);
+        await group.getByRole('button', { name: prev }).tap();
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+        await expect(group.getByRole('button', { name: prev })).toBeDisabled();
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
+  test('#513 a post with one asset has no Assets group', async ({ browser }) => {
+    const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
+    try {
+      const page = await ctx.newPage();
+      const { id, titles: [t0] } = await pickImagePair(page);
+      await routePost(page, id, (b) => { b.members = b.members.slice(0, 1); });
+      await page.goto(`/?post=${id}`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(t0);
+      await expect(dialog.getByRole('button', { name: /^(Previous|Next) asset$/ })).toHaveCount(0);
+      await expect(dialog.getByTestId('viewer-asset-nav')).toHaveCount(0);
+    } finally {
+      await closeOwnedContext(ctx);
+    }
+  });
+
+  test('#513 viewport tool pills: video, audio and image assets have none, panel open or closed', async ({ browser }) => {
+    test.setTimeout(60_000);
+    const ctx = await browser.newContext({ storageState: ADMIN_STATE_PATH, viewport: { width: 1440, height: 900 } });
+    try {
+      await stubGoogleFonts(ctx);
+      const page = await ctx.newPage();
+      const assets = await pickAssetsByExtension(page, [/^(mp4|webm|mov)$/i, /^(mp3|wav|ogg|flac|m4a)$/i, /^(jpe?g|webp)$/i]);
+      for (const a of assets) {
+        await page.goto(`/assets/${a.id}`);
+        const dialog = page.getByTestId('asset-playlist');
+        await expect(dialog).toHaveAttribute('open', '');
+        await expect(dialog.getByTestId('viewer-title')).toBeVisible();
+        const toggle = dialog.getByTestId('viewer-actions').getByRole('button', { name: /^(Show|Hide) panel/ });
+        await expect(toggle).toBeVisible();
+        for (let i = 0; i < 2; i++) {
+          await expect(dialog.getByTestId('viewer-tool-pill'), `${a.file_extension}: a pill without a tool`).toHaveCount(0);
+          await toggle.click();
+          await page.waitForTimeout(300);
+        }
+      }
+    } finally {
+      await closeOwnedContext(ctx);
+    }
+  });
+
+  // #1828 title spacing. The primary title used to keep a 10rem minimum
+  // width, so a name narrower than that left the rest of it blank before
+  // its context ("Moth" sat about 120px from "in {post}" on a desktop),
+  // and on a phone the blank squeezed the context down to "i…". These
+  // cases measure the painted glyphs, not the style: the primary is as
+  // wide as its text up to the whole title area, the context starts one
+  // normal gap after it, and the context gets whatever room is left.
+  const SPACING_VIEWPORTS = [
+    { name: '1440x900', width: 1440, height: 900, touch: false },
+    { name: '844x390 touch', width: 844, height: 390, touch: true },
+    { name: '390x844 touch', width: 390, height: 844, touch: true },
+    { name: '320x740 touch', width: 320, height: 740, touch: true },
+  ];
+  const LONG_TITLE =
+    'Harbor study at first light over still water, final colour pass for the opening sequence, revision twelve, approved for the reference board and the print set';
+
+  /** Where the title's text is really painted, from Range rectangles. */
+  async function titleSpacing(dialog: import('@playwright/test').Locator) {
+    return dialog.getByTestId('viewer-title').evaluate((area) => {
+      const primary = area.querySelector('[data-testid="viewer-title-primary"]')!;
+      const secondary = area.querySelector('[data-testid="viewer-title-secondary"]');
+      const glyphs = (el: Element) => {
+        const rects: DOMRect[] = [];
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        while (walk.nextNode()) {
+          const node = walk.currentNode as Text;
+          for (let i = 0; i < node.length; i += 1) {
+            if (/\s/.test(node.data[i])) continue;
+            const r = document.createRange();
+            r.setStart(node, i);
+            r.setEnd(node, i + 1);
+            rects.push(r.getBoundingClientRect());
+          }
+        }
+        return { left: rects[0].left, right: rects[rects.length - 1].right };
+      };
+      const p = primary.getBoundingClientRect();
+      const pg = glyphs(primary);
+      const s = secondary?.getBoundingClientRect() ?? null;
+      const sg = secondary ? glyphs(secondary) : null;
+      const label = document.querySelector('[data-testid="viewer-header"] [data-testid="viewer-ai-provenance"]');
+      return {
+        area: area.getBoundingClientRect().width,
+        areaRight: area.getBoundingClientRect().right,
+        gap: parseFloat(getComputedStyle(area).columnGap),
+        primaryWidth: p.width,
+        primaryText: pg.right - pg.left,
+        secondaryWidth: s?.width ?? null,
+        secondaryText: sg ? sg.right - sg.left : null,
+        // Last painted glyph of the title to the first of its context.
+        painted: sg ? sg.left - Math.min(pg.right, p.right) : null,
+        labelLeft: label?.getBoundingClientRect().left ?? null,
+        pageOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      };
+    });
+  }
+
+  /** The allocation every header shares, whatever its title and width. */
+  async function expectTitleSpacing(dialog: import('@playwright/test').Locator, what: string) {
+    const m = await titleSpacing(dialog);
+    const g = await headerGeometry(dialog);
+    console.log('TITLE-SPACING', what, JSON.stringify(m));
+    const near = (got: number, want: number, msg: string) =>
+      expect(Math.abs(got - want), `${what}: ${msg} (got ${got}, want ${want})`).toBeLessThanOrEqual(1.5);
+    near(m.primaryWidth, Math.min(m.primaryText, m.area), 'the title is as wide as its text, up to the title area');
+    if (m.secondaryWidth !== null) {
+      const left = Math.max(0, m.area - m.primaryWidth - m.gap);
+      near(m.secondaryWidth, Math.min(m.secondaryText!, left), 'the context gets the room the title leaves');
+      if (left > 0) near(m.painted!, m.gap, 'one normal gap between the title and its context');
+    }
+    if (m.labelLeft !== null) {
+      expect(m.labelLeft, `${what}: the AI label overlaps the title area`).toBeGreaterThanOrEqual(m.areaRight);
+    }
+    expect(g.sameRow, `${what}: the title and the actions are not on one row`).toBe(true);
+    expect(g.height, `${what}: the header is not a single slim row`).toBeLessThanOrEqual(50);
+    expect(g.scrollWidth, `${what}: the header overflows`).toBeLessThanOrEqual(g.clientWidth);
+    expect(m.pageOverflow, `${what}: the page overflows`).toBeLessThanOrEqual(0);
+    expect(g.smallestTarget, `${what}: a header control is smaller than 36px`).toBeGreaterThanOrEqual(36);
+    return { ...m, clipped: m.primaryText > m.primaryWidth + 0.5 };
+  }
+
+  for (const vp of SPACING_VIEWPORTS) {
+    test(`#1828 title spacing at ${vp.name}, post: a short name sits beside its context, a long one ellipsizes, and the whiteboard leads with the post`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        // The viewer reopens the last side tool; start every load on Details
+        // so a whiteboard opened below does not come back with the next post.
+        await page.addInitScript(() => localStorage.setItem('aa.viewer.activeTool', 'details'));
+        const post = await pickIdentityPost(page);
+        // Titles only, in this browser only: every other field is served.
+        const served = { post: 'Evening set', first: 'Moth', second: 'Lantern', ai: false };
+        await routePost(page, post.id, (b) => {
+          b.title = served.post;
+          b.members[0].asset!.title = served.first;
+          b.members[1].asset!.title = served.second;
+          if (served.ai) for (const m of b.members) if (m.asset) (m.asset as { ai_provenance?: string }).ai_provenance = 'generated';
+        });
+        const dialog = page.getByTestId('asset-playlist');
+        const open = async (next: Partial<typeof served>) => {
+          Object.assign(served, next);
+          await page.goto(`/?post=${post.id}`);
+          await expect(dialog).toHaveAttribute('open', '');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(served.first.trim());
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        };
+
+        await open({});
+        const short = await expectTitleSpacing(dialog, `${vp.name} short`);
+        expect(short.clipped, 'a short name is painted whole').toBe(false);
+        expect(await titleTexts(dialog)).toMatchObject({ primary: 'Moth', secondary: 'in Evening set' });
+        await expect(dialog).toHaveAccessibleName('Moth in Evening set');
+
+        // Stepping to the next member keeps the spacing.
+        await page.keyboard.press('ArrowDown');
+        await expect.poll(async () => (await titleTexts(dialog)).primary).toBe('Lantern');
+        await expectTitleSpacing(dialog, `${vp.name} next member`);
+
+        // Trailing whitespace, ordinary or non-breaking, changes nothing.
+        await open({ first: 'Moth \u00a0 ' });
+        const trailing = await expectTitleSpacing(dialog, `${vp.name} trailing whitespace`);
+        expect(Math.abs(trailing.painted! - short.painted!)).toBeLessThanOrEqual(0.5);
+
+        await open({ first: 'Moth', ai: true });
+        await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+        await expectTitleSpacing(dialog, `${vp.name} AI label`);
+
+        // A long name takes the area; the context gives way first, and the
+        // full text stays in the DOM, the tooltip and the dialog's name.
+        await open({ first: LONG_TITLE, ai: false });
+        const long = await expectTitleSpacing(dialog, `${vp.name} long`);
+        expect(long.clipped, 'the long name is wider than the title area').toBe(true);
+        expect(await titleTexts(dialog)).toMatchObject({ primary: LONG_TITLE, secondary: 'in Evening set' });
+        await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', LONG_TITLE);
+        await expect(dialog.getByTestId('viewer-title-secondary')).toHaveAttribute('title', 'Evening set');
+        await expect(dialog).toHaveAccessibleName(`${LONG_TITLE} in Evening set`);
+
+        // The whiteboard belongs to the post, so the post's title leads.
+        for (const title of ['Dusk', LONG_TITLE]) {
+          await open({ first: 'Moth', post: title });
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(title);
+          expect((await titleTexts(dialog)).secondary).toMatch(/^·\s*Whiteboard$/);
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', title);
+          const wb = await expectTitleSpacing(dialog, `${vp.name} whiteboard ${title === LONG_TITLE ? 'long' : 'short'}`);
+          expect(wb.clipped).toBe(title === LONG_TITLE);
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+
+    test(`#1828 title spacing at ${vp.name}, standalone: type and size follow a short file name, a long one ellipsizes`, async ({ browser }) => {
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: vp.width, height: vp.height },
+        hasTouch: vp.touch,
+        isMobile: vp.touch,
+      });
+      try {
+        await stubGoogleFonts(ctx);
+        const page = await ctx.newPage();
+        const list = await page.request.get('/api/v1/posts?limit=20');
+        const a = (((await list.json()).items ?? []) as Array<{ members?: Array<{ restricted?: boolean; asset?: { id: string; file_extension?: string; preview_available?: boolean } }> }>)
+          .flatMap((p) => p.members ?? [])
+          .find((m) => !m.restricted && m.asset?.preview_available && ['jpg', 'jpeg', 'png'].includes((m.asset.file_extension ?? '').toLowerCase()))?.asset;
+        expect(a, 'no readable seeded raster among the newest 20 posts').toBeTruthy();
+        const ext = a!.file_extension!.toLowerCase();
+        const served = { title: '', ai: 'none' };
+        await page.route((u) => u.pathname === `/api/v1/assets/${a!.id}`, async (route) => {
+          if (route.request().method() !== 'GET') return route.continue();
+          const r = await route.fetch();
+          await route.fulfill({ response: r, json: { ...(await r.json()), title: served.title, ai_provenance: served.ai } });
+        });
+        const dialog = page.getByTestId('asset-playlist');
+        for (const c of [
+          { what: 'short', title: 'Moth', ai: 'none', shown: `Moth.${ext}`, clipped: false },
+          { what: 'already named', title: `Moth.${ext}  `, ai: 'none', shown: `Moth.${ext}`, clipped: false },
+          { what: 'AI label', title: 'Moth', ai: 'generated', shown: `Moth.${ext}`, clipped: null },
+          { what: 'long', title: LONG_TITLE, ai: 'none', shown: `${LONG_TITLE}.${ext}`, clipped: true },
+        ]) {
+          Object.assign(served, { title: c.title, ai: c.ai });
+          await page.goto(`/assets/${a!.id}`);
+          await expect(dialog).toHaveAttribute('open', '');
+          await expect.poll(async () => (await titleTexts(dialog)).primary).toBe(c.shown);
+          await expect(dialog.getByTestId('viewer-title-secondary')).toContainText(ext.toUpperCase());
+          if (c.ai === 'generated') await expect(dialog.getByTestId('viewer-ai-provenance')).toBeVisible();
+          await page.evaluate(() => document.fonts.ready.then(() => undefined));
+          const m = await expectTitleSpacing(dialog, `${vp.name} standalone ${c.what}`);
+          if (c.clipped !== null) expect(m.clipped, `${c.what}: painted whole or ellipsized`).toBe(c.clipped);
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveAttribute('title', c.shown);
+        }
+      } finally {
+        await closeOwnedContext(ctx);
+      }
+    });
+  }
 
   test('#1828 at 390px: member identity follows ↓, More stays on screen, and arrow and Escape keep their scope', async ({
     page,
@@ -1109,6 +2025,198 @@ test.describe('UI-15 #1828 viewer preview states (standalone)', () => {
     await expect(page.getByTestId('asset-playlist')).not.toContainText(title);
     expect(bytes).toEqual([]);
   });
+});
+
+// #1828: the whiteboard on a plain http address. Browsers offer
+// crypto.randomUUID only on https and localhost, so on http://host the
+// first Whiteboard click threw, the page became "500 Internal Error", and
+// the saved choice broke every post opened after it. A run against
+// 127.0.0.1 has the function and cannot see that, so these contexts drop
+// that one function before the app loads and keep getRandomValues.
+//
+// Each case draws on its own throwaway post, through the real controls and
+// the real save. Seeded posts are only opened.
+test.describe('UI-15 #1828 whiteboard ids', () => {
+  const V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  type MapNode = { id: string; label: string; children: MapNode[] };
+  type Doc = { layers: Array<{ id: string; items: Array<{ kind: string; root?: MapNode }> }> };
+  const mapNodes = (n: MapNode): MapNode[] => [n, ...n.children.flatMap(mapNodes)];
+  const drawn = (doc: Doc) => doc.layers.flatMap((l) => l.items);
+
+  for (const c of [
+    { name: '1440x900, no randomUUID', width: 1440, height: 900, touch: false, native: false },
+    { name: '390x844 touch, no randomUUID', width: 390, height: 844, touch: true, native: false },
+    { name: "1440x900, the browser's own randomUUID", width: 1440, height: 900, touch: false, native: true },
+  ]) {
+    test(`${c.name}: opens, comes back with later posts, and draws, comments, maps and saves`, async ({ browser, request }) => {
+      let postId = '';
+      let assetId = '';
+      const ctx = await browser.newContext({
+        storageState: ADMIN_STATE_PATH,
+        viewport: { width: c.width, height: c.height },
+        hasTouch: c.touch,
+        isMobile: c.touch,
+      });
+      try {
+        // ---- Fixtures: this case's own post, and two seeded ones ----
+        const title = `ui15-1828 ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        const up = await request.post('/api/v1/storage/objects', {
+          data: Buffer.from(`ui15-1828 bytes for "${title}"`),
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Content-Type': 'text/plain' },
+        });
+        expect(up.status()).toBe(201);
+        const a = await request.post('/api/v1/assets', {
+          data: { title: `${title} file`, asset_type: 2, file_extension: 'txt', file_hash: (await up.json()).hash, original_filename: 'ui15-1828.txt' },
+        });
+        expect(a.status()).toBe(201);
+        assetId = String((await a.json()).id);
+        const p = await request.post('/api/v1/posts', {
+          data: { title, description: 'ui15-1828', visibility: 'org-only', members: [{ asset_id: assetId }] },
+        });
+        expect(p.status()).toBe(201);
+        postId = String((await p.json()).id);
+        const seeded = (((await (await request.get('/api/v1/posts?limit=50')).json()).items ?? []) as Array<{ id: string; title?: string; members?: Array<{ restricted?: boolean; asset?: unknown }> }>)
+          .filter((x) => (x.title ?? '').trim() !== '' && !(x.title ?? '').startsWith('ui15-') && (x.members ?? []).length > 0 && x.members!.every((m) => !m.restricted && !!m.asset))
+          .slice(0, 2);
+        expect(seeded.length, 'two titled, readable posts are needed; seed the instance').toBe(2);
+
+        // ---- The browser under test ----
+        const page = await ctx.newPage();
+        const failures: string[] = [];
+        page.on('pageerror', (e) => failures.push(String(e)));
+        page.on('console', (m) => {
+          if (m.type() === 'error' && /TypeError|randomUUID/.test(m.text())) failures.push(m.text());
+        });
+        await page.addInitScript((native) => {
+          let n = 0;
+          if (native) {
+            // Stands in for the browser's function, on http and https alike,
+            // with ids the save can be checked against.
+            Object.defineProperty(Crypto.prototype, 'randomUUID', {
+              configurable: true,
+              value: () => `00000000-0000-4000-8000-${(n += 1).toString(16).padStart(12, '0')}`,
+            });
+          } else {
+            delete (Crypto.prototype as { randomUUID?: unknown }).randomUUID;
+          }
+        }, c.native);
+        const dialog = page.getByTestId('asset-playlist');
+        const surface = page.locator('#aa-whiteboard-surface');
+        const sheet = page.locator('[role="dialog"][data-variant="sheet"]');
+        // The tool panel: a sheet on a phone, the side pane on a desktop.
+        const panel = c.touch ? sheet : dialog;
+        const showPanel = async () => {
+          if (!c.touch) return;
+          await dialog.getByTestId('viewer-more-trigger').click();
+          await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+          await expect(sheet).toBeVisible();
+        };
+        const hidePanel = async () => {
+          if (!c.touch) return;
+          await sheet.getByRole('button', { name: 'Close' }).click();
+          await expect(sheet).toHaveCount(0);
+        };
+        const pickCanvasTool = async (name: string | RegExp) => {
+          await showPanel();
+          const tool = panel.getByRole('button', { name, exact: true });
+          await tool.click();
+          await expect(tool).toHaveAttribute('aria-pressed', 'true');
+          await hidePanel();
+        };
+
+        // ---- One pick opens it, and it comes back with the next posts ----
+        await page.goto(`/?post=${postId}`);
+        await expect(dialog.getByTestId('viewer-title-primary')).toBeVisible();
+        expect(await page.evaluate(() => [typeof crypto.randomUUID, typeof crypto.getRandomValues])).toEqual([
+          c.native ? 'function' : 'undefined',
+          'function',
+        ]);
+        await dialog.getByTestId('viewer-more-trigger').click();
+        await dialog.getByTestId('viewer-more-panel').getByRole('menuitem', { name: 'Whiteboard' }).click();
+        await expect(surface).toBeVisible();
+        for (const next of [...seeded.map((x) => ({ id: x.id, title: x.title!.trim() })), { id: postId, title }]) {
+          await page.goto(`/?post=${next.id}`);
+          await expect(surface, `the whiteboard did not come back with "${next.title}"`).toBeVisible();
+          await expect(dialog.getByTestId('viewer-title-primary')).toHaveText(next.title);
+        }
+        expect(await page.evaluate(() => localStorage.getItem('aa.viewer.activeTool'))).toBe('whiteboard');
+        if (await sheet.count()) await hidePanel();
+
+        // ---- Draw a stroke, then pick it up again ----
+        const box = (await surface.boundingBox())!;
+        const at = (fx: number, fy: number) => ({ x: Math.round(box.x + box.width * fx), y: Math.round(box.y + box.height * fy) });
+        const from = at(0.2, 0.45);
+        const to = at(0.45, 0.45);
+        if (c.touch) {
+          const cdp = await ctx.newCDPSession(page);
+          const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', pt?: { x: number; y: number }) =>
+            cdp.send('Input.dispatchTouchEvent', { type, touchPoints: pt ? [{ ...pt, id: 1 }] : [] });
+          await touch('touchStart', from);
+          for (let i = 1; i <= 8; i += 1) await touch('touchMove', { x: Math.round(from.x + ((to.x - from.x) * i) / 8), y: from.y });
+          await touch('touchEnd');
+        } else {
+          await page.mouse.move(from.x, from.y);
+          await page.mouse.down();
+          await page.mouse.move(to.x, to.y, { steps: 8 });
+          await page.mouse.up();
+        }
+        const press = (pt: { x: number; y: number }) => (c.touch ? page.touchscreen.tap(pt.x, pt.y) : page.mouse.click(pt.x, pt.y));
+        await pickCanvasTool('Select (V)');
+        await press({ x: Math.round((from.x + to.x) / 2), y: from.y });
+
+        // ---- Comments on it: separate messages, deleted one at a time ----
+        await showPanel();
+        const draft = panel.getByPlaceholder(/^Add a comment/);
+        for (const text of ['Warmer light here', 'Softer edge']) {
+          await draft.fill(text);
+          await panel.getByRole('button', { name: 'Post', exact: true }).click();
+          await expect(panel.getByText(text, { exact: true })).toBeVisible();
+        }
+        await panel.getByRole('button', { name: 'Delete message' }).first().click();
+        await expect(panel.getByText('Warmer light here', { exact: true })).toHaveCount(0);
+        await expect(panel.getByText('Softer edge', { exact: true })).toBeVisible();
+        await hidePanel();
+
+        // ---- A mindmap: one more branch, and one branch renamed ----
+        await pickCanvasTool('Mindmap');
+        await press(at(0.2, 0.65));
+        await showPanel();
+        const branches = panel.locator('li').filter({ has: page.getByRole('button', { name: 'Add child node' }) });
+        await expect(branches).toHaveCount(4);
+        await branches.first().getByRole('button', { name: 'Add child node' }).click();
+        await expect(branches).toHaveCount(5);
+        await branches.nth(2).getByRole('textbox').fill('Colour');
+        await branches.nth(2).getByRole('textbox').press('Tab');
+        const labels = () => branches.getByRole('textbox').evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value));
+        await expect.poll(labels).toEqual(['Central idea', 'Idea 1', 'Colour', 'Idea 3', 'Idea']);
+        await panel.getByRole('button', { name: 'Add layer' }).click();
+
+        // ---- Save: the ids sent, and the layers and items kept ----
+        const saved = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/v1/posts/${postId}/whiteboards`);
+        await panel.getByRole('button', { name: 'Save', exact: true }).click();
+        const reply = await saved;
+        expect(reply.ok(), `saving the whiteboard answered ${reply.status()}`).toBe(true);
+        const sent = (reply.request().postDataJSON() as { content: Doc }).content;
+        expect(sent.layers.length).toBe(2);
+        expect(drawn(sent).map((i) => i.kind)).toEqual(['stroke', 'mindmap']);
+        const ids = [...sent.layers.map((l) => l.id), ...drawn(sent).flatMap((i) => (i.root ? mapNodes(i.root).map((n) => n.id) : []))];
+        expect(ids.length).toBe(7);
+        for (const id of ids) expect(id).toMatch(V4);
+        expect(new Set(ids).size, 'every id is distinct').toBe(7);
+        expect(ids.every((id) => id.startsWith('00000000-0000-4000-8000-')), "the browser's own function is used when there is one").toBe(c.native);
+        const kept = (await (await request.get(`/api/v1/posts/${postId}/whiteboards`)).json()) as Array<{ annotation_data: Doc }>;
+        expect(kept.length).toBe(1);
+        expect(kept[0].annotation_data.layers.map((l) => l.id)).toEqual(sent.layers.map((l) => l.id));
+        expect(drawn(kept[0].annotation_data).map((i) => i.kind)).toEqual(['stroke', 'mindmap']);
+
+        expect(failures).toEqual([]);
+      } finally {
+        await closeOwnedContext(ctx);
+        if (postId) await request.delete(`/api/v1/posts/${postId}`).catch(() => undefined);
+        if (assetId) await request.delete(`/api/v1/assets/${assetId}`).catch(() => undefined);
+      }
+    });
+  }
 });
 
 // #1828 — Generate variation (AI) moved off the image canvas into More.
@@ -2278,6 +3386,161 @@ test.describe('UI-15 #994 delete from the standalone post page', () => {
     expect(await postStatus(request, second.post)).toBe(404);
   });
 
+  /** The focused element, described for the run log. */
+  async function focused(page: Page) {
+    return page.evaluate(() => {
+      const a = document.activeElement as HTMLElement | null;
+      if (!a || a === document.body) return 'body (focus dropped)';
+      const id = a.getAttribute('data-testid');
+      const name = a.getAttribute('aria-label') || (a.textContent ?? '').trim().slice(0, 30);
+      return `${a.tagName.toLowerCase()}${id ? `[data-testid=${id}]` : ''} "${name}"${a.isConnected ? '' : ' (detached)'}`;
+    });
+  }
+
+  test('while the destination post is still loading, nothing deletes the previous post: an open confirmation closes, Post actions stand down; then Delete reaches the destination', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'stale-src');
+    const second = await throwaway(request, 'stale-dst');
+    const titleOf = async (id: string) => String(((await (await request.get(`/api/v1/posts/${id}`)).json()) as { title: string }).title);
+    const firstTitle = await titleOf(first.post);
+    const secondTitle = await titleOf(second.post);
+    // Every DELETE the page sends, and what it got back.
+    const deletes: Array<{ path: string; status: number | null }> = [];
+    page.on('request', (r) => {
+      if (r.method() === 'DELETE') deletes.push({ path: new URL(r.url()).pathname, status: null });
+    });
+    page.on('response', (r) => {
+      if (r.request().method() !== 'DELETE') return;
+      const d = deletes.find((x) => x.path === new URL(r.url()).pathname && x.status === null);
+      if (d) d.status = r.status();
+    });
+    // The destination's own read is held until the test releases it, so
+    // the previous post stays on screen for as long as the case needs.
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let heldReads = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${second.post}`,
+      async (route) => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        heldReads++;
+        await held;
+        await route.fallback();
+      },
+    );
+
+    await page.goto(`/posts/${first.post}?ui15=stale#ui15-994`);
+    const dialog = page.getByTestId('asset-playlist');
+    await expect(dialog).toHaveAttribute('open', '');
+    await expect(dialog).toContainText(firstTitle);
+    // A confirmation is open for the first post when the move starts.
+    await dialog.getByRole('button', { name: 'Post actions' }).click();
+    await page.getByTestId('post-delete').click();
+    await expect(page.getByTestId('delete-confirm-submit')).toBeVisible();
+    // Keyboard focus is inside the confirmation when the move starts.
+    await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('[role="dialog"][aria-modal="true"]')), {
+      message: 'focus is not in the confirmation',
+    }).toBe(true);
+    console.log('FOCUS-994', 'in confirmation', await focused(page));
+
+    await followInApp(page, `/posts/${second.post}`);
+    await expect.poll(() => heldReads, { message: 'the destination read was not requested' }).toBeGreaterThan(0);
+    await expect(page.getByTestId('delete-confirm-submit'), 'the confirmation for the previous post stayed open after moving to another').toHaveCount(0);
+    // The previous post is still shown (continuity) but cannot be acted on.
+    await expect(dialog).toContainText(firstTitle);
+    const actions = dialog.getByRole('button', { name: 'Post actions' });
+    await expect(actions).toHaveAttribute('aria-disabled', 'true');
+    // Focus is not dropped with the confirmation: it lands on the pending
+    // Post actions, still in the viewer. Enter and Space there do nothing.
+    console.log('FOCUS-994', 'after the stale confirmation closed', await focused(page));
+    await expect(page.getByTestId('post-actions-pending'), 'focus was dropped when the stale confirmation closed').toBeFocused();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await expect(page.getByTestId('post-delete')).toHaveCount(0);
+    await actions.click({ force: true });
+    await expect(page.getByTestId('post-delete')).toHaveCount(0);
+    expect(deletes, 'a DELETE was sent while the destination was loading').toEqual([]);
+
+    // The destination arrives: its own actions, focus carried over, and its
+    // own Delete, opened from the keyboard.
+    release();
+    await expect(dialog).toContainText(secondTitle);
+    await expect(actions).not.toHaveAttribute('aria-disabled', 'true');
+    await expect(actions, 'focus did not move to the real Post actions').toBeFocused();
+    console.log('FOCUS-994', 'destination shown', await focused(page));
+    await page.keyboard.press('Enter');
+    await page.getByTestId('post-delete').click();
+    await page.getByTestId('delete-confirm-submit').click();
+    await page.waitForURL((u) => u.pathname === `/posts/${first.post}`);
+    const toast = await expectDeletedToast(page);
+    expect(deletes, 'Delete did not reach exactly the destination post').toEqual([{ path: `/api/v1/posts/${second.post}`, status: 204 }]);
+    expect(await postStatus(request, second.post)).toBe(404);
+    expect(await postStatus(request, first.post), 'the previous post was deleted').toBe(200);
+    await toast.getByTestId('toast-action').click();
+    await expect.poll(() => postStatus(request, second.post), { message: 'Undo did not restore the post' }).toBe(200);
+  });
+
+  test('a Delete already sent finishes for its own post: moving to another post meanwhile keeps that post on screen; one toast, Undo restores the deleted one', async ({
+    page,
+    request,
+  }) => {
+    const first = await throwaway(request, 'inflight-del');
+    const second = await throwaway(request, 'inflight-next');
+    const titleOf = async (id: string) => String(((await (await request.get(`/api/v1/posts/${id}`)).json()) as { title: string }).title);
+    const secondTitle = await titleOf(second.post);
+    const deletes: Array<{ method: string; path: string; status: number | null }> = [];
+    page.on('request', (r) => {
+      if (r.method() === 'DELETE') deletes.push({ method: r.method(), path: new URL(r.url()).pathname, status: null });
+    });
+    page.on('response', (r) => {
+      if (r.request().method() !== 'DELETE') return;
+      const d = deletes.find((x) => x.path === new URL(r.url()).pathname && x.status === null);
+      if (d) d.status = r.status();
+    });
+    // The first post's DELETE, once sent, is held until the test releases it.
+    let release!: () => void;
+    const barrier = new Promise<void>((r) => (release = r));
+    let heldDeletes = 0;
+    await page.route(
+      (u) => u.pathname === `/api/v1/posts/${first.post}`,
+      async (route) => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        heldDeletes++;
+        await barrier;
+        await route.fallback();
+      },
+    );
+    try {
+      await page.goto(`/posts/${first.post}?ui15=inflight#ui15-994`);
+      const dialog = page.getByTestId('asset-playlist');
+      await expect(dialog).toHaveAttribute('open', '');
+      await deleteThroughUi(page);
+      await expect.poll(() => heldDeletes, { message: 'the DELETE was not sent' }).toBe(1);
+
+      // While it is in flight, the user moves on to another post.
+      await followInApp(page, `/posts/${second.post}`);
+      await expect(dialog).toContainText(secondTitle);
+
+      // The DELETE resolves: acknowledged once, for the post it was sent for,
+      // and the newer post stays on screen with no exit navigation.
+      release();
+      const toast = await expectDeletedToast(page);
+      await expect(dialog).toHaveAttribute('open', '');
+      expect(new URL(page.url()).pathname, 'the newer post was routed away').toBe(`/posts/${second.post}`);
+      await expect(dialog).toContainText(secondTitle);
+      expect(deletes).toEqual([{ method: 'DELETE', path: `/api/v1/posts/${first.post}`, status: 204 }]);
+      expect(await postStatus(request, first.post)).toBe(404);
+      expect(await postStatus(request, second.post), 'the newer post was deleted').toBe(200);
+      await toast.getByTestId('toast-action').click();
+      await expect.poll(() => postStatus(request, first.post), { message: 'Undo did not restore the deleted post' }).toBe(200);
+      expect(new URL(page.url()).pathname).toBe(`/posts/${second.post}`);
+    } finally {
+      release();
+    }
+  });
+
   test('an origin whose overlay post became unreadable returns to the page without that overlay', async ({
     page,
     request,
@@ -2915,6 +4178,480 @@ test.describe('UI-15 #1836 video pointer scrub', () => {
       expect(await paused(video)).toBe(true);
     } finally {
       await closeOwnedContext(ctx);
+    }
+  });
+
+  // ---- hover preview placement, end cue and timestamp ----
+  // The cue file and sheet are generated here, cut to the open clip's own
+  // duration, so every case knows which cell belongs to which time and none
+  // depends on what the corpus's worker has rendered.
+  const COLS = 5;
+  const CUES = 20;
+  type Shape = { name: string; w: number; h: number };
+  const LANDSCAPE: Shape = { name: 'landscape', w: 240, h: 134 };
+  const PORTRAIT: Shape = { name: 'portrait', w: 134, h: 240 };
+
+  /** `CUES` equal cues over [0, end]. `padding` appends the zero-length cue older sheets carry. */
+  function cueFile(shape: Shape, end: number, padding = false) {
+    const stamp = (s: number) => new Date(Math.round(s * 1000)).toISOString().slice(11, 23);
+    const row = (a: number, b: number, i: number) =>
+      `${stamp(a)} --> ${stamp(b)}\nsprites.jpg#xywh=${(i % COLS) * shape.w},${Math.floor(i / COLS) * shape.h},${shape.w},${shape.h}\n`;
+    const rows = Array.from({ length: CUES }, (_, i) => row((end * i) / CUES, (end * (i + 1)) / CUES, i));
+    if (padding) rows.push(row(end, end, CUES));
+    return `WEBVTT\n\n${rows.join('\n')}`;
+  }
+  /** One flat colour per cell. SVG, so no binary fixture is needed. */
+  function sheetSvg(shape: Shape) {
+    const cell = (_: unknown, i: number) =>
+      `<rect x="${(i % COLS) * shape.w}" y="${Math.floor(i / COLS) * shape.h}" width="${shape.w}" height="${shape.h}" fill="hsl(${i * 17} 70% 50%)"/>`;
+    const w = COLS * shape.w;
+    const h = (CUES / COLS + 1) * shape.h;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">${Array.from({ length: CUES }, cell).join('')}</svg>`;
+  }
+  type Sprites = { vtt: string | null; sheet: string | null; hold?: Promise<void> };
+  async function serveSprites(page: Page, s: Sprites) {
+    await page.route(/\/variants\/sprites\.vtt$/, (r) =>
+      s.vtt === null ? r.fulfill({ status: 404, body: '' }) : r.fulfill({ status: 200, contentType: 'text/vtt', body: s.vtt }));
+    await page.route(/\/variants\/sprites\.jpg$/, async (r) => {
+      if (s.hold) await s.hold;
+      if (s.sheet === null) return r.fulfill({ status: 404, body: '' });
+      return r.fulfill({ status: 200, contentType: 'image/svg+xml', body: s.sheet });
+    });
+  }
+
+  /** The preview as drawn: its box, the cell it shows and its timestamp. The
+   *  thumbnail is found by its sheet, the box around it is its parent. */
+  async function readPreview(page: Page) {
+    return page.evaluate(() => {
+      const thumb = document.querySelector<HTMLElement>('div[style*="variants/sprites.jpg"]');
+      const box = thumb?.parentElement ?? document.querySelector<HTMLElement>('[data-testid="viewer-scrub-preview"]');
+      const rect = (e: Element) => {
+        const b = e.getBoundingClientRect();
+        return { left: b.left, top: b.top, right: b.right, bottom: b.bottom, width: b.width, height: b.height };
+      };
+      const m = /(\d+):(\d{2})\.(\d{3})/.exec(box?.textContent ?? '');
+      const pos = thumb ? getComputedStyle(thumb).backgroundPosition.split(' ').map(parseFloat) : null;
+      return {
+        box: box ? rect(box) : null,
+        thumb: thumb ? rect(thumb) : null,
+        pos,
+        seconds: m ? +m[1] * 60 + +m[2] + +m[3] / 1000 : null,
+        view: { w: document.documentElement.clientWidth, h: document.documentElement.clientHeight },
+      };
+    });
+  }
+  /** Settled: the thumbnail's sheet has loaded, or there is none to wait for. */
+  async function preview(page: Page, withThumb: boolean) {
+    await expect.poll(async () => {
+      const p = await readPreview(page);
+      return { shown: p.box !== null, thumb: p.thumb !== null };
+    }, { message: withThumb ? 'the preview shows its thumbnail and time' : 'the time shows without a thumbnail' })
+      .toEqual({ shown: true, thumb: withThumb });
+    return readPreview(page);
+  }
+  type Preview = Awaited<ReturnType<typeof preview>>;
+  function expectWhole(p: Preview, where: string) {
+    const b = p.box!;
+    expect(b.left, `${where}: cut off on the left`).toBeGreaterThanOrEqual(0);
+    expect(b.right, `${where}: cut off on the right`).toBeLessThanOrEqual(p.view.w);
+    expect(b.top, `${where}: cut off at the top`).toBeGreaterThanOrEqual(0);
+    expect(b.bottom, `${where}: cut off at the bottom`).toBeLessThanOrEqual(p.view.h);
+  }
+  /** Which cue the thumbnail shows, from its position on the sheet. */
+  function shownCue(p: Preview, shape: Shape) {
+    const scale = p.thumb!.width / shape.w;
+    return Math.round(Math.abs(p.pos![0]) / (shape.w * scale)) + COLS * Math.round(Math.abs(p.pos![1]) / (shape.h * scale));
+  }
+
+  type Pointer = { to: (pct: number) => Promise<number>; press: () => Promise<void>; end: () => Promise<void> };
+  /** A held drag with real mouse or real touch input; `to` returns the x it used. */
+  async function pointer(page: Page, rail: import('@playwright/test').Locator, touch: boolean): Promise<Pointer> {
+    const cdp = touch ? await page.context().newCDPSession(page) : null;
+    const send = (type: 'touchStart' | 'touchMove' | 'touchEnd', x = 0, y = 0) =>
+      cdp!.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y, id: 1 }] });
+    const at = async (pct: number) => {
+      const b = (await rail.locator('xpath=..').boundingBox())!;
+      return { x: b.x + b.width * pct, y: b.y + b.height / 2 };
+    };
+    return {
+      press: async () => {
+        const p = await at(0.5);
+        if (touch) return void (await send('touchStart', p.x, p.y));
+        await page.mouse.move(p.x, p.y);
+        await page.mouse.down();
+      },
+      to: async (pct) => {
+        const p = await at(pct);
+        if (touch) await send('touchMove', p.x, p.y);
+        else await page.mouse.move(p.x, p.y, { steps: 3 });
+        return p.x;
+      },
+      end: async () => void (touch ? await send('touchEnd') : await page.mouse.up()),
+    };
+  }
+  async function openPaused(page: Page) {
+    const v = await openVideo(page);
+    await v.video.evaluate((e) => (e as HTMLVideoElement).pause());
+    await expect.poll(() => paused(v.video)).toBe(true);
+    return v;
+  }
+  /** Open once to learn the clip's duration, then again over sprites cut to it. */
+  async function openWithSprites(page: Page, sprites: (duration: number) => Sprites) {
+    const first = await openPaused(page);
+    await serveSprites(page, sprites(first.duration));
+    return openPaused(page);
+  }
+
+  for (const device of [
+    { name: 'desktop mouse', touch: false, viewport: { width: 1440, height: 900 } },
+    { name: '390px touch', touch: true, viewport: { width: 390, height: 844 } },
+  ]) {
+    for (const shape of [LANDSCAPE, PORTRAIT]) {
+      test(`${device.name}, ${shape.name}: the preview stays whole at both ends, windowed and fullscreen, and the end keeps the last cue`, async ({ browser }) => {
+        const ctx = await browser.newContext({
+          storageState: ADMIN_STATE_PATH, viewport: device.viewport, hasTouch: device.touch, isMobile: device.touch,
+        });
+        try {
+          const page = await ctx.newPage();
+          // The last cue stops just short of the end, as it does when the
+          // stream's clock runs past the source's; 99.9 % and 100 % lie past it.
+          const covered = 0.995;
+          const { dialog, video, rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(shape, covered * d, true), sheet: sheetSvg(shape) }));
+          for (const layout of ['windowed', 'fullscreen']) {
+            if (layout === 'fullscreen') {
+              const button = dialog.getByTestId('viewer-transport-fullscreen');
+              await (device.touch ? button.tap() : button.click());
+              await expect.poll(() => rail.evaluate((r) => !!document.fullscreenElement?.contains(r))).toBe(true);
+            }
+            const p = await pointer(page, rail, device.touch);
+            await p.press();
+            const seen: Record<string, unknown> = {};
+            for (const pct of [0.52, 0.02, 0, 0.98, 0.999, 1]) {
+              const where = `${layout} ${pct * 100}%`;
+              const x = await p.to(pct);
+              // Moves are delivered per frame: let this one arrive.
+              await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+              const want = pct * duration;
+              await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - want), { message: `${where}: the time follows the pointer` })
+                .toBeLessThan(0.003 * duration);
+              const got = await preview(page, true);
+              seen[String(pct)] = { left: +got.box!.left.toFixed(1), right: +got.box!.right.toFixed(1), seconds: got.seconds, cue: shownCue(got, shape) };
+              expect.soft(got.thumb!.width / got.thumb!.height, `${where}: the crop keeps its shape`).toBeCloseTo(shape.w / shape.h, 2);
+              expect.soft(shownCue(got, shape), `${where}: the thumbnail of this time`).toBe(Math.min(CUES - 1, Math.floor((pct / covered) * CUES)));
+              expectWhole(got, where);
+              if (pct === 0.52) expect(Math.abs((got.box!.left + got.box!.right) / 2 - x), `${where}: centred when there is room`).toBeLessThanOrEqual(1);
+              // Only the box moves: the seek still lands under the pointer.
+              await expect.poll(async () => Math.abs((await t(video)) - want)).toBeLessThan(near(duration));
+            }
+            await p.end();
+            console.log('PREVIEW-BOUNDS', device.name, shape.name, layout, JSON.stringify(seen));
+          }
+        } finally {
+          await closeOwnedContext(ctx);
+        }
+      });
+    }
+  }
+
+  test('zoomed and scrolled rail: the preview is whole at both visible ends and shows the zoomed time', async ({ page }) => {
+    const { rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d), sheet: sheetSvg(LANDSCAPE) }));
+    const outer = rail.locator('xpath=..');
+    const ob = (await outer.boundingBox())!;
+    const y = ob.y + ob.height / 2;
+    await page.mouse.move(ob.x + ob.width * 0.6, y);
+    await page.keyboard.down('Control');
+    for (let i = 0; i < 4; i++) await page.mouse.wheel(0, -100);
+    await page.keyboard.up('Control');
+    await expect.poll(async () => (await rail.boundingBox())!.width).toBeGreaterThan(ob.width * 2);
+    await expect.poll(() => outer.evaluate((e) => e.scrollLeft)).toBeGreaterThan(100);
+    for (const pct of [0.002, 0.5, 0.998]) {
+      const x = ob.x + ob.width * pct;
+      await page.mouse.move(x, y, { steps: 3 });
+      const inner = (await rail.boundingBox())!;
+      const want = ((x - inner.x) / inner.width) * duration;
+      expect(Math.abs(want / duration - pct), 'the zoomed map must differ from the plain one').toBeGreaterThan(pct === 0.5 ? 0.001 : 0.05);
+      await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - want)).toBeLessThan(0.01 * duration);
+      const got = await preview(page, true);
+      console.log('PREVIEW-ZOOMED', JSON.stringify({ pct, want, ...got }));
+      expectWhole(got, `zoomed ${pct}`);
+      expect(shownCue(got, LANDSCAPE)).toBe(Math.floor((want / duration) * CUES));
+    }
+  });
+
+  test('a phone on its side: a tall thumbnail shrinks evenly and stays whole', async ({ page }) => {
+    await page.setViewportSize({ width: 844, height: 390 });
+    const { rail } = await openWithSprites(page, (d) => ({ vtt: cueFile(PORTRAIT, d), sheet: sheetSvg(PORTRAIT) }));
+    for (const pct of [0.001, 0.52, 0.998]) {
+      const b = (await rail.locator('xpath=..').boundingBox())!;
+      await page.mouse.move(b.x + b.width * pct, b.y + b.height / 2, { steps: 3 });
+      const want = Math.floor(pct * CUES);
+      await expect.poll(async () => {
+        const p = await readPreview(page);
+        return p.thumb ? shownCue(p, PORTRAIT) : null;
+      }).toBe(want);
+      const got = await preview(page, true);
+      console.log('PREVIEW-SHORT', JSON.stringify({ pct, ...got }));
+      expectWhole(got, `phone on its side ${pct}`);
+      expect(got.thumb!.height, 'fixture: there must be no room for the full cell').toBeLessThan(PORTRAIT.h);
+      expect(got.thumb!.height).toBeGreaterThan(100);
+      expect(got.thumb!.width / got.thumb!.height).toBeCloseTo(PORTRAIT.w / PORTRAIT.h, 2);
+    }
+  });
+
+  for (const missing of ['cue file', 'sheet'] as const) {
+    test(`no ${missing}: hovering and dragging still show the time, without an empty box`, async ({ page }) => {
+      const { video, rail, duration } = await openWithSprites(page, (d) => ({
+        vtt: missing === 'cue file' ? null : cueFile(LANDSCAPE, d),
+        sheet: null,
+      }));
+      const b = (await rail.boundingBox())!;
+      const y = b.y + b.height / 2;
+      const check = async (pct: number, how: string) => {
+        await page.mouse.move(b.x + b.width * pct, y, { steps: 3 });
+        const time = page.getByTestId('viewer-scrub-preview-time');
+        await expect(time, `${how} ${pct}: a timestamp`).toBeInViewport({ ratio: 0.99 });
+        await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - pct * duration)).toBeLessThan(0.01 * duration);
+        const got = await preview(page, false);
+        expectWhole(got, `${how} ${pct}`);
+        expect(got.box!.height, 'only the time, no thumbnail-sized box').toBeLessThan(40);
+        console.log('PREVIEW-TIME-ONLY', missing, how, JSON.stringify({ pct, ...got }));
+      };
+      const before = await t(video);
+      for (const pct of [0.001, 0.4, 0.999]) await check(pct, 'hover');
+      expect(await t(video), 'hovering must not seek').toBe(before);
+      await page.mouse.down();
+      for (const pct of [0.3, 1]) await check(pct, 'drag');
+      await expect.poll(async () => Math.abs((await t(video)) - duration)).toBeLessThan(near(duration));
+      await page.mouse.up();
+    });
+  }
+
+  test('a sheet still loading shows the time, then the thumbnail under the resting pointer', async ({ page }) => {
+    let release!: () => void;
+    const hold = new Promise<void>((r) => (release = r));
+    try {
+      const { rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d), sheet: sheetSvg(LANDSCAPE), hold }));
+      const b = (await rail.boundingBox())!;
+      const asked = page.waitForRequest(/\/variants\/sprites\.jpg$/);
+      await page.mouse.move(b.x + b.width * 0.52, b.y + b.height / 2, { steps: 3 });
+      await asked;
+      const waiting = await preview(page, false);
+      expect(Math.abs(waiting.seconds! - 0.52 * duration)).toBeLessThan(0.01 * duration);
+      release();
+      const got = await preview(page, true);
+      expect(shownCue(got, LANDSCAPE)).toBe(10);
+      expectWhole(got, 'after the sheet arrived');
+    } finally {
+      release();
+    }
+  });
+
+  test('cues that stop early: past them the time shows and no thumbnail is made up, not even at the end', async ({ page }) => {
+    const { rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d / 2), sheet: sheetSvg(LANDSCAPE) }));
+    const b = (await rail.boundingBox())!;
+    const at = async (pct: number, thumb: boolean) => {
+      await page.mouse.move(b.x + b.width * pct, b.y + b.height / 2, { steps: 3 });
+      const got = await preview(page, thumb);
+      expect(Math.abs(got.seconds! - pct * duration)).toBeLessThan(0.01 * duration);
+    };
+    await at(0.4, true);
+    await at(0.75, false);
+    await at(0.999, false);
+  });
+
+  // ---- the rail moves, or the file changes, under a pointer that stays ----
+
+  /** The time under window position `x`, by the rail's own geometry. */
+  async function timeAt(rail: import('@playwright/test').Locator, x: number, duration: number) {
+    const b = (await rail.boundingBox())!;
+    return Math.max(0, Math.min(1, (x - b.x) / b.width)) * duration;
+  }
+
+  test('the window narrows under a still pointer: the preview stays whole and on its time, goes when the rail does, and nothing seeks until release', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const { video, rail, duration } = await openWithSprites(page, (d) => ({ vtt: cueFile(LANDSCAPE, d), sheet: sheetSvg(LANDSCAPE) }));
+    const x = 550;
+    const settled = async (where: string) => {
+      await expect.poll(async () => {
+        const p = await readPreview(page);
+        return p.box !== null && p.box.right <= p.view.w && Math.abs((p.seconds ?? NaN) - (await timeAt(rail, x, duration))) < 0.01 * duration;
+      }, { message: `${where}: whole, and showing the time now under the pointer` }).toBe(true);
+      const got = await preview(page, true);
+      expectWhole(got, where);
+      console.log('PREVIEW-RESIZE', where, JSON.stringify(got));
+      return got;
+    };
+    const y = (await railPoint(rail, 0.5)).y;
+    await page.mouse.move(x - 5, y);
+    await page.mouse.move(x, y);
+    const wide = await settled('resting, 1280 wide');
+    const before = await t(video);
+    await page.setViewportSize({ width: 600, height: 720 });
+    const narrow = await settled('resting, 600 wide');
+    expect(wide.box!.right, 'fixture: the old place must not fit the new window').toBeGreaterThan(600);
+    expect(narrow.seconds!, 'the same x is a later time on a shorter rail').toBeGreaterThan(wide.seconds! + 0.2 * duration);
+    await page.setViewportSize({ width: 500, height: 720 });
+    await expect(page.getByTestId('viewer-scrub-preview'), 'the rail no longer reaches the pointer').toHaveCount(0);
+    expect(await t(video), 'a resize must not seek').toBe(before);
+
+    // A held drag keeps its preview, and release seeks to the time shown.
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await expect.poll(async () => (await rail.boundingBox())!.width).toBeGreaterThan(1000);
+    const y2 = (await railPoint(rail, 0.5)).y;
+    await page.mouse.move(x - 5, y2);
+    await page.mouse.down();
+    await page.mouse.move(x, y2);
+    await expect.poll(async () => Math.abs((await t(video)) - (await timeAt(rail, x, duration)))).toBeLessThan(near(duration));
+    const held = await t(video);
+    await page.setViewportSize({ width: 600, height: 720 });
+    const dragged = await settled('held, 600 wide');
+    expect(await t(video), 'a resize during a drag must not seek').toBe(held);
+    await page.mouse.up();
+    await expect.poll(async () => Math.abs((await t(video)) - dragged.seconds!)).toBeLessThan(near(duration));
+  });
+
+  test('the window gets shorter under a held drag: a tall thumbnail shrinks, then gives way to the time alone', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 720 });
+    const { rail } = await openWithSprites(page, (d) => ({ vtt: cueFile(PORTRAIT, d), sheet: sheetSvg(PORTRAIT) }));
+    const p = await pointer(page, rail, false);
+    await p.press();
+    await p.to(0.52);
+    const full = await preview(page, true);
+    expect(full.thumb!.height).toBeCloseTo(PORTRAIT.h, 0);
+    await page.setViewportSize({ width: 1280, height: 400 });
+    await expect.poll(async () => (await readPreview(page)).box?.top ?? -1, { message: 'moved down into the shorter window' }).toBeGreaterThanOrEqual(0);
+    const small = await preview(page, true);
+    expectWhole(small, '400 high');
+    expect(small.thumb!.height).toBeLessThan(PORTRAIT.h - 5);
+    expect(small.thumb!.width / small.thumb!.height).toBeCloseTo(PORTRAIT.w / PORTRAIT.h, 2);
+    // Shorter still. How low it can go depends on what else the post shows,
+    // so step down until the thumbnail gives way; it must do so while it is
+    // still readable, and the time must stay whole all the way.
+    let bare: Preview | null = null;
+    for (let height = 380; height >= 180 && !bare; height -= 20) {
+      await page.setViewportSize({ width: 1280, height });
+      await expect.poll(async () => {
+        const q = await readPreview(page);
+        const r = (await rail.boundingBox())!;
+        return q.box !== null && q.view.h === height && q.box.bottom <= r.y + 1;
+      }, { message: `${height} high: the preview sits above the rail` }).toBe(true);
+      await expect(page.getByTestId('viewer-scrub-preview-time'), `${height} high: the time`).toBeInViewport({ ratio: 0.99 });
+      const q = await readPreview(page);
+      expectWhole(q, `${height} high`);
+      expect(q.seconds).not.toBeNull();
+      if (q.thumb) expect(q.thumb.width, `${height} high: a thumbnail this small is left out`).toBeGreaterThanOrEqual(39.5);
+      else bare = q;
+    }
+    expect(bare, 'the thumbnail never gave way').not.toBeNull();
+    console.log('PREVIEW-HEIGHT', JSON.stringify({ full: full.box, small, bare }));
+    await p.end();
+  });
+
+  test('straight to another video under a resting pointer: never the previous video\'s time or thumbnail, even when its cues arrive late', async ({ page }) => {
+    type Post = { id: string; members?: SMember[] };
+    const list = async (kind: string) => ((await (await page.request.get(`/api/v1/posts?kind=${kind}&limit=50`)).json()).items ?? []) as Post[];
+    const usable = (posts: Post[], exts: string[]) =>
+      posts.flatMap((p) => (p.members ?? []).map((m) => ({ post: p.id, m })))
+        .filter(({ m }) => !m.restricted && !!m.asset?.file_hash && !!m.asset.preview_available && exts.includes((m.asset.file_extension ?? '').toLowerCase()));
+    const videos = usable(await list('video'), ['mp4', 'webm', 'mov', 'mkv', 'm4v']);
+    // The rendered cue file ends at the video's length.
+    const seconds = async (id: string) => {
+      const vtt = await (await page.request.get(`/api/v1/assets/${id}/variants/sprites.vtt`)).text();
+      const end = [...vtt.matchAll(/--> (\d+):(\d+):([\d.]+)/g)].at(-1);
+      return end ? +end[1] * 3600 + +end[2] * 60 + +end[3] : 0;
+    };
+    const first = videos[0];
+    const firstLength = first ? await seconds(first.m.asset!.id) : 0;
+    let second: (typeof videos)[number] | undefined;
+    for (const v of videos) {
+      const s = await seconds(v.m.asset!.id);
+      if (firstLength > 0 && s > 0 && Math.abs(s - firstLength) > 0.2 * firstLength) {
+        second = v;
+        break;
+      }
+    }
+    const still = usable(await list('image'), ['jpg', 'jpeg', 'png'])[0];
+    expect(first && second && still, 'fixture: two seeded videos of different lengths and an image').toBeTruthy();
+    const [a, b] = [first.m.asset!.id, second!.m.asset!.id];
+
+    let releaseCues!: () => void;
+    let releaseMedia!: () => void;
+    const cuesHeld = new Promise<void>((r) => (releaseCues = r));
+    const mediaHeld = new Promise<void>((r) => (releaseMedia = r));
+    try {
+      await page.route((u) => u.pathname === `/api/v1/posts/${first.post}`, async (r) => {
+        if (r.request().method() !== 'GET') return r.continue();
+        const res = await r.fetch();
+        const body = await res.json();
+        body.cover_asset_id = a;
+        body.members = [first.m, second!.m, still.m];
+        await r.fulfill({ response: res, json: body });
+      });
+      // Only the shape tells the two sheets apart; one long cue file serves both.
+      await page.route(/\/variants\/sprites\.(vtt|jpg)$/, async (r) => {
+        const url = r.request().url();
+        const shape = url.includes(a) ? LANDSCAPE : PORTRAIT;
+        if (url.endsWith('.jpg')) return r.fulfill({ contentType: 'image/svg+xml', body: sheetSvg(shape) });
+        if (shape === LANDSCAPE) await cuesHeld;
+        await r.fulfill({ contentType: 'text/vtt', body: cueFile(shape, 7200) }).catch(() => undefined);
+      });
+      await page.route((u) => u.pathname.includes(b) && /\/hls\/|\/file$/.test(u.pathname), async (r) => {
+        await mediaHeld;
+        await r.continue().catch(() => undefined);
+      });
+
+      await page.goto(`/?post=${first.post}`);
+      const dialog = page.getByTestId('asset-playlist');
+      const video = dialog.locator('video').first();
+      const rail = dialog.getByTestId('viewer-scrubber');
+      const length = () => video.evaluate((v) => ((v as HTMLVideoElement).readyState >= 1 ? (v as HTMLVideoElement).duration : 0));
+      await expect.poll(length, { timeout: 30_000 }).toBeGreaterThan(0);
+      const lengthA = await length();
+      const p = await railPoint(rail, 0.7);
+      await page.mouse.move(p.x - 5, p.y);
+      await page.mouse.move(p.x, p.y);
+      const onA = await preview(page, false);
+      expect(Math.abs(onA.seconds! - (await timeAt(rail, p.x, lengthA)))).toBeLessThan(0.01 * lengthA);
+
+      await page.keyboard.press('ArrowDown');
+      const tip = page.getByTestId('viewer-scrub-preview');
+      await expect(tip, 'the second video has no known length yet').toHaveCount(0);
+      await page.mouse.move(p.x + 5, p.y);
+      await page.mouse.move(p.x, p.y);
+      await expect(tip, 'a move must not bring back the first video\'s time').toHaveCount(0);
+
+      releaseMedia();
+      await expect.poll(length, { timeout: 30_000 }).toBeGreaterThan(0);
+      const belongsToB = async (where: string) => {
+        const lengthB = await length();
+        expect(Math.abs(lengthB - lengthA), 'fixture: the lengths must differ').toBeGreaterThan(0.05 * lengthA);
+        const want = await timeAt(rail, p.x, lengthB);
+        await expect.poll(async () => Math.abs(((await readPreview(page)).seconds ?? NaN) - want), { message: `${where}: the second video's time` }).toBeLessThan(0.01 * lengthB);
+        const got = await preview(page, true);
+        console.log('PREVIEW-SWITCH', where, JSON.stringify({ lengthA, lengthB, onA: onA.seconds, want, ...got }));
+        expect(got.thumb!.width / got.thumb!.height, `${where}: the second video's thumbnail`).toBeCloseTo(PORTRAIT.w / PORTRAIT.h, 2);
+        await expect(page.locator(`div[style*="${b}/variants/sprites.jpg"]`)).toHaveCount(1);
+      };
+      await belongsToB('switched');
+      const late = page.waitForResponse((r) => r.url().includes(`${a}/variants/sprites.vtt`), { timeout: 3_000 }).catch(() => null);
+      releaseCues();
+      await late;
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await belongsToB('after the first video\'s cues arrived');
+
+      // By way of an image, which has no rail for the pointer to leave.
+      await page.keyboard.press('ArrowDown');
+      await expect(rail).toHaveCount(0);
+      const box = (await dialog.boundingBox())!;
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 3, { steps: 3 });
+      await page.keyboard.press('ArrowUp');
+      await expect(rail).toBeVisible();
+      await expect.poll(length, { timeout: 30_000 }).toBeGreaterThan(0);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await expect(tip, 'the pointer is not on the rail').toHaveCount(0);
+    } finally {
+      releaseCues();
+      releaseMedia();
     }
   });
 });
@@ -5263,11 +7000,11 @@ test.describe('UI-15 #1834 audio seek surface', () => {
         await expect(seek).toHaveAttribute('data-surface', 'waveform', { timeout: 10_000 });
         if (!vp.touch) {
           // The Details pane remembers its state; drive it to the one this
-          // case wants (desktop: the pane toggle, pressed = shown).
+          // case wants (desktop: the pane toggle, expanded = shown).
           const toggle = dialog.getByRole('button', { name: /^(Show|Hide) panel \(I\)/ });
           const want = vp.details ? 'true' : 'false';
-          if ((await toggle.getAttribute('aria-pressed', { timeout: 10_000 })) !== want) await toggle.click({ timeout: 10_000 });
-          await expect(toggle).toHaveAttribute('aria-pressed', want);
+          if ((await toggle.getAttribute('aria-expanded', { timeout: 10_000 })) !== want) await toggle.click({ timeout: 10_000 });
+          await expect(toggle).toHaveAttribute('aria-expanded', want);
           await page.evaluate(() => new Promise((r) => setTimeout(r, 400))); // the pane's width transition
         }
         const g = await audioGeometry(dialog);

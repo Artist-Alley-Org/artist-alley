@@ -6,7 +6,8 @@
   // Takes a source-agnostic PlaylistSource and renders:
   //   - the AssetViewer pinned to source.items[source.cursor]
   //   - bottom thumb-strip filmstrip for cursor navigation
-  //   - floating prev/next arrows + position indicator
+  //   - prev/next asset buttons, grouped in the viewer header (#513),
+  //     and one position indicator
   //   - keyboard navigation (← / →, i, Esc)
   //   - close button (× for overlay, back-arrow for standalone)
   //   - host-supplied contextSlot threaded into AssetViewer's
@@ -43,7 +44,7 @@
   import PreviewState from './viewers/PreviewState.svelte';
   import Modal from './Modal.svelte';
   // #1829 — the ONE phone-layout predicate, shared with the viewer.
-  import { phoneViewer, shortViewer } from './viewers/AssetViewer.svelte';
+  import { narrowViewer, phoneViewer, shortViewer } from './viewers/AssetViewer.svelte';
   import { toasts } from '$stores/toasts.svelte';
   import { canDelete, deleteEntity, restoreEntity, shouldAskReason } from '$lib/deletable';
   // #1255 — every pane/strip preference below goes through the shared
@@ -466,6 +467,21 @@
     fireClose();
   }
 
+  /** The Assets group's buttons (#513). Pressed from the keyboard, focus
+      stays on the group: a member without a viewer header (withheld, no
+      file) draws the group in the shell instead, and the button that
+      reaches the first or last member goes disabled under the user. A
+      pointer press (`detail` > 0) leaves focus to the browser, so Space
+      still reaches the player after it. */
+  async function stepAsset(delta: -1 | 1, e: MouseEvent) {
+    goTo(source.cursor + delta);
+    if (e.detail > 0) return;
+    await tick();
+    const [prev, next] = dialogEl?.querySelectorAll<HTMLButtonElement>('[data-testid="viewer-asset-nav"] button') ?? [];
+    const [pressed, other] = delta < 0 ? [prev, next] : [next, prev];
+    (pressed?.disabled ? other : pressed)?.focus();
+  }
+
   /** Jump to a cursor position. Clamps to [0, items.length-1]; just
       mutates source.cursor — the {#key} on AssetViewer remounts the
       view body so each asset gets a fresh viewer instance (important
@@ -798,6 +814,11 @@
         </div>
       </div>
     {:else if currentItem}
+      {#if hasMultipleItems && !viewerHeaderMounted}
+        <!-- No viewer, so no viewer header to carry the Assets group: a
+             withheld member, or one with no file. -->
+        {@render assetNavBar()}
+      {/if}
       <div class="relative flex flex-1 overflow-hidden bg-black">
         {#if currentItem.restricted}
           <!-- #883 — the viewer may not see this member. FIRST branch:
@@ -808,7 +829,10 @@
           <div class="flex h-full w-full">
           <div class="relative min-w-0 flex-1">
           <div class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center text-white/70">
-              <svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
+              <!-- Decoration: it gives way on a very short screen (a phone on
+                   its side), so the text and the request stay in view under
+                   the Assets bar. -->
+              <svg class:hidden={shortViewer.matches} xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="11" width="18" height="11" rx="2" />
                 <path d="M7 11V7a5 5 0 0 1 10 0v4" />
               </svg>
@@ -857,7 +881,7 @@
               </button>
             {:else if withheldHostPane && paneCollapsed}
               <!-- Desktop, pane collapsed by the saved preference: a way
-                   back, top-right so it never sits on the member arrows. -->
+                   back, top right. -->
               <button
                 type="button"
                 onclick={() => (paneCollapsed = false)}
@@ -870,8 +894,7 @@
           </div>
           {#if withheldHostPane && !phoneViewer.matches && !paneCollapsed}
             <!-- Desktop: the post pane docked beside the plate, the same
-                 width as the viewer's own inspector so the member arrows
-                 (offset for it below) clear it. -->
+                 width as the viewer's own inspector. -->
             <aside
               class="flex h-full w-96 max-w-[40vw] shrink-0 flex-col border-l border-border bg-surface text-fg"
               aria-label={t('viewer_menu.details')}
@@ -920,6 +943,8 @@
               {whiteboardSession}
               {hostHooks}
               {titleSlot}
+              assetNav={hasMultipleItems && !narrowViewer.matches ? assetNav : undefined}
+              assetNavBar={hasMultipleItems && narrowViewer.matches ? assetNavBar : undefined}
               {canvasOverlay}
               extraTips={playlistHotkeys}
               bind:addressing={viewerAddressing}
@@ -951,41 +976,12 @@
           <PreviewState state="no_file" />
         {/if}
 
-        <!-- Member nav arrows: visible only when there's >1 item.
-             These shift left when the pane is open so they don't
-             vanish behind it. -->
-        {#if hasMultipleItems}
-          <button
-            type="button"
-            onclick={() => goTo(source.cursor - 1)}
-            disabled={source.cursor === 0}
-            class="absolute left-3 top-1/2 z-20 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-sm transition-colors hover:bg-black/75 disabled:opacity-30 disabled:hover:bg-black/50"
-            aria-label={t('viewer_playlist.prev_asset')}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d="m15 18-6-6 6-6" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            onclick={() => goTo(source.cursor + 1)}
-            disabled={source.cursor === source.items.length - 1}
-            class="absolute top-1/2 z-20 inline-flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full bg-black/50 text-white backdrop-blur-sm transition-[right] duration-200 hover:bg-black/75 disabled:opacity-30 disabled:hover:bg-black/50"
-            class:right-3={paneCollapsed || phoneViewer.matches}
-            class:right-[25rem]={!paneCollapsed && !phoneViewer.matches}
-            aria-label={t('viewer_playlist.next_asset')}
-          >
-            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d="m9 18 6-6-6-6" />
-            </svg>
-          </button>
-          {#if !hasStrip}
-            <!-- Position indicator (n / total) — bottom-center, only when no
-                 strip carries it (#1830). -->
-            <div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur-sm" data-testid="playlist-position">
-              {source.cursor + 1} / {source.items.length}
-            </div>
-          {/if}
+        {#if hasMultipleItems && !hasStrip}
+          <!-- Position indicator (n / total) — bottom-center, only when no
+               strip carries it (#1830). -->
+          <div class="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur-sm" data-testid="playlist-position">
+            {source.cursor + 1} / {source.items.length}
+          </div>
         {/if}
       </div>
 
@@ -1167,6 +1163,62 @@
     onclose={closeDeleteDialog}
   />
 </dialog>
+
+<!-- The Assets group (#513): previous and next member of this post, side
+     by side and named, so they never read as a book's page turns at the
+     two edges of the artwork. In the viewer header, outside the canvas,
+     where no page, chapter, frame or playback control lives; on a narrow
+     phone it fills the slim bar below. -->
+{#snippet assetNav()}
+  <div
+    role="group"
+    aria-label={t('viewer_playlist.assets')}
+    class={`inline-flex shrink-0 items-center text-fg-muted ${narrowViewer.matches ? 'h-8' : 'h-9 overflow-hidden rounded-md outline -outline-offset-1 outline-border'}`}
+    data-testid="viewer-asset-nav"
+  >
+    <span class="select-none px-2.5 text-xs font-medium" aria-hidden="true">{t('viewer_playlist.assets')}</span>
+    <button
+      type="button"
+      onclick={(e) => stepAsset(-1, e)}
+      disabled={source.cursor === 0}
+      class={`inline-flex h-full items-center justify-center border-l border-border hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-fg-muted ${narrowViewer.matches ? 'w-11' : 'w-9'}`}
+      title={t('viewer_playlist.prev_asset')}
+      aria-label={t('viewer_playlist.prev_asset')}
+    >
+      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m15 18-6-6 6-6" />
+      </svg>
+    </button>
+    <button
+      type="button"
+      onclick={(e) => stepAsset(1, e)}
+      disabled={source.cursor === source.items.length - 1}
+      class={`inline-flex h-full items-center justify-center border-l border-border hover:bg-state-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-fg-muted ${narrowViewer.matches ? 'w-11' : 'w-9'}`}
+      title={t('viewer_playlist.next_asset')}
+      aria-label={t('viewer_playlist.next_asset')}
+    >
+      <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m9 18 6-6-6-6" />
+      </svg>
+    </button>
+  </div>
+{/snippet}
+
+<!-- The group in a bar of its own, for the two places the viewer header
+     cannot take it: under that header on a narrow phone, where the title
+     and the actions fill its one row, and above a member that has no
+     viewer (withheld, no file). There, on desktop, it sits exactly where
+     the header has it (clear of the panel's or the actions' width), so
+     repeated presses keep landing on it. Slim on a narrow phone: its
+     height comes out of the artwork's. -->
+{#snippet assetNavBar()}
+  <div
+    class={`flex shrink-0 justify-end border-b border-border bg-surface-elevated ${narrowViewer.matches ? '' : 'px-3 py-1'} ${phoneViewer.matches ? '' : 'pr-[min(24.75rem,calc(40vw+0.75rem))]'}`}
+    data-testid="viewer-asset-nav-bar"
+  >
+    {@render assetNav()}
+  </div>
+{/snippet}
 
 <!-- Hotkey legend — passed through AssetViewer and rendered as the
      pinned footer of the right pane. The keys shown are filtered by

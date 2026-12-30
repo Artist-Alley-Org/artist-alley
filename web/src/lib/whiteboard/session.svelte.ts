@@ -33,6 +33,7 @@ import {
   defaultOpacityFor,
   emptyDoc,
   itemBBox,
+  newId,
   newLayer,
   resolveConnectorEndpoint,
 } from './types';
@@ -1057,7 +1058,7 @@ export function createWhiteboardSession(
       const trimmed = body.trim();
       if (!trimmed) return '';
       const msg = {
-        id: crypto.randomUUID(),
+        id: newId(),
         author_ref: authorRef,
         created_at: new Date().toISOString(),
         body: trimmed,
@@ -1077,7 +1078,7 @@ export function createWhiteboardSession(
         return open.id;
       }
       const thread: ElementCommentThread = {
-        id: crypto.randomUUID(),
+        id: newId(),
         layer_id: layerId,
         item_index: itemIndex,
         messages: [msg],

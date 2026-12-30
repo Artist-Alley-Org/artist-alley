@@ -12,11 +12,11 @@
   import { upload } from '$stores/upload.svelte';
   import { appearance } from '$stores/appearance.svelte';
   import { goto } from '$app/navigation';
-  import { page } from '$app/state';
+  import { navigating, page } from '$app/state';
   import SearchBar from '$components/SearchBar.svelte';
   import {
-    commitTarget,
     commitIsInPlace,
+    commitStep,
     consumesGlobalQuery,
     type CommitTerm,
   } from '$lib/search/commitTarget';
@@ -152,6 +152,11 @@
       : ('browse' as const),
   );
 
+  /** The commit still on its way to its address, if there is one.
+   *  `navigating` cannot say whose a navigation is: it reports a link,
+   *  Back and a card being opened the same way. */
+  let searching: { href: string } | null = null;
+
   /** Execute a commit from the nav box.
    *
    *  The destination is computed by `commitTarget` rather than here, so
@@ -168,13 +173,33 @@
    *  different surface, which is a question about the TARGET rather than
    *  about the current page: picking a tag from `/account` lands on
    *  browse and should scroll to the top, while picking one on browse
-   *  should not. */
+   *  should not.
+   *
+   *  The box reports every commit; whether one changes anything is decided
+   *  by `commitStep`, against the page shown and the search still loading,
+   *  if there is one. */
   async function handleSearch(q: string, term?: CommitTerm) {
     // `page.url` is a read-only URL in SvelteKit 3; the helpers take a URL.
-    const current = new URL(page.url.href);
-    const target = commitTarget(current, q, term);
-    const inPlace = commitIsInPlace(current, target);
-    await goto(target.pathname + target.search, { reset: !inPlace });
+    const shown = new URL(page.url.href);
+    const loading =
+      searching && navigating.type === 'goto' && navigating.to?.url.href === searching.href
+        ? new URL(searching.href)
+        : null;
+    const step = commitStep(shown, loading, q, term);
+    if (!step) return;
+    const { target, replace } = step;
+    // A replaced entry is the one on screen, so it keeps its hash too.
+    if (!replace) target.hash = '';
+    const mine = { href: target.href };
+    searching = mine;
+    try {
+      await goto(target.pathname + target.search + target.hash, {
+        reset: !commitIsInPlace(shown, target),
+        replace,
+      });
+    } finally {
+      if (searching === mine) searching = null;
+    }
   }
 
   // Sign-out + theme cycling moved into UserMenu.
